@@ -515,7 +515,7 @@ end
     AbstractRefreshTokenStore
 
 The storage contract behind `Nitro.Auth`'s refresh-token rotation (`issue_refresh_token`,
-`rotate_refresh_token`, `revoke_refresh_token`). `MemoryRefreshTokenStore` ships in `Nitro.Auth`;
+`rotate_refresh_token`, `revoke_refresh_token`, `revoke_refresh_subject`). `MemoryRefreshTokenStore` ships in `Nitro.Auth`;
 an application may add its own.
 
 **Data access only**, like [`AbstractSessionStore`](@ref) and the worker store: a store records,
@@ -537,6 +537,7 @@ however many refreshes other clients make.
 | `record_refresh_token!(store, record::RefreshTokenRecord; new_family::Bool)` | Make `record` its family's current token. With `new_family = true` the family must be **absent**, and is created. With `false` it must be **present, with no current token** (one `consume_refresh_token!` just took it), **and** `record.subject` must equal the family's subject. A family never changes hands. `rotate_refresh_token` checks the subject before it records, and the store refusing a mismatch too is load-bearing: it keeps a token for another subject out of the family whatever the caller does. Returns `true`, or `false` with no write otherwise |
 | `consume_refresh_token!(store, family::String, jti::String; at::Int)` | **One atomic step**: if `jti` is the family's current token and has not expired, clear the current token and return the [`RefreshTokenRecord`](@ref); otherwise return a [`RefreshTokenMiss`](@ref): `:unknown` (no such family), `:reused` (`jti` is not the current token), `:expired` |
 | `revoke_refresh_family!(store, family::String)` | Remove the family, idempotently. Afterwards its tokens are `:unknown` and nothing can be recorded into it |
+| `revoke_refresh_subject!(store, subject::String)` | Remove **every** family whose subject is `subject`, idempotently, and return how many it removed (an `Int`; `0` when there were none). Afterwards each of their tokens is `:unknown` and nothing can be recorded into them, exactly as after `revoke_refresh_family!` |
 | `prune_refresh_tokens!(store; at::Int)` | Drop families whose every token has expired by `at` |
 
 `at` is Unix seconds, UTC.
@@ -563,6 +564,13 @@ this order too, and must not move work of its own between the two.
 
 A store that loses a family (eviction, a missing row) must **fail closed**. Its tokens read as
 `:unknown`, never as live, and a record into it is refused.
+
+`revoke_refresh_subject!` is a delete, like `revoke_refresh_family!`, and needs no rule of its own
+on the consume path (#902): a deleted family's tokens read `:unknown`, and a rotation caught between
+its consume and its record finds its family gone, so the record is refused and the rotation ends
+`:revoked`. A SQL store keeps the subject on the row, so this is `DELETE … WHERE subject = \$1`; an
+in-memory one needs an index from subject to families, kept in step on every path that adds or
+removes a family, eviction included.
 
 [`missing_refresh_store_methods`](@ref) lists what a type still owes:
 
@@ -620,8 +628,8 @@ struct RefreshTokenMiss
     end
 end
 
-# The fallbacks pass ONLY the store to `store_contract_error`, never the jti, the family or the
-# record: the `MethodError` it raises for a near-miss signature renders its arguments, and a jti
+# The fallbacks pass ONLY the store to `store_contract_error`, never the jti, the family, the
+# subject or the record: the `MethodError` it raises for a near-miss signature renders its arguments, and a jti
 # names a live credential.
 
 """
@@ -657,14 +665,24 @@ Drop the families whose every token has expired by `at`. See [`AbstractRefreshTo
 @noinline prune_refresh_tokens!(store::AbstractRefreshTokenStore; at::Int) =
     store_contract_error(prune_refresh_tokens!, AbstractRefreshTokenStore, 1, store)
 
+"""
+    revoke_refresh_subject!(store, subject::String) -> Int
+
+Revoke every family whose subject is `subject`, and return how many were removed. See
+[`AbstractRefreshTokenStore`](@ref).
+"""
+@noinline revoke_refresh_subject!(store::AbstractRefreshTokenStore, subject) =
+    store_contract_error(revoke_refresh_subject!, AbstractRefreshTokenStore, 1, store)
+
 const REFRESH_STORE_INTERFACE = (record_refresh_token!, consume_refresh_token!,
-                                 revoke_refresh_family!, prune_refresh_tokens!)
+                                 revoke_refresh_family!, revoke_refresh_subject!,
+                                 prune_refresh_tokens!)
 
 """
     missing_refresh_store_methods(S::Type{<:AbstractRefreshTokenStore}) -> Vector{Symbol}
 
 The [`AbstractRefreshTokenStore`](@ref) methods `S` has not implemented. Empty means `S` is
-conforming. All four are required.
+conforming. All five are required.
 """
 function missing_refresh_store_methods(S::Type{<:AbstractRefreshTokenStore})
     names = Symbol[]

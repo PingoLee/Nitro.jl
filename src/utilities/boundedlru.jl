@@ -157,6 +157,22 @@ function Base.getindex(lru::BoundedLRU{K, V}, key) where {K, V}
     return n.value
 end
 
+"""
+    _lru_oldest(lru::BoundedLRU) -> Union{Nothing, Pair{K, V}}
+
+The least recently used entry, the one eviction would drop next, as `key => value`; `nothing` when
+`lru` is empty. A peek: it leaves recency, and so any iteration in progress, alone.
+
+An owner that keeps state beside the map (`MemoryRefreshTokenStore`'s subject index, #902) evicts
+through this explicitly, `delete!`-ing the entry and updating that state under its own lock before
+it inserts, so the map's own eviction never drops an entry the owner has not seen.
+"""
+function _lru_oldest(lru::BoundedLRU{K, V}) where {K, V}
+    tail = lru.head.prev
+    tail === lru.head && return nothing
+    return tail.key => tail.value
+end
+
 # ── Writes ───────────────────────────────────────────────────────────────────
 
 function Base.setindex!(lru::BoundedLRU{K, V}, value, key) where {K, V}

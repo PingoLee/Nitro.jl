@@ -266,3 +266,33 @@ for s in (repr(store), repr(store.data), sprint(show, MIME"text/plain"(), store.
 end
 @test occursin("(length = 1, maxsize = 4)", repr(store.data))
 end
+
+@testitem "BoundedLRU: _lru_oldest peeks at the next eviction without touching recency (#902)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+const U = Nitro.Util
+
+lru = U.BoundedLRU{String, Int}(3)
+@test U._lru_oldest(lru) === nothing
+lru["a"] = 1; lru["b"] = 2; lru["c"] = 3
+@test U._lru_oldest(lru) == ("a" => 1)
+@test U._lru_oldest(lru) isa Pair{String, Int}
+# A peek: the order is unchanged, and an iteration in progress survives it.
+@test collect(keys(lru)) == ["c", "b", "a"]
+next = iterate(lru)
+U._lru_oldest(lru)
+@test iterate(lru, next[2]) !== nothing
+# It names exactly the entry the map would evict next.
+get(lru, "a", 0)                                    # `a` refreshed: `b` is now the oldest
+@test U._lru_oldest(lru) == ("b" => 2)
+lru["d"] = 4
+@test !haskey(lru, "b")
+@test U._lru_oldest(lru) == ("c" => 3)
+# An owner that evicts through it never lets the map evict on its own.
+oldest = U._lru_oldest(lru)
+delete!(lru, oldest.first)
+lru["e"] = 5
+@test Set(keys(lru)) == Set(["a", "d", "e"])
+empty!(lru)
+@test U._lru_oldest(lru) === nothing
+end

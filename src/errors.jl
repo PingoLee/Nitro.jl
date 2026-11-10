@@ -178,7 +178,9 @@ token (#231). `reason` is one of:
   family has just been revoked**, so the legitimate client's current token is refused too. That is
   the point of reuse detection (RFC 9700 §4.14.2): the server cannot tell the thief from the
   client, so it ends both;
-- `:expired`: the store's current token expired (the token was inside `decode_jwt`'s clock skew).
+- `:expired`: the store's current token expired, or its family reached its absolute deadline, the
+  signed `fam_exp` that `issue_refresh_token(…; max_age)` fixed (#902). Either way the token was
+  inside `decode_jwt`'s clock skew, since no token is signed to outlive either bound.
 
 Uncaught, it is answered like any other refused credential: a fixed `401` with no body detail,
 logged at `@debug` with `reason` only and no backtrace. Catch it to answer in your own shape (for
