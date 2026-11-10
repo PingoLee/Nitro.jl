@@ -16,13 +16,13 @@ using ..Core.Types: AbstractSessionStore, get_session, _is_identity, _session_au
                     missing_refresh_store_methods
 # Imported, not `using`: `MemoryRefreshTokenStore` (src/Auth/refresh.jl) adds methods to them.
 import ..Core.Types: record_refresh_token!, consume_refresh_token!, revoke_refresh_family!,
-                     prune_refresh_tokens!
+                     revoke_refresh_subject!, prune_refresh_tokens!
 using ..Core.Crypto: _empty_hmac_key, _hmac_sha256, _pbkdf2_hmac_sha256, base64url_encode, base64url_decode,
                      secure_random_bytes
 using ..Core.Errors: RefreshTokenError
 using ..Core.Middleware.JanitorMiddleware: _janitor
 using ..Core.Util.BodyParsers: _parse_json_bounded, _parse_json_dict_bounded
-using ..Core.Util: _auth_credential, _takes_request, BoundedLRU, _count_one
+using ..Core.Util: _auth_credential, _takes_request, BoundedLRU, _count_one, _lru_oldest
 
 export AuthError,
     set_auth_cookie!, clear_auth_cookie!, extract_auth_token,
@@ -41,9 +41,9 @@ export AuthError,
     # and the rotation functions.
     AbstractRefreshTokenStore, MemoryRefreshTokenStore, RefreshTokenPruner,
     RefreshTokenRecord, RefreshTokenMiss, RefreshTokenError, RefreshRotation,
-    record_refresh_token!, consume_refresh_token!, revoke_refresh_family!, prune_refresh_tokens!,
-    missing_refresh_store_methods,
-    issue_refresh_token, rotate_refresh_token, revoke_refresh_token
+    record_refresh_token!, consume_refresh_token!, revoke_refresh_family!, revoke_refresh_subject!,
+    prune_refresh_tokens!, missing_refresh_store_methods,
+    issue_refresh_token, rotate_refresh_token, revoke_refresh_token, revoke_refresh_subject
 
 struct AuthError <: Exception
     msg::String
