@@ -692,16 +692,21 @@ serve(app; middleware = [RefreshTokenPruner(refresh_store)])
 What each piece does, and what it leaves to you:
 
 - **`issue_refresh_token`** mints the first token of a new family at sign-in. It is a JWT
-  carrying `sub`, a random `jti`, the family id `fam`, `token_use = "refresh"`, `iat`, `exp`
-  (14 days by default, `ttl` in seconds) and your `claims`. Those claims are carried into every
-  rotated token and into the access claims, unchanged, which is why the handler above looks the
-  driver up again.
+  carrying `sub`, a random `jti`, the family id `fam`, the family's absolute deadline `fam_exp`,
+  `token_use = "refresh"`, `iat`, `exp` (14 days by default, `ttl` in seconds) and your
+  `claims`. Those claims are carried into every rotated token and into the access claims,
+  unchanged, which is why the handler above looks the driver up again.
 - **`rotate_refresh_token`** verifies the token with `decode_jwt` (signature and `exp`, plus
   `issuer`/`audience` when you pass them), atomically takes it as its family's current token,
   and records the next one. It returns a `RefreshRotation`: `access_claims` for you to sign, and
   the new `refresh_token`. Each rotation starts a fresh `ttl`, so `ttl` bounds **inactivity**.
-  There is no absolute lifetime for a family yet: an absolute cap is the handler's to enforce,
-  for example through a sign-in time you keep on the user.
+- **`max_age`** bounds the **whole family**: 30 days after sign-in by default, however often the
+  client refreshes. `issue_refresh_token(…; max_age)` fixes `fam_exp = iat + max_age`, signed,
+  and every rotated token carries it and expires by it (`exp = min(now + ttl, fam_exp)`). A token
+  presented after it is refused, and the user signs in again. Pass a different `max_age` in
+  seconds, or `max_age = nothing` for a family that lives as long as the client keeps
+  refreshing. The deadline is a claim rather than a store column, so it costs the store
+  nothing.
 - **A refusal throws `RefreshTokenError(reason)`**: `:invalid` (did not verify), `:unknown` (no
   live family: signed out, revoked or expired), `:revoked` (the family was revoked while this
   rotation was under way), `:reused` (its family was just
@@ -716,16 +721,44 @@ What each piece does, and what it leaves to you:
   nothing. The handler above answers `204` anyway, as
   [RFC 7009 §2.2](https://www.rfc-editor.org/rfc/rfc7009#section-2.2) says a revocation endpoint
   should: the client wanted to be signed out, and can do nothing useful with an error.
+- **`revoke_refresh_subject`** signs a user out **everywhere**: it revokes every family issued to
+  that subject and returns how many. Call it after a password reset, when an account is disabled,
+  and after a demotion, once the change is committed:
+
+  ```julia
+  revoke_refresh_subject(refresh_store, string(driver.id))
+  ```
+
+  A sign-in after the call starts a new family, which survives it. Access tokens already issued
+  live until their own `exp`, so keep them short, and keep the refresh handler's re-check above:
+  it is what refuses a disabled account whose refresh races the revocation.
 - **`RefreshTokenPruner`** removes expired families in the background. Expired tokens are
   refused whether or not it runs; it keeps the store's bound for live sign-ins.
 
-!!! warning "A client must serialize its refreshes"
+!!! warning "Single-flight refresh"
 
     Concurrent use of one refresh token **is** reuse. Two tabs that refresh with the same token
-    at once revoke their own family, and the user is signed out. Share one in-flight refresh
-    per client: a single pending promise in an SPA, a mutex in a mobile app. For the same
-    reason, a client that loses the response to a successful refresh has lost its only
-    current token: its retry with the old one is a reuse, and the user signs in again.
+    at once present it twice, the second use revokes the family, and the user is signed out.
+    So a client keeps **one refresh in flight**: the first caller that needs a new access token
+    starts the refresh, and every caller that needs one meanwhile **awaits that same promise**
+    instead of starting its own. In an SPA that is one shared pending promise; in a mobile app,
+    a mutex around the refresh. Across browser tabs, refresh in one tab and share the result
+    (a `BroadcastChannel`, or the Web Locks API).
+
+    ```javascript
+    let inFlight = null;
+    function refreshOnce() {
+      inFlight ??= fetch("/auth/refresh", { method: "POST", /* … */ })
+        .then(r => r.json())
+        .finally(() => { inFlight = null; });
+      return inFlight;
+    }
+    ```
+
+    Nitro deliberately has no reuse leeway window: a window that accepts the previous token is
+    exactly when an attacker racing the client gets a pass. For the same reason, a client that
+    loses the response to a successful refresh has lost its only current token: its retry with
+    the old one is a reuse, and the user signs in again.
 
 **Sign refresh tokens with a different key from access tokens.** Then your access-token
 validator refuses a refresh token by its signature. If you share one key, the framework still
