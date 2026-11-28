@@ -1,0 +1,41 @@
+[2026-11-28 15:58:01] ps before smoke: no julia, oha or go-server
+[15:58:01] quiet gate for 618s11-smoke: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[15:59:52] gate passed after 110s (load1 0.46); running: bench/julia/optout_harm.sh smoke-inner ~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/julia/evidence/optout-harm-20261128
+[16:00:01] smoke spawn-K8-optout-v5:
+optout_harm 1.15.0-DEV.977 47e50381d6: threads=8,1 arm=optout shape=spawn K=8 weight=default tasks_per_s=1835 p50_ms=270.3 p99_ms=309.0 max_ms=353.3 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15985 bg_units_per_s=1998 bg_share=0.4995
+optout_harm classes: workers=8 none=8 F=0 R=0 stock=0 children=15985 none=15985 F=0 R=0 stock=0
+optout_harm counters: r_first=0 r_again=0 desc=0 l_first=15985 opt_out=8 f_first=15178
+[16:00:11] smoke spawn-K8-omit-v5:
+optout_harm 1.15.0-DEV.977 47e50381d6: threads=8,1 arm=omit shape=spawn K=8 weight=default tasks_per_s=344 p50_ms=1408.0 p99_ms=1685.1 max_ms=1850.1 client_min=5 client_median=6 zero_clients=0 late_tasks=500 bg_units=28246 bg_units_per_s=3531 bg_share=0.8827
+optout_harm classes: workers=8 none=0 F=0 R=8 stock=0 children=28246 none=0 F=0 R=28246 stock=0
+optout_harm counters: r_first=28254 r_again=28246 desc=28254 l_first=0 opt_out=0 f_first=3254
+[16:00:21] smoke spawn-K8-v4false-v4:
+optout_harm 1.15.0-DEV.977 bc7af35ce6: threads=8,1 arm=v4false shape=spawn K=8 weight=default tasks_per_s=348 p50_ms=1391.0 p99_ms=1633.3 max_ms=1758.0 client_min=5 client_median=6 zero_clients=0 late_tasks=500 bg_units=28242 bg_units_per_s=3530 bg_share=0.8826
+optout_harm classes: workers=8 none=0 F=0 R=8 stock=0 children=28242 none=0 F=0 R=28242 stock=0
+optout_harm counters: r_first=28250 r_again=28242 desc=28250 l_first=0 opt_out=na f_first=3281
+[16:00:30] smoke spawn-K8-outside-v5:
+optout_harm 1.15.0-DEV.977 47e50381d6: threads=8,1 arm=outside shape=spawn K=8 weight=default tasks_per_s=1836 p50_ms=270.0 p99_ms=306.9 max_ms=371.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15976 bg_units_per_s=1997 bg_share=0.4992
+optout_harm classes: workers=8 none=8 F=0 R=0 stock=0 children=15976 none=15976 F=0 R=0 stock=0
+optout_harm counters: r_first=0 r_again=0 desc=0 l_first=15984 opt_out=0 f_first=15189
+[16:00:40] smoke yield-K8-optout-v5:
+optout_harm 1.15.0-DEV.977 47e50381d6: threads=8,1 arm=optout shape=yield K=8 weight=default tasks_per_s=1836 p50_ms=270.3 p99_ms=305.0 max_ms=360.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15994 bg_units_per_s=1999 bg_share=0.4998
+optout_harm classes: workers=8 none=8 F=0 R=0 stock=0 children=0 none=0 F=0 R=0 stock=0
+optout_harm counters: r_first=0 r_again=0 desc=0 l_first=0 opt_out=8 f_first=15185
+[16:00:50] smoke yield-K8-omit-v5:
+optout_harm 1.15.0-DEV.977 47e50381d6: threads=8,1 arm=omit shape=yield K=8 weight=default tasks_per_s=244 p50_ms=1950.1 p99_ms=2274.0 max_ms=2427.1 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29056 bg_units_per_s=3632 bg_share=0.908
+optout_harm classes: workers=8 none=0 F=0 R=8 stock=0 children=0 none=0 F=0 R=0 stock=0
+optout_harm counters: r_first=8 r_again=29056 desc=8 l_first=0 opt_out=0 f_first=2453
+[16:00:59] smoke yield-K8-v4false-v4:
+optout_harm 1.15.0-DEV.977 bc7af35ce6: threads=8,1 arm=v4false shape=yield K=8 weight=default tasks_per_s=245 p50_ms=1960.2 p99_ms=2279.9 max_ms=2350.1 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29044 bg_units_per_s=3630 bg_share=0.9076
+optout_harm classes: workers=8 none=0 F=0 R=8 stock=0 children=0 none=0 F=0 R=0 stock=0
+optout_harm counters: r_first=8 r_again=29044 desc=8 l_first=0 opt_out=na f_first=2458
+[16:01:09] smoke yield-K8-outside-v5:
+optout_harm 1.15.0-DEV.977 47e50381d6: threads=8,1 arm=outside shape=yield K=8 weight=default tasks_per_s=1830 p50_ms=271.8 p99_ms=309.0 max_ms=339.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15984 bg_units_per_s=1998 bg_share=0.4995
+optout_harm classes: workers=8 none=8 F=0 R=0 stock=0 children=0 none=0 F=0 R=0 stock=0
+optout_harm counters: r_first=0 r_again=0 desc=0 l_first=8 opt_out=0 f_first=15136
+[16:01:10] sampler summary for 618s11-smoke (~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/results/quiet-618s11-smoke-20261128-155801.tsv):
+  samples 14 every 5s; load1 min 0.46 median 3.94 max 6.17
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 3  [git-remote-http peak 6.5%]  [node peak 16.7%]
+  block exit status 0
+[2026-11-28 16:01:10] smoke done

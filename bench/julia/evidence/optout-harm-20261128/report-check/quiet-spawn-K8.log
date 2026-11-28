@@ -1,0 +1,15 @@
+[16:01:23] quiet gate for 618s11-spawn-K8: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:03:54] gate passed after 150s (load1 0.46); running: bench/julia/optout_harm.sh group ~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/julia/evidence/optout-harm-20261128/report-check spawn-K8
+[16:04:13] spawn-K8 r1 spawn-K8-optout-v5: tasks_per_s=1836 p50_ms=270.0 p99_ms=311.3 max_ms=357.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15987 bg_units_per_s=1998 bg_share=0.4996
+[16:04:23] spawn-K8 r1 spawn-K8-omit-v5: tasks_per_s=341 p50_ms=1425.2 p99_ms=1646.8 max_ms=1820.0 client_min=5 client_median=5 zero_clients=0 late_tasks=500 bg_units=28212 bg_units_per_s=3526 bg_share=0.8816
+[16:04:33] spawn-K8 r1 spawn-K8-v4false-v4: tasks_per_s=350 p50_ms=1387.0 p99_ms=1629.9 max_ms=1740.0 client_min=5 client_median=6 zero_clients=0 late_tasks=500 bg_units=28221 bg_units_per_s=3528 bg_share=0.8819
+[16:04:42] spawn-K8 r1 spawn-K8-outside-v5: tasks_per_s=1838 p50_ms=270.0 p99_ms=308.7 max_ms=334.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15977 bg_units_per_s=1997 bg_share=0.4993
+[16:04:52] spawn-K8 r2 spawn-K8-omit-v5: tasks_per_s=346 p50_ms=1393.0 p99_ms=1639.4 max_ms=1731.3 client_min=5 client_median=6 zero_clients=0 late_tasks=500 bg_units=28218 bg_units_per_s=3527 bg_share=0.8818
+[16:05:02] spawn-K8 r2 spawn-K8-v4false-v4: tasks_per_s=342 p50_ms=1424.1 p99_ms=1666.3 max_ms=1803.0 client_min=5 client_median=5 zero_clients=0 late_tasks=500 bg_units=28197 bg_units_per_s=3525 bg_share=0.8812
+[16:05:11] spawn-K8 r2 spawn-K8-outside-v5: tasks_per_s=1836 p50_ms=270.0 p99_ms=315.0 max_ms=345.7 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15985 bg_units_per_s=1998 bg_share=0.4995
+[16:05:21] spawn-K8 r2 spawn-K8-optout-v5: tasks_per_s=1834 p50_ms=270.7 p99_ms=310.0 max_ms=346.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15986 bg_units_per_s=1998 bg_share=0.4996
+[16:05:22] sampler summary for 618s11-spawn-K8 (~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/results/quiet-618s11-spawn-K8-20261128-160123.tsv):
+  samples 16 every 5s; load1 min 0.46 median 3.45 max 6.01
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 5  [git-remote-http peak 9.7%]  [node peak 12.9%]  [claude peak 9.7%]
+  block exit status 0

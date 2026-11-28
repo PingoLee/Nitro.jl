@@ -605,3 +605,80 @@ The yardstick's two readings are 0.991 and 0.988, 0.3 points apart. Every line d
 - **Row e: every cell WITHIN THE FLOOR.** `fib_fine` reads −0.57%, and the spawn path at H = 0 reads +0.40% and +0.10%, each against ±2.00%. Master's second build reads −0.07%, +0.22% and +0.07%.
 - **Row f's unmarked line is WITHIN THE FLOOR**: +0.03% at 2 threads and +0.36% at 8,1. The bypass reads 0.986 and 0.985. The stated costs are 0.942 / 0.911 with the root marked and 0.428 / 0.396 with every spawn marked.
 - **Row h**, a stated cost: 0.4% never marked against master; 4.0% after one marked task against master; 3.4% for the second against the first (the reproducer reads 2.6%).
+
+## Does inherited background work hurt new requests, and does `fair=false` remove it? (#618, session 11)
+
+v5's check for change A (`optout_check.jl`) showed where an opted-out loop's tasks are queued, but not the harm. Its loop was about half a thread, and the cell's p99 read 154.5 ms opted out against 154.8 ms with the keyword left out. This block measures the harm on the existing builds `julia-v5` and `julia-v4`; nothing was built, and the candidate is unchanged.
+
+**The cell** (`optout_harm.jl`, beside `optout_check.jl`, with its client, burn and percentile code) is the starved cell in its `fair` mode at `--threads=8,1`. 500 clients on `:interactive` each spawn a 2 ms compute task on `:default` with `fair=true` and wait for it, for 8 s after a 1 s warm-up cell (the same cell, background included). Beside them run K background workers, alive from the cell's start to its deadline, in one of two **shapes**:
+- `spawn`: each worker loops: spawn a child that burns 2 ms, wait for it, with no sleep. That is K threads' worth of demand.
+- `yield`: each worker loops: burn 2 ms, `yield()`, with no child.
+
+The workers are started in one of four **arms**:
+- `optout` (v5): a marked root (`@spawn fair=true`) starts each worker with `Threads.@spawn fair=false` and returns at once.
+- `omit` (v5): the same root starts each worker with a plain `Threads.@spawn`.
+- `v4false` (v4): as `optout`, on the build where `fair=false` wrote nothing (the case the review described).
+- `outside` (v5): the main task starts each worker with a plain `Threads.@spawn` before any client exists, so no marked task made this background runnable.
+
+Each worker and each child records its own class when it starts. Per round the cell reports:
+- the clients' tasks a second (completed before the deadline), p50, p99 and max;
+- the least-served client (its tasks before the deadline) and the clients that completed nothing before it;
+- the client tasks that completed only after it. Each client has one task in flight at the deadline, so the baseline is 500;
+- the background's units a second (children run, or 2 ms burns done) and its share of the pool (units × 2 ms over 8 threads × 8 s);
+- the background tasks by class at start.
+
+**The block** (`optout_harm.sh`, resumable, launched detached; `evidence/optout-harm-20261128/`). Every group goes behind `bench/socket/quiet.sh`, and a group is one (shape, K). Within a group: one throwaway round, then 5 rounds of each arm, a fresh process a round, with the arms rotated by round. The cells:
+- shape `spawn` at K = 2, 4, 6, 8 and 16, and shape `yield` at K = 4, 8 and 16, each with the four arms;
+- K = 0 (the cell alone) on v5 and on v4;
+- one extra line, v5 `optout` `spawn` K = 16 after `Base.Partr.set_fair_weight!(0.75)`.
+
+Pinning is `taskset -c 0,1,2,3,6,7,8,9`, session 10's CPUS8. Before the block a smoke ran one round a cell at K = 8 on `julia-v5-validate` (`v4false` on `julia-v4-validate`), with the counters over the cell. Two rounds of one cell then went through `optout_harm_report.jl` (`report-check/`).
+
+**The reading, fixed before the run** (medians of 5 rounds):
+- An arm **shows harm at K** when the clients' tasks a second are under half the `optout` arm's, or their p99 is over twice it, in at least 4 of 5 rounds paired by round.
+- **Harm shown at K** when both `omit` and `v4false` show it; **no harm at K** when neither does; **the two arms disagree** when one does.
+- **The opt-out removes it at K** when harm is shown and `optout`'s p99 is within 15% of `outside`'s.
+
+Every ratio is a speed: above 1 is faster.
+
+**The smoke passed on all eight cells.** `optout` and `outside` put nothing on the R heaps (`r_first` 0, `r_again` 0), and every worker and child started with no class. `omit` and `v4false` put every background task there (spawn: `r_first` 28,254 and 28,250, the workers plus their children; yield: `r_first` 8, `r_again` 29,056 and 29,044), and every one started as R.
+
+**The block** ran from 16:05 to 17:04 (nothing cut). It did 175 rounds with no task lost and no failed round, and no foreign process appeared in any of the 11 gated blocks. Each cell below gives four medians: the clients' p99 in ms, the least-served client, the clients' tasks a second and the background's share of the pool.
+
+Shape `spawn`:
+
+| K | `optout` | `omit` | `v4false` | `outside` |
+|---|---|---|---|---|
+| 2 | 193.0 · 46 · 2938 · 0.217 | 199.0 · 44 · 2841 · 0.239 | 201.0 · 44 · 2836 · 0.239 | 193.0 · 46 · 2939 · 0.217 |
+| 4 | 251.9 · 35 · 2252 · 0.395 | 294.0 · 30 · 1932 · 0.474 | 296.0 · 30 · 1933 · 0.474 | 252.0 · 35 · 2256 · 0.394 |
+| 6 | 303.9 · 29 · 1870 · 0.492 | 528.9 · 16 · 1081 · 0.696 | 528.0 · 16 · 1075 · 0.696 | 305.0 · 29 · 1868 · 0.492 |
+| 8 | 308.9 · 28 · 1838 · 0.500 | 1650.7 · 5 · 345 · 0.884 | 1655.0 · 5 · 341 · 0.882 | 308.9 · 28 · 1836 · 0.499 |
+| 16 | 311.0 · 28 · 1834 · 0.500 | 8129.3 · 0 · 0 · 0.999 | 8130.1 · 0 · 0 · 0.999 | 310.0 · 28 · 1836 · 0.500 |
+
+Shape `yield`:
+
+| K | `optout` | `omit` | `v4false` | `outside` |
+|---|---|---|---|---|
+| 4 | 253.0 · 35 · 2249 · 0.397 | 302.6 · 29 · 1883 · 0.485 | 302.8 · 29 · 1881 · 0.486 | 253.8 · 35 · 2246 · 0.397 |
+| 8 | 307.0 · 28 · 1835 · 0.500 | 2235.0 · 3 · 250 · 0.907 | 2279.1 · 3 · 245 · 0.909 | 307.0 · 28 · 1833 · 0.500 |
+| 16 | 312.9 · 28 · 1835 · 0.500 | 8129.0 · 0 · 0 · 1.000 | 8130.0 · 0 · 0 · 1.000 | 314.0 · 28 · 1836 · 0.499 |
+
+The cell alone (K = 0) reads p99 154.0 ms on v5 and 155.0 ms on v4, with the least-served client at 59 on both.
+
+**The reading:**
+- **Harm is shown at K = 8 and 16 in both shapes:** `omit` and `v4false` each show it in 5 of 5 rounds. The smallest K with harm is **8** in both shapes. At K = 16 the inherited background takes the whole pool (0.999–1.000), and no client completes a task before the deadline. The p99 of about 8.13 s is each client's one task, run only when the background stops at the deadline, so the cell's length bounds it, not the starvation.
+- **The opt-out removes it** at every K where harm is shown. `optout`'s p99 is within 0.4% of `outside`'s (+0.0%, +0.3%, +0.0%, −0.4%), and opted out the background holds at the weight, 0.500 of the pool.
+- **There is no harm by the bar at `spawn` K = 2, 4 and 6 or at `yield` K = 4.** The two arms agree at every K. Below the bar, inherited background still costs the clients something: their tasks a second are 0.967×, 0.858× and 0.578× of `optout`'s at `spawn` K = 2, 4 and 6, and 0.837× at `yield` K = 4. Inherited background is served before the rings with no limit, so it takes what it asks for (0.696 of the pool at K = 6), while opted-out background is held to the weight.
+- **`fair=false` on v4 reads as the keyword left out on v5:** tasks a second within 2.0% of each other at every K, and the classes are the same. That is the case the review described, measured.
+- **The extra line:** with the weight at 0.75, the opted-out background at `spawn` K = 16 takes 0.250 of the pool, and the clients' p99 is 205.0 ms (311.0 ms at the default weight).
+
+**The header's seven predictions** all held:
+1. Opted out, there was no class at start, and the medians reached at most p99 312.9 ms and at least 28 for the least-served client.
+2. Inherited at K = 8 and 16, every task was R, and the clients' tasks a second were 0.188, 0.186, 0.136 and 0.134 of `optout`'s at K = 8, and 0 at K = 16.
+3. `v4false` against `omit` is within 2.0%, or both are under 5% of `optout`.
+4. `optout` against `outside` is within 0.4%.
+5. At K = 2 and 4 the four arms' p99 were within 20% of each other: max/min 1.041, 1.175 and 1.197 (at the bar's edge).
+6. Opted out, the background took 0.500 of the pool; inherited, 0.882 to 1.000.
+7. At weight 0.75 the p99 was 205.0 ms.
+
+The full tables, the classes and the smoke's counters are in `evidence/optout-harm-20261128/results.md`. The pieces added are `optout_harm.jl` (the cell), `optout_harm.sh` (the driver, resumable) and `optout_harm_report.jl` (the report).

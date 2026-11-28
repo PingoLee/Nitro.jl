@@ -1,0 +1,34 @@
+[2026-11-28 15:58:01] ps before smoke: no julia, oha or go-server
+[2026-11-28 16:01:10] smoke done
+[2026-11-28 16:05:49] run start: groups spawn-K8 yield-K8 spawn-K4 spawn-K6 spawn-K16 yield-K4 k0 spawn-K2 yield-K16 extra; rounds 5; cpus 0,1,2,3,6,7,8,9; JB ~/app/julia-618-master/bin
+[2026-11-28 16:05:49] group spawn-K8: start
+[2026-11-28 16:05:49] ps before spawn-K8: no julia, oha or go-server
+[2026-11-28 16:11:33] group spawn-K8: done
+[2026-11-28 16:11:33] group yield-K8: start
+[2026-11-28 16:11:33] ps before yield-K8: no julia, oha or go-server
+[2026-11-28 16:17:47] group yield-K8: done
+[2026-11-28 16:17:47] group spawn-K4: start
+[2026-11-28 16:17:47] ps before spawn-K4: no julia, oha or go-server
+[2026-11-28 16:24:11] group spawn-K4: done
+[2026-11-28 16:24:11] group spawn-K6: start
+[2026-11-28 16:24:11] ps before spawn-K6: no julia, oha or go-server
+[2026-11-28 16:30:36] group spawn-K6: done
+[2026-11-28 16:30:36] group spawn-K16: start
+[2026-11-28 16:30:36] ps before spawn-K16: no julia, oha or go-server
+[2026-11-28 16:36:50] group spawn-K16: done
+[2026-11-28 16:36:50] group yield-K4: start
+[2026-11-28 16:36:50] ps before yield-K4: no julia, oha or go-server
+[2026-11-28 16:43:14] group yield-K4: done
+[2026-11-28 16:43:14] group k0: start
+[2026-11-28 16:43:14] ps before k0: no julia, oha or go-server
+[2026-11-28 16:47:50] group k0: done
+[2026-11-28 16:47:50] group spawn-K2: start
+[2026-11-28 16:47:50] ps before spawn-K2: no julia, oha or go-server
+[2026-11-28 16:54:05] group spawn-K2: done
+[2026-11-28 16:54:05] group yield-K16: start
+[2026-11-28 16:54:05] ps before yield-K16: no julia, oha or go-server
+[2026-11-28 17:00:29] group yield-K16: done
+[2026-11-28 17:00:29] group extra: start
+[2026-11-28 17:00:29] ps before extra: no julia, oha or go-server
+[2026-11-28 17:04:17] group extra: done
+[2026-11-28 17:04:17] run done

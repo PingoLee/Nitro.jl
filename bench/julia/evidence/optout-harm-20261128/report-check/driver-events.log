@@ -1,0 +1,5 @@
+[2026-11-28 16:01:23] run start: groups spawn-K8; rounds 2; cpus 0,1,2,3,6,7,8,9; JB ~/app/julia-618-master/bin
+[2026-11-28 16:01:23] group spawn-K8: start
+[2026-11-28 16:01:23] ps before spawn-K8: no julia, oha or go-server
+[2026-11-28 16:05:22] group spawn-K8: done
+[2026-11-28 16:05:22] run done

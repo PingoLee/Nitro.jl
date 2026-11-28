@@ -1,0 +1,27 @@
+[16:24:11] quiet gate for 618s11-spawn-K6: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:27:12] gate passed after 180s (load1 0.42); running: bench/julia/optout_harm.sh group ~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/julia/evidence/optout-harm-20261128 spawn-K6
+[16:27:31] spawn-K6 r1 spawn-K6-optout-v5: tasks_per_s=1870 p50_ms=265.9 p99_ms=303.9 max_ms=342.0 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15744 bg_units_per_s=1968 bg_share=0.492
+[16:27:41] spawn-K6 r1 spawn-K6-omit-v5: tasks_per_s=1081 p50_ms=457.0 p99_ms=529.1 max_ms=623.9 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22287 bg_units_per_s=2786 bg_share=0.6965
+[16:27:50] spawn-K6 r1 spawn-K6-v4false-v4: tasks_per_s=1081 p50_ms=458.7 p99_ms=525.2 max_ms=580.0 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22258 bg_units_per_s=2782 bg_share=0.6956
+[16:28:00] spawn-K6 r1 spawn-K6-outside-v5: tasks_per_s=1870 p50_ms=265.9 p99_ms=304.0 max_ms=338.0 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15732 bg_units_per_s=1966 bg_share=0.4916
+[16:28:10] spawn-K6 r2 spawn-K6-omit-v5: tasks_per_s=1082 p50_ms=457.9 p99_ms=524.7 max_ms=571.0 client_min=17 client_median=17 zero_clients=0 late_tasks=500 bg_units=22261 bg_units_per_s=2783 bg_share=0.6957
+[16:28:20] spawn-K6 r2 spawn-K6-v4false-v4: tasks_per_s=1072 p50_ms=461.5 p99_ms=532.0 max_ms=577.2 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22277 bg_units_per_s=2785 bg_share=0.6962
+[16:28:29] spawn-K6 r2 spawn-K6-outside-v5: tasks_per_s=1868 p50_ms=265.7 p99_ms=306.0 max_ms=347.6 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15726 bg_units_per_s=1966 bg_share=0.4914
+[16:28:39] spawn-K6 r2 spawn-K6-optout-v5: tasks_per_s=1874 p50_ms=265.2 p99_ms=302.1 max_ms=336.0 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15669 bg_units_per_s=1959 bg_share=0.4897
+[16:28:49] spawn-K6 r3 spawn-K6-v4false-v4: tasks_per_s=1075 p50_ms=460.4 p99_ms=528.0 max_ms=562.6 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22291 bg_units_per_s=2786 bg_share=0.6966
+[16:28:58] spawn-K6 r3 spawn-K6-outside-v5: tasks_per_s=1870 p50_ms=265.6 p99_ms=304.0 max_ms=345.0 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15731 bg_units_per_s=1966 bg_share=0.4916
+[16:29:08] spawn-K6 r3 spawn-K6-optout-v5: tasks_per_s=1862 p50_ms=266.8 p99_ms=307.9 max_ms=337.0 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15790 bg_units_per_s=1974 bg_share=0.4934
+[16:29:18] spawn-K6 r3 spawn-K6-omit-v5: tasks_per_s=1076 p50_ms=459.4 p99_ms=528.9 max_ms=578.1 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22280 bg_units_per_s=2785 bg_share=0.6962
+[16:29:27] spawn-K6 r4 spawn-K6-outside-v5: tasks_per_s=1864 p50_ms=266.4 p99_ms=306.3 max_ms=351.2 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15755 bg_units_per_s=1969 bg_share=0.4923
+[16:29:37] spawn-K6 r4 spawn-K6-optout-v5: tasks_per_s=1865 p50_ms=266.8 p99_ms=304.0 max_ms=339.8 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15754 bg_units_per_s=1969 bg_share=0.4923
+[16:29:47] spawn-K6 r4 spawn-K6-omit-v5: tasks_per_s=1076 p50_ms=459.5 p99_ms=536.9 max_ms=613.0 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22242 bg_units_per_s=2780 bg_share=0.6951
+[16:29:56] spawn-K6 r4 spawn-K6-v4false-v4: tasks_per_s=1074 p50_ms=460.4 p99_ms=525.3 max_ms=586.2 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22266 bg_units_per_s=2783 bg_share=0.6958
+[16:30:06] spawn-K6 r5 spawn-K6-optout-v5: tasks_per_s=1870 p50_ms=265.9 p99_ms=301.0 max_ms=328.7 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15721 bg_units_per_s=1965 bg_share=0.4913
+[16:30:16] spawn-K6 r5 spawn-K6-omit-v5: tasks_per_s=1088 p50_ms=454.5 p99_ms=526.7 max_ms=571.6 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22242 bg_units_per_s=2780 bg_share=0.6951
+[16:30:25] spawn-K6 r5 spawn-K6-v4false-v4: tasks_per_s=1076 p50_ms=460.4 p99_ms=528.1 max_ms=575.3 client_min=16 client_median=17 zero_clients=0 late_tasks=500 bg_units=22247 bg_units_per_s=2781 bg_share=0.6952
+[16:30:35] spawn-K6 r5 spawn-K6-outside-v5: tasks_per_s=1861 p50_ms=267.0 p99_ms=305.0 max_ms=342.0 client_min=29 client_median=30 zero_clients=0 late_tasks=500 bg_units=15805 bg_units_per_s=1976 bg_share=0.4939
+[16:30:35] sampler summary for 618s11-spawn-K6 (~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/results/quiet-618s11-spawn-K6-20261128-162411.tsv):
+  samples 37 every 5s; load1 min 0.42 median 7.04 max 8.34
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 6  [node peak 20.0%]
+  block exit status 0

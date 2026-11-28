@@ -1,0 +1,17 @@
+[16:43:14] quiet gate for 618s11-k0: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:46:04] gate passed after 170s (load1 0.42); running: bench/julia/optout_harm.sh group ~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/julia/evidence/optout-harm-20261128 k0
+[16:46:23] k0 r1 spawn-K0-none-v5: tasks_per_s=3770 p50_ms=132.0 p99_ms=154.0 max_ms=183.7 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:46:33] k0 r1 spawn-K0-none-v4: tasks_per_s=3770 p50_ms=132.0 p99_ms=157.0 max_ms=197.9 client_min=58 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:46:43] k0 r2 spawn-K0-none-v4: tasks_per_s=3770 p50_ms=132.0 p99_ms=153.0 max_ms=177.0 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:46:52] k0 r2 spawn-K0-none-v5: tasks_per_s=3771 p50_ms=132.0 p99_ms=154.0 max_ms=190.0 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:02] k0 r3 spawn-K0-none-v5: tasks_per_s=3768 p50_ms=132.0 p99_ms=163.0 max_ms=205.0 client_min=58 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:12] k0 r3 spawn-K0-none-v4: tasks_per_s=3771 p50_ms=132.0 p99_ms=153.0 max_ms=183.0 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:21] k0 r4 spawn-K0-none-v4: tasks_per_s=3771 p50_ms=132.0 p99_ms=156.0 max_ms=177.4 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:31] k0 r4 spawn-K0-none-v5: tasks_per_s=3772 p50_ms=132.0 p99_ms=155.0 max_ms=239.2 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:41] k0 r5 spawn-K0-none-v5: tasks_per_s=3772 p50_ms=132.0 p99_ms=154.0 max_ms=177.1 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:50] k0 r5 spawn-K0-none-v4: tasks_per_s=3770 p50_ms=132.0 p99_ms=155.0 max_ms=195.9 client_min=59 client_median=60 zero_clients=0 late_tasks=500 bg_units=0 bg_units_per_s=0 bg_share=0.0
+[16:47:50] sampler summary for 618s11-k0 (~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/results/quiet-618s11-k0-20261128-164314.tsv):
+  samples 20 every 5s; load1 min 0.42 median 4.68 max 7.37
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 7  [node peak 16.1%]  [agy peak 10.0%]
+  block exit status 0
