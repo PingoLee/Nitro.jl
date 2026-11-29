@@ -24,6 +24,17 @@
 #   BG=loops:<n>                the half-pool cell: n loops of short chunks instead of fib_fine (above
 #                               loop_run); run it with C small enough that C + n <= 8
 #   NOHEADER=1                  no header line
+#   ACCOUNT=1                   (#618 session 13, the mixed split) the row gains CPU columns: the
+#                               OS thread time (utime + stime, /proc/self/task/<tid>/stat, in
+#                               clock ticks) of the 8 :default threads and of the :interactive one,
+#                               and the process's (/proc/self/stat), over the cell's window (from
+#                               `onstart` to the last client's end) and over the in-process alone
+#                               runs. Read on the main task at the window's edges only: the cell's
+#                               work is unchanged. The tids are taken during the warm-up.
+#   MIXED_ALONE=1               the compute alone: the same warm-up, then fib_fine back to back on
+#                               `:default` for D seconds, as the cell's loop runs it, no clients; one
+#                               row of its run walls and the same CPU columns over the runs (ACCOUNT
+#                               is implied)
 #   VALIDATE=1                  as spawn_order.jl: the variant's asserts and probes, every handler
 #                               accounted for, the classification (F first-inserts = the handlers
 #                               under M, the fib tasks all L), the F queue empty after the cell,
@@ -80,6 +91,51 @@ function fib_once()
     return (t1 - t0) / 1e9, t1
 end
 
+const ACCOUNT = get(ENV, "ACCOUNT", "0") == "1" || get(ENV, "MIXED_ALONE", "0") == "1"
+const MIXED_ALONE = get(ENV, "MIXED_ALONE", "0") == "1"
+const CLK_TCK = Int(ccall(:sysconf, Clong, (Cint,), 2))   # _SC_CLK_TCK
+os_tid() = Int(ccall(:gettid, Cint, ()))
+# utime + stime, in ticks, of /proc/self/stat or /proc/self/task/<tid>/stat (fields 14 and 15; the
+# fields after the command's closing parenthesis start at field 3).
+function stat_ticks(path::String)
+    s = read(path, String)
+    f = split(s[findlast(')', s) + 2:end])
+    return parse(Int, f[12]) + parse(Int, f[13])
+end
+# The OS tids of the :default threads and of the :interactive one. `@threads :static` puts one
+# iteration on each :default thread; the check refuses a map that is not one tid per thread.
+function account_tids()
+    nd = Threads.nthreads(:default)
+    got = Vector{Tuple{Int,Int}}(undef, nd)
+    Threads.@threads :static for i in 1:nd
+        got[i] = (Threads.threadid(), os_tid())
+    end
+    dtids = last.(got)
+    jtids = first.(got)
+    (length(unique(dtids)) == nd && length(unique(jtids)) == nd &&
+     all(t -> Threads.threadpool(t) === :default, jtids)) ||
+        error("mixed_cell: ACCOUNT could not map the :default threads: $(got)")
+    itid = fetch(Threads.@spawn :interactive (Threads.threadid(), os_tid()))
+    Threads.threadpool(itid[1]) === :interactive || error("mixed_cell: ACCOUNT: the :interactive spawn ran on $(itid)")
+    itid[2] in dtids && error("mixed_cell: ACCOUNT: the :interactive tid is also a :default one")
+    return dtids, itid[2]
+end
+struct AcctSnap
+    t::UInt64
+    proc::Int
+    dflt::Int
+    inter::Int
+end
+acct_snap(dtids, itid) = AcctSnap(time_ns(), stat_ticks("/proc/self/stat"),
+                                  sum(t -> stat_ticks("/proc/self/task/$t/stat"), dtids),
+                                  stat_ticks("/proc/self/task/$itid/stat"))
+# (window wall s, process CPU s, :default CPU s, :interactive CPU s)
+acct_diff(a::AcctSnap, b::AcctSnap) = ((b.t - a.t) / 1e9, (b.proc - a.proc) / CLK_TCK,
+                                       (b.dflt - a.dflt) / CLK_TCK, (b.inter - a.inter) / CLK_TCK)
+const ACCT_COLUMNS = ["acct_wall_s", "cpu_proc_s", "cpu_default_s", "cpu_interactive_s",
+                      "alone_acct_wall_s", "alone_cpu_proc_s", "alone_cpu_default_s", "alone_cpu_interactive_s",
+                      "clk_tck"]
+
 const MIX_COLUMNS = ["julia", "commit", "threads", "guard", "variant", "round", "c", "h_ms", "d_s",
                      "rps", "p50_ms", "p99_ms", "max_ms", "count_min", "count_median", "jain",
                      "slow1_spawn_to_start_pct", "slow1_end_to_wake_pct",
@@ -101,11 +157,15 @@ function mixed()
     # Compile both halves before timing; not reported.
     run_cell("spawn", :interactive, 8, 0.1, 0.2, MIX_SHAPE)
     fetch(Threads.@spawn :default mix_pfib(min(FIB_N, FIB_CUT + 8), FIB_CUT))
+    dtids, itid = ACCOUNT ? account_tids() : (Int[], 0)
     GC.gc()
+    MIXED_ALONE && return mixed_alone(dtids, itid)
     walls, ends = Float64[], UInt64[]
     bg = Ref{Task}()
     if BG_LOOPS == 0
+        a0 = ACCOUNT ? acct_snap(dtids, itid) : nothing
         alone = [fib_once()[1] for _ in 1:ALONE_RUNS]
+        a1 = ACCOUNT ? acct_snap(dtids, itid) : nothing
         loop = deadline -> (bg[] = Threads.@spawn :default begin
             while time_ns() < deadline
                 w, e = fib_once()
@@ -116,7 +176,9 @@ function mixed()
     else
         # BG=loops:<n>: n unmarked loops, each its own task, timed alone together first.
         loop_run()
+        a0 = ACCOUNT ? acct_snap(dtids, itid) : nothing
         alone = reduce(vcat, fetch.([Threads.@spawn :default [loop_run()[1] for _ in 1:ALONE_RUNS] for _ in 1:BG_LOOPS]))
+        a1 = ACCOUNT ? acct_snap(dtids, itid) : nothing
         loop = deadline -> (bg[] = Threads.@spawn :default begin
             parts = fetch.([Threads.@spawn :default begin
                 w, e = Float64[], UInt64[]
@@ -139,8 +201,11 @@ function mixed()
     fifo0 = multiq_fifo_counts()
     share0, sfifo0 = multiq_share_counts(), share_fifo_pops()
     multiq_watchdog(ceil(Int, MIX_D) + 120)
-    recs, wall = run_cell("spawn", :interactive, MIX_C, MIX_H, MIX_D, MIX_SHAPE; onstart = loop)
+    w0 = Ref{AcctSnap}()
+    onstart = ACCOUNT ? (deadline -> (w0[] = acct_snap(dtids, itid); loop(deadline))) : loop
+    recs, wall = run_cell("spawn", :interactive, MIX_C, MIX_H, MIX_D, MIX_SHAPE; onstart)
     clients_done = time_ns()
+    w1 = ACCOUNT ? acct_snap(dtids, itid) : nothing
     wait(bg[])
     multiq_watchdog(0)
     inside = walls[ends .<= clients_done]
@@ -148,12 +213,13 @@ function mixed()
     r6(x) = round(x; sigdigits = 4)
     labels = (string(VERSION), MULTIQ_BUILD, string(Threads.nthreads(:default), ",", Threads.nthreads(:interactive)),
               GUARD_TIMER === nothing ? "0" : "1", MULTIQ_VARIANT, get(ENV, "ROUND", "1"))
-    get(ENV, "NOHEADER", "0") == "1" || println(join(MIX_COLUMNS, '\t'))
+    get(ENV, "NOHEADER", "0") == "1" || println(join(ACCOUNT ? vcat(MIX_COLUMNS, ACCT_COLUMNS) : MIX_COLUMNS, '\t'))
+    acct = ACCOUNT ? (r6.(acct_diff(w0[], w1))..., r6.(acct_diff(a0, a1))..., CLK_TCK) : ()
     println(join((labels..., MIX_C, MIX_H, MIX_D, m.rps, m.p50, m.p99, m.max, m.cmin, m.cmed, m.jain,
                   m.s2s_share, m.e2w_share, r6(med(alone)), r6(minimum(alone)), r6(maximum(alone)),
                   length(inside), r6(med(inside)), isempty(inside) ? NaN : r6(minimum(inside)),
                   isempty(inside) ? NaN : r6(maximum(inside)), join(r6.(inside), ","),
-                  MIX_SHAPE, m.hw_p50, m.hw_p99, m.inflight_mean, m.inflight_peak, m.sw_p50, m.sw_p99), '\t'))
+                  MIX_SHAPE, m.hw_p50, m.hw_p99, m.inflight_mean, m.inflight_peak, m.sw_p50, m.sw_p99, acct...), '\t'))
     flush(stdout)
     if VALIDATE
         validate_cell(recs, "spawn", :interactive, MIX_C, MIX_H, MIX_SHAPE == "plain" ? "mixed" : MIX_SHAPE)
@@ -170,5 +236,34 @@ function mixed()
     end
     multiq_variant_check()
 end
+
+# MIXED_ALONE=1: fib_fine back to back on `:default` for D seconds, rooted as the cell's loop roots
+# it, with no clients; the CPU window covers exactly the runs (from before the first to after the
+# last, which may end past D).
+const ALONE_COLUMNS = ["julia", "commit", "threads", "guard", "variant", "round", "d_s", "fib_runs",
+                       "fib_median_s", "fib_min_s", "fib_max_s", "fib_walls_s",
+                       "acct_wall_s", "cpu_proc_s", "cpu_default_s", "cpu_interactive_s", "clk_tck"]
+function mixed_alone(dtids, itid)
+    BG_LOOPS == 0 || error("mixed_cell: MIXED_ALONE runs fib_fine only")
+    walls = Float64[]
+    s0 = acct_snap(dtids, itid)
+    deadline = s0.t + round(UInt64, MIX_D * 1e9)
+    wait(Threads.@spawn :default begin
+        while time_ns() < deadline
+            push!(walls, fib_once()[1])
+        end
+    end)
+    s1 = acct_snap(dtids, itid)
+    r6(x) = round(x; sigdigits = 4)
+    get(ENV, "NOHEADER", "0") == "1" || println(join(ALONE_COLUMNS, '\t'))
+    println(join((string(VERSION), MULTIQ_BUILD, string(Threads.nthreads(:default), ",", Threads.nthreads(:interactive)),
+                  GUARD_TIMER === nothing ? "0" : "1", MULTIQ_VARIANT, get(ENV, "ROUND", "1"), MIX_D,
+                  length(walls), r6(med(walls)), r6(minimum(walls)), r6(maximum(walls)), join(r6.(walls), ","),
+                  r6.(acct_diff(s0, s1))..., CLK_TCK), '\t'))
+    flush(stdout)
+    VALIDATE && validate_threads()
+    multiq_variant_check()
+end
+
 
 mixed()

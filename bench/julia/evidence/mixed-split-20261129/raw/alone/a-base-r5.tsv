@@ -1,0 +1,2 @@
+julia	commit	threads	guard	variant	round	d_s	fib_runs	fib_median_s	fib_min_s	fib_max_s	fib_walls_s	acct_wall_s	cpu_proc_s	cpu_default_s	cpu_interactive_s	clk_tck
+1.14.0-DEV.2682	84961e79ff/partr/local	8,1	1	A	5	8.0	11	0.7694	0.7341	0.8571	0.8571,0.8014,0.7694,0.7653,0.7928,0.7789,0.7611,0.7618,0.7676,0.7715,0.7341	8.566	65.75	61.07	0.02	100

@@ -1,0 +1,2 @@
+multiq_variant: VARIANT=N60, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.6, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.976 (28bdb56e6b), threads 8,1, variant N60, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain

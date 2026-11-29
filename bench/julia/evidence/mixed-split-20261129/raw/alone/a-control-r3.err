@@ -1,0 +1,2 @@
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.974 (419aba7972), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain

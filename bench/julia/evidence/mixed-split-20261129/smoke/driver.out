@@ -1,0 +1,47 @@
+[2026-11-29 16:16:23] driver start: steps [env plain alone inner], OUT ~/app/julia-618-master/results/s13-smoke, SMOKE=1, rounds plain 1 alone 1 inner 1
+[2026-11-29 16:16:25] env: written to ~/app/julia-618-master/results/s13-smoke/env.txt
+[2026-11-29 16:16:25] ps check plain: no julia/oha/go-server outside the driver
+[2026-11-29 16:16:46] cell plain control r0: ok in 17 s
+[2026-11-29 16:17:02] cell plain control r1: ok in 16 s
+[2026-11-29 16:17:19] cell plain m50 r1: ok in 17 s
+[2026-11-29 16:17:35] cell plain m60 r1: ok in 16 s
+[2026-11-29 16:17:50] cell plain m75 r1: ok in 15 s
+[2026-11-29 16:18:11] cell plain ws r1: ok in 21 s
+[2026-11-29 16:18:29] cell plain base r1: ok in 18 s
+[2026-11-29 16:18:51] cell plain m50v r1: ok in 22 s
+[2026-11-29 16:19:10] cell plain m60v r1: ok in 19 s
+[2026-11-29 16:19:29] cell plain m75v r1: ok in 19 s
+[2026-11-29 16:19:45] cell plain m50 r2: ok in 16 s
+[2026-11-29 16:20:04] cell plain ws r2: ok in 19 s
+[2026-11-29 16:20:05] objcache plain: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-base/cache/v1.14/objcache/data.mdb 89034752 1795979909.5408500840
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 101982208 1795980004.3531249340
+~/app/julia-618-master/depot-pin-control/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 60133376 1795979822.2646696420
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43233280 1795979971.4906837880
+~/app/julia-618-master/depot-v5-validate/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 24944640 1795979950.3984002620
+[2026-11-29 16:20:05] cache check plain: no cache file created or replaced
+[2026-11-29 16:20:05] group plain: done
+[2026-11-29 16:20:05] ps check alone: no julia/oha/go-server outside the driver
+[2026-11-29 16:20:17] cell alone a-control r0: ok in 11 s
+[2026-11-29 16:20:28] cell alone a-control r1: ok in 11 s
+[2026-11-29 16:20:39] cell alone a-v5 r1: ok in 11 s
+[2026-11-29 16:20:51] cell alone a-ws r1: ok in 12 s
+[2026-11-29 16:21:03] cell alone a-base r1: ok in 12 s
+[2026-11-29 16:21:04] objcache alone: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-base/cache/v1.14/objcache/data.mdb 90034176 1795980055.2796417690
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 102817792 1795980043.3662589520
+~/app/julia-618-master/depot-pin-control/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 60350464 1795980019.7714868830
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43470848 1795980031.2118635780
+[2026-11-29 16:21:04] cache check alone: no cache file created or replaced
+[2026-11-29 16:21:04] group alone: done
+[2026-11-29 16:21:04] ps check inner: no julia/oha/go-server outside the driver
+[2026-11-29 16:21:22] cell inner m50 r0: ok in 17 s
+[2026-11-29 16:21:38] cell inner m50 r1: ok in 16 s
+[2026-11-29 16:21:54] cell inner m60 r1: ok in 16 s
+[2026-11-29 16:22:14] cell inner ws r1: ok in 20 s
+[2026-11-29 16:22:15] objcache inner: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104026112 1795980118.7986083290
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43835392 1795980084.8055710880
+[2026-11-29 16:22:15] cache check inner: no cache file created or replaced
+[2026-11-29 16:22:15] group inner: done
+[2026-11-29 16:22:15] driver done
