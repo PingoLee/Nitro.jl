@@ -1,0 +1,23 @@
+
+the weight: Error During Test at ~/app/julia-618-master/results/s12-checks/negctl3/planted-v5.jl:180
+  Got exception outside of a @test
+  ArgumentError: the fair weight must be in (0, 1) and round to 0.001 to 0.999, not 2
+  Stacktrace:
+   [1] set_fair_weight!(w::Int64)
+     @ Base.Partr partr.jl:370
+   [2] macro expansion
+     @ ~/app/julia-618-master/results/s12-checks/negctl3/planted-v5.jl:193 [inlined]
+   [3] top-level scope
+     @ ~/app/julia-618-master/results/s12-checks/negctl3/planted-v5.jl:18:1
+Test Summary:                             | Pass  Error  Total  Time
+@spawn fair=                              |   58      1     59  1.4s
+  keyword                                 |   17            17  0.0s
+  classes                                 |    6             6  0.1s
+  a mark outside :default                 |    6             6  0.0s
+  fair=false                              |    6             6  0.3s
+  the weight                              |   10      1     11  0.6s
+  every marked task runs once             |    1             1  0.1s
+  cancelled marked work runs at most once |   12            12  0.3s
+RNG of the outermost testset: Random.Xoshiro(0x88bf9685d8689ff6, 0x1a2032290c854e4e, 0x40b6ac01f3ec313e, 0xa6ce0de3e238bfb8, 0xaa53ea45f122bf1e)
+the outer testset threw: TestSetException
+weight before: 500  weight after the testset: 100

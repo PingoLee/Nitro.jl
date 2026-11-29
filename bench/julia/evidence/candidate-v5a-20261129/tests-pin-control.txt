@@ -1,0 +1,9 @@
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 1,0 passed
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 1,1 passed
+core       (3) |    57.68 |   6.02 | 10.4 |   13451.41 |  2340.78
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 2,0 passed
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 2,1 passed
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 4,0 passed
+threads    (2) |   119.75 |   0.20 |  0.2 |     542.26 |   456.00
+  Overall     | 7354809      12  7354821  2m04.0s
+    SUCCESS

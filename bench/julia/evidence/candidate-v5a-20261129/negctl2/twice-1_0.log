@@ -1,0 +1,6 @@
+=== first run of the outer testset
+Test Summary: | Pass  Total  Time
+@spawn fair=  |   57     57  0.3s
+=== second run of the outer testset, same process
+Test Summary: | Pass  Total  Time
+@spawn fair=  |   57     57  0.2s

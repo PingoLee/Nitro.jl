@@ -1,0 +1,32 @@
+ERROR: LoadError: Some tests did not pass: 59 passed, 2 failed, 0 errored, 0 broken.
+in expression starting at ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:301
+=== first run of the outer testset
+Test Summary: | Pass  Total  Time
+@spawn fair=  |   61     61  0.3s
+=== second run of the outer testset, same process
+
+@spawn fair=: Test Failed at ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:345
+  Expression: !(#= ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:345 =# @atomic(P.fl.on))
+  Stacktrace:
+   [1] macro expansion
+     @ ~/app/julia-618-master/v5a/usr/share/julia/stdlib/v1.15/Test/src/Test.jl:578 [inlined]
+   [2] top-level scope
+     @ ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:301:1
+
+@spawn fair=: Test Failed at ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:347
+  Expression: !(#= ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:347 =# @atomic(P.fl.on))
+  Stacktrace:
+   [1] macro expansion
+     @ ~/app/julia-618-master/v5a/usr/share/julia/stdlib/v1.15/Test/src/Test.jl:578 [inlined]
+   [2] top-level scope
+     @ ~/app/julia-618-master/results/s12-checks/negctl2/twice.jl:301:1
+Test Summary:                             | Pass  Fail  Total  Time
+@spawn fair=                              |   59     2     61  0.4s
+  keyword                                 |   17           17  0.0s
+  classes                                 |    6            6  0.0s
+  a mark outside :default                 |    4            4  0.0s
+  fair=false                              |    5            5  0.0s
+  the weight                              |   13           13  0.0s
+  every marked task runs once             |    1            1  0.0s
+  cancelled marked work runs at most once |   12           12  0.1s
+RNG of the outermost testset: Random.Xoshiro(0x7f2514c5d324ed4a, 0x5c156b4b4a7f1fd8, 0x6ad24656a30e9ebf, 0x335e36ffb2ee8941, 0x11143756c6712754)

@@ -1,0 +1,5 @@
+layout 1,0: 20 passed, 0 failed of 20; run 1 summary: @spawn fair= | 57 57 0.9s
+layout 1,1: 20 passed, 0 failed of 20; run 1 summary: @spawn fair= | 63 63 0.4s
+layout 2,0: 20 passed, 0 failed of 20; run 1 summary: @spawn fair= | 61 61 0.3s
+layout 2,1: 20 passed, 0 failed of 20; run 1 summary: @spawn fair= | 63 63 0.3s
+layout 4,0: 20 passed, 0 failed of 20; run 1 summary: @spawn fair= | 61 61 0.3s
