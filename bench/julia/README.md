@@ -682,3 +682,116 @@ The cell alone (K = 0) reads p99 154.0 ms on v5 and 155.0 ms on v4, with the lea
 7. At weight 0.75 the p99 was 205.0 ms.
 
 The full tables, the classes and the smoke's counters are in `evidence/optout-harm-20261128/results.md`. The pieces added are `optout_harm.jl` (the cell), `optout_harm.sh` (the driver, resumable) and `optout_harm_report.jl` (the report).
+
+## The PR candidate, v5a: four doc and test edits on v5, and the store ordering read in the IR (#618, session 12)
+
+v5 with four edits, none in the scheduler: a C comment, two test changes and one docstring sentence. They come from a second outside review of v5, which the maintainer read on 2026-11-28, and from the mentor's check of each point. They were queued for the rebase and are made now, so that the series being studied is the one to be posted. Same base, `419aba7972`, no rebase. Local only: nothing was pushed to, or proposed on, JuliaLang. No evidence was rerun and nothing was timed. v5's evidence stands as measured on v5's binary: v5a is another binary of the same scheduler source, and this track's yardstick reads two such binaries 0.3 to 2.8 points apart, so no number is claimed for v5a.
+
+**Taken over.** An earlier ad-hoc session left a local branch, `nitro-618-fair-candidate-v5-review` (`fb9e39e91b`, `d7a470bedd`), with edits 1 to 3 made, unbuilt and with no record. v5a starts from it. Each edit was checked against the prompt:
+- edit 1 named all four values; only its wording was aligned;
+- edit 2 spawned first and checked the flag after, with no assertion before the spawn and no word that the block must stay first, so it was fixed;
+- edit 3 matched and was kept;
+- edit 4 was added.
+
+All four are folded into commit 1, which added the comment, the testset and the docstring. Commit 1's message is unchanged, since no sentence of it became false. Commit 2 is unchanged (same patch-id, same message).
+
+**`base/partr.jl` does not change by one byte:** `git diff nitro-618-fair-candidate-v5 nitro-618-fair-candidate-v5a -- base/partr.jl` is empty. The whole diff from v5 to v5a:
+
+| file | lines | edit |
+|---|---|---|
+| `src/julia_threads.h` | +2 −1 | 1 |
+| `test/threads_exec.jl` | +18 −16 | 2 and 3 |
+| `base/threadingconstructs.jl` | +6 −3 (one sentence; the paragraph rewrapped) | 4 |
+
+**The four edits, each with where it came from and its check:**
+
+1. **The comment on `sched_class`** in `src/julia_threads.h` read "0 stock, 1 a marked root not yet run, 2 request work in flight". Change A added 3 (`C_STOCK`) and left it. It now reads "…, 2 request work in flight, / 3 opted out at the spawn (`fair=false`), cleared at the task's first enqueue", and the line about the last padding byte is kept. *From:* the review. *Check:* the build, and the gate below.
+2. **The `fair=false` testset's third case** started a child Julia to get a process where nothing was marked: five extra processes a suite, since `threads.jl` runs the file at five layouts. The check now runs in the process, as the first thing the outer `@spawn fair=` testset does after its helper definitions, which run nothing:
+   - `@test !(@atomic P.fl.on)`, under a comment that the block must stay first because it needs a process where nothing was marked;
+   - the `fair=false` spawn, whose class must be `optout` (`C_NONE` where `:default` has two threads or more, `C_STOCK` in a pool of one);
+   - the flag, still clear.
+
+   The child process and its locals (`code`, `layout`, `res`) are gone. *From:* the review. *Checks:*
+   - the testset passes 20 of 20 at each of `threads.jl`'s five layouts, with 57 / 63 / 61 / 63 / 61 tests a run at 1,0 / 1,1 / 2,0 / 2,1 / 4,0: v5's counts plus 2, since one test became three;
+   - under `strace -f -e trace=execve` at 2,1, v5a's run makes 2 `execve`, both in one pid (the wrapper's `exec` of julia). The positive control, v5's testset, makes 3, and the third is the child julia;
+   - **the negative control:** the outer testset run twice in one process. At 2,0, 2,1 and 4,0 the first run passes. The second fails at exactly the two `!(@atomic P.fl.on)` lines, the first of them being the block's first test, and nowhere else: 2 failed, and every nested set passes (`evidence/…/negctl2/`). **At 1,0 and 1,1 the second run passes.** With one `:default` thread nothing reaches the multiqueue, so the flag is never set (a probe: after `fetch(Threads.@spawn fair=true 1)`, `fl.on` is false at 1 thread and true at 2). So the "must stay first" guard binds at three of the five layouts. v5's child process could not test order at all. Reported, not changed.
+3. **`the weight` testset** restored the weight with a plain call, and a failed `@test` does not throw, so this is hygiene. The three accepting `set_fair_weight!` calls and their tests are now inside `try`, and the `finally` restores `w0 // 1000`, the weight read at the start. *From:* the review. *Check, the negative control* (not committed): the second call is replaced by `P.set_fair_weight!(2)`, which throws `ArgumentError`, and the run is at 2,1. On v5a the set errors, with the weight 500 before the testset and 500 after it. On v5, the positive control, it is 500 before and **100** after (`evidence/…/negctl3/`).
+4. **One sentence in `Threads.@spawn`'s docstring**, in the `fair` paragraph: "Use it for work that outlives the task that spawns it, such as a background loop, a cache warmer or a queue consumer: spawned plainly from a marked task, such work is that task's request work for its whole life and is served ahead of newly marked tasks." *From:* the harm test above (session 11): work that a marked task starts inherits the mark and is served ahead of new marked tasks without limit. *Check:* `make check-whitespace` is clean, and the build's docsystem loads it.
+
+**The validation and bypass patches.** Both apply on v5a with `git apply --check` and with `patch --dry-run`, with no offset at all. `nitro-618-fair-candidate-v5a-validate` (`7c27c84885`) is v5a plus `validate.patch` (+302, v5-validate's message); it is not built. The regenerated `validate.patch` is v5's except for its `From` line, its date and one `index` line: the preimage blob of `threadingconstructs.jl` changes, and no hunk moved. `bypass.patch` touches only `partr.jl` and `contrib/generate_precompile.jl`, both byte-identical on v5a, and is v5's file unchanged.
+
+| File in `candidate-v5a/` | sha256 | What |
+|---|---|---|
+| `0001-*.patch` | `3eaee4715abcb3452965ad27487e1782c3134a0d18e6186f24ee61a54edba37e` | commit 1 (`27793be6dc`): v5's commit 1 with the four edits |
+| `0002-*.patch` | `b785c74906746b4a0fb2ed274cda1632848147daadd26fd6f3d5ece303fdb8b7` | commit 2 (`435d2f0f89`): the unmarked insert inlined into `enq_work` (v5's, same patch-id) |
+| `validate.patch` | `c1ab1686ddebc4e243132cc83a569ec69ebb388af2a1ff0d9de0b070e791d4ad` | the validation (`7c27c84885`), additions only (302 lines), switch on |
+| `bypass.patch` | `11f849a14a03f31fdd217f557154f39ea90e8191d94fb868ae336c2c2f4bf73a` | the bypass control: v5's file, unchanged |
+
+`git am 0001-*.patch 0002-*.patch` on `419aba7972` gives v5a (checked in a scratch worktree: the diff against `nitro-618-fair-candidate-v5a` is empty), and either of the others applies on top of it.
+
+**The other checks on v5a** (`~/app/julia-618-master/results/s12-checks/`; the copies are in `evidence/candidate-v5a-20261129/`):
+- **The gate** (`native_code_gate.sh v5 v5a`, `GATE_EXTRA=--fair`): **12 of the 13 functions compile to v5's code**, `fair_deletemin` (477 lines) included. **`multiq_size` differs.** The gate counts 106 lines, but almost all of them are label numbers, which it does not normalise. Two places differ: in the loop that builds each new `taskheap()`, v5 loads `ntasks`'s initial value, `zero(Int32)`, from a fixed address in the image and stores it at offset 16, while v5a stores the immediate 0. That code runs after the function's only `ret` and after its `lock`, so it is the grow path; the fast path is the same. The source is byte-identical, and the JIT's `code_llvm` on v5 also emits `store i32 0`, so this is a difference in how the two system images compiled one function. Its cause was not separated. Both blocks are in `evidence/…/gate-multiq_size-v5{,a}.s`.
+- **Julia's `threads` and `core` sets:** on pin-control and on v5a, the same counts: 7,354,809 passed, 12 broken, SUCCESS on both. `threads_exec.jl` passed at all five layouts on both. It runs in child processes, so its own tests are not in the total (`evidence/…/tests-*.txt`).
+- **`make check-whitespace`** finds no issues, and `git diff --check` over the series gives 0 lines.
+
+No check lost a marked task, left one queued or ran one twice.
+
+**Read in the IR, nothing changed** (`publication_ir.jl`: `code_llvm(…; raw = true, optimize = true)`, which is the JIT's IR for the function; `evidence/…/ir-v5.ll`, `ir-pin-control.ll`). In the excerpts below the metadata is stripped, `…` elides arguments, and the text after `;` is mine. In each of the three functions:
+- the fast path's load of the slot, before the lock, is `load atomic … unordered`;
+- each new element is built with plain stores and `memset` for its scalar fields and `store atomic … release` for its pointer fields, then stored into the new array with `store atomic … release`;
+- the old elements are copied by `copyto!` → `jl_genericmemory_copyto` → `memmove_refs`, which is `jl_atomic_store_release` per element;
+- the new array is published into its slot with `store atomic … release`, and the unlock follows (`atomicrmw xchg … release`).
+
+`rings_size` (v5), `rings[tp] = newrings`:
+```
+  %9 = load atomic ptr, ptr %memoryref_data3 unordered, align 8                       ; the fast path's tprings = rings[tp]
+  store atomic ptr %"new::SpinLock", ptr %"new::fqueue" release, align 8            ; fqueue(): its pointer fields
+  store atomic ptr %"new::Array85", ptr %33 release, align 8
+  store atomic ptr %"new::Array92", ptr %34 release, align 8
+  store i64 1, ptr %"new::fqueue.head_ptr", align 8                                  ; its scalar fields
+  store i32 0, ptr %"new::fqueue.n_ptr", align 8
+  store i64 -1, ptr %"new::fqueue.hstamp_ptr", align 8
+  store atomic ptr %"new::fqueue", ptr %memoryref_data105 release, align 8           ; newrings[i] = fqueue()
+  store atomic ptr %"new::Array", ptr %memoryref_data123 release, align 8            ; rings[tp] = newrings
+```
+`sstates_size` (v5), `sstates[1] = b`:
+```
+  %3 = load atomic ptr, ptr %memoryref_data unordered, align 8                        ; the fast path's length(sstates[1])
+  call void @llvm.memset.p0.i64(ptr … %"new::sstate", i8 0, i64 32, i1 false)        ; sstate(): bal, stamp, last, k
+  store atomic ptr %"new::Array53", ptr %18 release, align 8                         ; its wake vector
+  store atomic ptr %"new::sstate", ptr %memoryref_data87 release, align 8            ; b[i] = sstate()
+  store atomic ptr %"new::Array", ptr %memoryref_data98 release, align 8             ; sstates[1] = b
+```
+`multiq_size` (stock, `pin-control`), `heaps[tp] = newheaps`:
+```
+  %9 = load atomic ptr, ptr %memoryref_data3 unordered, align 8                       ; the fast path's tpheaps = heaps[tp]
+  store atomic ptr %"new::SpinLock", ptr %"new::taskheap" release, align 8
+  store atomic ptr %"new::Array85", ptr %31 release, align 8
+  store i32 0, ptr %"new::taskheap.ntasks_ptr", align 8
+  store i16 -1, ptr %"new::taskheap.priority_ptr", align 4
+  store atomic ptr %"new::taskheap", ptr %memoryref_data96 release, align 8          ; newheaps[i] = taskheap()
+  store atomic ptr %"new::Array", ptr %memoryref_data114 release, align 8            ; heaps[tp] = newheaps
+```
+The header's prediction 5 holds as stated. The publication is `store atomic … release` and the fast path's load is `load atomic … unordered`, in both of the candidate's functions and in stock's `multiq_size`.
+
+**The reading, not a proof.** Take a second thread B that makes the first marked insert while thread A grows the rings and the accounts, on AArch64. B's insert path reads the flag `:monotonic` and the slot unordered, so nothing in it acquires; only the pops are gated, with `:acquire`.
+- **Where B reads the new array.** The release store is an `stlr`, so every write A made before it is ordered before the publication: the array's header, each element, and each element's fields, plain stores included. The unordered load is a plain `ldr`. B's later reads of the length, of an element and of its fields take their addresses from that load, and Arm orders an address-dependent load after the load it depends on. So in practice B sees initialized rings and accounts.
+- **Where B reads the old array.** It reads a shorter one: the rings and the accounts are never shrunk, and old rings are kept. That sends B to the lock, whose acquire synchronizes with A's release unlock.
+
+What this does not give:
+- **No happens-before in the language's model.** `unordered` is not `acquire`, and LLVM implements no `consume`. The visibility rests on the hardware's dependency ordering, not on a promise from the compiler.
+- **No ordering for what B reads by another address.** For example, B may see the new rings and still the old `sstates[1]`, or the flag unset. Each of those only sends it to a locked slow path, which is idempotent.
+- **No read-read coherence at the LLVM level.** `unordered` does not promise it. The insert reads `rings[tp]` twice, in `rings_size` and again to index it with the count the first read returned, and a second read older than the first would be a `BoundsError` (the index is checked), not a lost task. AArch64 hardware does give that coherence.
+
+What it leaves open is whether the candidate should rely on that: an `:acquire` load on the fast path would make the promise explicit, at the cost of an `ldar`. Stock's `multiq_size` makes the same choice today.
+
+**The header's five predictions against the run:**
+1. The thirteen compared functions compile to v5's code: **missed on one**. 12 of 13 do. `multiq_size`'s grow path differs by one store's source, an image load in v5 against an immediate in v5a; same source, cause not separated.
+2. 20 of 20 at the five layouts with no child process: **held** (strace: no child `execve`; the positive control shows one).
+3. The moved check fails on its flag assertion when the testset runs twice in one process: **held at 2,0, 2,1 and 4,0** (the two flag assertions and nothing else); **missed at 1,0 and 1,1**, where nothing sets the flag.
+4. `validate.patch` and `bypass.patch` apply on the edited commits with offsets only: **held**, with no offset at all.
+5. `store atomic` at `release`, and `load atomic` at `unordered`, in `rings_size`, `sstates_size` and stock's `multiq_size`: **held**.
+
+**Builds and trees** under `~/app/julia-618-master/`: `v5a` (built, `1.15.0-DEV.976 435d2f0f89`, 11:40) with its wrapper `bin/julia-v5a` and depot `depot-v5a`; `v5a-validate`, a source tree only. The local branches are `nitro-618-fair-candidate-v5a` (`27793be6dc`, `435d2f0f89`) and `…-v5a-validate` (`7c27c84885`). The v5 branches and trees are as they were. Notes are in `notes-s12.md`.
+
+**Harness piece added:** `publication_ir.jl`, which prints the IR read above, on any build (`multiq_size` only where the candidate is absent).
