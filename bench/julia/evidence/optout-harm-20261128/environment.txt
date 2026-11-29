@@ -1,0 +1,16 @@
+# Environment (session 11, #618, optout_harm)
+date: 2026-11-28T16:06:08-03:00
+host: <host>
+kernel: 6.8.0-151-generic
+cpu: AMD Ryzen 5 5500, 12 logical CPUs (6 cores x 2 SMT)
+governor: powersave
+boost: n/a
+pinning: taskset -c 0,1,2,3,6,7,8,9 (4 physical cores x 2 SMT; session 10's CPUS8), --threads=8,1
+builds (wrappers in ~/app/julia-618-master/bin, each with its own depot):
+  julia-v5          1.15.0-DEV.976 28bdb56e6b  (the candidate's fifth version, timed cells)
+  julia-v4          1.15.0-DEV.976 1bffccdc2f  (the fourth version, timed cells: arm v4false)
+  julia-v5-validate 1.15.0-DEV.977 47e50381d6  (smoke only: counters)
+  julia-v4-validate 1.15.0-DEV.977 bc7af35ce6  (smoke only: arm v4false, counters)
+report julia: ~/.juliaup/bin/julialauncher (system, juliaup default 1.13)
+Nitro: origin/main e4a5a77b (PR #956), branch bench/618-optout-harm
+gate: bench/socket/quiet.sh per group (no julia/oha/go-server, load1 < 0.5)

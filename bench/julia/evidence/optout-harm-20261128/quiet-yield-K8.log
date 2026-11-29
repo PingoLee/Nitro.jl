@@ -1,0 +1,27 @@
+[16:11:33] quiet gate for 618s11-yield-K8: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:14:24] gate passed after 170s (load1 0.46); running: bench/julia/optout_harm.sh group ~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/julia/evidence/optout-harm-20261128 yield-K8
+[16:14:43] yield-K8 r1 yield-K8-optout-v5: tasks_per_s=1834 p50_ms=271.0 p99_ms=308.0 max_ms=340.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15999 bg_units_per_s=2000 bg_share=0.5
+[16:14:53] yield-K8 r1 yield-K8-omit-v5: tasks_per_s=254 p50_ms=1895.9 p99_ms=2210.0 max_ms=2371.0 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29012 bg_units_per_s=3626 bg_share=0.9066
+[16:15:02] yield-K8 r1 yield-K8-v4false-v4: tasks_per_s=243 p50_ms=1968.1 p99_ms=2335.9 max_ms=2579.9 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29068 bg_units_per_s=3634 bg_share=0.9084
+[16:15:12] yield-K8 r1 yield-K8-outside-v5: tasks_per_s=1833 p50_ms=271.0 p99_ms=306.0 max_ms=354.8 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15983 bg_units_per_s=1998 bg_share=0.4995
+[16:15:22] yield-K8 r2 yield-K8-omit-v5: tasks_per_s=246 p50_ms=1921.0 p99_ms=2297.1 max_ms=2572.8 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29047 bg_units_per_s=3631 bg_share=0.9077
+[16:15:31] yield-K8 r2 yield-K8-v4false-v4: tasks_per_s=245 p50_ms=1952.9 p99_ms=2279.1 max_ms=2390.0 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29075 bg_units_per_s=3634 bg_share=0.9086
+[16:15:41] yield-K8 r2 yield-K8-outside-v5: tasks_per_s=1835 p50_ms=270.8 p99_ms=309.0 max_ms=338.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15988 bg_units_per_s=1998 bg_share=0.4996
+[16:15:50] yield-K8 r2 yield-K8-optout-v5: tasks_per_s=1834 p50_ms=271.0 p99_ms=309.0 max_ms=346.8 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15998 bg_units_per_s=2000 bg_share=0.4999
+[16:16:00] yield-K8 r3 yield-K8-v4false-v4: tasks_per_s=248 p50_ms=1912.0 p99_ms=2240.0 max_ms=2328.0 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29025 bg_units_per_s=3628 bg_share=0.907
+[16:16:10] yield-K8 r3 yield-K8-outside-v5: tasks_per_s=1836 p50_ms=270.5 p99_ms=311.7 max_ms=347.8 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15986 bg_units_per_s=1998 bg_share=0.4996
+[16:16:19] yield-K8 r3 yield-K8-optout-v5: tasks_per_s=1836 p50_ms=270.9 p99_ms=306.1 max_ms=337.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=16000 bg_units_per_s=2000 bg_share=0.5
+[16:16:29] yield-K8 r3 yield-K8-omit-v5: tasks_per_s=255 p50_ms=1872.0 p99_ms=2164.1 max_ms=2317.8 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29006 bg_units_per_s=3626 bg_share=0.9064
+[16:16:39] yield-K8 r4 yield-K8-outside-v5: tasks_per_s=1833 p50_ms=271.0 p99_ms=306.5 max_ms=358.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15991 bg_units_per_s=1999 bg_share=0.4997
+[16:16:48] yield-K8 r4 yield-K8-optout-v5: tasks_per_s=1836 p50_ms=271.0 p99_ms=307.0 max_ms=346.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=16000 bg_units_per_s=2000 bg_share=0.5
+[16:16:58] yield-K8 r4 yield-K8-omit-v5: tasks_per_s=249 p50_ms=1883.0 p99_ms=2464.0 max_ms=2647.0 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29063 bg_units_per_s=3633 bg_share=0.9082
+[16:17:08] yield-K8 r4 yield-K8-v4false-v4: tasks_per_s=245 p50_ms=1945.0 p99_ms=2449.1 max_ms=2629.8 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29082 bg_units_per_s=3635 bg_share=0.9088
+[16:17:17] yield-K8 r5 yield-K8-optout-v5: tasks_per_s=1835 p50_ms=270.2 p99_ms=306.5 max_ms=329.0 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=16002 bg_units_per_s=2000 bg_share=0.5001
+[16:17:27] yield-K8 r5 yield-K8-omit-v5: tasks_per_s=250 p50_ms=1923.0 p99_ms=2235.0 max_ms=2321.5 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29038 bg_units_per_s=3630 bg_share=0.9074
+[16:17:37] yield-K8 r5 yield-K8-v4false-v4: tasks_per_s=246 p50_ms=1916.0 p99_ms=2254.8 max_ms=2397.9 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29123 bg_units_per_s=3640 bg_share=0.9101
+[16:17:46] yield-K8 r5 yield-K8-outside-v5: tasks_per_s=1832 p50_ms=271.0 p99_ms=307.0 max_ms=332.8 client_min=28 client_median=29 zero_clients=0 late_tasks=500 bg_units=15988 bg_units_per_s=1998 bg_share=0.4996
+[16:17:47] sampler summary for 618s11-yield-K8 (~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/results/quiet-618s11-yield-K8-20261128-161133.tsv):
+  samples 37 every 5s; load1 min 0.46 median 6.88 max 8.31
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 8  [node peak 48.4%]  [claude peak 6.5%]
+  block exit status 0

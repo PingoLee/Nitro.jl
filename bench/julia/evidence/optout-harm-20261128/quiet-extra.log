@@ -1,0 +1,12 @@
+[17:00:29] quiet gate for 618s11-extra: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[17:03:19] gate passed after 170s (load1 0.45); running: bench/julia/optout_harm.sh group ~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/julia/evidence/optout-harm-20261128 extra
+[17:03:39] extra r1 spawn-K16-optout-w0.75-v5: tasks_per_s=2795 p50_ms=178.0 p99_ms=203.0 max_ms=235.0 client_min=43 client_median=45 zero_clients=0 late_tasks=500 bg_units=8006 bg_units_per_s=1001 bg_share=0.2502
+[17:03:48] extra r2 spawn-K16-optout-w0.75-v5: tasks_per_s=2791 p50_ms=178.0 p99_ms=206.0 max_ms=229.0 client_min=43 client_median=45 zero_clients=0 late_tasks=500 bg_units=7999 bg_units_per_s=1000 bg_share=0.25
+[17:03:58] extra r3 spawn-K16-optout-w0.75-v5: tasks_per_s=2791 p50_ms=178.0 p99_ms=205.0 max_ms=230.0 client_min=43 client_median=45 zero_clients=0 late_tasks=500 bg_units=7998 bg_units_per_s=1000 bg_share=0.2499
+[17:04:08] extra r4 spawn-K16-optout-w0.75-v5: tasks_per_s=2792 p50_ms=178.0 p99_ms=205.0 max_ms=241.0 client_min=43 client_median=45 zero_clients=0 late_tasks=500 bg_units=7999 bg_units_per_s=1000 bg_share=0.25
+[17:04:17] extra r5 spawn-K16-optout-w0.75-v5: tasks_per_s=2794 p50_ms=178.0 p99_ms=205.0 max_ms=233.0 client_min=43 client_median=45 zero_clients=0 late_tasks=500 bg_units=8001 bg_units_per_s=1000 bg_share=0.25
+[17:04:17] sampler summary for 618s11-extra (~/app/Nitro.jl/.claude/worktrees/bench-618-optout-harm/bench/results/quiet-618s11-extra-20261128-170029.tsv):
+  samples 11 every 5s; load1 min 0.45 median 2.80 max 5.24
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 4  [node peak 13.3%]
+  block exit status 0

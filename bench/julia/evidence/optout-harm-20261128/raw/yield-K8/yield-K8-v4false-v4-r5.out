@@ -1,0 +1,2 @@
+optout_harm 1.15.0-DEV.976 1bffccdc2f: threads=8,1 arm=v4false shape=yield K=8 weight=default tasks_per_s=246 p50_ms=1916.0 p99_ms=2254.8 max_ms=2397.9 client_min=3 client_median=4 zero_clients=0 late_tasks=500 bg_units=29123 bg_units_per_s=3640 bg_share=0.9101
+optout_harm classes: workers=8 none=0 F=0 R=8 stock=0 children=0 none=0 F=0 R=0 stock=0
