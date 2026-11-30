@@ -1,0 +1,26 @@
+[2026-11-29 16:22:54] driver start: steps [env plain alone inner], OUT ~/app/julia-618-master/results/s13, SMOKE=0, rounds plain 6 alone 6 inner 3, deadline 2026-11-29 19:10:30
+[2026-11-29 16:22:55] env: written to ~/app/julia-618-master/results/s13/env.txt
+[2026-11-29 16:22:55] ps check plain: no julia/oha/go-server outside the driver
+[2026-11-29 16:37:19] objcache plain: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-base/cache/v1.14/objcache/data.mdb 90071040 1795980828.3961775830
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104050688 1795981038.6720613020
+~/app/julia-618-master/depot-pin-control/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 60354560 1795980674.7831473520
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43839488 1795981003.8654353490
+~/app/julia-618-master/depot-v5-validate/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 24981504 1795980846.7775279020
+[2026-11-29 16:37:19] cache check plain: no cache file created or replaced
+[2026-11-29 16:37:19] group plain: done
+[2026-11-29 16:37:19] ps check alone: no julia/oha/go-server outside the driver
+[2026-11-29 16:44:54] objcache alone: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-base/cache/v1.14/objcache/data.mdb 90071040 1795981364.1066829930
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104050688 1795981462.3933197810
+~/app/julia-618-master/depot-pin-control/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 60354560 1795981223.1062915200
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43839488 1795981353.2585009430
+[2026-11-29 16:44:54] cache check alone: no cache file created or replaced
+[2026-11-29 16:44:54] group alone: done
+[2026-11-29 16:44:54] ps check inner: no julia/oha/go-server outside the driver
+[2026-11-29 16:50:25] objcache inner: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104050688 1795981776.3594311890
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43839488 1795981671.4637396190
+[2026-11-29 16:50:25] cache check inner: no cache file created or replaced
+[2026-11-29 16:50:25] group inner: done
+[2026-11-29 16:50:25] driver done

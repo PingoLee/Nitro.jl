@@ -795,3 +795,83 @@ What it leaves open is whether the candidate should rely on that: an `:acquire` 
 **Builds and trees** under `~/app/julia-618-master/`: `v5a` (built, `1.15.0-DEV.976 435d2f0f89`, 11:40) with its wrapper `bin/julia-v5a` and depot `depot-v5a`; `v5a-validate`, a source tree only. The local branches are `nitro-618-fair-candidate-v5a` (`27793be6dc`, `435d2f0f89`) and `…-v5a-validate` (`7c27c84885`). The v5 branches and trees are as they were. Notes are in `notes-s12.md`.
 
 **Harness piece added:** `publication_ir.jl`, which prints the IR read above, on any build (`multiq_size` only where the candidate is absent).
+
+## The mixed cell as an account of the pool's time: the mark at three weights beside work-stealing (#618, session 13)
+
+In session 2's mixed cell (2026-11-22/23), JuliaLang/julia#62285's work-stealing build (`ws`) served about 39% more requests than the mark at w = 1/2: ~2,420 against ~1,740 a second, at about 2.7× its p99. The two columns ran on different trees and were not taken apart. This block asks whether `ws`'s extra requests are **a different split of the same thread time** or **more work done by its tree**, and where the mark sits at 0.5, 0.6 and 0.75. It runs on existing builds. Nothing was built, and the candidate (v5a) is unchanged. Local experiments, not proposed to Julia.
+
+**The cell** is session 2's mixed cell, unchanged (`bench/tasks/mixed_cell.jl`, C = 500, H = 2 ms, D = 8 s, `fib_fine` 42:12, `--threads=8,1`, `taskset -c 0,1,2,3,6,7,8,9`). 500 closed-loop clients on `:interactive` each spawn a 2 ms task on `:default` and wait for it, while the unmarked fork-join `fib_fine` loops on `:default` for the whole cell. Shapes:
+- **plain**: the task burns its 2 ms;
+- **inner**: the task spawns four `:default` children of 0.5 ms each and fetches them.
+
+The cell is stdlib-only, so the package environments of session 2 do not enter it.
+
+**The columns** (`mixed_split.sh`, every process `ACCOUNT=1`):
+
+| column | build (wrapper) | env | read for |
+|---|---|---|---|
+| `control` | master `419aba7972` (`julia-pin-control`) | `VARIANT=A` | the unmarked cell on master |
+| `m50` / `m60` / `m75` | v5 (`julia-v5`) | `VARIANT=N` / `N60` / `N75`, the weight set through `Base.Partr.set_fair_weight!` at load | the mark at w = 0.5 / 0.6 / 0.75 |
+| `ws` | #62285 `84961e79ff`, work-stealing (`~/app/julia-618/bin/julia-ws`) | `VARIANT=A` | — |
+| `base` | the same tree under partr (`julia-base`) | `VARIANT=A` | the unmarked cell on #62285's tree |
+| `m50v` | v5's validation build (`julia-v5-validate`) | `VARIANT=N VALIDATE=1` | the credited share only, never speed |
+
+The plain cell ran all seven for 6 rounds, and the inner cell ran `m50`, `m60` and `ws` for 3. **The compute alone** (`MIXED_ALONE=1`: the same warm-up, then `fib_fine` back to back on `:default` for 8 s, no clients) ran 6 rounds on pin-control, v5 (with `VARIANT=N`, whose warm-up arms the pool flag as the cell's does), `ws` and `base`. Every group was one `quiet.sh` block, with one throwaway process first, then a fresh process a round and the columns rotated by round. Before the block, a smoke ran one round of every column, plus `m60v` and `m75v` on the validation build, and two rounds of `m50` and `ws` through the report script.
+
+**The account.** `mixed_cell.jl ACCOUNT=1` reads, on the main task at the window's edges only (from `onstart` to the last client's end), the OS CPU time (`utime + stime`) of the whole process (`/proc/self/stat`), of the 8 `:default` threads and of the `:interactive` one (`/proc/self/task/<tid>/stat`). The tids are mapped during the warm-up by one `@threads :static` pass, asserted one per thread. Per round and column:
+- **request threads** = requests a second × 2 ms. The handler's `burn` (`spawn_order.jl`) is time-based: it reads the clock until a deadline and never yields. So this is thread time on any tree, provided the OS does not deschedule the burning thread;
+- **compute threads** = compute speed × the threads the compute alone uses on that build (its CPU time over its wall, the median of its 6 rounds). The compute speed is the alone's median run wall on the column's build over the column's median run wall during the cell;
+- **total** = the two, and the requests' part of it;
+- the **check**: the total against the column's own measured CPU time over the window, in two accountings. **PROC** is the whole process: the declared primary, since the prompt says "the process's own accounting". **DFLT** is the 8 `:default` threads. PROC leaves out of the account the `:interactive` thread's CPU and the request side's GC. DFLT leaves out the compute's GC threads, which on `ws` are about 1.8 CPUs of its alone run.
+
+**The reading, fixed before the run** (medians, rounds paired):
+- THE SPLIT EXPLAINS IT: `ws` and `m50` use the same total thread time within 5%, and `m60` or `m75` serves `ws`'s requests a second or more;
+- THE TREE DOES MORE WORK: `ws`'s total is more than 5% above `m50`'s;
+- NEITHER: every other case.
+
+A second rule was written in the notes after the smoke and before the block: if PROC's check misses 5% on a read column and DFLT's holds, the reading is given in DFLT, and PROC is read as ratios only.
+
+**Files.**
+- `mixed_split.sh`: the driver, resumable per cell and detached; it stops on a foreign julia instead of killing it;
+- `mixed_split_report.jl <OUT> [<SMOKE OUT>]`: the report, stdlib only;
+- `../tasks/mixed_cell.jl`: `ACCOUNT=1` and `MIXED_ALONE=1`, both opt-in; the default row is unchanged;
+- `../tasks/multiq_variant.jl`: `N60`;
+- `evidence/mixed-split-20261129/`: the raw rounds, quiet logs, `env.txt`, the smoke, and `results.md`.
+
+**How good the account is.** The PROC account does not close within 5% on `ws` (0.942 [0.933–0.959]) or on `control` (0.947, in the 3 rounds where a `fib_fine` run ended inside the window). The DFLT account closes on every column, at 0.985–1.023. So the reading is given in DFLT, and PROC is read as ratios only.
+- PROC's measurement includes the `:interactive` thread (0.31–0.42 CPU) and the request side's GC, and its account includes neither.
+- DFLT reads the same threads on both sides. It is blind to the compute's GC threads: 1.78 CPUs of `ws`'s alone run, 0.55–0.63 elsewhere.
+- DFLT's 1.6–1.9% excess on the marked columns fits a 2 ms burn the OS descheduled in part. 8 `:default` threads, the `:interactive` one and the GC threads share 8 CPUs.
+
+**The table** (plain, 6 rounds, medians; `evidence/mixed-split-20261129/results.md` has the ranges, `report.md` every round):
+
+| column | p99 ms | least-served | rps | compute speed | request threads | compute threads (DFLT) | total (DFLT) | requests' part (DFLT / PROC) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| control | 7530 | 1 | 3416 | 0.095 (3 rounds) | 6.83 | 0.68 | 7.48 | 91% / 90% |
+| m50 | 327.1 | 28 | 1749 | 0.544 | 3.50 | 3.87 | 7.36 | 47.5% / 45.4% |
+| m60 | 274.5 | 34 | 2109 | 0.445 | 4.22 | 3.16 | 7.40 | 57.0% / 55.2% |
+| m75 | 214.1 | 43 | 2715 | 0.286 | 5.43 | 2.04 | 7.46 | 72.8% / 71.1% |
+| ws | 888.0 | 27 | 2412 | 0.349 | 4.82 | 1.80 | 6.61 | 73.0% / 66.8% |
+| base | 5782 | 1 | 3472 | 0.089 (2 rounds) | 6.95 | 0.63 | 7.53 | 92% / 91% |
+
+- The compute alone's median run wall is 0.810 s on pin-control, 0.835 on v5, 1.266 on ws and 0.770 on base.
+- `ws`'s `:default` threads run 6.65 CPUs over the window, against the mark's 7.22–7.35.
+- The mark against `ws`, as speeds, with rounds paired:
+
+  | weight | plain rps | plain p99 | inner rps | inner p99 |
+  |---|--:|--:|--:|--:|
+  | 0.5 | 0.726× | 2.73× | 0.937× | 3.34× |
+  | 0.6 | 0.872× | 3.22× | 1.152× | 4.11× |
+  | 0.75 | 1.127× | 4.13× | – | – |
+
+- The credited share is 50.0% at 0.5 in all 6 rounds, and 59.9% and 74.8% at 0.6 and 0.75 (smoke, one round each).
+
+**The reading: NEITHER.** `ws`'s total is 0.898 of `m50`'s (DFLT; PROC 0.937, ratios only), below the band rather than inside or above it. The numbers show:
+- **a different split, not more work.** `ws` gives requests 73.0% of its `:default` time, the mark's split at 0.75 (72.8%), and the time it splits is about 10% less;
+- **the matching weight lies between 0.6 and 0.75.** Linear interpolation puts it near 0.68 (inferred);
+- **the mark at 0.75 serves 1.13× `ws`'s requests at a quarter of its p99.** Its compute runs at 0.286× of its alone speed, against `ws`'s 0.349×. In run walls during the cell, 2.92 s against 3.63 s;
+- **what stays unknown:** the trees differ (July's `84961e79ff` against November's master), and #62284 alone under saturation was not measured.
+
+The seven predictions: 1 and 2 missed (`ws` uses less time, and gives requests a larger part); 3 held in part (the p99, not the rps: 0.872×); 4 to 7 held.
+
+**After the block,** one cosmetic change was made to `mixed_split.sh`. Under `quiet.sh` each log line was written twice, and now it is written once. The run's `driver.log` shows the doubled lines. Notes are in `~/app/julia-618-master/notes-s13.md`.

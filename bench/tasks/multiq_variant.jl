@@ -175,21 +175,22 @@ const NATIVE_BUILD = hasfield(Task, :sched_class)
 # N25 and N75 (the measurement session of the native mark): N at the request-side weights 1/4 and
 # 3/4, M-gc25-r2's and M-gc75-r2's. The build reads its weight from JULIA_SCHED_FAIR_WEIGHT once, at
 # the init this file runs at load, so the name sets it first; the check after that init confirms it.
-# N10 and N90 (#618 session 10, the fifth version): N at 0.1 and 0.9. A build with
+# N10 and N90 (#618 session 10, the fifth version): N at 0.1 and 0.9; N60 (#618 session 13, the
+# mixed split) at 0.6. A build with
 # `Base.Partr.set_fair_weight!` (v5) takes any of these through that function, at load, and reads no
 # environment variable; an earlier build takes only N25 and N75, through the variable.
 const NATIVE_SETW = NATIVE_BUILD && isdefined(Base.Partr, :set_fair_weight!)
 const _N_W = MULTIQ_VARIANT == "N25" ? 0.25 : MULTIQ_VARIANT == "N75" ? 0.75 :
-             MULTIQ_VARIANT == "N10" ? 0.1 : MULTIQ_VARIANT == "N90" ? 0.9 : nothing
+             MULTIQ_VARIANT == "N10" ? 0.1 : MULTIQ_VARIANT == "N90" ? 0.9 : MULTIQ_VARIANT == "N60" ? 0.6 : nothing
 const _N_WEIGHT = NATIVE_SETW ? nothing : MULTIQ_VARIANT == "N25" ? "1/4" : MULTIQ_VARIANT == "N75" ? "3/4" : nothing
-!NATIVE_SETW && MULTIQ_VARIANT in ("N10", "N90") &&
+!NATIVE_SETW && MULTIQ_VARIANT in ("N10", "N90", "N60") &&
     error("VARIANT=$(MULTIQ_VARIANT) needs a build with Base.Partr.set_fair_weight! (the fifth version)")
 if _N_WEIGHT !== nothing
     get(ENV, "JULIA_SCHED_FAIR_WEIGHT", _N_WEIGHT) == _N_WEIGHT ||
         error("VARIANT=$(MULTIQ_VARIANT) sets JULIA_SCHED_FAIR_WEIGHT=$(_N_WEIGHT), and the environment has $(ENV["JULIA_SCHED_FAIR_WEIGHT"])")
     ENV["JULIA_SCHED_FAIR_WEIGHT"] = _N_WEIGHT
 end
-const MULTIQ_NATIVE = MULTIQ_VARIANT in ("N", "N-h", "N-none", "N-arm", "N25", "N75", "N10", "N90")
+const MULTIQ_NATIVE = MULTIQ_VARIANT in ("N", "N-h", "N-none", "N-arm", "N25", "N75", "N10", "N90", "N60")
 MULTIQ_NATIVE && !NATIVE_BUILD && error("VARIANT=$(MULTIQ_VARIANT) needs a Julia built with the native mark (bench/julia/)")
 NATIVE_BUILD && !(MULTIQ_VARIANT == "A" || MULTIQ_NATIVE) &&
     error("the runtime patch refuses to load on a build with the native mark: VARIANT=$(MULTIQ_VARIANT); use A, N, N-h or N-none")

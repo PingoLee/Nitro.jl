@@ -1,0 +1,29 @@
+multiq_variant: VARIANT=N (VALIDATE), F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.977 (47e50381d6), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: single-structure asserts passed for N: F queue fill/drain of 600 in order, 2,000 interleaved in order, a pinned head passed over and taken by its owner, the owner's task found behind 7 pinned entries; stock heap fill/drain [1, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]; a ring's stamped fill/drain of 600 in order, 16 rings
+multiq_variant: F probe 1: multiq_check_empty() says empty with everything drained
+multiq_variant: F probe 2: multiq_check_empty() saw a queued F task 20 of 20 times (the rest were taken first)
+multiq_variant: R probe: multiq_check_empty() saw a queued R task 20 of 20 times (the rest were taken first); 16 R heaps
+validate: N spawn/interactive C=500 H=2.0 mixed: 14475 requests, all handled; start ordinal minus spawn ordinal: p50 -1, p99 66, max 131; handlers per :default tid [1928, 1811, 1581, 1803, 1896, 1876, 1923, 1657]; ended on another tid: 0
+validate: F counts, mixed C=500 H=2.0 plain: f_first 14475, f_again 0, l_first 10891546, demoted 0, f_pops 14475, l_pops 17596981, skips 0, own 0, acq 28950, held 47, desc 0, r_first 0, r_again 0, r_pops 0, foreign 0, stock_bit 0, R heaps peak 1
+validate: share counts, mixed C=500 H=2.0 plain (N, cap 10.0 ms):
+validate:   tid 2: pops F 1928 L 2211893, accounted 2213780 (F tried first 1886), time F 3942.3 ms L 3941.9 ms (F 50.0%), while both had work F 3942.3 ms L 3941.9 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 2: run R 4155.4 ms L 4029.2 ms (R 50.8%), run from two-sided pops R 4073.3 ms L 4029.2 ms (R 50.3%)
+validate:   tid 3: pops F 1811 L 2202506, accounted 2204281 (F tried first 1773), time F 3945.0 ms L 3940.1 ms (F 50.0%), while both had work F 3945.0 ms L 3940.1 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 3: run R 4124.6 ms L 4060.6 ms (R 50.4%), run from two-sided pops R 4045.9 ms L 4060.6 ms (R 49.9%)
+validate:   tid 4: pops F 1581 L 2203714, accounted 2205266 (F tried first 1550), time F 3934.0 ms L 3933.4 ms (F 50.0%), while both had work F 3934.0 ms L 3933.4 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 4: run R 4129.1 ms L 4056.8 ms (R 50.4%), run from two-sided pops R 4052.5 ms L 4056.8 ms (R 50.0%)
+validate:   tid 5: pops F 1803 L 2186647, accounted 2188415 (F tried first 1765), time F 3942.1 ms L 3940.0 ms (F 50.0%), while both had work F 3942.1 ms L 3940.0 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 5: run R 4120.4 ms L 4064.8 ms (R 50.3%), run from two-sided pops R 4046.8 ms L 4064.8 ms (R 49.9%)
+validate:   tid 6: pops F 1896 L 2249050, accounted 2250910 (F tried first 1855), time F 3941.1 ms L 3940.7 ms (F 50.0%), while both had work F 3941.1 ms L 3940.7 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 6: run R 4187.2 ms L 3997.4 ms (R 51.2%), run from two-sided pops R 4115.1 ms L 3997.4 ms (R 50.7%)
+validate:   tid 7: pops F 1876 L 2179452, accounted 2181290 (F tried first 1835), time F 3945.3 ms L 3942.6 ms (F 50.0%), while both had work F 3945.3 ms L 3942.6 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 7: run R 4119.2 ms L 4066.3 ms (R 50.3%), run from two-sided pops R 4043.1 ms L 4066.3 ms (R 49.9%)
+validate:   tid 8: pops F 1923 L 2155769, accounted 2157657 (F tried first 1886), time F 3947.7 ms L 3945.7 ms (F 50.0%), while both had work F 3947.7 ms L 3945.7 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 8: run R 4076.1 ms L 4107.2 ms (R 49.8%), run from two-sided pops R 4002.5 ms L 4107.2 ms (R 49.4%)
+validate:   tid 9: pops F 1657 L 2207950, accounted 2209570 (F tried first 1619), time F 3943.3 ms L 3941.3 ms (F 50.0%), while both had work F 3943.3 ms L 3941.3 ms (F 50.0%), cap 0, clipped intervals 22
+validate:   tid 9: run R 4112.1 ms L 4074.2 ms (R 50.2%), run from two-sided pops R 4036.6 ms L 4072.7 ms (R 49.8%)
+validate: credit-run, mixed C=500 H=2.0 plain (N): threads=8,1 credited_r_ms=31540.8 credited_l_ms=31525.8 credited_r_pct=50.0 run_r_ms=33024.0 run_l_ms=32456.4 run_r_pct=50.4 run2_r_ms=32415.8 run2_l_ms=32454.9 run2_r_pct=50.0 pops_r=14475 pops_l=17596981
+validate: calls into the new code per :default tid [8881180, 8860895, 8858770, 8794925, 8958174, 8828464, 8773521, 8831207]
+validate: mixed: 5 fib_fine runs during the cell (5 ended before the last client), every result checked
+validate: F counts over the process: f_first 24213, f_again 0, l_first 21786397, demoted 0, f_pops 27399, l_pops 35180241, skips 12, own 5, acq 55124, held 2638, desc 0, r_first 20, r_again 0, r_pops 0, foreign 0, stock_bit 0

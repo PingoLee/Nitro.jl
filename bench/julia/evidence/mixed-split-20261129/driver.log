@@ -1,0 +1,203 @@
+[2026-11-29 16:22:54] driver start: steps [env plain alone inner], OUT ~/app/julia-618-master/results/s13, SMOKE=0, rounds plain 6 alone 6 inner 3, deadline 2026-11-29 19:10:30
+[2026-11-29 16:22:55] env: written to ~/app/julia-618-master/results/s13/env.txt
+[2026-11-29 16:22:55] ps check plain: no julia/oha/go-server outside the driver
+[16:22:55] quiet gate for 618s13-plain: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:25:26] gate passed after 150s (load1 0.47); running: bench/julia/mixed_split.sh --run group_run plain control m50 m60 m75 ws base m50v 6
+[2026-11-29 16:25:41] cell plain control r0: ok in 15 s
+[2026-11-29 16:25:41] cell plain control r0: ok in 15 s
+[2026-11-29 16:25:57] cell plain control r1: ok in 16 s
+[2026-11-29 16:25:57] cell plain control r1: ok in 16 s
+[2026-11-29 16:26:13] cell plain m50 r1: ok in 16 s
+[2026-11-29 16:26:13] cell plain m50 r1: ok in 16 s
+[2026-11-29 16:26:29] cell plain m60 r1: ok in 16 s
+[2026-11-29 16:26:29] cell plain m60 r1: ok in 16 s
+[2026-11-29 16:26:44] cell plain m75 r1: ok in 15 s
+[2026-11-29 16:26:44] cell plain m75 r1: ok in 15 s
+[2026-11-29 16:27:03] cell plain ws r1: ok in 19 s
+[2026-11-29 16:27:03] cell plain ws r1: ok in 19 s
+[2026-11-29 16:27:19] cell plain base r1: ok in 16 s
+[2026-11-29 16:27:19] cell plain base r1: ok in 16 s
+[2026-11-29 16:27:38] cell plain m50v r1: ok in 19 s
+[2026-11-29 16:27:38] cell plain m50v r1: ok in 19 s
+[2026-11-29 16:27:54] cell plain m50 r2: ok in 16 s
+[2026-11-29 16:27:54] cell plain m50 r2: ok in 16 s
+[2026-11-29 16:28:10] cell plain m60 r2: ok in 16 s
+[2026-11-29 16:28:10] cell plain m60 r2: ok in 16 s
+[2026-11-29 16:28:25] cell plain m75 r2: ok in 15 s
+[2026-11-29 16:28:25] cell plain m75 r2: ok in 15 s
+[2026-11-29 16:28:44] cell plain ws r2: ok in 19 s
+[2026-11-29 16:28:44] cell plain ws r2: ok in 19 s
+[2026-11-29 16:29:00] cell plain base r2: ok in 16 s
+[2026-11-29 16:29:00] cell plain base r2: ok in 16 s
+[2026-11-29 16:29:19] cell plain m50v r2: ok in 19 s
+[2026-11-29 16:29:19] cell plain m50v r2: ok in 19 s
+[2026-11-29 16:29:34] cell plain control r2: ok in 15 s
+[2026-11-29 16:29:34] cell plain control r2: ok in 15 s
+[2026-11-29 16:29:50] cell plain m60 r3: ok in 16 s
+[2026-11-29 16:29:50] cell plain m60 r3: ok in 16 s
+[2026-11-29 16:30:05] cell plain m75 r3: ok in 15 s
+[2026-11-29 16:30:05] cell plain m75 r3: ok in 15 s
+[2026-11-29 16:30:25] cell plain ws r3: ok in 20 s
+[2026-11-29 16:30:25] cell plain ws r3: ok in 20 s
+[2026-11-29 16:30:40] cell plain base r3: ok in 15 s
+[2026-11-29 16:30:40] cell plain base r3: ok in 15 s
+[2026-11-29 16:30:59] cell plain m50v r3: ok in 19 s
+[2026-11-29 16:30:59] cell plain m50v r3: ok in 19 s
+[2026-11-29 16:31:14] cell plain control r3: ok in 15 s
+[2026-11-29 16:31:14] cell plain control r3: ok in 15 s
+[2026-11-29 16:31:30] cell plain m50 r3: ok in 16 s
+[2026-11-29 16:31:30] cell plain m50 r3: ok in 16 s
+[2026-11-29 16:31:46] cell plain m75 r4: ok in 16 s
+[2026-11-29 16:31:46] cell plain m75 r4: ok in 16 s
+[2026-11-29 16:32:05] cell plain ws r4: ok in 19 s
+[2026-11-29 16:32:05] cell plain ws r4: ok in 19 s
+[2026-11-29 16:32:20] cell plain base r4: ok in 15 s
+[2026-11-29 16:32:20] cell plain base r4: ok in 15 s
+[2026-11-29 16:32:39] cell plain m50v r4: ok in 19 s
+[2026-11-29 16:32:39] cell plain m50v r4: ok in 19 s
+[2026-11-29 16:32:54] cell plain control r4: ok in 15 s
+[2026-11-29 16:32:54] cell plain control r4: ok in 15 s
+[2026-11-29 16:33:10] cell plain m50 r4: ok in 16 s
+[2026-11-29 16:33:10] cell plain m50 r4: ok in 16 s
+[2026-11-29 16:33:26] cell plain m60 r4: ok in 16 s
+[2026-11-29 16:33:26] cell plain m60 r4: ok in 16 s
+[2026-11-29 16:33:46] cell plain ws r5: ok in 20 s
+[2026-11-29 16:33:46] cell plain ws r5: ok in 20 s
+[2026-11-29 16:34:01] cell plain base r5: ok in 15 s
+[2026-11-29 16:34:01] cell plain base r5: ok in 15 s
+[2026-11-29 16:34:20] cell plain m50v r5: ok in 19 s
+[2026-11-29 16:34:20] cell plain m50v r5: ok in 19 s
+[2026-11-29 16:34:35] cell plain control r5: ok in 15 s
+[2026-11-29 16:34:35] cell plain control r5: ok in 15 s
+[2026-11-29 16:34:51] cell plain m50 r5: ok in 16 s
+[2026-11-29 16:34:51] cell plain m50 r5: ok in 16 s
+[2026-11-29 16:35:07] cell plain m60 r5: ok in 16 s
+[2026-11-29 16:35:07] cell plain m60 r5: ok in 16 s
+[2026-11-29 16:35:22] cell plain m75 r5: ok in 15 s
+[2026-11-29 16:35:22] cell plain m75 r5: ok in 15 s
+[2026-11-29 16:35:38] cell plain base r6: ok in 16 s
+[2026-11-29 16:35:38] cell plain base r6: ok in 16 s
+[2026-11-29 16:35:56] cell plain m50v r6: ok in 18 s
+[2026-11-29 16:35:56] cell plain m50v r6: ok in 18 s
+[2026-11-29 16:36:12] cell plain control r6: ok in 16 s
+[2026-11-29 16:36:12] cell plain control r6: ok in 16 s
+[2026-11-29 16:36:28] cell plain m50 r6: ok in 16 s
+[2026-11-29 16:36:28] cell plain m50 r6: ok in 16 s
+[2026-11-29 16:36:43] cell plain m60 r6: ok in 15 s
+[2026-11-29 16:36:43] cell plain m60 r6: ok in 15 s
+[2026-11-29 16:36:59] cell plain m75 r6: ok in 16 s
+[2026-11-29 16:36:59] cell plain m75 r6: ok in 16 s
+[2026-11-29 16:37:18] cell plain ws r6: ok in 19 s
+[2026-11-29 16:37:18] cell plain ws r6: ok in 19 s
+[16:37:18] sampler summary for 618s13-plain (~/app/Nitro.jl/.claude/worktrees/bench-618-mixed-split/bench/results/quiet-618s13-plain-20261129-162255.tsv):
+  samples 129 every 5s; load1 min 0.47 median 6.25 max 8.20
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 45  [node peak 16.1%]  [firewall peak 6.5%]  [top peak 6.5%]  [claude peak 64.5%]
+  block exit status 0
+[2026-11-29 16:37:19] objcache plain: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-base/cache/v1.14/objcache/data.mdb 90071040 1795980828.3961775830
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104050688 1795981038.6720613020
+~/app/julia-618-master/depot-pin-control/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 60354560 1795980674.7831473520
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43839488 1795981003.8654353490
+~/app/julia-618-master/depot-v5-validate/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 24981504 1795980846.7775279020
+[2026-11-29 16:37:19] cache check plain: no cache file created or replaced
+[2026-11-29 16:37:19] group plain: done
+[2026-11-29 16:37:19] ps check alone: no julia/oha/go-server outside the driver
+[16:37:20] quiet gate for 618s13-alone: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:40:20] gate passed after 180s (load1 0.47); running: bench/julia/mixed_split.sh --run group_run alone a-control a-v5 a-ws a-base 6
+[2026-11-29 16:40:31] cell alone a-control r0: ok in 11 s
+[2026-11-29 16:40:31] cell alone a-control r0: ok in 11 s
+[2026-11-29 16:40:41] cell alone a-control r1: ok in 10 s
+[2026-11-29 16:40:41] cell alone a-control r1: ok in 10 s
+[2026-11-29 16:40:52] cell alone a-v5 r1: ok in 11 s
+[2026-11-29 16:40:52] cell alone a-v5 r1: ok in 11 s
+[2026-11-29 16:41:03] cell alone a-ws r1: ok in 11 s
+[2026-11-29 16:41:03] cell alone a-ws r1: ok in 11 s
+[2026-11-29 16:41:14] cell alone a-base r1: ok in 11 s
+[2026-11-29 16:41:14] cell alone a-base r1: ok in 11 s
+[2026-11-29 16:41:25] cell alone a-v5 r2: ok in 11 s
+[2026-11-29 16:41:25] cell alone a-v5 r2: ok in 11 s
+[2026-11-29 16:41:36] cell alone a-ws r2: ok in 11 s
+[2026-11-29 16:41:36] cell alone a-ws r2: ok in 11 s
+[2026-11-29 16:41:47] cell alone a-base r2: ok in 11 s
+[2026-11-29 16:41:47] cell alone a-base r2: ok in 11 s
+[2026-11-29 16:41:58] cell alone a-control r2: ok in 11 s
+[2026-11-29 16:41:58] cell alone a-control r2: ok in 11 s
+[2026-11-29 16:42:09] cell alone a-ws r3: ok in 11 s
+[2026-11-29 16:42:09] cell alone a-ws r3: ok in 11 s
+[2026-11-29 16:42:20] cell alone a-base r3: ok in 11 s
+[2026-11-29 16:42:20] cell alone a-base r3: ok in 11 s
+[2026-11-29 16:42:30] cell alone a-control r3: ok in 10 s
+[2026-11-29 16:42:30] cell alone a-control r3: ok in 10 s
+[2026-11-29 16:42:41] cell alone a-v5 r3: ok in 11 s
+[2026-11-29 16:42:41] cell alone a-v5 r3: ok in 11 s
+[2026-11-29 16:42:53] cell alone a-base r4: ok in 12 s
+[2026-11-29 16:42:53] cell alone a-base r4: ok in 12 s
+[2026-11-29 16:43:03] cell alone a-control r4: ok in 10 s
+[2026-11-29 16:43:03] cell alone a-control r4: ok in 10 s
+[2026-11-29 16:43:14] cell alone a-v5 r4: ok in 11 s
+[2026-11-29 16:43:14] cell alone a-v5 r4: ok in 11 s
+[2026-11-29 16:43:25] cell alone a-ws r4: ok in 11 s
+[2026-11-29 16:43:25] cell alone a-ws r4: ok in 11 s
+[2026-11-29 16:43:36] cell alone a-control r5: ok in 11 s
+[2026-11-29 16:43:36] cell alone a-control r5: ok in 11 s
+[2026-11-29 16:43:47] cell alone a-v5 r5: ok in 11 s
+[2026-11-29 16:43:47] cell alone a-v5 r5: ok in 11 s
+[2026-11-29 16:43:58] cell alone a-ws r5: ok in 11 s
+[2026-11-29 16:43:58] cell alone a-ws r5: ok in 11 s
+[2026-11-29 16:44:09] cell alone a-base r5: ok in 11 s
+[2026-11-29 16:44:09] cell alone a-base r5: ok in 11 s
+[2026-11-29 16:44:20] cell alone a-v5 r6: ok in 11 s
+[2026-11-29 16:44:20] cell alone a-v5 r6: ok in 11 s
+[2026-11-29 16:44:31] cell alone a-ws r6: ok in 11 s
+[2026-11-29 16:44:31] cell alone a-ws r6: ok in 11 s
+[2026-11-29 16:44:42] cell alone a-base r6: ok in 11 s
+[2026-11-29 16:44:42] cell alone a-base r6: ok in 11 s
+[2026-11-29 16:44:52] cell alone a-control r6: ok in 10 s
+[2026-11-29 16:44:52] cell alone a-control r6: ok in 10 s
+[16:44:53] sampler summary for 618s13-alone (~/app/Nitro.jl/.claude/worktrees/bench-618-mixed-split/bench/results/quiet-618s13-alone-20261129-163720.tsv):
+  samples 49 every 5s; load1 min 0.47 median 5.53 max 6.82
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 16  [node peak 16.7%]  [claude peak 9.7%]
+  block exit status 0
+[2026-11-29 16:44:54] objcache alone: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-base/cache/v1.14/objcache/data.mdb 90071040 1795981364.1066829930
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104050688 1795981462.3933197810
+~/app/julia-618-master/depot-pin-control/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 60354560 1795981223.1062915200
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43839488 1795981353.2585009430
+[2026-11-29 16:44:54] cache check alone: no cache file created or replaced
+[2026-11-29 16:44:54] group alone: done
+[2026-11-29 16:44:54] ps check inner: no julia/oha/go-server outside the driver
+[16:44:55] quiet gate for 618s13-inner: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[16:47:35] gate passed after 160s (load1 0.47); running: bench/julia/mixed_split.sh --run group_run inner m50 m60 ws 3 SHAPE=inner
+[2026-11-29 16:47:51] cell inner m50 r0: ok in 16 s
+[2026-11-29 16:47:51] cell inner m50 r0: ok in 16 s
+[2026-11-29 16:48:07] cell inner m50 r1: ok in 16 s
+[2026-11-29 16:48:07] cell inner m50 r1: ok in 16 s
+[2026-11-29 16:48:23] cell inner m60 r1: ok in 16 s
+[2026-11-29 16:48:23] cell inner m60 r1: ok in 16 s
+[2026-11-29 16:48:42] cell inner ws r1: ok in 19 s
+[2026-11-29 16:48:42] cell inner ws r1: ok in 19 s
+[2026-11-29 16:48:58] cell inner m60 r2: ok in 16 s
+[2026-11-29 16:48:58] cell inner m60 r2: ok in 16 s
+[2026-11-29 16:49:18] cell inner ws r2: ok in 20 s
+[2026-11-29 16:49:18] cell inner ws r2: ok in 20 s
+[2026-11-29 16:49:33] cell inner m50 r2: ok in 15 s
+[2026-11-29 16:49:33] cell inner m50 r2: ok in 15 s
+[2026-11-29 16:49:53] cell inner ws r3: ok in 20 s
+[2026-11-29 16:49:53] cell inner ws r3: ok in 20 s
+[2026-11-29 16:50:09] cell inner m50 r3: ok in 16 s
+[2026-11-29 16:50:09] cell inner m50 r3: ok in 16 s
+[2026-11-29 16:50:25] cell inner m60 r3: ok in 16 s
+[2026-11-29 16:50:25] cell inner m60 r3: ok in 16 s
+[16:50:25] sampler summary for 618s13-inner (~/app/Nitro.jl/.claude/worktrees/bench-618-mixed-split/bench/results/quiet-618s13-inner-20261129-164455.tsv):
+  samples 31 every 5s; load1 min 0.47 median 5.74 max 6.53
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 12  [node peak 12.9%]  [top peak 6.5%]  [claude peak 6.7%]
+  block exit status 0
+[2026-11-29 16:50:25] objcache inner: data.mdb written (path size mtime, after):
+~/app/julia-618/depot-ws/cache/v1.14/objcache/data.mdb 104050688 1795981776.3594311890
+~/app/julia-618-master/depot-v5/cache/v1.15/objcache-lmdb1/x86_64-unknown-linux-gnu/data.mdb 43839488 1795981671.4637396190
+[2026-11-29 16:50:25] cache check inner: no cache file created or replaced
+[2026-11-29 16:50:25] group inner: done
+[2026-11-29 16:50:25] driver done

@@ -1,0 +1,2 @@
+julia	commit	threads	guard	variant	round	d_s	fib_runs	fib_median_s	fib_min_s	fib_max_s	fib_walls_s	acct_wall_s	cpu_proc_s	cpu_default_s	cpu_interactive_s	clk_tck
+1.14.0-DEV.2682	84961e79ff/workstealing/local	8,1	1	A	1	8.0	6	1.214	1.179	1.896	1.896,1.43,1.214,1.197,1.213,1.179	8.134	56.56	42.1	0.01	100
