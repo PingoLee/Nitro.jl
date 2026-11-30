@@ -32,7 +32,7 @@ Revise = "295af30f-e4ad-537b-8983-00126c2a3abe"
 TimeZones = "f269a46b-ccf7-5d73-abea-4c690281aa53"
 
 [sources]
-PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "6e8364f7fcc4773993e9553155a5dea0d6d57865"}
+PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "00c03ca4b58ce231df54758c46951d8a7c784ae7"}
 
 [extensions]
 MustacheExt = "Mustache"
@@ -48,14 +48,14 @@ Base64 = "^1"
 Bcrypt = "^0.1"
 DataStructures = "^0.18.15, 0.19"
 Dates = "^1"
-HTTP = "~2.15"
+HTTP = "~2.16"
 JSON = "1.13.4"
 MIMEs = "^1"
 Mustache = "^1"
 OpenSSL_jll = "^3"
 OteraEngine = "^1"
 Pkg = "^1"
-PormG = "^0.10"
+PormG = "^0.11"
 PrecompileTools = "^1.3"
 Printf = "^1"
 ProtoBuf = "^1"

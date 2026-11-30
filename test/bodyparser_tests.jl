@@ -406,6 +406,25 @@ end
 
 end
 
+@testitem "Body parsers -- a multipart part with no headers is skipped, its content never read as headers (#961)" tags=[:core, :security] setup=[NitroCommon] begin
+    # A part with no headers starts with the blank line that ends its empty header section. HTTP
+    # 2.15.3 reads it so; before, the first blank line *inside the content* ended the headers, so
+    # a `Content-Disposition` line in the content named a field (`evil` here) -- a client could
+    # write a field into the parsed form from inside a part's body -- and content with no blank
+    # line made the whole body malformed, so no fields at all. With no `Content-Disposition` the
+    # part has no name, so the parser skips it and the named parts around it are kept.
+    b = "----TestBoundaryNoHeaders"
+    form(parts...) = multipart(Request("POST", "/upload",
+        ["Content-Type" => "multipart/form-data; boundary=$b"],
+        Vector{UInt8}(join("--$b\r\n" * p * "\r\n" for p in parts) * "--$b--\r\n")))
+    named = "Content-Disposition: form-data; name=\"note\"\r\n\r\nkept"
+    # Read as headers before: `note` and `evil` both came back.
+    @test form(named, "\r\nContent-Disposition: form-data; name=\"evil\"\r\n\r\nsmuggled") ==
+          Dict("note" => "kept")
+    # Malformed before: the parser threw, so `multipart` returned no fields at all.
+    @test form(named, "\r\nno blank line in this content") == Dict("note" => "kept")
+end
+
 # -- #314, #254 -------------------------------------------------------------------------------
 #
 # Every request path that parses JSON, fed a document deep enough to overflow an unbounded
