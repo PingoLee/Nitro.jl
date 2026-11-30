@@ -11,12 +11,12 @@ PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 
 [sources]
 Nitro = {path = "../../.."}
-PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "6e8364f7fcc4773993e9553155a5dea0d6d57865"}
+PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "00c03ca4b58ce231df54758c46951d8a7c784ae7"}
 
 [compat]
 HTTP = "~2.15"
 Nitro = "0.7.0"
-PormG = "^0.10"
+PormG = "^0.11"
 Postgres = "2.4"
 PrecompileTools = "1"
 julia = "^1.13"
