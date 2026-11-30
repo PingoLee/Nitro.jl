@@ -14,7 +14,7 @@ Nitro = {path = "../../.."}
 PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "00c03ca4b58ce231df54758c46951d8a7c784ae7"}
 
 [compat]
-HTTP = "~2.15"
+HTTP = "~2.16"
 Nitro = "0.7.0"
 PormG = "^0.11"
 Postgres = "2.4"
