@@ -757,21 +757,23 @@ using Pkg: TOML
 export copy_example, run_child
 
 """
-    copy_example(name, projects) -> String
+    copy_example(name, projects; from = "<checkout>/examples") -> String
 
-Copy `examples/<name>` to a temporary directory, drop any Manifest.toml a local run left, and
-point each project's Nitro source at this checkout. Returns the copy's path.
+Copy `<from>/<name>` to a temporary directory, drop any Manifest.toml a local run left, and
+point each project's Nitro source at this checkout. Returns the copy's path. `from` defaults to
+`examples/`; the test packages under `test/.packages/` are copied the same way.
 """
-function copy_example(name::String, projects)
+function copy_example(name::String, projects; from::String = joinpath(pkgdir(Nitro), "examples"))
     checkout = pkgdir(Nitro)
     example = joinpath(mktempdir(), name)
-    cp(joinpath(checkout, "examples", name), example)
+    cp(joinpath(from, name), example)
     for project in projects
         dir = joinpath(example, project)
         rm(joinpath(dir, "Manifest.toml"); force = true)
         file = joinpath(dir, "Project.toml")
         p = TOML.parsefile(file)
-        @test p["sources"]["Nitro"] == Dict("path" => "../../..")   # the example tracks its checkout
+        # The project tracks its checkout: its relative Nitro source resolves to it.
+        @test realpath(joinpath(from, name, project, p["sources"]["Nitro"]["path"])) == realpath(checkout)
         p["sources"]["Nitro"] = Dict("path" => checkout)
         open(io -> TOML.print(io, p), file, "w")
     end

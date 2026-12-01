@@ -135,11 +135,12 @@ end
 """
     refuse_unevaluable_extractor_defaults(route, info)
 
-Throw an `ArgumentError` at registration when a handler parameter's default builds an extractor,
-or the parameter is declared as one, but the default could not be evaluated -- it threw, or it
-refers to another parameter (#423). Without it, the parameter would bind with no default: an
-untyped one as a required query parameter named after the argument, so the route answered 400
-to every request; a typed one without the validator its default attached.
+Throw an `ArgumentError` at registration when a handler parameter's default may build an
+extractor, or the parameter is declared as one, but the default could not be evaluated -- it
+threw, or it refers to another parameter (#423). Without it, the parameter would bind with no
+default: an untyped one as a required query parameter named after the argument, so the route
+answered 400 to every request; a typed one without the validator its default attached. A default
+whose callee cannot be resolved may build one (`Reflection.builds_extractor`, #971).
 """
 function refuse_unevaluable_extractor_defaults(route::String, info)
     for param in info.args
@@ -147,7 +148,7 @@ function refuse_unevaluable_extractor_defaults(route::String, info)
         isnothing(failed) && continue
         (failed.builds_extractor || param.type <: Extractor) || continue
         throw(ArgumentError(
-            "The default of parameter '$(param.name)' of route $route builds an extractor, but it " *
+            "The default of parameter '$(param.name)' of route $route may build an extractor, but it " *
             "could not be evaluated when the route was registered (#423): $(failed.message)"))
     end
     return nothing
