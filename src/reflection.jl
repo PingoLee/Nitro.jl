@@ -75,26 +75,140 @@ struct NoDefault end
     UnevaluableDefault(message, builds_extractor)
 
 Placeholder for a default expression that threw when evaluated at registration time, or that
-refers to another parameter. `builds_extractor` is whether the expression constructs an
-`Extractor`: registration refuses such a parameter (#423), because without its default it would
-silently bind as a required query parameter named after the argument — a route that answers 400
-to every request, or one whose validator never runs.
+refers to another parameter. `builds_extractor` is whether the expression may construct an
+`Extractor` (see `builds_extractor`): registration refuses such a parameter (#423), because
+without its default it would silently bind as a required query parameter named after the
+argument — a route that answers 400 to every request, or one whose validator never runs.
 """
 struct UnevaluableDefault
     message::String
     builds_extractor::Bool
 end
 
-# Whether a rebuilt default expression is a call whose callee is an extractor type — `Query{T}(…)`
-# lowers to `(Core.apply_type(Query, T))(…)`, `Json(T, …)` to `(Json)(T, …)`.
-function builds_extractor(expr)::Bool
-    expr isa Expr && expr.head === :call || return false
-    callee = try
-        eval(expr.args[1])
-    catch
-        return false
+"""
+    NotInterpretable(what)
+
+What `_interpret` throws for a node it does not evaluate: one that stands for something other
+than a value (a parameter, an SSA value), or an expression other than a call or a closure's
+construction. A default holding one is unevaluable at registration, like one that throws.
+"""
+struct NotInterpretable <: Exception
+    what::String
+end
+
+Base.showerror(io::IO, e::NotInterpretable) =
+    print(io, "it contains ", e.what, ", which is not evaluated when a route is registered")
+
+# The lowered-IR nodes that do not stand for their own value.
+const _IR_NODES = Union{Symbol, Core.SlotNumber, Core.SSAValue, Core.Argument, Core.GotoNode,
+                        Core.GotoIfNot, Core.ReturnNode, Core.PiNode, Core.PhiNode, Core.PhiCNode,
+                        Core.UpsilonNode, Core.NewvarNode, Core.EnterNode, LineNumberNode}
+
+_describe(x::Core.SlotNumber) = "a parameter or local variable (slot $(x.id))"
+_describe(x::Symbol) = "the bare name `$x`"
+_describe(@nospecialize(x)) = "a `$(nameof(typeof(x)))` node"
+
+"""
+    _interpret(x)
+
+Evaluate a lowered default expression, after `rebuild!` and `_substitute_self`, by walking it —
+never with `eval` (#971). There, a default is a tree of calls over `GlobalRef`s, `QuoteNode`s and
+literals: `Json{Item}(f)` is a call of `Core.apply_type(Json, Item)` on `f`.
+
+- a `GlobalRef` is read with `getglobal`, a `QuoteNode` is its value, any other non-IR value is a
+  literal;
+- a `:call` evaluates its callee and its arguments, then calls it;
+- a `:new` builds a closure, which is how a closure written in a default is lowered:
+  `slot = %new(closure type, captures...)`. Only a concrete `Function` subtype with one value
+  per field, and the field types are checked;
+- a `:copyast` (a quoted expression, `:(a + b)`) is a copy of its expression;
+- anything else (`:foreigncall`, `:static_parameter`, `:method`, …) throws `NotInterpretable`.
+
+The reads and the calls go through `invokelatest`, so they see the latest world, as `eval` did.
+
+Evaluating with `eval` meant evaluating into `Nitro.Core.Reflection`, which is a closed module
+while another package precompiles: every default threw there, so a route registered from a
+precompile workload, or in a module body serialized into a package image, bound differently from
+the same route registered at run time. Evaluating in the handler's own module would not have
+fixed it in general: that module is closed too when the handler comes from a third package.
+"""
+_interpret(x::GlobalRef) = Base.invokelatest(getglobal, x.mod, x.name)
+_interpret(x::QuoteNode) = x.value
+_interpret(x::_IR_NODES) = throw(NotInterpretable(_describe(x)))
+function _interpret(x::Expr)
+    if x.head === :call
+        f = _interpret(x.args[1])
+        args = Any[_interpret(arg) for arg in @view x.args[2:end]]
+        return Base.invokelatest(f, args...)
+    elseif x.head === :new
+        return _new_closure(_interpret(x.args[1]), Any[_interpret(arg) for arg in @view x.args[2:end]])
+    elseif x.head === :copyast
+        # A quoted expression, `:(a + b)`: each evaluation gets its own copy.
+        value = _interpret(x.args[1])
+        return value isa Expr ? copy(value) : value
     end
-    return callee isa Type && callee <: Extractor
+    throw(NotInterpretable("a `$(x.head)` expression"))
+end
+_interpret(@nospecialize(x)) = x
+
+function _new_closure(@nospecialize(T), fields::Vector{Any})
+    (T isa DataType && T <: Function && isconcretetype(T) && fieldcount(T) == length(fields)) ||
+        throw(NotInterpretable("a `new` of $T, which is not a closure with $(length(fields)) captures"))
+    # `jl_new_structv` checks every value against its field's type, as `new` does.
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, length(fields))
+end
+
+# `_interpret(x)`, or `_UNRESOLVED` when it throws or does not evaluate `x`.
+const _UNRESOLVED = NotInterpretable("an unresolved callee")
+function _resolve_callee(@nospecialize(x))
+    return try
+        _interpret(x)
+    catch
+        _UNRESOLVED
+    end
+end
+
+"""
+    builds_extractor(expr) -> Bool
+
+Whether a rebuilt default expression may construct an `Extractor`, decided from its callee alone:
+`Query{T}(…)` lowers to `(Core.apply_type(Query, T))(…)`, `Json(T, …)` to `(Json)(T, …)`, and a
+keyword call `X(…; k = v)` to `Core.kwcall(nt, X, …)`, whose callee is its third argument. The
+callee is resolved with `_interpret`, never with `eval` (#971), and the call itself is not made.
+
+**A callee it cannot resolve counts as an extractor** — one that refers to another parameter
+(`q = f(1)`), to a name that is not defined, or to anything `_interpret` does not evaluate. The
+answer only decides whether registration refuses an unevaluable default (#423), and the
+alternative is binding the parameter as a required query parameter, silently.
+"""
+function builds_extractor(@nospecialize(expr))::Bool
+    expr isa Expr || return false
+    if expr.head === :call
+        callee = _resolve_callee(expr.args[1])
+        if callee === Core.kwcall
+            length(expr.args) >= 3 || return true
+            callee = _resolve_callee(expr.args[3])
+        end
+    elseif expr.head === :new
+        callee = _resolve_callee(expr.args[1])
+    else
+        return false    # constructs nothing
+    end
+    return callee === _UNRESOLVED || (callee isa Type && callee <: Extractor)
+end
+
+# The first line of an error's message: a `MethodError` goes on to list every candidate method.
+_first_line(e) = String(first(split(sprint(showerror, e), '\n')))
+
+# The recorded failure of the first slot `expr` reads, if any.
+function _slot_failure(@nospecialize(expr), failures::Dict{Core.SlotNumber, String})
+    expr isa Core.SlotNumber && return get(failures, expr, nothing)
+    expr isa Expr || return nothing
+    for arg in expr.args
+        failure = _slot_failure(arg, failures)
+        isnothing(failure) || return failure
+    end
+    return nothing
 end
 
 # Substitutes SSA values and assigned slots back into a lowered expression, recursively.
@@ -152,6 +266,10 @@ was discarded.
 `self` is the function instance, when there is one: inside a default expression `#self#` is
 replaced by it, so a default that uses a closure's captured variable evaluates. The callee and
 the divider are left alone.
+
+Every value is computed by `_interpret`, which walks the expression and touches no module, so a
+default evaluates the same whichever module is open — during another package's precompile as at
+run time (#971).
 """
 function reconstruct(info::Core.CodeInfo; self = nothing)
 
@@ -161,6 +279,12 @@ function reconstruct(info::Core.CodeInfo; self = nothing)
     # create a dictionary of statements
     statements = Dict{Core.SSAValue, Any}()
     assignments = Dict{Core.SlotNumber, Any}()
+    # Why a slot's value could not be computed, and the expression that failed, for a default
+    # that reads it. A failure counts only while the slot has no value: lowered code assigns both
+    # branches of a ternary to one slot, one after the other, so a branch that throws must not
+    # discard the value the other one computed (`page = cond ? 20 : parse(Int, "x")`).
+    slot_failures = Dict{Core.SlotNumber, String}()
+    failed_values = Dict{Core.SlotNumber, Any}()
 
     # create a unique flag for each call to mark missing values
     NO_VALUES = gensym()
@@ -175,9 +299,15 @@ function reconstruct(info::Core.CodeInfo; self = nothing)
         if expr isa Expr
             if expr.head == :(=)
                 (lhs, rhs) = expr.args
+                value = rhs
                 try
-                    assignments[lhs] = eval(_substitute_self(rebuild!(rhs), self))
-                catch
+                    value = _substitute_self(rebuild!(rhs), self)
+                    assignments[lhs] = _interpret(value)
+                    delete!(slot_failures, lhs)
+                    delete!(failed_values, lhs)
+                catch e
+                    slot_failures[lhs] = _first_line(e)
+                    failed_values[lhs] = value
                 end
                 
             # identify the function signature
@@ -207,21 +337,29 @@ function reconstruct(info::Core.CodeInfo; self = nothing)
                 continue
             end
             if walkargs(x -> isa(x, Core.SlotNumber), rebuilt)
-                # Refers to another parameter, so there is nothing to evaluate it against yet.
+                # Refers to another parameter, or to a local value that could not be computed, so
+                # there is nothing to evaluate it against.
+                failure = _slot_failure(rebuilt, slot_failures)
                 push!(default_values, builds_extractor(rebuilt) ?
                     UnevaluableDefault("it refers to another parameter, or to a local value that " *
-                                       "could not be computed, and a default is evaluated once, " *
-                                       "when the route is registered", true) :
+                                       "could not be computed" *
+                                       (isnothing(failure) ? "" : " ($failure)") *
+                                       ", and a default is evaluated once, when the route is " *
+                                       "registered", true) :
                     NoDefault())
                 continue
             end
             try
-                push!(default_values, eval(rebuilt))
+                push!(default_values, _interpret(rebuilt))
             catch e
-                # The first line only: a `MethodError` goes on to list every candidate method.
-                message = first(split(sprint(showerror, e), '\n'))
-                push!(default_values, UnevaluableDefault(message, builds_extractor(rebuilt)))
+                push!(default_values, UnevaluableDefault(_first_line(e), builds_extractor(rebuilt)))
             end
+        elseif arg isa Core.SlotNumber && haskey(failed_values, arg)
+            # The default's value is a local whose assignment failed -- `body = (v = Json{T}(f); v)`.
+            # Judged by that assignment's expression, so an extractor is refused rather than lost.
+            # A required keyword (`request = throw(UndefKeywordError(:request))`) stays a slot.
+            push!(default_values, builds_extractor(failed_values[arg]) ?
+                UnevaluableDefault(slot_failures[arg], true) : arg)
         else
             push!(default_values, arg)
         end

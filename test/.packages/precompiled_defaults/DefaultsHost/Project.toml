@@ -1,0 +1,16 @@
+name = "DefaultsHost"
+uuid = "6cac0fce-5921-4254-9b36-303909735a84"
+authors = ["Nitro.jl Contributors"]
+version = "0.1.0"
+
+[deps]
+DefaultsHandlers = "4ce6d3d1-4c2f-4029-ae1b-9b1a3ef2983c"
+Nitro = "e5efdb2c-68ee-4494-894d-55bb80f0a340"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+
+[sources]
+DefaultsHandlers = {path = "../DefaultsHandlers"}
+Nitro = {path = "../../../.."}
+
+[compat]
+julia = "1.13"

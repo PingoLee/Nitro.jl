@@ -1,0 +1,14 @@
+name = "DefaultsApp"
+uuid = "4cf74bde-7528-458f-ac65-cfcafbde3308"
+authors = ["Nitro.jl Contributors"]
+version = "0.1.0"
+
+[deps]
+Nitro = "e5efdb2c-68ee-4494-894d-55bb80f0a340"
+PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+
+[sources]
+Nitro = {path = "../../../.."}
+
+[compat]
+julia = "1.13"
