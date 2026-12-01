@@ -48,3 +48,61 @@ using PrecompileTools: @setup_workload, @compile_workload
             error("Nitro.precompile_server: a signature no longer applies (#827)")
     end
 end
+
+# ── Part B (#744, 2026-11-30): what the first requests still compile, as explicit statements ───
+#
+# Bench only. Each statement below names an item the 2026-11-30 JIT traces (`trace.sh`, timed)
+# still compile at a route's first request, after #921/#922 and PingoLee/PormG.jl#1732.
+#
+# They live in this package's image on purpose. RealApp loads after PormG → YAML →
+# StringEncodings, and StringEncodings' `convert(::Type{T}, ::Encoding) where T<:AbstractString`
+# invalidates, as it loads, Nitro's cached JSON writer over `Dict{Symbol,Any}` and the JSON read
+# path into a `String` field (`StructUtils.lift(::NitroReadStyle, ::Type{String}, ::Any)`). Nitro's
+# own warm-up of `Res.json(::Dict{Symbol,Any})` (#922) is therefore gone by the first request in
+# any app that loads PormG. This image is checked against a method table that already holds it.
+#
+# Which names an app author could write is the finding, not only the numbers: the binder and
+# the session middleware's closure are Nitro internals; the PormG closures are reached through the
+# app's own model, but only by copying the exact keyword shape a caller uses.
+
+_partB(ok, what) = ok || error("#744 Part B: `$what` no longer names a method")
+
+# list, by_id: the writer over PormG's `list(:dict)` rows.
+_partB(precompile(Res.json, (Vector{Dict{Symbol,Any}},)), "Res.json(::Vector{Dict{Symbol,Any}})")
+_partB(precompile(Res.json, (Dict{Symbol,Any},)), "Res.json(::Dict{Symbol,Any})")
+
+# json_validate, write: the `Json{ItemIn}` binder over the served body. Internal name.
+# The binder is a callable struct: the call is on an instance, so the tuple names its type.
+# json_validate's route leaf is NOT warmed, although the workload above posts to it. While this
+# package precompiles, Nitro cannot evaluate `validated`'s `Json{ItemIn}(…)` default: it evaluates
+# it into its own module, which is closed during another package's precompilation. The workload's
+# route therefore binds a required query parameter, its POSTs answer 400, and the leaf in this
+# image is not the one `serve` calls (2026-11-30).
+_partB(precompile(Tuple{Nitro.Core.Extractors.JsonBinder{ItemHandlers.ItemIn}, Vector{UInt8}}),
+       "JsonBinder{ItemIn}(::Vector{UInt8})")
+
+# write: the model's `create`, at the handler's argument types, through the model's closure.
+_partB(precompile(appM.Item.objects.create, (Pair{String,String}, Pair{String,String}, Pair{String,Int})),
+       "objects.create(name, category, quantity)")
+
+# session: the store's upsert, `update_or_create(key; defaults = […])` with the `defaults` the
+# store builds (`Vector{Pair{String,Any}}`) and no other keyword. The closure's type depends only
+# on PormG's `ObjectHandler`, so the app's model names the one the session model calls.
+_partB(precompile(Core.kwcall, (NamedTuple{(:defaults,), Tuple{Vector{Pair{String,Any}}}},
+                                typeof(appM.Item.objects.update_or_create), Pair{String,String})),
+       "objects.update_or_create(key; defaults)")
+
+# session: `SessionMiddleware`'s closure over `PormGSessionStore`. Its type has no public name, so
+# a session route runs through `internalrequest` with a store of the same type and a placeholder
+# model: nothing connects, the store call fails, and the closure has been compiled by then.
+@setup_workload begin
+    @compile_workload begin
+        ext = Base.get_extension(Nitro, :NitroPormGExt)
+        sapp = App(mod = @__MODULE__)
+        smw = SessionMiddleware(store = ext.PormGSessionStore(; model = :workload, db_key = "db"),
+                                secure = false)
+        urlpatterns(sapp, "", RouteDefinition[
+            path("/session", MiscHandlers.session_visits, method = "GET", middleware = [smw])])
+        Nitro.internalrequest(sapp, HTTP.Request("GET", "/session"))
+    end
+end
