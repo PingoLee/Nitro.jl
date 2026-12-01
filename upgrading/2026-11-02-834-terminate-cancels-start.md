@@ -1,6 +1,6 @@
 ## `terminate(app)` cancels a start in progress and waits for a stop in progress
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #834 ; `src/core/lifecycle.jl` (`terminate`, `startserver`), `src/context.jl`
   (`Service.phase`), `src/methods.jl` (`serve`, `terminate`)
 - **Recorded**: 2026-11-02

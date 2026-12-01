@@ -1,6 +1,6 @@
 ## `LifecycleMiddleware` — `on_startup` hooks run on a default-pool task outside a REPL, not on the task that called `serve`
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #824, #829 ; `src/core/lifecycle.jl` (`_startup_broadcast`, `_startup_off_thread1`),
   `src/types.jl` (the `LifecycleMiddleware` docstring, *Which task runs `on_startup`*)
 - **Recorded**: 2026-11-02

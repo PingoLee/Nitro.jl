@@ -1,6 +1,6 @@
 ## `serve(app)` is refused until `terminate(app)` has returned
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #812 ; `src/core/lifecycle.jl` (`serve`, `terminate`), `src/context.jl`
   (`Service.phase`)
 - **Recorded**: 2026-11-02

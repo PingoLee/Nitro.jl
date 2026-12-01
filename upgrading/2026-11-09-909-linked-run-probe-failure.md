@@ -1,6 +1,6 @@
 ## A linked run whose request check fails now ends on its own outcome, not `RUNNING`
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #909 (follow-up to #662 and #906); `src/Workers/types.jl` (`_settled_cause`),
   `src/Workers/queue.jl` (`_run_attempts!`, `_backoff_wait`, `_cancel_task!`, the dequeue check)
 - **Recorded**: 2026-11-09

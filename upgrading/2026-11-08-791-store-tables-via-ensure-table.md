@@ -1,6 +1,6 @@
 ## `pormg_nitro_session` / `pormg_nitro_worker` create their table through PormG's `ensure_table!`, and refuse inside an open transaction on that connection
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #791 (item 2) ; `ext/NitroPormGExt.jl` (`_ensure_session_table!`, `_ensure_task_table!`, `_upgrade_session_table!`, `_upgrade_task_table!`), `src/exts.jl` (the two factories' docstrings)
 - **Recorded**: 2026-11-08
 - **Severity**: behavior change. An app that builds its stores in `main()` outside any transaction,

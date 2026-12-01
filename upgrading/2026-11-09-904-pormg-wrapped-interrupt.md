@@ -1,6 +1,6 @@
 ## PormG stores — a Ctrl-C during a query now propagates as a bare `InterruptException`
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #904 (follow-up to #254 and #646); `ext/NitroPormGExt.jl` (`_unrecoverable`,
   `_bare`, every catch around a PormG statement)
 - **Recorded**: 2026-11-09

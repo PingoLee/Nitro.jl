@@ -1,6 +1,6 @@
 ## `serve` runs the startup hooks before it opens the listener
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #799 ; `src/core/lifecycle.jl` (`startserver`, `_teardown!`);
   `docs/src/tutorial/workers.md`, `docs/src/tutorial/deployment.md`
 - **Recorded**: 2026-11-02

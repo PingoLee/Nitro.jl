@@ -1,6 +1,6 @@
 ## `jwt_validator` refuses a token whose `token_use` is `"refresh"`
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #231 (PR #901, review round 2); `src/Auth/validators.jl` (`jwt_validator`,
   `_is_refresh_token`)
 - **Recorded**: 2026-11-08

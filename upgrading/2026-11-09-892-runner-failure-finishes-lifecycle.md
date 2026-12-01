@@ -1,6 +1,6 @@
 ## A failed hook runner no longer skips the rest of the lifecycle — `serve`/`terminate` raise it afterwards
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #892 (follow-up to #883 and #846); `src/routeendpoint.jl` (`_run_lifecycle`),
   `src/core/lifecycle.jl` (`_broadcast_lifecycle`, `_raise_runner_failure`, `_startup_hooks`,
   `_teardown!`)
