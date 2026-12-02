@@ -132,11 +132,12 @@ function _extractor_build(@nospecialize(x), code::Vector{Any})::Union{ExtractorD
     return ExtractorDefault(keyword || nargs != 1)
 end
 
-# The defaults of `f` that build an extractor, by parameter name, matched in every method that
-# forwards: a shorter positional method calls `#self#` (positional defaults), and a method that
-# calls the keyword body passes it the keyword defaults first, in `kwarg_decl` order.
-function _extractor_defaults(f::Function, full::Method, kwall::Vector{Symbol})
-    out = Dict{Symbol, ExtractorDefault}()
+# The default argument each forwarding method passes, by parameter name, with the lowered code it
+# sits in: a shorter positional method calls `#self#` (positional defaults), and a method that calls
+# the keyword body passes it the keyword defaults first, in `kwarg_decl` order. An argument that is
+# one of the method's own parameters (a slot) is passed through, not a default, and is skipped.
+function _forwarded_defaults(f::Function, full::Method, kwall::Vector{Symbol})
+    out = Dict{Symbol, Tuple{Any, Vector{Any}}}()
     posnames = Base.method_argnames(full)[2:end]
     body = isempty(kwall) ? nothing : Base.bodyfunction(full)
     for m in methods(f)
@@ -159,8 +160,82 @@ function _extractor_defaults(f::Function, full::Method, kwall::Vector{Symbol})
             continue
         end
         for (name, v) in zip(names, vals)
-            d = _extractor_build(v, code)
-            d === nothing || (out[name] = d)
+            v = _deref(v, code)
+            (v isa Core.SlotNumber || v isa Core.Argument) && continue
+            out[name] = (v, code)
+        end
+    end
+    # A keyword whose positional method never reaches the body -- one declared after a required
+    # keyword, whose absence throws first -- has its default only in the keyword sorter:
+    # `Core.isdefined(nt, :name)`, `goto L if not`, and at `L` the default, assigned (`_5 = 4`) when
+    # it is a value, or computed from `L` on.
+    for km in methods(Core.kwcall, Tuple{NamedTuple, typeof(f), Vararg{Any}})
+        code = Base.uncompressed_ast(km).code
+        for (i, st) in enumerate(code)
+            (st isa Expr && st.head === :call && length(st.args) == 3) || continue
+            _resolve_ref(st.args[1], code) === Core.isdefined || continue
+            q = st.args[3]
+            (q isa QuoteNode && q.value isa Symbol) || continue
+            name = q.value
+            haskey(out, name) && continue
+            i < length(code) || continue
+            br = code[i + 1]
+            (br isa Core.GotoIfNot && br.cond == Core.SSAValue(i)) || continue
+            target = code[br.dest]
+            v = target isa Expr && target.head === :(=) ? target.args[2] : Core.SSAValue(br.dest)
+            out[name] = (v, code)
+        end
+    end
+    return out
+end
+
+# Follows an SSA value through what lowering puts between a default and the call that passes it:
+# a statement that is a plain value (`%1 = 4`), and a read of a slot assigned exactly once
+# (`_3 = %1`). Stops at a call, which stays an SSA value for `_extractor_build`, and at a slot assigned
+# more than once (control flow), which stays a slot and so is not a default this can read.
+function _deref(@nospecialize(v), code::Vector{Any})
+    for _ in 1:length(code)
+        if v isa Core.SSAValue
+            st = code[v.id]
+            st isa Expr && return v
+            v = st
+        elseif v isa Core.SlotNumber
+            rhs = Any[st.args[2] for st in code if st isa Expr && st.head === :(=) && st.args[1] == v]
+            length(rhs) == 1 || return v
+            v = only(rhs)
+        else
+            return v
+        end
+    end
+    return v
+end
+
+# The defaults that build an extractor, by parameter name.
+function _extractor_defaults(forwarded)
+    out = Dict{Symbol, ExtractorDefault}()
+    for (name, (v, code)) in forwarded
+        d = _extractor_build(v, code)
+        d === nothing || (out[name] = d)
+    end
+    return out
+end
+
+# The literal-only alternative (#984 spike, `DEFAULTS_MODE = :literal`): a default is read only when
+# the forwarder passes it as a literal (a number, a string, a `Bool`, `nothing`), a `QuoteNode`
+# (`:asc`), or a `GlobalRef` to a constant binding (`DEFAULT_LIMIT`, `missing`, `Inf`). Anything
+# computed is an SSA value in the forwarder and has no entry here, so registration refuses it.
+# Nothing is evaluated: a literal is the value itself, a constant is one global read.
+struct NotLiteral end
+function _literal_defaults(forwarded)
+    out = Dict{Symbol, Any}()
+    for (name, (v, code)) in forwarded
+        if v isa QuoteNode
+            out[name] = v.value
+        elseif v isa GlobalRef
+            isdefined(v.mod, v.name) && isconst(v.mod, v.name) && (out[name] = getglobal(v.mod, v.name))
+        elseif !(v isa Expr || v isa Core.SSAValue || v isa Core.SlotNumber || v isa Core.Argument ||
+                 v isa Core.NewvarNode || v isa Core.GotoNode)
+            out[name] = v
         end
     end
     return out
@@ -263,13 +338,15 @@ function splitdef(f::Function; start=1)
 
     args = params[start:end]
     sig = vcat(args, keyword_args)
+    forwarded = _forwarded_defaults(f, full, kwall)
     return (
         name = full.name,
         args = args,
         kwargs = keyword_args,
         sig = sig,
         sig_map = Dict{Symbol,Param}(param.name => param for param in sig),
-        extractor_defaults = _extractor_defaults(f, full, kwall),
+        extractor_defaults = _extractor_defaults(forwarded),
+        literal_defaults = _literal_defaults(forwarded),
     )
 end
 

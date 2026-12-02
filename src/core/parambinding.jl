@@ -77,6 +77,18 @@ function (s::QueryParamStrategy{T})(lr::LazyRequest) where {T}
     return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)
 end
 
+# The literal-only alternative (#984 spike): an absent key binds the default read at registration,
+# so every argument is passed and the call stays static.
+struct LiteralQueryParamStrategy{T}
+    name::String
+    default::T
+end
+function (s::LiteralQueryParamStrategy{T})(lr::LazyRequest) where {T}
+    raw_queryparams = Types.queryvars(lr)
+    haskey(raw_queryparams, s.name) || return s.default
+    return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)::T
+end
+
 struct RequiredQueryParamStrategy{T}
     param::Param{T}
     name::String
@@ -129,6 +141,8 @@ _keywords_strategy(::Val{M}, ::Type{NT}, strats::S) where {M, NT <: NamedTuple, 
 # What a strategy returns, declared: the optional query strategy's union, the others' own type.
 _bound_type(::QueryParamStrategy{T}) where {T} = Union{T, Absent}
 _bound_type(::RequiredQueryParamStrategy{T}) where {T} = T
+_bound_type(::LiteralQueryParamStrategy{T}) where {T} = T
+_literal_strategy(param::Param{T}, name::String) where {T} = LiteralQueryParamStrategy{T}(name, param.default)
 _bound_type(s) = Core.Compiler.return_type(s, Tuple{LazyRequest})
 
 function create_param_parser(ctx::App, func_details)
@@ -138,7 +152,8 @@ function create_param_parser(ctx::App, func_details)
         kw = Tuple(_param_strategy(ctx, func_details, param) for param in info.kwargs)
         names = Tuple(param.name for param in info.kwargs)
         optional = count(p -> p.hasdefault, info.kwargs)
-        mode = KW_CALL_MODE[] === :split && optional <= KW_SPLIT_MAX ? :split : :naive
+        mode = DEFAULTS_MODE[] === :literal ? :all :
+               KW_CALL_MODE[] === :split && optional <= KW_SPLIT_MAX ? :split : :naive
         NT = NamedTuple{names, Tuple{map(_bound_type, kw)...}}
         push!(strategies, _keywords_strategy(Val(mode), NT, kw))
     end
@@ -165,8 +180,10 @@ function _param_strategy(ctx::App, func_details, param::Param)
         elseif name in pathparams
             push!(strategies, PathParamStrategy(param, str_name))
         elseif name in queryparams
-            push!(strategies, param.hasdefault ? QueryParamStrategy(param, str_name) :
-                                                 RequiredQueryParamStrategy(param, str_name))
+            push!(strategies, !param.hasdefault ? RequiredQueryParamStrategy(param, str_name) :
+                              DEFAULTS_MODE[] === :literal ?
+                                  _literal_strategy(param, str_name) :
+                                  QueryParamStrategy(param, str_name))
         end
     end
     length(strategies) == 1 || throw(ArgumentError("no binding for parameter '$(param.name)'"))

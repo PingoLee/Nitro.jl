@@ -168,6 +168,33 @@ function refuse_default_configuration(route::String, info)
 end
 
 """
+    apply_literal_defaults(route, info)
+
+The literal-only alternative (#984 spike, `DEFAULTS_MODE = :literal`): every parameter with a default
+that binds from the query gets that default as its value, read only when it is a literal, a
+`QuoteNode` or a constant; any other default is refused here. An untyped parameter takes the
+literal's type, as before. An extractor parameter is always passed, so its default is not consulted.
+"""
+function apply_literal_defaults(route::String, info)
+    function resolve(p::Param)
+        (p.hasdefault && !(p.type <: Extractor) && !(p.type <: Context)) || return p
+        v = get(info.literal_defaults, p.name, Reflection.NotLiteral())
+        v isa Reflection.NotLiteral && throw(ArgumentError(
+            "The default of parameter '$(p.name)' of route $route is computed. Nitro reads a default " *
+            "only when it is a literal, a quoted symbol or a constant (#984): write the value, or " *
+            "name a `const`."))
+        T = p.type === Any ? typeof(v) : p.type
+        return Param(name = p.name, type = T, default = convert(T, v), hasdefault = true)
+    end
+    args = Param[resolve(p) for p in info.args]
+    kwargs = Param[resolve(p) for p in info.kwargs]
+    sig = vcat(args, kwargs)
+    return (name = info.name, args = args, kwargs = kwargs, sig = sig,
+            sig_map = Dict{Symbol,Param}(p.name => p for p in sig),
+            extractor_defaults = info.extractor_defaults, literal_defaults = info.literal_defaults)
+end
+
+"""
     refuse_optional_positionals(route, info, query_params)
 
 A query parameter with a default can be left out of the call only if it is the last positional
@@ -176,6 +203,7 @@ default values (#984 spike). So a handler with more than one optional positional
 query string, or one followed by another positional, is refused at registration.
 """
 function refuse_optional_positionals(route::String, info, query_params)
+    DEFAULTS_MODE[] === :literal && return nothing   # every argument is passed
     optional = [p for p in info.args if p.hasdefault && any(q -> q.name === p.name, query_params)]
     isempty(optional) && return nothing
     if length(optional) > 1 || last(info.args).name !== only(optional).name
@@ -196,6 +224,7 @@ bound_fieldnames(T) = isconcretetype(T) ? fieldnames(T) : ()
 function parse_func_params(route::String, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
     info = splitdef(func, start=2)
     refuse_default_configuration(route, info)
+    DEFAULTS_MODE[] === :literal && (info = apply_literal_defaults(route, info))
 
     hasBraces = r"({)|(})"
     route_params = Vector{Symbol}()

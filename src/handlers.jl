@@ -49,6 +49,10 @@ function _call_kw(func::F, arg, pos::Tuple, k::BoundKeywords{:naive}, extra::Nam
     return _call_pos(func, arg, pos, merge((; present...), extra))
 end
 
+# All (the literal-only alternative): no keyword is ever absent, so every one is passed, statically.
+@inline _call_kw(func::F, arg, pos::Tuple, k::BoundKeywords{:all}, extra::NamedTuple) where {F} =
+    _call_pos(func, arg, pos, merge(k.values, extra))
+
 # Split: one branch per keyword that can be absent, so each leaf is a keyword call whose names are
 # known at compile time. 2^k leaves for k optional keywords, which is why registration caps `k`
 # (`KW_SPLIT_MAX`) and falls back to `:naive` above it. A keyword that cannot be absent (a required

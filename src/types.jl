@@ -17,7 +17,7 @@ using ..Crypto: SecretString, CookieKey, _cookie_secret
 
 export Server, Nullable, Context,
     LifecycleMiddleware, startup, shutdown, stopped, require_fixed_period,
-    Param, isrequired, Absent, ABSENT, BoundKeywords, KW_CALL_MODE, KW_SPLIT_MAX, LazyRequest, headers, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
+    Param, isrequired, Absent, ABSENT, BoundKeywords, KW_CALL_MODE, KW_SPLIT_MAX, DEFAULTS_MODE, LazyRequest, headers, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
     CookieConfig, Cookie, Session, SessionPayload,
     AbstractSessionStore, get_session, set_session!, update_session!, rotate_session!,
     delete_session!, cleanup_expired_sessions!, session_store_full, is_expired,
@@ -274,6 +274,12 @@ BoundKeywords{M}(values::NT) where {M, NT <: NamedTuple} = BoundKeywords{M, NT}(
 # `KW_SPLIT_MAX` keywords falls back to `:naive` (2^k branches).
 const KW_CALL_MODE = Ref{Symbol}(:split)
 const KW_SPLIT_MAX = 4
+
+# Read at registration (#984 spike): `:omit` leaves an absent parameter out of the call, so Julia
+# applies its default and Nitro reads no value; `:literal` is the alternative measured beside it, which
+# keeps passing every argument and reads a default only when it is a literal, a `QuoteNode` or a
+# constant (`Reflection._literal_defaults`), refusing anything else at registration.
+const DEFAULTS_MODE = Ref{Symbol}(:omit)
 
 function get_session(store::AbstractSessionStore{K, V}, session_id::K) where {K, V}
     payload = _store_call(Base.get, store, session_id, nothing)
