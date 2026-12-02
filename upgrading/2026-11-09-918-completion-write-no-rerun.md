@@ -1,6 +1,6 @@
 ## Workers — a failed completion write no longer re-runs the callback
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #918; `src/Workers/queue.jl` (`_run_attempts!`, `_record_outcome!`,
   `_record_unstored_outcome!`), `src/Workers/consumer.jl`
 - **Recorded**: 2026-11-09

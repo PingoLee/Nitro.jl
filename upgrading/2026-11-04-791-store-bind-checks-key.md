@@ -1,6 +1,6 @@
 ## `PormGSessionStore` / `PormGWorkerStore` — a store refuses a `db_key` that is not loaded when it is built, not at its first query
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #791 (item 1), #839, #841 ; `ext/NitroPormGExt.jl` (`_bind_model!`)
 - **Recorded**: 2026-11-04
 - **Severity**: behavior change. An app that loads its connections before it builds its stores, as

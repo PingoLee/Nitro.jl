@@ -1,6 +1,6 @@
 ## A refused body declaring more than 3 MiB is answered at once — a write-then-read client may now see a reset
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #894 (follow-up to #780); `src/core/transport.jl` (`stream_handler`,
   `_send_rejection!`, `_SWALLOW_SKIP_ABOVE_BYTES`, `_SWALLOW_READ_BYTES`)
 - **Recorded**: 2026-11-08

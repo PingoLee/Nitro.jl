@@ -1,6 +1,6 @@
 ## `AccessLog` stops its writer in `on_stopped`, after the drain
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #811 ; `src/middleware/access_log.jl`
 - **Recorded**: 2026-11-02
 - **Severity**: behavior change. An app that serves `AccessLog` through `serve(middleware = …)` and

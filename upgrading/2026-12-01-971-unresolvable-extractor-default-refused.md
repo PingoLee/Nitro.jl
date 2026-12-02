@@ -1,6 +1,6 @@
 ## Extractor defaults bind during a precompile; a default whose callee cannot be resolved is refused at registration
 
-- **Version**: Unreleased
+- **Version**: 0.8.0
 - **Nitro ref**: #971 ; `src/reflection.jl` (`_interpret`, `builds_extractor`), `src/core/registration.jl`
   (`refuse_unevaluable_extractor_defaults`); `test/reflection_tests.jl`,
   `test/precompiled_defaults_tests.jl`
