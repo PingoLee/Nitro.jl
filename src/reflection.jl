@@ -72,18 +72,26 @@ so later defaults keep their positions; `extract_defaults` treats it like a bare
 struct NoDefault end
 
 """
-    UnevaluableDefault(message, builds_extractor)
+    UnevaluableDefault(message, builds_extractor, control_flow = false)
 
 Placeholder for a default expression that threw when evaluated at registration time, or that
 refers to another parameter. `builds_extractor` is whether the expression may construct an
 `Extractor` (see `builds_extractor`): registration refuses such a parameter (#423), because
 without its default it would silently bind as a required query parameter named after the
 argument — a route that answers 400 to every request, or one whose validator never runs.
+
+`control_flow` marks a default whose value depends on a conditional that could not be followed
+when the route was registered: a condition that is not evaluable there or not a `Bool`, a loop, or
+a `try` (#974). Registration refuses such a parameter whether or not it builds an extractor, since
+which branch the default takes is unknown.
 """
 struct UnevaluableDefault
     message::String
     builds_extractor::Bool
+    control_flow::Bool
 end
+UnevaluableDefault(message::AbstractString, builds_extractor::Bool) =
+    UnevaluableDefault(String(message), builds_extractor, false)
 
 """
     NotInterpretable(what)
@@ -233,7 +241,8 @@ end
 
 function (r::_Rebuilder)(slot::Core.SlotNumber)
     value = get(r.assignments, slot, r.no_values)
-    return value == r.no_values ? slot : r(value)
+    # `===`: a slot's value may be `missing`, and `missing == x` is not a `Bool` (#974).
+    return value === r.no_values ? slot : r(value)
 end
 
 (r::_Rebuilder)(@nospecialize(value)) = value
@@ -246,6 +255,40 @@ function _substitute_self(@nospecialize(x), self)
     x isa Core.SlotNumber && x.id == 1 && return QuoteNode(self)
     x isa Expr || return x
     return Expr(x.head, (_substitute_self(arg, self) for arg in x.args)...)
+end
+
+# The slots `x` reads, following SSA values to their statements. Read on the lowered code as it
+# was, before the walk: `rebuild!` puts a slot's value in its place, and rewrites the statements it
+# rebuilds. A top-level function rather than a local closure, which would capture itself and be
+# boxed (#364).
+function _slots_read!(slots::Set{Core.SlotNumber}, @nospecialize(x), statements::Dict{Core.SSAValue, Any})
+    if x isa Core.SlotNumber
+        push!(slots, x)
+    elseif x isa Core.SSAValue
+        _slots_read!(slots, statements[x], statements)
+    elseif x isa Expr
+        for arg in x.args
+            _slots_read!(slots, arg, statements)
+        end
+    end
+    return slots
+end
+
+# Whether the lowered call `sig` forwards to the method with the defaults filled in: `#self#` is its
+# callee, or one of its arguments in a call to a keyword body. `has_sig_expr` also accepts a method
+# body whose last call reads a capture, `Core.getfield(#self#, :x)`; nothing in such a body is a
+# default, so none of it is run at registration (#974).
+function _forwards_defaults(sig::Expr, statements::Dict{Core.SSAValue, Any})::Bool
+    callee = sig.args[1]
+    callee isa Core.SlotNumber && callee.id == 1 && return true
+    # The callee may be hoisted into an SSA value, as `Main.:>` is; a closure's keyword body is
+    # reached through `Core.getfield(#self#, …)` too, but as a call's result, not as the callee.
+    resolved = callee isa Core.SSAValue ? statements[callee] : callee
+    resolved isa GlobalRef && resolved.mod === Core && resolved.name === :getfield && return false
+    for arg in @view sig.args[2:end]
+        arg isa Core.SlotNumber && arg.id == 1 && return true
+    end
+    return false
 end
 
 """
@@ -270,19 +313,55 @@ the divider are left alone.
 Every value is computed by `_interpret`, which walks the expression and touches no module, so a
 default evaluates the same whichever module is open — during another package's precompile as at
 run time (#971).
+
+**The statements are walked in control-flow order** (#974), the way the method would run them, up
+to the call to the full method. A conditional default (`n = flag ? 100 : 20`, `if`/`else`, `&&`,
+`||`) lowers to a `GotoIfNot` and a slot assigned on each side; its condition is evaluated with
+`_interpret` and only the branch it takes runs, so only that branch is bound and an untaken branch
+has no side effects. A condition that cannot be evaluated or is not a `Bool`, a backward jump (a
+loop) and a `try` stop the walk. Every argument that reads a slot assigned at or after the
+statement where it stopped (the loop's head, for a loop) then becomes an `UnevaluableDefault` with
+`control_flow` set, which registration refuses: a statement the walk never decided may still
+assign that slot. When no argument reads one -- the conditional's value is discarded, as in
+`n = (a > 0 && log(); 5)` -- the first argument that carries a default of its own is refused
+instead, with a message that says the conditional is in it or a later default, so a default whose
+control flow cannot be followed never registers.
+
+A method whose last call is not a forwarder (see `_forwards_defaults`) is not walked at all.
 """
 function reconstruct(info::Core.CodeInfo; self = nothing)
+    code = info.code
 
-    # Track which index the function signature can be found on
-    sig_index = nothing
-
-    # create a dictionary of statements
+    # Every statement by SSA value: `rebuild!` substitutes an SSA value by its expression, so all of
+    # them are recorded up front, whichever branch the walk then takes.
     statements = Dict{Core.SSAValue, Any}()
+    # The slots the lowered code assigns: locals, and the slot a conditional assigns on each side.
+    # A parameter's own slot is never assigned in this method.
+    assigned = Set{Core.SlotNumber}()
+    # Where each slot is assigned, by statement index.
+    assignment_sites = Pair{Int, Core.SlotNumber}[]
+    # The function signature is the last call to `#self#`: an earlier one reads a capture.
+    sig_index = 0
+    for (index, expr) in enumerate(code)
+        statements[Core.SSAValue(index)] = expr
+        expr isa Expr || continue
+        if expr.head === :(=)
+            lhs = expr.args[1]
+            if lhs isa Core.SlotNumber
+                push!(assigned, lhs)
+                push!(assignment_sites, index => lhs)
+            end
+        elseif expr.head === :call && any(arg -> arg isa Core.SlotNumber && arg.id == 1, expr.args)
+            sig_index = index
+        end
+    end
+
     assignments = Dict{Core.SlotNumber, Any}()
     # Why a slot's value could not be computed, and the expression that failed, for a default
-    # that reads it. A failure counts only while the slot has no value: lowered code assigns both
-    # branches of a ternary to one slot, one after the other, so a branch that throws must not
-    # discard the value the other one computed (`page = cond ? 20 : parse(Int, "x")`).
+    # that reads it. Read only for a slot that ends with no value: `rebuild!` puts a slot's value
+    # in its place, so a failure recorded before or after a successful assignment is never seen.
+    # (A ternary used to assign both branches here, one after the other; since #974 only the
+    # branch its condition takes runs.)
     slot_failures = Dict{Core.SlotNumber, String}()
     failed_values = Dict{Core.SlotNumber, Any}()
 
@@ -291,44 +370,100 @@ function reconstruct(info::Core.CodeInfo; self = nothing)
 
     rebuild! = _Rebuilder(statements, assignments, NO_VALUES)
 
-    for (index, expr) in enumerate(info.code)
+    # The slots each signature argument reads, collected before the walk rewrites any statement.
+    sig = code[sig_index]::Expr
+    arg_slots = [_slots_read!(Set{Core.SlotNumber}(), arg, statements) for arg in @view sig.args[2:end]]
 
-        ssa_index = Core.SSAValue(index)
-        statements[ssa_index] = expr 
-
-        if expr isa Expr
-            if expr.head == :(=)
-                (lhs, rhs) = expr.args
-                value = rhs
-                try
-                    value = _substitute_self(rebuild!(rhs), self)
-                    assignments[lhs] = _interpret(value)
-                    delete!(slot_failures, lhs)
-                    delete!(failed_values, lhs)
-                catch e
-                    slot_failures[lhs] = _first_line(e)
-                    failed_values[lhs] = value
-                end
-                
-            # identify the function signature
-            elseif isdefined(expr, :args) && expr.head == :call
-                for arg in expr.args
-                    if arg isa Core.SlotNumber && arg.id == 1
-                        sig_index = ssa_index
-                    end
-                end
+    # Why the walk could not follow the control flow, if it could not, and the first statement
+    # whose outcome it left undecided.
+    flow_failure = nothing
+    flow_start = 0
+    pc = _forwards_defaults(sig, statements) ? 1 : sig_index
+    steps = 0
+    while 1 <= pc <= length(code) && pc != sig_index
+        # Bounded by the statement count: a forward-only walk visits each statement at most once.
+        steps += 1
+        if steps > length(code)
+            flow_failure, flow_start = "it contains a loop", 1
+            break
+        end
+        expr = code[pc]
+        next = pc + 1
+        if expr isa Core.GotoIfNot
+            condition = try
+                _interpret(_substitute_self(rebuild!(expr.cond), self))
+            catch e
+                flow_failure, flow_start = "its condition could not be evaluated: " * _first_line(e), pc
+                break
             end
-        end     
+            if !(condition isa Bool)
+                flow_failure, flow_start = "its condition is a `$(typeof(condition))`, not a `Bool`", pc
+                break
+            end
+            condition || (next = expr.dest)
+        elseif expr isa Core.GotoNode
+            next = expr.label
+        elseif expr isa Core.ReturnNode
+            break
+        elseif expr isa Core.EnterNode
+            flow_failure, flow_start = "it contains a `try`", pc
+            break
+        elseif expr isa Expr && expr.head == :(=)
+            (lhs, rhs) = expr.args
+            value = rhs
+            try
+                value = _substitute_self(rebuild!(rhs), self)
+                assignments[lhs] = _interpret(value)
+            catch e
+                slot_failures[lhs] = _first_line(e)
+                failed_values[lhs] = value
+            end
+        end
+        if next <= pc
+            flow_failure, flow_start = "it contains a loop", next
+            break
+        end
+        pc = next
     end
 
     # Recursively build an expression of the actual type of each argument in the function signature
-    evaled_sig = rebuild!(statements[sig_index])
+    evaled_sig = rebuild!(statements[Core.SSAValue(sig_index)])
 
     (callee, args...) = evaled_sig.args
     default_values = Any[]
     callee isa Core.SlotNumber && callee.id == 1 && push!(default_values, callee)
 
-    for arg in args
+    # The arguments a control-flow failure refuses: those reading a slot a statement the walk
+    # never decided may assign; failing that, the first that carries a default of its own (it reads
+    # no slot, or reads an assigned one -- not a parameter, and not the `#self#` divider).
+    refused = falses(length(args))
+    if !isnothing(flow_failure)
+        # A loop, not a generator: a closure over `flow_start`, which the walk reassigns, would box
+        # it (#364).
+        undecided = Set{Core.SlotNumber}()
+        for (index, slot) in assignment_sites
+            index >= flow_start && push!(undecided, slot)
+        end
+        for position in eachindex(arg_slots)
+            refused[position] = !isdisjoint(arg_slots[position], undecided)
+        end
+        if !any(refused)
+            # A default inlined in the call has no statement to order against the failure, so the
+            # one named may come before the conditional; the message says so.
+            first_default = findfirst(slots -> isempty(slots) || !isdisjoint(slots, assigned), arg_slots)
+            if !isnothing(first_default)
+                refused[first_default] = true
+                flow_failure = "this default, or one after it, holds control flow whose value is " *
+                               "discarded, and " * flow_failure
+            end
+        end
+    end
+
+    for (position, arg) in enumerate(args)
+        if refused[position]
+            push!(default_values, UnevaluableDefault(flow_failure, false, true))
+            continue
+        end
         if arg isa Expr
             rebuilt = try
                 _substitute_self(rebuild!(arg), self)

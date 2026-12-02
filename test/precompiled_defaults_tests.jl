@@ -6,6 +6,8 @@
 # Defaults used to be evaluated with a bare `eval` into `Nitro.Core.Reflection`, which is closed
 # while another package precompiles. The parameter then bound as a required query parameter,
 # silently: `400` inside the workload, and `400` from the app the package image serves.
+# `/items/strict` adds a conditional default (#974), whose condition is read while the handlers'
+# module is closed; before #974 it bound the branch without the validator.
 
 @testsetup module PrecompiledDefaults
 using Nitro
@@ -49,7 +51,8 @@ child_script(pkg::String, handlers::String) = """
     control = App()
     urlpatterns(control, "",
         path("/items", H.create_item; method = "POST"),
-        path("/items/named", H.create_item_named; method = "POST"))
+        path("/items/named", H.create_item_named; method = "POST"),
+        path("/items/strict", H.create_item_strict; method = "POST"))
 
     for target in M.TARGETS, label in keys(M.BODIES)
         check("workload \$target \$label", M.WORKLOAD["\$target \$label"], label)

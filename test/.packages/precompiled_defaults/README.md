@@ -6,6 +6,9 @@ in its module body, and requests them from a `PrecompileTools` workload: the sha
 `docs/src/tutorial/deployment.md` teaches under *Warming your own server shape* and *Warming your
 own routes*.
 
+`/items/strict` defaults through a conditional, `STRICT ? Json{ItemIn}(valid_item) : Json{ItemIn}()`
+(#974): only the branch the condition takes may be bound, here the validating one.
+
 - `DefaultsApp`: the handlers and the routes in one package.
 - `DefaultsHandlers` + `DefaultsHost`: the handlers in one package, the routes in another
   (`examples/reusable_package`'s shape). While `DefaultsHost` precompiles, `DefaultsHandlers` is a
