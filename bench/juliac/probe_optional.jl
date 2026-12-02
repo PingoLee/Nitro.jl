@@ -2,7 +2,8 @@
 # parameters -- one trailing optional positional (`/optpos`) and three optional keywords
 # (`/optkw`) -- so the verifier walks the binding and the call assembly of an absent parameter.
 # On the spike branch the keyword call is assembled as `NITRO_KW_CALL` says at BUILD time
-# (`split`, the default, or `naive`); on main the keywords are not bound at all, so their bodies
+# (`split`, the default, or `naive`), and `NITRO_DEFAULTS=literal` builds the literal-only
+# alternative instead; on main the keywords are not bound at all, so their bodies
 # are not checked there.
 # The request-path probe `juliac` is pointed at with `ENTRY=probe` (#718). `app.jl` reaches the
 # request path only through `serve` → `HTTP.listen!`, and the verifier stops at the first dynamic
@@ -186,6 +187,7 @@ end
 # ── Optional parameters (#984 spike) ────────────────────────────────────────────────────────────
 const SPIKE = isdefined(Nitro.Core.Types, :KW_CALL_MODE)
 SPIKE && (Nitro.Core.Types.KW_CALL_MODE[] = Symbol(get(ENV, "NITRO_KW_CALL", "split")))
+SPIKE && (Nitro.Core.Types.DEFAULTS_MODE[] = Symbol(get(ENV, "NITRO_DEFAULTS", "omit")))
 optpos(req::HTTP.Request, a::Int = 1) = Res.send(string(a))
 optkw(req::HTTP.Request; a::Int = 1, b::Int = 2, c::Int = 3) = Res.send(string(a + b + c))
 urlpatterns(app, "", path("/optpos", optpos; method = "GET"), path("/optkw", optkw; method = "GET"))
