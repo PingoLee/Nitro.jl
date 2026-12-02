@@ -141,8 +141,23 @@ threw, or it refers to another parameter (#423). Without it, the parameter would
 default: an untyped one as a required query parameter named after the argument, so the route
 answered 400 to every request; a typed one without the validator its default attached. A default
 whose callee cannot be resolved may build one (`Reflection.builds_extractor`, #971).
+
+A default whose conditional could not be followed at registration -- its condition is not
+evaluable there or not a `Bool`, or it loops, or it holds a `try` -- is refused whatever it builds,
+positional or keyword (#974): which branch it takes is unknown, so binding it any way would be a
+guess, and binding it as a required parameter would be silent.
 """
 function refuse_unevaluable_extractor_defaults(route::String, info)
+    # `info.sig` holds the keywords too; `info.kwargs` is cut by `start` like the positionals.
+    for param in info.sig
+        failed = get(info.unevaluable, param.name, nothing)
+        (isnothing(failed) || !failed.control_flow) && continue
+        throw(ArgumentError(
+            "The default of parameter '$(param.name)' of route $route could not be evaluated when " *
+            "the route was registered: $(failed.message). A default is evaluated once, then, " *
+            "following only the branches its conditions take, so its control flow must be " *
+            "decidable at registration (#974)"))
+    end
     for param in info.args
         failed = get(info.unevaluable, param.name, nothing)
         isnothing(failed) && continue

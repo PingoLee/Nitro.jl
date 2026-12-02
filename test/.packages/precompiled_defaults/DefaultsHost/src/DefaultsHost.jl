@@ -6,14 +6,15 @@ module DefaultsHost
 
 using Nitro
 using PrecompileTools: @compile_workload
-using DefaultsHandlers: DefaultsHandlers, VALIDATIONS, create_item, create_item_named
+using DefaultsHandlers: DefaultsHandlers, VALIDATIONS, create_item, create_item_named, create_item_strict
 
 const app = App(mod = @__MODULE__)
 urlpatterns(app, "",
     path("/items", create_item; method = "POST"),
-    path("/items/named", create_item_named; method = "POST"))
+    path("/items/named", create_item_named; method = "POST"),
+    path("/items/strict", create_item_strict; method = "POST"))
 
-const TARGETS = ("/items", "/items/named")
+const TARGETS = ("/items", "/items/named", "/items/strict")
 const BODIES = (valid = """{"name":"widget","quantity":3}""",
                 invalid = """{"name":"widget","quantity":-1}""")
 
