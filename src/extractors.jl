@@ -390,20 +390,9 @@ function try_validate(param::Param{U}, instance) :: T where {T, U <: Extractor{T
         throw(ValidationError("Validation failed for parameter '$(param.name)': $T rejected by $(impl.module).validate"))
     end
 
-    # Case 2: Use custom validate function from an Extractor (if defined).
-    #
-    # `hasfield` because not every extractor carries one: `Cookie{T}` did not until #293,
-    # and `ProtoBuffer{T}` (src/exts.jl) still does not. Reading `.validate` off such a
-    # default was a `FieldError`, which is not a `ValidationError`, so the route answered
-    # 500 whenever the value was present. It folds to a constant for a concrete `U`.
-    if param.hasdefault && param.default isa U && hasfield(U, :validate) && !isnothing(param.default.validate)
-        passed = validator_verdict(param.default.validate, instance)
-        if passed !== true
-            identity = validator_identity(param.default.validate, param)
-            passed === nothing && throw(validator_fault(param, T, identity))
-            throw(ValidationError("Validation failed for parameter '$(param.name)': $T rejected by $identity"))
-        end
-    end
+    # #984 spike: an extractor-local validator attached through the parameter's default
+    # (`Json(Search, f)`) is no longer read; registration refuses such a default
+    # (`refuse_default_configuration`). The type-level `validate` above is the validator.
 
     return instance
 end

@@ -63,16 +63,17 @@ function (s::PathParamStrategy{T})(lr::LazyRequest) where {T}
     return parseparam_checked(T, raw_pathparams[s.name], s.name, :path)
 end
 
-# Selected only when `param.hasdefault`, so an absent key means "use the declared
-# default". Returns `Union{T,Nothing}` by construction — that union is the declared
-# optionality of the parameter, not an inference failure.
+# Selected only when `param.hasdefault`. An absent key is `ABSENT` (#984 spike): the call leaves
+# the argument out and Julia applies the handler's own default, whose value Nitro never reads.
+# Returns `Union{T,Absent}` by construction — that union is the declared optionality of the
+# parameter, not an inference failure.
 struct QueryParamStrategy{T}
     param::Param{T}
     name::String
 end
 function (s::QueryParamStrategy{T})(lr::LazyRequest) where {T}
     raw_queryparams = Types.queryvars(lr)
-    haskey(raw_queryparams, s.name) || return s.param.default
+    haskey(raw_queryparams, s.name) || return ABSENT
     return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)
 end
 
@@ -109,14 +110,46 @@ function _make_param_parser(strats::S) where {S<:Tuple}
     end
 end
 
+# The handler's bound keywords, as one strategy that returns them together (#984 spike): `M` is the
+# call assembly `_invoke` uses (`KW_CALL_MODE`, chosen at registration), `names` their names.
+#
+# `NT` is the keywords' DECLARED `NamedTuple` type, `Union{T, Absent}` for an optional one. Built from
+# the tuple the strategies return, a `NamedTuple` would take that tuple's RUNTIME type, which differs
+# with which keywords the request carried, so `BoundKeywords` would be a different type per request
+# and the static split in `_invoke` would be reached by dynamic dispatch. Converting into `NT` keeps
+# one concrete type per route.
+struct KeywordsStrategy{M, NT <: NamedTuple, S <: Tuple}
+    strats::S
+end
+(s::KeywordsStrategy{M, NT})(lr::LazyRequest) where {M, NT} =
+    BoundKeywords{M}(NT(map(f -> f(lr), s.strats)))
+_keywords_strategy(::Val{M}, ::Type{NT}, strats::S) where {M, NT <: NamedTuple, S <: Tuple} =
+    KeywordsStrategy{M, NT, S}(strats)
+
+# What a strategy returns, declared: the optional query strategy's union, the others' own type.
+_bound_type(::QueryParamStrategy{T}) where {T} = Union{T, Absent}
+_bound_type(::RequiredQueryParamStrategy{T}) where {T} = T
+_bound_type(s) = Core.Compiler.return_type(s, Tuple{LazyRequest})
+
 function create_param_parser(ctx::App, func_details)
     info = func_details.info
+    strategies = Any[_param_strategy(ctx, func_details, param) for param in info.args]
+    if !isempty(info.kwargs)
+        kw = Tuple(_param_strategy(ctx, func_details, param) for param in info.kwargs)
+        names = Tuple(param.name for param in info.kwargs)
+        optional = count(p -> p.hasdefault, info.kwargs)
+        mode = KW_CALL_MODE[] === :split && optional <= KW_SPLIT_MAX ? :split : :naive
+        NT = NamedTuple{names, Tuple{map(_bound_type, kw)...}}
+        push!(strategies, _keywords_strategy(Val(mode), NT, kw))
+    end
+    return _make_param_parser(Tuple(strategies))
+end
+
+function _param_strategy(ctx::App, func_details, param::Param)
     pathparams = func_details.pathnames
     queryparams = func_details.querynames
-
     strategies = Any[]
-
-    for param in info.sig
+    begin
         name = param.name
         str_name = String(name)
         # Order matters: `Session` and `Cookie` are both `<: Extractor`, so they must be
@@ -136,6 +169,6 @@ function create_param_parser(ctx::App, func_details)
                                                  RequiredQueryParamStrategy(param, str_name))
         end
     end
-
-    return _make_param_parser(Tuple(strategies))
+    length(strategies) == 1 || throw(ArgumentError("no binding for parameter '$(param.name)'"))
+    return only(strategies)
 end

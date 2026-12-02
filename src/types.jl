@@ -17,7 +17,7 @@ using ..Crypto: SecretString, CookieKey, _cookie_secret
 
 export Server, Nullable, Context,
     LifecycleMiddleware, startup, shutdown, stopped, require_fixed_period,
-    Param, isrequired, LazyRequest, headers, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
+    Param, isrequired, Absent, ABSENT, BoundKeywords, KW_CALL_MODE, KW_SPLIT_MAX, LazyRequest, headers, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
     CookieConfig, Cookie, Session, SessionPayload,
     AbstractSessionStore, get_session, set_session!, update_session!, rotate_session!,
     delete_session!, cleanup_expired_sessions!, session_store_full, is_expired,
@@ -254,6 +254,26 @@ Param(name::Symbol, type::Type{T}, default, hasdefault::Bool) where {T} =
     Param{T}(name, type, default === missing ? nothing : default, hasdefault)
 
 isrequired(param::Param) = !param.hasdefault
+
+# #984 spike: a parameter the request did not carry. A binding strategy returns it in place of a
+# default value, and the call assembly (src/handlers.jl `_invoke`) leaves the argument out, so Julia
+# applies the handler's own default. Nitro never reads the value.
+struct Absent end
+const ABSENT = Absent()
+
+# The keyword parameters bound for one request, `Absent` where the request lacked one. `M` is how
+# the call is assembled (#984 spike, measured both ways): `:split` branches on which are present into
+# one static keyword call per subset; `:naive` collects the present ones into a `Vector` and splats it,
+# a dynamic call.
+struct BoundKeywords{M, NT <: NamedTuple}
+    values::NT
+end
+BoundKeywords{M}(values::NT) where {M, NT <: NamedTuple} = BoundKeywords{M, NT}(values)
+
+# Read at registration: the assembly a route with optional keywords gets. `:split` above
+# `KW_SPLIT_MAX` keywords falls back to `:naive` (2^k branches).
+const KW_CALL_MODE = Ref{Symbol}(:split)
+const KW_SPLIT_MAX = 4
 
 function get_session(store::AbstractSessionStore{K, V}, session_id::K) where {K, V}
     payload = _store_call(Base.get, store, session_id, nothing)

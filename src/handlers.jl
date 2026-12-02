@@ -1,6 +1,6 @@
 module Handlers
 using HTTP
-using ..Types: Nullable
+using ..Types: Nullable, Absent, BoundKeywords
 using ..Constants: SPECIAL_METHODS, TYPE_ALIASES
 # `getcontext` and `_upgrade_websocket!` are forward declarations in src/core.jl, above this
 # file's include -- the stub block exists precisely so submodules can bind Core names at include
@@ -12,6 +12,73 @@ export select_handler, first_arg_type
 # Union type of supported Handlers
 const HandlerArgType = Union{HTTP.Request, HTTP.WebSockets.WebSocket, HTTP.Stream}
 
+
+# ── Call assembly (#984 spike) ──────────────────────────────────────────────────────────────────
+#
+# `parameters` holds the bound positional values, then, when the handler has bound keywords, one
+# `BoundKeywords`. A value that is `Absent` is left out of the call, so Julia applies the handler's
+# own default and Nitro never reads it. Only the LAST positional can be absent (registration refuses
+# an optional query positional anywhere else), so leaving it off is one branch on its type.
+
+# `func(args...; extra...)`, without a keyword call when there are no keywords.
+@inline _call(func::F, args::Tuple, extra::NamedTuple) where {F} =
+    isempty(extra) ? func(args...) : func(args...; extra...)
+
+@inline function _call_pos(func::F, arg, pos::Tuple, extra::NamedTuple) where {F}
+    isempty(pos) && return _call(func, (arg,), extra)
+    p = last(pos)
+    p isa Absent && return _call(func, (arg, Base.front(pos)...), extra)
+    return _call(func, (arg, Base.front(pos)..., p), extra)
+end
+
+@inline function _invoke(func::F, arg, params::Tuple, extra::NamedTuple) where {F}
+    isempty(params) && return _call(func, (arg,), extra)
+    k = last(params)
+    k isa BoundKeywords && return _call_kw(func, arg, Base.front(params), k, extra)
+    return _call_pos(func, arg, params, extra)
+end
+
+# Naive: the present keywords go into a `Vector{Pair{Symbol,Any}}` and are splatted. Which keywords
+# a request carries is known only per request, so this keyword call is dynamic -- the shape
+# `kw_construct` already has for a `@kwdef` struct with a field absent.
+function _call_kw(func::F, arg, pos::Tuple, k::BoundKeywords{:naive}, extra::NamedTuple) where {F}
+    present = Pair{Symbol, Any}[]
+    for (name, v) in pairs(k.values)
+        v isa Absent || push!(present, name => v)
+    end
+    return _call_pos(func, arg, pos, merge((; present...), extra))
+end
+
+# Split: one branch per keyword that can be absent, so each leaf is a keyword call whose names are
+# known at compile time. 2^k leaves for k optional keywords, which is why registration caps `k`
+# (`KW_SPLIT_MAX`) and falls back to `:naive` above it. A keyword that cannot be absent (a required
+# one) adds no branch.
+@generated function _call_kw(func::F, arg, pos::Tuple, k::BoundKeywords{:split, NamedTuple{names, T}},
+                             extra::NamedTuple) where {F, names, T}
+    n = length(names)
+    vars = [Symbol(:v, i) for i in 1:n]
+    loads = [:($(vars[i]) = getfield(k.values, $i)) for i in 1:n]
+    leaf(present) = begin
+        nt = isempty(present) ? :(NamedTuple()) :
+             Expr(:tuple, [Expr(:(=), names[i], vars[i]) for i in present]...)
+        :(return _call_pos(func, arg, pos, merge($nt, extra)))
+    end
+    tree(i, present) = if i > n
+        leaf(present)
+    elseif !(Absent <: fieldtype(T, i))
+        tree(i + 1, [present; i])
+    else
+        :(if $(vars[i]) isa Absent
+              $(tree(i + 1, present))
+          else
+              $(tree(i + 1, [present; i]))
+          end)
+    end
+    return quote
+        $(loads...)
+        $(tree(1, Int[]))
+    end
+end
 
 """ 
 Determine how to call each handler based on the arguments it takes.
@@ -46,19 +113,19 @@ function get_invoker_strategy(has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path
     elseif has_path_params
         if has_req_kwarg && has_ctx_kwarg
             return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...; request=req, context=getcontext(req))
+                _invoke(func, arg, parameters, (; request=req, context=getcontext(req)))
             end
         elseif has_req_kwarg
             return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...; request=req)
+                _invoke(func, arg, parameters, (; request=req))
             end
         elseif has_ctx_kwarg
             return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...; context=getcontext(req))
+                _invoke(func, arg, parameters, (; context=getcontext(req)))
             end
         else
             return function (func::Function, arg::HandlerArgType, _::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...)
+                _invoke(func, arg, parameters, NamedTuple())
             end
         end
     else

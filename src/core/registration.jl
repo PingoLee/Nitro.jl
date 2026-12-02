@@ -133,38 +133,58 @@ function refuse_json_body_type(route::String, param::Param)
 end
 
 """
-    refuse_unevaluable_extractor_defaults(route, info)
+    refuse_default_configuration(route, info)
 
-Throw an `ArgumentError` at registration when a handler parameter's default may build an
-extractor, or the parameter is declared as one, but the default could not be evaluated -- it
-threw, or it refers to another parameter (#423). Without it, the parameter would bind with no
-default: an untyped one as a required query parameter named after the argument, so the route
-answered 400 to every request; a typed one without the validator its default attached. A default
-whose callee cannot be resolved may build one (`Reflection.builds_extractor`, #971).
+Throw an `ArgumentError` at registration for a default that builds an extractor Nitro would have to
+read (#984 spike). Nitro no longer reads default values, so:
 
-A default whose conditional could not be followed at registration -- its condition is not
-evaluable there or not a `Bool`, or it loops, or it holds a `try` -- is refused whatever it builds,
-positional or keyword (#974): which branch it takes is unknown, so binding it any way would be a
-guess, and binding it as a required parameter would be silent.
+- a default that CONFIGURES an extractor -- a validator (`Json(T, f)`, `Json{T}(f)`), `Claims`
+  denial factories, a `Cookie`/`Session` cookie name -- would be silently ignored. It is refused, and
+  the message shows the typed spelling, with the check on the type (`Nitro.validate(::T)`);
+- an UNTYPED parameter whose default builds any extractor would bind as a query parameter named
+  after it. It is refused too: the type has to be declared.
+
+A typed parameter whose default only declares the extractor (`body::Json{T} = Json{T}()`) is
+harmless, since an extractor parameter is always passed, and is allowed.
 """
-function refuse_unevaluable_extractor_defaults(route::String, info)
-    # `info.sig` holds the keywords too; `info.kwargs` is cut by `start` like the positionals.
+function refuse_default_configuration(route::String, info)
     for param in info.sig
-        failed = get(info.unevaluable, param.name, nothing)
-        (isnothing(failed) || !failed.control_flow) && continue
-        throw(ArgumentError(
-            "The default of parameter '$(param.name)' of route $route could not be evaluated when " *
-            "the route was registered: $(failed.message). A default is evaluated once, then, " *
-            "following only the branches its conditions take, so its control flow must be " *
-            "decidable at registration (#974)"))
+        d = get(info.extractor_defaults, param.name, nothing)
+        isnothing(d) && continue
+        if d.configured
+            throw(ArgumentError(
+                "The default of parameter '$(param.name)' of route $route configures an extractor " *
+                "(a validator, a cookie name, or denial factories). Nitro does not read default " *
+                "values (#984): declare the type, `$(param.name)::Json{T}`, and put the check on " *
+                "the type, `Nitro.validate(x::T) = …`."))
+        elseif !(param.type <: Extractor)
+            throw(ArgumentError(
+                "The default of parameter '$(param.name)' of route $route builds an extractor, but " *
+                "the parameter is not declared as one. Nitro does not read default values (#984): " *
+                "declare the type, `$(param.name)::Json{T}` (or `Query{T}`, `Form{T}`, …)."))
+        end
     end
-    for param in info.args
-        failed = get(info.unevaluable, param.name, nothing)
-        isnothing(failed) && continue
-        (failed.builds_extractor || param.type <: Extractor) || continue
+    return nothing
+end
+
+"""
+    refuse_optional_positionals(route, info, query_params)
+
+A query parameter with a default can be left out of the call only if it is the last positional
+parameter: leaving out an earlier one would mean passing a value for it, and Nitro does not read
+default values (#984 spike). So a handler with more than one optional positional bound from the
+query string, or one followed by another positional, is refused at registration.
+"""
+function refuse_optional_positionals(route::String, info, query_params)
+    optional = [p for p in info.args if p.hasdefault && any(q -> q.name === p.name, query_params)]
+    isempty(optional) && return nothing
+    if length(optional) > 1 || last(info.args).name !== only(optional).name
+        names = join(("`$(p.name)`" for p in optional), ", ")
         throw(ArgumentError(
-            "The default of parameter '$(param.name)' of route $route may build an extractor, but it " *
-            "could not be evaluated when the route was registered (#423): $(failed.message)"))
+            "Route $route has optional positional query parameters ($names) that are not only the " *
+            "last positional. Nitro leaves an absent parameter out of the call so Julia applies " *
+            "its default, and only the last positional can be left out (#984). Declare them as " *
+            "keywords, `h(req; page = 1, size = 20)`, or bind a `Query{T}` struct."))
     end
     return nothing
 end
@@ -175,7 +195,7 @@ bound_fieldnames(T) = isconcretetype(T) ? fieldnames(T) : ()
 
 function parse_func_params(route::String, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
     info = splitdef(func, start=2)
-    refuse_unevaluable_extractor_defaults(route, info)
+    refuse_default_configuration(route, info)
 
     hasBraces = r"({)|(})"
     route_params = Vector{Symbol}()
@@ -200,7 +220,8 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
     cookie_params = []
     body_params = []
 
-    for param in info.args
+    # Positional parameters and keywords alike (#984 spike): a keyword binds from the request too.
+    for param in info.sig
         refuse_client_symbols(route, param)
         refuse_json_body_type(route, param)
         if param.type <: Context
@@ -234,6 +255,8 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
             push!(query_params, param)
         end
     end
+
+    refuse_optional_positionals(route, info, query_params)
 
     if !isempty(route_params)
         missing_params = [
@@ -277,7 +300,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     info = func_details.info
     has_req_kwarg = :request in Base.kwarg_decl(method)
     has_ctx_kwarg = :context in Base.kwarg_decl(method)
-    has_path_params = !isempty(info.args)
+    has_path_params = !isempty(info.sig)
 
     arg_type = first_arg_type(method, httpmethod)
     func_handle = select_handler(arg_type, has_ctx_kwarg, has_req_kwarg, has_path_params; no_args=no_args)
