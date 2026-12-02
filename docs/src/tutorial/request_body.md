@@ -84,9 +84,11 @@ function search_products(req, payload::Json{ProductSearch})
 end
 ```
 
-### Inline Validation
+### Validation
 
-Attach a validator that returns a `Bool`. A `false` result automatically produces a `400 Bad Request`.
+Put the check on the type: add a method of [`validate`](@ref) that returns a `Bool`. Every
+extractor that binds that type runs it after binding, and a `false` result automatically produces
+a `400 Bad Request`.
 
 A validator that *throws*, or returns anything other than a `Bool`, is a bug in the server rather
 than a rejection, so it is a `500` with the fixed body. Its exception is dropped and replaced by one
@@ -97,10 +99,32 @@ your message.
 
 ```julia
 # At least one search field must be provided
-function search_products(req, payload = Json(ProductSearch, q -> !isempty(q.name) || !isempty(q.category)))
+Nitro.validate(q::ProductSearch) = !isempty(q.name) || !isempty(q.category)
+
+function search_products(req, payload::Json{ProductSearch})
     # ... handler logic
 end
 ```
+
+A route that needs a **stricter** check for the same payload declares a wrapper type with a
+`validate` of its own, rather than attaching a second validator to the route:
+
+```julia
+@kwdef struct BulkSearch
+    name     :: String = ""
+    category :: String = ""
+    limit    :: Int    = 20
+end
+Nitro.validate(q::BulkSearch) = !isempty(q.category) && q.limit <= 500
+
+function bulk_search(req, payload::Json{BulkSearch})
+    # ... handler logic
+end
+```
+
+The extractor is declared by its type, never by a parameter default: a default that builds one
+(`payload = Json(ProductSearch, f)`) is refused when the route is registered, and the message gives
+the typed spelling.
 
 ### Members your type does not declare
 
@@ -179,10 +203,9 @@ or a non-multipart request to a `MultipartForm{T}` — is a `415 Unsupported Med
 `UnsupportedMediaTypeError` and treated the same way.
 
 The `ValidationError` behind it names the parameter and its type and **never the submitted value**,
-so it is safe to log. When a validator rejected the value, the message names that validator by
-function and module (`MyApp.validate`, `MyApp.check_limit`), or as "the extractor-local validator
-of parameter `x`" for an anonymous one — never by the file it is defined in, so returning `.msg` to
-a client does not publish the server's directory layout. The exception that actually failed — a JSON parse error, say — is kept on
+so it is safe to log. When a validator rejected the value, the message names it by module
+(`MyApp.validate`), never by the file it is defined in, so returning `.msg` to a client does not
+publish the server's directory layout. The exception that actually failed — a JSON parse error, say — is kept on
 `.cause`, and that one *does* quote the payload. Every path Nitro renders it through masks it down
 to the cause's *type*:
 
