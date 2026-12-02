@@ -46,7 +46,7 @@ localhost = "http://$HOST:$port"
 
     if Threads.nthreads() <= 1
         # the service should work even when we only have a single thread available (not ideal)
-        @async serve(port=port, show_errors=false, show_banner=false, queuesize=100)
+        @async serve(port=port, show_errors=false, show_banner=false)
         sleep(1)  # give the server time to start before making requests
         r = HTTP.get("$localhost/get")
         @test r.status == 200

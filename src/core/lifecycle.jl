@@ -298,8 +298,10 @@ _default_serve_listener(ctx::App) =
 # `_serve_listener` for the server `serve(ctx; kwargs...)` would build with `revise = :none`, for
 # `precompile_server(app; …)` (#827). Only the keywords that reach the pipeline's or the
 # listener's TYPE are read; every other `serve` keyword (`host`, `port`, `secret_key`, the
-# timeouts) is accepted and ignored, so one `NamedTuple` can be splatted into both calls. The
-# limits travel as `Int64` whatever their value, so they are passed as `serve`'s defaults.
+# timeouts) is accepted and ignored, so one `NamedTuple` can be splatted into both calls. A keyword
+# `serve` refuses is refused here too (#963), by the same check on what is left once `serve`'s own
+# are taken out. The limits travel as `Int64` whatever their value, so they are passed as `serve`'s
+# defaults.
 # Binds nothing and registers nothing: `setupmiddleware` is the half `internalrequest` also runs
 # per request; the lifecycle registration is `serve`'s alone.
 #
@@ -310,6 +312,7 @@ function _serve_listener_for(ctx::App; middleware::Union{Tuple,Vector} = (), han
                              serialize = true, catch_errors = true, show_errors::Bool = true,
                              access_log = true, access_log_query = false, access_log_skip = nothing,
                              security_headers = nothing, kwargs...) where {H}
+    _refuse_unforwarded(pairs(Base.structdiff(values(kwargs), NamedTuple{_SERVE_OWN_KWARGS})))
     security_headers === nothing || security_headers isa SecurityHeaders ||
         throw(ArgumentError("`security_headers` must be a `SecurityHeaders(...)` value or " *
                             "`nothing`, got $(repr(security_headers))"))
@@ -485,6 +488,12 @@ function serve(ctx::App;
     # still to come, so they released what the new run had just started using. This is the
     # read-only half; the claim itself is the compare-and-swap below, after validation.
     AppContext._idle(ctx.service) && !isopen(ctx.service) || throw(_not_idle_error(ctx))
+
+    # Before any mutation (#963): `kwargs` holds only what `serve` does not name, and of that only
+    # the allowlist reaches `HTTP.listen!`. A keyword off it used to ride through to `listen!`, so
+    # every HTTP.jl minor could widen `serve`'s surface (2.16's `invokelatest`). On the key names
+    # alone, which are part of the type, so the check folds away for a valid call.
+    _refuse_unforwarded(kwargs)
 
     # Before any mutation (#401): the hook runs on every logged request, so a wrong shape -- a
     # non-function, or the old pre-handler `req -> Bool` -- is refused at the call that has it.
@@ -680,11 +689,7 @@ function serve(ctx::App;
         register_serve_lifecycle!(ctx, middleware)
 
         # No warning for running on one thread (#149): single-threaded is a valid deployment, not a
-        # misconfiguration, and the banner already reports the thread count. `preprocesskwargs` drops
-        # `queuesize` unconditionally, so the warning that it is ignored is unconditional too.
-        if haskey(kwargs, :queuesize)
-            @warn "Deprecated: serve() ignores `queuesize`; remove the argument."
-        end
+        # misconfiguration, and the banner already reports the thread count.
 
         # One `setupmiddleware` call per branch, each handing its pipeline to `_serve_pipeline`
         # (#572). Prepending `ReviseHandler()` to `middleware` and building once made the list's type
@@ -1357,18 +1362,17 @@ end
 # The keywords `serve` hands `HTTP.listen!`, as a `NamedTuple`. `serve`'s `kwargs...` already have
 # a concrete type, and a `NamedTuple` keeps it all the way into the keyword call: a `Dict{Symbol,Any}`
 # made the call `juliac --trim` cannot resolve, the last wall in front of the request path
-# (docs/design/juliac-trim.md §3). Every key the caller passed still reaches `listen!`, so a keyword
-# it does not take is still refused by its own `MethodError` (#525), and every value still meets its
-# own type checks. Each step below is a function of the key NAMES alone, which are part of the type,
-# so inference folds every branch.
+# (docs/design/juliac-trim.md §3). Only the allowlist reaches `listen!` (`_LISTEN_KWARGS`, #963):
+# `serve` refuses anything else at the call, and this function refuses it again, so it cannot hand
+# `listen!` a keyword on its own. Every value still meets `listen!`'s own type checks. Each step
+# below is a function of the key NAMES alone, which are part of the type, so inference folds every
+# branch, the refusal included.
 function preprocesskwargs(kwargs::Base.Pairs)
     # HTTP.jl v2's `listen!` is already Stream-based, so the v1 `stream=true` flag is
     # gone. Access logging (the old `logfmt`/`access_log` default) is now handled by
     # `AccessLogMiddleware` in the middleware chain instead.
-    #
-    # `listen!` rejects unknown keyword arguments. Drop v1-only server kwargs that Nitro
-    # still tolerates for back-compat (a deprecation warning is emitted in `serve`).
-    kw = Base.structdiff(values(kwargs), NamedTuple{(:queuesize,)})
+    _refuse_unforwarded(kwargs)
+    kw = values(kwargs)
     # `SO_REUSEADDR` means something fundamentally different on Windows. On POSIX it only lets
     # you bind over sockets in TIME_WAIT, which is load-bearing for restarting onto a port you
     # just shut down. On Windows it lets a second process bind a port another process is
@@ -1426,12 +1430,60 @@ function _validate_allow_h2c(kwargs)
     return nothing
 end
 
-# The server timeouts HTTP.jl's `listen!` accepts, in their seconds spelling (#316). `readtimeout`
-# is HTTP.jl's deprecated alias for `read_timeout` and still accepted there.
-const _SERVER_TIMEOUT_KWARGS = (:read_header_timeout, :read_timeout, :idle_timeout, :write_timeout,
-                                :readtimeout)
+# The server timeouts HTTP.jl's `listen!` accepts, in their seconds spelling (#316). HTTP.jl's
+# deprecated `readtimeout` alias is not one of them: `serve` refuses it in favor of `read_timeout`
+# (#963).
+const _SERVER_TIMEOUT_KWARGS = (:read_header_timeout, :read_timeout, :idle_timeout, :write_timeout)
 const _SERVER_TIMEOUT_NS_KWARGS = (:read_header_timeout_ns, :read_timeout_ns, :idle_timeout_ns,
                                    :write_timeout_ns)
+
+# The keywords `serve` forwards to `HTTP.listen!` (#963): the ones its docstring documents as
+# forwarded, and nothing else. A keyword HTTP.jl adds reaches `serve` only through a Nitro change
+# that adds it here, with its docs; test/http_internals_contract_tests.jl pins that `listen!` still
+# takes each one. `allow_h2c` is not forwarded but SET by Nitro (`preprocesskwargs`); a caller may
+# still pass `false`, which `_validate_allow_h2c` admits, so it is accepted beside the list.
+const _LISTEN_KWARGS = (:reuseaddr, _SERVER_TIMEOUT_KWARGS..., _SERVER_TIMEOUT_NS_KWARGS...)
+
+# `serve`'s own keywords that do not shape the server's type, which `precompile_server` accepts and
+# ignores (`_serve_listener_for`). The rest of `serve`'s signature is the pipeline's keywords,
+# `revise`, and the internal `_won_run`. test/server_lifecycle_tests.jl holds this list to
+# `serve`'s method, so a keyword added there and not here fails a test rather than being refused by
+# `precompile_server`.
+const _SERVE_OWN_KWARGS = (:host, :port, :async, :show_banner, :external_url, :prefix, :context,
+                           :secret_key, :httponly, :secure, :samesite, :shutdown_timeout,
+                           :max_body_bytes, :max_fields, :max_concurrent_requests,
+                           :max_upgraded_connections, :handler_timeout)
+
+# Refuse every keyword in `kwargs` that is neither forwarded nor `allow_h2c` (#963). On the key
+# names alone, which are part of the `NamedTuple`'s type: `structdiff` is computed from the type,
+# so for a valid call `rest` is an empty `NamedTuple`, the branch folds, and nothing is left at run
+# time; `@inferred preprocesskwargs(...)` in test/server_lifecycle_tests.jl shows it.
+@inline function _refuse_unforwarded(kwargs)
+    rest = Base.structdiff(values(kwargs), NamedTuple{(_LISTEN_KWARGS..., :allow_h2c)})
+    isempty(rest) || throw(_unforwarded_error(first(keys(rest))))
+    return nothing
+end
+
+# The refusal's text, out of line so the check above stays a folded branch. It names the keyword
+# and lists every forwarded one, so the message is the whole answer; three keywords that used to be
+# accepted get a pointer to what replaces them. `String(name)` only, never `repr`: `show` on a
+# value pulls Base's printing machinery into a trimmed image (#571).
+@noinline function _unforwarded_error(name::Symbol)::ArgumentError
+    hint = if name === :invokelatest
+        " Code that changes while the server runs is `serve(revise = :lazy)` or `:eager`'s job " *
+        "(development only, with Revise loaded); a `juliac --trim` build cannot use either."
+    elseif name === :queuesize
+        " It used to be ignored: HTTP.jl v2's server has no request queue. Remove it."
+    elseif name === :readtimeout
+        " It is HTTP.jl's deprecated alias for `read_timeout`; pass `read_timeout` instead."
+    else
+        ""
+    end
+    forwarded = join(map(k -> "`" * String(k) * "`", _LISTEN_KWARGS), ", ")
+    return ArgumentError("`serve` does not take the keyword `" * String(name) * "`: it is " *
+                         "neither one of its own options nor forwarded to `HTTP.listen!`, which " *
+                         "receives only " * forwarded * "." * hint)
+end
 
 # Refuse a timeout HTTP.jl would reject, at the `serve` call that contains it. HTTP.jl makes the
 # same checks (`_timeout_ns_from_seconds`, `_resolve_server_timeouts`), but only inside `listen!` —
@@ -1464,10 +1516,6 @@ function _validate_server_timeouts(kwargs)
         ns_name = Symbol(name, :_ns)
         given(name) && given_ns(ns_name) &&
             throw(ArgumentError("`$name` cannot be combined with `$ns_name`; pass one of them"))
-    end
-    if given(:readtimeout) && (given(:read_timeout) || given_ns(:read_timeout_ns))
-        throw(ArgumentError("`readtimeout` (deprecated) cannot be combined with `read_timeout` " *
-                            "or `read_timeout_ns`; pass `read_timeout`"))
     end
     return nothing
 end
