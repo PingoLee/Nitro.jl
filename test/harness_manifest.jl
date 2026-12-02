@@ -88,6 +88,7 @@ const TEST_FILES = [
     "response_tests.jl",
     "streaming_write_tests.jl",
     "bodyparser_tests.jl",
+    "multipart_parser_tests.jl",
     "max_body_bytes_tests.jl",
     "max_fields_tests.jl",
     "ergonomics_tests.jl",

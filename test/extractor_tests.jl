@@ -1770,8 +1770,16 @@ end
                        ("multipart/form-data; boundary=XyZ", "not multipart at all"),
                        ("multipart/form-data; boundary=XyZ", ""))
         @test internalrequest(app, HTTP.Request("POST", "/up", ["Content-Type" => ct], body)).status == 400
+    end
+    # No usable boundary, or no body, reads as no form at all...
+    for (ct, body) in (("multipart/form-data", mp("XyZ")),
+                       ("multipart/form-data; boundary=" * "b"^71, mp("b"^71)),
+                       ("multipart/form-data; boundary=XyZ", ""))
         @test isempty(multipart(HTTP.Request("POST", "/m", ["Content-Type" => ct], body)))
     end
+    # ...but a body that is not multipart is a ValidationError (#965), no longer an empty form.
+    @test_throws ValidationError multipart(HTTP.Request("POST", "/m",
+        ["Content-Type" => "multipart/form-data; boundary=XyZ"], "not multipart at all"))
 end
 end
 

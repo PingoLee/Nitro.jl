@@ -16,9 +16,9 @@ import Sockets
 #       every `req.context[…]` read and write in `src/` now goes through HTTP's own
 #       `getproperty`, which calls it. Rename it upstream and the session, CSRF, auth and
 #       app-context paths all break at once.
-#   • src/utilities/bodyparsers.jl — the `EmptyBody` / `BytesBody` body hierarchy, and
-#       `parse_multipart_body`, which `multipart` calls with a boundary it parsed itself (#345)
-#       and its `max_parts` cap, whose plain-`error` message `_too_many_parts` reads (HTTP 2.13).
+#   • src/utilities/bodyparsers.jl — the `EmptyBody` / `BytesBody` body hierarchy. (It also
+#       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
+#       Nitro its own multipart parser.)
 #   • src/core/pipeline.jl — `_allowed_methods` walks the router's route tree to build a 405's
 #       `Allow` header (#281): `Router.routes`, the `Node`/`Leaf`/`Variable` fields, `match`,
 #       `_route_variable_matches`, `_router_request_path`, and `_decode_segment`, which it
@@ -78,25 +78,10 @@ import Sockets
 
 @testset "private functions still exist" begin
     @test isdefined(HTTP, :_request_context_metadata!)
-    # `multipart` reads the boundary itself and hands the body to `parse_multipart_body` (#345):
-    # the public `parse_multipart_form` matches one exact spelling of the Content-Type. Pinned by
-    # signature, since Nitro calls it with a byte vector and a `String` boundary.
-    @test hasmethod(HTTP.parse_multipart_body, Tuple{Vector{UInt8}, String})
-    # ...with the field cap as `max_parts` (JuliaWeb/HTTP.jl#1453). HTTP marks the refusal only by
-    # its message, which `_too_many_parts` reads: change it upstream and a body over the cap binds
-    # as no fields instead of a 400.
-    mp_body = Vector{UInt8}(join(("--b\r\nContent-Disposition: form-data; name=\"k$i\"\r\n\r\n$i\r\n"
-                                  for i in 1:3)) * "--b--\r\n")
-    @test length(HTTP.parse_multipart_body(mp_body, "b"; max_parts = 3)) == 3
-    @test length(HTTP.parse_multipart_body(mp_body, "b"; max_parts = 0)) == 3
-    mp_err = try
-        HTTP.parse_multipart_body(mp_body, "b"; max_parts = 2)
-        nothing
-    catch e
-        e
-    end
-    @test Nitro.Core.Util.BodyParsers._too_many_parts(mp_err)
-    @test !Nitro.Core.Util.BodyParsers._too_many_parts(ErrorException("no delimiter found"))
+    # `parse_multipart_body` and its `max_parts` refusal message deliberately are NOT asserted here
+    # any more: `multipart` parses with Nitro's own parser since #965, and HTTP.jl's parser is now
+    # only the oracle of the differential test in test/multipart_parser_tests.jl, which calls it
+    # through its public name.
     # `_buffered_stream_request` deliberately is NOT asserted here any more. Until #17 Nitro
     # delegated its whole request build to it; the body cap replaced that call with a
     # reimplementation over supported API, so the reach is gone and canarying it would pin a
