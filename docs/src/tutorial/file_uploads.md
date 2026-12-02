@@ -92,6 +92,14 @@ end
 end # module UploadHandlers
 ```
 
+A body that is not well-formed `multipart/form-data` (a missing closing boundary, a part with no
+blank line after its headers, …) is a client error. The `Files`/`MultipartForm` extractors refuse
+it with a `400` before your handler runs; `multipart`, `getfiles`, `getpost` and `payload` throw a
+`ValidationError` where you call them, which Nitro answers with a `400` unless you catch it. A
+broken body no longer reads as an empty form. An empty result can still mean a request that names
+no boundary, or a part whose `Content-Disposition` has no quoted `name="…"` (such a part is skipped,
+as HTTP.jl and Go's `mime/multipart` skip it).
+
 ### Using the `Files` extractor
 
 For structured handlers, declare `Files{T}` parameters. Nitro parses the multipart body
@@ -228,6 +236,8 @@ This blocks the thread and causes client timeouts.
 
     The number of *parts* is capped separately: more than `serve(app; max_fields = …)` parts
     (default 1000) is a `400`. Raise it for a form that uploads more files than that at once.
+    A part whose header section is over 32 lines or 16 KiB is a `400` as well; real clients send
+    one or two headers per part, and this cap is not configurable.
 
 Instead, follow this **Stage & Work** pattern:
 

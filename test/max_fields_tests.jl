@@ -104,10 +104,10 @@ end
     @test @with(capped(0), length(json(big))) == 1001
     @test length(json(HTTP.Response(200, jobject(1001)))) == 1001
     @test length(json(HTTP.Response(200, jobject(1001)), Dict{String,Int})) == 1001
-    # HTTP.jl's multipart parser has a part cap of its own since 2.13, 1000 by default
-    # (JuliaWeb/HTTP.jl#1453), and refuses past it with a plain error -- which read as a malformed
-    # body, so 1001 parts bound as no fields at all instead of a 400, and lifting the cap did not
-    # lift HTTP's.
+    # The multipart part cap is the field cap. It was HTTP.jl's `max_parts` until #965 (refused with
+    # a plain error, JuliaWeb/HTTP.jl#1453, which once read as a malformed body: 1001 parts bound as
+    # no fields at all, and lifting the cap did not lift HTTP's); Nitro's own parser now refuses with
+    # a typed exception during its delimiter scan.
     mp(n) = HTTP.Request("POST", "/", MP_T, multipart_body(n))
     @test length(multipart(mp(1000))) == 1000
     err = try

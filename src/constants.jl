@@ -148,6 +148,15 @@ Override per server with `serve(max_fields = …)`; `0` means unlimited (#327).
 """
 const DEFAULT_MAX_FIELDS :: Int64 = 1000
 
+# The per-part header cap of the multipart parser (#965): a part whose header section holds more
+# than this many lines, or more than this many bytes (the blank line that ends it included), is
+# refused with a 400. Real clients send one or two headers per part (`Content-Disposition`, and
+# `Content-Type` for a file), so both numbers are generous for them and still bound what one
+# abusive part costs: the parser stops looking for the end of a part's headers at the byte cap
+# instead of scanning the whole part. HTTP.jl's parser has no such cap. Not configurable.
+const MULTIPART_MAX_PART_HEADERS :: Int = 32
+const MULTIPART_MAX_PART_HEADER_BYTES :: Int = 16 * 1024
+
 # Size above which a file is STREAMED rather than read into memory, by default: a mounted file
 # (#41) and `Res.file(req, path)` (#588) share it, so the two paths follow one rule.
 #

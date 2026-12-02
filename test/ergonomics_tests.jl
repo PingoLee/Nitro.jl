@@ -242,10 +242,18 @@ for ct in ("application/json", "application/problem+json", "APPLICATION/JSON; ch
     push!(cases, (ct, body))
 end
 mkreq(target, ct, body) = HTTP.Request("POST", target, isnothing(ct) ? [] : ["Content-Type" => ct], body)
+# A JSON or urlencoded body under a multipart type that names a boundary is a malformed multipart
+# body: since #965 it is refused with a ValidationError (a 400), where it used to read as no form.
+malformed_multipart(ct, body) = !isnothing(ct) && occursin("boundary=b", ct) && body in (JSONBODY, FORMBODY)
 
 @testset "the merge is the old one for every body and type" begin
     for (ct, body) in cases, target in ("/p/7", "/p/7?shared=query&q=1")
         req = mkreq(target, ct, body)
+        if malformed_multipart(ct, body)
+            @test_throws ValidationError payload(req)
+            @test_throws ValidationError oracle(req)
+            continue
+        end
         got = payload(req)
         @test got == oracle(req)
     end
@@ -264,7 +272,11 @@ end
     end; method = "POST"))
     for (ct, body) in cases
         r = internalrequest(app, mkreq("/p/7?shared=query&q=1", ct, body))
-        @test (r.status, Nitro.text(r)) == (200, "same")
+        if malformed_multipart(ct, body)
+            @test r.status == 400
+        else
+            @test (r.status, Nitro.text(r)) == (200, "same")
+        end
     end
 end
 

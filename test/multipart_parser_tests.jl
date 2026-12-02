@@ -1,0 +1,474 @@
+# Nitro's own multipart/form-data parser (#965, stage 1 of #964), against HTTP.jl's as the oracle.
+#
+# `multipart(req)` used to hand the body to `HTTP.parse_multipart_body`; it now runs
+# `Util.multipart_parts` (`src/utilities/multipart.jl`). The rule is parity with HTTP 2.16: every
+# body HTTP's parser accepts parses to the same parts, and every body it throws on is refused --
+# a `400` through `multipart`, where it used to be "no fields". The one new refusal is the per-part
+# header cap.
+#
+# The cases in the first item are ported from HTTP.jl's own tests (`test/http_forms_tests.jl`,
+# `test/http_multipart_tests.jl`, HTTP 2.16.0), which are MIT-licensed:
+# Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors (see LICENSE.md).
+
+@testsetup module MultipartFixtures
+using HTTP
+using Nitro
+using Nitro.Core.Util: multipart_parts, MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts
+
+export CURL_BOUNDARY, CURL_BODY, CHROMIUM_BOUNDARY, CHROMIUM_BODY, nitro_parts, http_parts,
+       mp_request, REFUSED
+
+# Captured on the test machine from curl 8.5.0, with
+#   curl -F 'title=Quarterly report' -F $'note=line one\nline two' -F 'report=@report.csv;type=text/csv' \
+#        -F 'image=@pixel.png' -F 'empty=' http://127.0.0.1:<port>/upload
+# against a raw `nc -l` listener; the request head is stripped.
+const CURL_BOUNDARY = "------------------------jKDVE9yGeVFk0dPOh8v6u7"
+const CURL_BODY = Vector{UInt8}("--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nQuarterly report\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\nline two\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"report\"; filename=\"report.csv\"\r\nContent-Type: text/csv\r\n\r\nid,name\n1,widget\r\n2,gadget\n\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\x00\x01\xff\xfe\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7--\r\n")
+
+# A browser `FormData` body. Chromium could not be run headless on the machine these fixtures were
+# made on (its shell lacks libasound), so this one is BUILT BY HAND in the shape Chromium's
+# `FormData` encoder produces (Blink `FormDataEncoder`): a `----WebKitFormBoundary` + 16
+# alphanumerics boundary, a string value's line breaks normalized to CRLF, `"` in a name or
+# filename escaped as `%22` and CR/LF as `%0D%0A`, a `Content-Type` only on a file, repeated names
+# kept in order, and a CRLF after the closing delimiter.
+const CHROMIUM_BOUNDARY = "----WebKitFormBoundaryq3hX9vLm2RtY7cKp"
+const CHROMIUM_BODY = let d = "--" * CHROMIUM_BOUNDARY
+    Vector{UInt8}(
+        d * "\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nQuarterly report\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\r\nline two\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"report\"; filename=\"report.csv\"\r\nContent-Type: text/csv\r\n\r\nid,name\n1,widget\r\n2,gadget\n\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\x00\x01\xff\xfe\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\na\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nb\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"say %22hi%22\"\r\n\r\nquoted\r\n" *
+        d * "\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n" *
+        d * "--\r\n")
+end
+
+const REFUSED = :refused
+
+# Each parser's answer as `(name, filename or nothing, content type, bytes)` per part, or
+# `REFUSED` when it throws. Nitro's refusals are its own exception types only: anything else is a
+# bug and propagates out of the test.
+function nitro_parts(bytes::AbstractVector{UInt8}, boundary::AbstractString; max_parts::Int = 0)
+    parts = try
+        multipart_parts(bytes, boundary, max_parts)
+    catch e
+        e isa Union{MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts} || rethrow()
+        return REFUSED
+    end
+    return [(p.name, p.has_filename ? p.filename : nothing, p.content_type, Vector{UInt8}(bytes[p.range]))
+            for p in parts]
+end
+
+function http_parts(bytes::AbstractVector{UInt8}, boundary::AbstractString; max_parts::Int = 0)
+    parts = try
+        HTTP.parse_multipart_body(bytes, boundary; max_parts)
+    catch e
+        e isa ErrorException || e isa ArgumentError || e isa BoundsError || e isa StringIndexError || rethrow()
+        return REFUSED
+    end
+    return [(p.name, p.filename, p.contenttype, read(p.data)) for p in parts]
+end
+
+mp_request(body, boundary) = HTTP.Request("POST", "/upload",
+    ["Content-Type" => "multipart/form-data; boundary=$boundary"], body)
+end # module MultipartFixtures
+
+@testitem "Multipart parser -- HTTP.jl's multipart cases, ported (#965)" tags=[:core] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using HTTP
+using Nitro
+
+# `_multipart_fixture_body` / `_multipart_extended_fixture_body` (http_forms_tests.jl).
+b = "--------------------------918073721150061572809433"
+fixture = Vector{UInt8}(join([
+    "--$b",
+    "Content-Disposition: form-data; name=\"namevalue\"; filename=\"multipart.txt\"",
+    "Content-Type: text/plain",
+    "",
+    "not much to say",
+    "--$b",
+    "Content-Disposition: form-data; name=\"key1\"",
+    "",
+    "1",
+    "--$b",
+    "Content-Disposition: form-data; name=\"json_file\"; filename=\"payload.json\"",
+    "Content-Type: application/json",
+    "",
+    "{\"data\": [\"this is json data\"]}",
+    "--$b",
+    "content-type: text/plain",
+    "content-disposition: form-data; name=\"key3\"",
+    "",
+    "This file has lower-cased content- keys, and disposition comes second.",
+    "--$b--",
+    "",
+], "\r\n"))
+parts = nitro_parts(fixture, b)
+@test parts == [
+    ("namevalue", "multipart.txt", "text/plain", Vector{UInt8}("not much to say")),
+    ("key1", nothing, "text/plain", Vector{UInt8}("1")),
+    ("json_file", "payload.json", "application/json", Vector{UInt8}("{\"data\": [\"this is json data\"]}")),
+    ("key3", nothing, "text/plain", Vector{UInt8}("This file has lower-cased content- keys, and disposition comes second.")),
+]
+@test parts == http_parts(fixture, b)
+form = multipart(mp_request(fixture, b))
+fields(f::FormFile) = (f.name, f.filename, f.content_type, f.data)
+@test fields(form["namevalue"]) == ("namevalue", "multipart.txt", "text/plain", Vector{UInt8}("not much to say"))
+@test form["key1"] == "1" && form["key3"] == "This file has lower-cased content- keys, and disposition comes second."
+
+# "parse_multipart_chunk: disposition without name" (http_multipart_tests.jl): skipped.
+nameless = Vector{UInt8}(join([
+    "--skipbnd",
+    "Content-Disposition: form-data; filename=\"nameless.txt\"",
+    "Content-Type: text/plain",
+    "",
+    "should be skipped",
+    "--skipbnd",
+    "Content-Disposition: form-data; name=\"kept\"",
+    "Content-Type: text/plain",
+    "",
+    "kept value",
+    "--skipbnd--",
+    "",
+], "\r\n"))
+@test nitro_parts(nameless, "skipbnd") == [("kept", nothing, "text/plain", Vector{UInt8}("kept value"))]
+@test nitro_parts(nameless, "skipbnd") == http_parts(nameless, "skipbnd")
+
+# Parts without headers (RFC 2046, HTTP 2.15.3): no `Content-Disposition`, so no name, so skipped
+# in a form; the blank line after an empty header section is the first line of the content.
+for body in ("--BND\r\n\r\nbare-io\r\n--BND--\r\n", "--BND\r\n\r\n\r\n--BND--\r\n",
+             "--BND\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n\r\n--BND--\r\n", "--BND\r\n\r\n\r\nvalue\r\n--BND--\r\n")
+    @test nitro_parts(Vector{UInt8}(body), "BND") == []
+    @test http_parts(Vector{UInt8}(body), "BND") == []
+end
+
+# "multipart part headers quote names and reject CR/LF" (http_forms_tests.jl): HTTP.Form escapes.
+form = HTTP.Form([
+    "file" => HTTP.Multipart("x\"; name=\"is_admin", IOBuffer("data"), "text/plain"),
+    "a\r\nContent-Type: evil/type" => "v",
+])
+body = read(form)
+boundary = last(split(HTTP.content_type(form), "boundary="))
+@test nitro_parts(body, boundary) == [
+    ("file", "x%22; name=%22is_admin", "text/plain", Vector{UInt8}("data")),
+    ("a%0D%0AContent-Type: evil/type", nothing, "text/plain", Vector{UInt8}("v")),
+]
+@test nitro_parts(body, boundary) == http_parts(body, boundary)
+
+# "multipart byte-vector values are sent as their bytes" (http_forms_tests.jl).
+bytes = UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x00, 0xff]
+form = HTTP.Form(["raw" => bytes, "view" => view(bytes, 2:4), "units" => codeunits("hé"), "n" => 1])
+body = read(form)
+boundary = last(split(HTTP.content_type(form), "boundary="))
+@test [p[4] for p in nitro_parts(body, boundary)] == [bytes, bytes[2:4], Vector{UInt8}("hé"), Vector{UInt8}("1")]
+@test nitro_parts(body, boundary) == http_parts(body, boundary)
+
+# A body that is only its closing delimiter has no parts; so has one whose only part is skipped.
+@test nitro_parts(Vector{UInt8}("--b--\r\n"), "b") == [] == http_parts(Vector{UInt8}("--b--\r\n"), "b")
+
+# The part cap counts delimiters, nameless parts included, before any part is built (`0` lifts it).
+three = Vector{UInt8}("--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b\r\n\r\nskipped\r\n" *
+                      "--b\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n3\r\n--b--\r\n")
+@test length(nitro_parts(three, "b"; max_parts = 3)) == 2
+@test nitro_parts(three, "b"; max_parts = 2) === REFUSED
+@test http_parts(three, "b"; max_parts = 2) === REFUSED
+@test length(nitro_parts(three, "b"; max_parts = 0)) == 2
+@test_throws Nitro.Core.Util.MultipartTooManyParts Nitro.Core.Util.multipart_parts(three, "b", 2)
+end
+
+@testitem "Multipart parser -- real clients parse as HTTP.jl parses them (#965)" tags=[:core] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using HTTP
+using Nitro
+
+csv = Vector{UInt8}("id,name\n1,widget\r\n2,gadget\n")
+png = UInt8[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0xff, 0xfe]
+
+# curl -F (captured).
+parts = nitro_parts(CURL_BODY, CURL_BOUNDARY)
+@test parts == http_parts(CURL_BODY, CURL_BOUNDARY)
+@test parts == [
+    ("title", nothing, "text/plain", Vector{UInt8}("Quarterly report")),
+    ("note", nothing, "text/plain", Vector{UInt8}("line one\nline two")),
+    ("report", "report.csv", "text/csv", csv),
+    ("image", "pixel.png", "image/png", png),
+    ("empty", nothing, "text/plain", UInt8[]),
+]
+form = multipart(mp_request(CURL_BODY, CURL_BOUNDARY))
+@test form["title"] == "Quarterly report" && form["empty"] == ""
+@test (form["report"].name, form["report"].filename, form["report"].content_type, form["report"].data) ==
+      ("report", "report.csv", "text/csv", csv)
+@test form["image"].data == png
+
+# A browser's FormData (hand-built in Chromium's shape, see the fixture).
+parts = nitro_parts(CHROMIUM_BODY, CHROMIUM_BOUNDARY)
+@test parts == http_parts(CHROMIUM_BODY, CHROMIUM_BOUNDARY)
+@test [p[1] for p in parts] == ["title", "note", "report", "image", "attachments", "attachments", "say %22hi%22", "empty"]
+@test parts[2][4] == Vector{UInt8}("line one\r\nline two")
+form = multipart(mp_request(CHROMIUM_BODY, CHROMIUM_BOUNDARY))
+@test [f.filename for f in form["attachments"]] == ["a.txt", "b.txt"]
+@test form["image"].data == png
+
+# Julia's own HTTP.Form, built here, with a file, a text field and binary bytes.
+form = HTTP.Form(["title" => "Quarterly report",
+                  "report" => HTTP.Multipart("report.csv", IOBuffer(csv), "text/csv"),
+                  "image" => HTTP.Multipart("pixel.png", IOBuffer(png), "image/png")])
+body = read(form)
+boundary = last(split(HTTP.content_type(form), "boundary="))
+parts = nitro_parts(body, boundary)
+@test parts == http_parts(body, boundary)
+@test parts == [("title", nothing, "text/plain", Vector{UInt8}("Quarterly report")),
+                ("report", "report.csv", "text/csv", csv),
+                ("image", "pixel.png", "image/png", png)]
+end
+
+@testitem "Multipart parser -- differential against HTTP.parse_multipart_body (#965)" tags=[:core, :security] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using HTTP
+using Random
+
+# Nitro's parser and HTTP.jl's must agree on every body: the same parts, or both refusing. A
+# divergence fails this item until it is classified below, with a reason, as "Nitro right" or fixed
+# in Nitro (#964's security watch). The corpus: the fixtures, generated bodies, and mutations of
+# them that break the framing. Bodies stay under the per-part header cap, Nitro's one refusal
+# HTTP.jl does not have; that cap has its own item.
+
+# Each entry: (description, predicate on (bytes, boundary, nitro answer, http answer), reason).
+const CLASSIFIED_DIVERGENCES = Tuple{String, Function, String}[]
+
+const BCHARS = collect("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?")
+const NAMECHARS = collect("abcdefghijklmnopqrstuvwxyz0123456789_-. []")
+
+randstr(rng, chars, lo, hi) = String(rand(rng, chars, rand(rng, lo:hi)))
+
+function header_case(rng, s)
+    r = rand(rng, 1:3)
+    return r == 1 ? s : r == 2 ? lowercase(s) : uppercase(s)
+end
+
+function random_content(rng, boundary)
+    pieces = String[]
+    for _ in 1:rand(rng, 0:4)
+        k = rand(rng, 1:6)
+        push!(pieces, k == 1 ? randstr(rng, BCHARS, 0, 40) :
+                      k == 2 ? "\r\n" :
+                      k == 3 ? String(rand(rng, UInt8, rand(rng, 0:64))) :
+                      k == 4 ? "--" * boundary[1:max(0, length(boundary) - 1)] :   # boundary-like, never the boundary
+                      k == 5 ? "\r\n\r\n" : "\n")
+    end
+    bytes = Vector{UInt8}(join(pieces))
+    # Random bytes could spell the delimiter by chance; keep the generated body well-formed.
+    delimiter = Vector{UInt8}("\r\n--" * boundary)
+    while !isnothing(findfirst(delimiter, bytes))
+        bytes = bytes[1:end-1]
+    end
+    return bytes
+end
+
+function random_part(rng, boundary)
+    kind = rand(rng, 1:10)
+    content = random_content(rng, boundary)
+    kind == 1 && return vcat(Vector{UInt8}("\r\n"), content)                  # no headers at all
+    lines = String[]
+    name = randstr(rng, NAMECHARS, 0, 12)
+    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, (" ", "", "\t")) * "form-data;" *
+                  rand(rng, (" ", "", "  "))
+    if kind == 2                                                               # disposition without a name
+        disposition *= "filename=\"" * name * ".bin\""
+    elseif kind == 3                                                           # no disposition at all
+        disposition = ""
+    elseif kind == 4                                                           # a flag before the name
+        disposition *= "inline; name=\"" * name * "\""
+    else
+        disposition *= "name=\"" * name * "\""
+        rand(rng) < 0.5 && (disposition *= "; filename=\"" * randstr(rng, NAMECHARS, 0, 10) * "\"")
+    end
+    isempty(disposition) || push!(lines, disposition)
+    if rand(rng) < 0.5
+        push!(lines, header_case(rng, "Content-Type") * ": " * rand(rng, ("text/plain", "application/octet-stream",
+              "image/png", "text/csv; charset=utf-8", "application/json")))
+    end
+    rand(rng) < 0.2 && push!(lines, "X-Extra: " * randstr(rng, BCHARS, 0, 10))
+    rand(rng) < 0.5 && reverse!(lines)
+    isempty(lines) && push!(lines, "X-Only: 1")
+    return vcat(Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n"), content)
+end
+
+function random_body(rng)
+    boundary = randstr(rng, BCHARS, 1, 70)
+    d = "--" * boundary
+    io = IOBuffer()
+    rand(rng) < 0.2 && write(io, randstr(rng, BCHARS, 0, 30) * "\r\n")        # a preamble
+    for _ in 1:rand(rng, 0:6)
+        write(io, d, rand(rng, ("", "", "", " ", "\t ")), "\r\n")         # transport padding too
+        write(io, random_part(rng, boundary))
+        write(io, "\r\n")
+    end
+    write(io, d, "--", rand(rng, ("", " ", "\t ")), "\r\n")
+    rand(rng) < 0.2 && write(io, randstr(rng, BCHARS, 0, 30))                  # an epilogue
+    return take!(io), boundary
+end
+
+function mutate(rng, bytes::Vector{UInt8}, boundary)
+    k = rand(rng, 1:7)
+    isempty(bytes) && return bytes
+    if k == 1                                                                  # truncated
+        return bytes[1:rand(rng, 0:length(bytes)-1)]
+    elseif k == 2                                                              # one CRLF becomes a bare LF
+        crlfs = findall(Vector{UInt8}("\r\n"), bytes)
+        isempty(crlfs) && return bytes
+        r = rand(rng, crlfs)
+        return vcat(bytes[1:first(r)-1], bytes[last(r):end])
+    elseif k == 3                                                              # every CRLF a bare LF
+        return Vector{UInt8}(replace(String(copy(bytes)), "\r\n" => "\n"))
+    elseif k == 4                                                              # the closing CRLF dropped
+        return endswith(String(copy(bytes)), "\r\n") ? bytes[1:end-2] : bytes
+    elseif k == 5                                                              # a header terminator dropped
+        r = findnext(Vector{UInt8}("\r\n\r\n"), bytes, 3)
+        return isnothing(r) ? bytes : vcat(bytes[1:first(r)+1], bytes[last(r)+1:end])
+    elseif k == 6                                                              # the delimiter mid-line
+        at = rand(rng, 1:length(bytes))
+        return vcat(bytes[1:at], Vector{UInt8}("x--" * boundary * "\r\n"), bytes[at+1:end])
+    else                                                                       # one byte flipped
+        out = copy(bytes)
+        out[rand(rng, eachindex(out))] = rand(rng, UInt8)
+        return out
+    end
+end
+
+corpus = Tuple{Vector{UInt8}, String}[(CURL_BODY, CURL_BOUNDARY), (CHROMIUM_BODY, CHROMIUM_BOUNDARY)]
+rng = Random.Xoshiro(965)
+for _ in 1:600
+    push!(corpus, random_body(rng))
+end
+for i in 1:600
+    body, boundary = corpus[rand(rng, 1:length(corpus))]
+    push!(corpus, (mutate(rng, body, boundary), boundary))
+end
+# A part cap on some of them, the same for both parsers.
+caps = [rand(rng) < 0.15 ? rand(rng, 1:4) : 0 for _ in corpus]
+
+accepted = refused = with_parts = 0
+unclassified = String[]
+for ((body, boundary), cap) in zip(corpus, caps)
+    ours = nitro_parts(body, boundary; max_parts = cap)
+    theirs = http_parts(body, boundary; max_parts = cap)
+    # The parser takes any `AbstractVector{UInt8}`: an offset view and a string's code units must
+    # answer exactly as the `Vector` does.
+    padded = vcat(UInt8[0x2d, 0x0d], body)
+    @test nitro_parts(view(padded, 3:length(padded)), boundary; max_parts = cap) == ours
+    @test nitro_parts(codeunits(String(copy(body))), boundary; max_parts = cap) == ours
+    if ours == theirs
+        ours === REFUSED ? (refused += 1) : (accepted += 1)
+        ours !== REFUSED && !isempty(ours) && (with_parts += 1)
+        continue
+    end
+    any(((_, pred, _),) -> pred(body, boundary, ours, theirs), CLASSIFIED_DIVERGENCES) && continue
+    length(unclassified) < 5 && push!(unclassified,
+        "boundary=$(repr(boundary)) cap=$cap body=$(repr(String(copy(body)))) nitro=$(repr(ours)) http=$(repr(theirs))")
+end
+@test isempty(unclassified)
+isempty(unclassified) || foreach(println, unclassified)
+# The corpus exercises both sides: many bodies accepted (most with parts to compare), many refused.
+@test accepted >= 500
+@test with_parts >= 300
+@test refused >= 250
+end
+
+@testitem "Multipart -- a malformed body is a 400 through every reader, not an empty form (#965)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using HTTP
+using Nitro
+using Nitro: App
+
+# Public API only, so this item also runs against the code before #965, where each malformed
+# body below bound as an empty form (200 through `getpost`) instead of a 400.
+mp_request(body, boundary) = HTTP.Request("POST", "/upload",
+    ["Content-Type" => "multipart/form-data; boundary=$boundary"], body)
+
+b = "XyZb0und"
+d = "--$b"
+named(n, v) = "$d\r\nContent-Disposition: form-data; name=\"$n\"\r\n\r\n$v\r\n"
+good = named("title", "ok") * "$d--\r\n"
+
+# Shapes HTTP 2.16's parser throws on (checked against it below), so Nitro refuses them.
+malformed = [
+    "no boundary delimiter" => "garbage",
+    "a missing closing delimiter" => named("title", "ok"),
+    "a delimiter not followed by CRLF" => named("title", "ok") * "$d--",
+    "a part with no blank line after its headers" => "$d\r\nContent-Disposition: form-data; name=\"title\"\r\nok\r\n$d--\r\n",
+    "an empty part" => "$d\r\n$d--\r\n",
+    "a delimiter inside a line" => named("title", "ok x$d\r\nmore") * "$d--\r\n",
+    "bare LF line breaks" => replace(good, "\r\n" => "\n"),
+]
+for (what, body) in malformed
+    # HTTP.jl refuses each one -- parity decides what is malformed.
+    @test try
+        HTTP.parse_multipart_body(Vector{UInt8}(body), b); false
+    catch
+        true
+    end
+end
+
+struct Upload965
+    title :: String
+end
+
+app = App()
+urlpatterns(app, "",
+    path("/post", req -> Res.json(getpost(req)); method = "POST"),
+    path("/files", (req, f::Files{Vector{FormFile}}) -> string(length(f.payload)); method = "POST"),
+    path("/form", (req, u::MultipartForm{Upload965}) -> u.payload.title; method = "POST"))
+ask(target, body) = internalrequest(app, mp_request(body, b) |> r -> (r.target = target; r))
+
+@test ask("/post", good).status == 200
+@test ask("/form", good).status == 200 && String(ask("/form", good).body) == "ok"
+
+for (what, body) in malformed
+    # `multipart` itself throws a ValidationError naming what is wrong, and no body bytes.
+    err = try
+        multipart(mp_request(body, b)); nothing
+    catch e
+        e
+    end
+    @test err isa ValidationError
+    err isa ValidationError && @test occursin("malformed", err.msg) && !occursin("title", err.msg)
+    for target in ("/post", "/files", "/form")
+        @test ask(target, body).status == 400
+    end
+end
+
+# The per-part header cap: 32 header lines and 16 KiB of header section, Nitro's own refusal.
+many = "$d\r\nContent-Disposition: form-data; name=\"title\"\r\n" * join(("X-H$i: v" for i in 1:31), "\r\n") *
+       "\r\n\r\nok\r\n$d--\r\n"
+@test length(multipart(mp_request(many, b))) == 1                      # 32 header lines: admitted
+toomany = replace(many, "X-H1: v" => "X-H0: v\r\nX-H1: v")
+for target in ("/post", "/files", "/form")
+    @test ask(target, toomany).status == 400
+end
+err = try multipart(mp_request(toomany, b)); nothing catch e; e end
+@test err isa ValidationError && occursin("32 headers", err.msg)
+pad(n) = "$d\r\nContent-Disposition: form-data; name=\"title\"\r\nX-Pad: " * "a"^n * "\r\n\r\nok\r\n$d--\r\n"
+# The header section is the disposition line, the pad line and the blank line.
+fixed = ncodeunits("Content-Disposition: form-data; name=\"title\"\r\nX-Pad: \r\n\r\n")
+@test length(multipart(mp_request(pad(16384 - fixed), b))) == 1        # exactly 16 KiB: admitted
+err = try multipart(mp_request(pad(16384 - fixed + 1), b)); nothing catch e; e end
+@test err isa ValidationError && occursin("16384 bytes", err.msg)
+for target in ("/post", "/files", "/form")
+    @test ask(target, pad(16384 - fixed + 1)).status == 400
+end
+# HTTP.jl accepts both of those: the cap is the one refusal it does not have.
+@test length(HTTP.parse_multipart_body(Vector{UInt8}(toomany), b)) == 1
+@test length(HTTP.parse_multipart_body(Vector{UInt8}(pad(16384 - fixed + 1)), b)) == 1
+
+# A well-formed body over the part cap keeps today's 400 and message.
+# (`test/max_fields_tests.jl` holds the cap itself; this is the same 400 through all three readers.)
+over = join(named("f$i", "v") for i in 1:3) * "$d--\r\n"
+app.service.max_fields[] = 2
+for target in ("/post", "/files", "/form")
+    @test ask(target, over).status == 400
+end
+app.service.max_fields[] = 1000
+end

@@ -6,6 +6,7 @@ using Dates: Dates
 using UUIDs: UUID
 using ..Util
 using ..Util: TypeMemo, memoized, reset!
+using ..Util: multipart_parts, MultipartTooManyParts, MultipartMalformed, MultipartHeaderTooLarge
 using ...Errors: is_unrecoverable, ValidationError
 using ...Constants: request_max_fields
 
@@ -681,10 +682,6 @@ end
 @noinline _throw_too_many_fields(source::String, cap::Int) =
     throw(ValidationError("$source has more than $cap fields"))
 
-# HTTP.jl refuses a multipart body past `max_parts` with a plain `error` (JuliaWeb/HTTP.jl#1453),
-# so its message is the only mark; test/http_internals_contract_tests.jl pins it.
-_too_many_parts(e)::Bool =
-    e isa ErrorException && startswith(e.msg, "multipart body has more than max_parts")
 
 """
     _check_field_count(s, source) -> nothing
@@ -921,29 +918,22 @@ end
 
 
 # Copy one part's bytes out of the body in 1 MiB chunks, reaching a safepoint between them (#588).
-# `read(part.data)` copies the whole part in one call with no safepoint: at 64 MiB that is ~35 ms
-# during which a collection, once requested, waits with every other thread already stopped
-# (28 ms per GC, measured). Chunked, the wait is one chunk's copy (0.3 ms) and the copy itself is no
-# slower -- its cost is faulting in the fresh pages, not the loop. One allocation either way.
+# One copy of a 64 MiB part takes ~35 ms with no safepoint, during which a collection, once
+# requested, waits with every other thread already stopped (28 ms per GC, measured). Chunked, the
+# wait is one chunk's copy (0.3 ms) and the copy itself is no slower -- its cost is faulting in the
+# fresh pages, not the loop. One allocation either way.
 const _PART_COPY_CHUNK = 1 << 20
 
-# HTTP.jl hands each part over as an `IOBuffer` on a view of the body, so `bytesavailable` is the
-# whole part. Any other `IO` (a future HTTP.jl shape) falls back to the plain read rather than risk
-# a truncated part.
-_read_part(io::IO)::Vector{UInt8} = read(io)
-
-function _read_part(io::Base.GenericIOBuffer)::Vector{UInt8}
-    n = bytesavailable(io)
+function _copy_part(bytes::AbstractVector{UInt8}, range::UnitRange{Int})::Vector{UInt8}
+    n = length(range)
     out = Vector{UInt8}(undef, n)
     off = 0
     while off < n
         GC.safepoint()
         want = min(_PART_COPY_CHUNK, n - off)
-        got = readbytes!(io, view(out, off+1:off+want), want)
-        got == 0 && break
-        off += got
+        copyto!(out, off + 1, bytes, first(range) + off, want)
+        off += want
     end
-    off == n || resize!(out, off)
     return out
 end
 
@@ -958,6 +948,12 @@ to their values.
 - When the same field name appears more than once, the values are collected into a `Vector`.
 
 Returns an empty `Dict` if the request is not `multipart/form-data` or has no body.
+
+Throws a `ValidationError`, which a handler answers with a `400`, for a body that is not
+well-formed `multipart/form-data` (a missing closing boundary, a part with no blank line after its
+headers, …), for one with more parts than the field cap (`serve(max_fields = …)`), and for a part
+whose header section is over 32 lines or 16 KiB (#965). Before #965 a malformed body returned an
+empty `Dict`, the same answer as a form with no fields.
 
 # Examples
 
@@ -987,20 +983,20 @@ function multipart(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{For
     isnothing(boundary) && return result
     bytes = _body_view(req.body)
     isempty(bytes) && return result
-    # The part parser reads each part's headers through `pointer`, which wants dense memory.
-    bytes isa DenseVector{UInt8} || (bytes = collect(bytes))
 
-    # The field cap (#327) is HTTP's part cap too (JuliaWeb/HTTP.jl#1453): the boundary scan stops
-    # one part past it, before any part is built, and `0` lifts both. HTTP's own default is 1000,
-    # so it is always passed -- an app that raised or lifted the cap would otherwise get no parts.
+    # Nitro's own parser (#965), at parity with HTTP.jl's for every body HTTP accepts. The field
+    # cap (#327) is its part cap too: the delimiter scan stops one part past it, before any part
+    # is built, and `0` lifts both. A body HTTP.jl's parser rejects is a 400 here, never "no
+    # fields", so a handler cannot read a broken form as an empty one; so is a part over the
+    # header cap. Any other exception is a bug, and propagates.
     cap = request_max_fields()
     parts = try
-        HTTP.parse_multipart_body(bytes, boundary; max_parts = cap)
+        multipart_parts(bytes, boundary, cap)
     catch e
-        # A malformed multipart body is "no parts"; a corrupted process is not (#254).
-        is_unrecoverable(e) && rethrow()
-        _too_many_parts(e) && _throw_too_many_fields("The multipart body", cap)
-        return result
+        e isa MultipartTooManyParts && _throw_too_many_fields("The multipart body", cap)
+        e isa MultipartMalformed && throw(ValidationError("The multipart body is malformed: $(e.reason)"))
+        e isa MultipartHeaderTooLarge && throw(ValidationError("The multipart body is refused: $(e.reason)"))
+        rethrow()
     end
 
     # Collect files and text into separate, homogeneously-typed buckets. This
@@ -1013,11 +1009,11 @@ function multipart(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{For
     texts = Dict{String, Vector{String}}()
     for part in parts
         name = part.name
-        if !isnothing(part.filename) && !isempty(part.filename)
+        if part.has_filename && !isempty(part.filename)
             push!(get!(() -> FormFile[], files, name),
-                  FormFile(name, part.filename, part.contenttype, _read_part(part.data)))
+                  FormFile(name, part.filename, part.content_type, _copy_part(bytes, part.range)))
         else
-            push!(get!(() -> String[], texts, name), String(_read_part(part.data)))
+            push!(get!(() -> String[], texts, name), String(_copy_part(bytes, part.range)))
         end
     end
 

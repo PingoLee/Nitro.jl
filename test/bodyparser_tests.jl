@@ -1263,7 +1263,7 @@ end
 # could be written would pass against the unpatched code too. They are covered by
 # `is_unrecoverable`'s own contract and by the regression testitem below, which pins the half
 # that CAN break -- that ordinary malformed input still yields the empty default.
-@testitem "Body parsers -- malformed input still yields the empty default (#254)" tags=[:core] setup=[NitroCommon] begin
+@testitem "Body parsers -- malformed JSON and form input still yields the empty default (#254)" tags=[:core] setup=[NitroCommon] begin
 using HTTP
 using Nitro
 
@@ -1274,8 +1274,10 @@ using Nitro
 @test formdata(HTTP.Request("POST", "/f", [], "no-equals-sign")) == Dict{String,String}()
 @test formdata(HTTP.Request("POST", "/f", [], "a=1&b=2")) == Dict("a" => "1", "b" => "2")
 
-@test isempty(multipart(HTTP.Request("POST", "/m",
-    ["Content-Type" => "multipart/form-data; boundary=xyz"], "garbage")))
+# Except multipart (#965): a malformed multipart body is a 400, never an empty form, so a handler
+# cannot read a broken upload as "nothing uploaded". `test/multipart_parser_tests.jl` has the rest.
+@test_throws ValidationError multipart(HTTP.Request("POST", "/m",
+    ["Content-Type" => "multipart/form-data; boundary=xyz"], "garbage"))
 end
 
 @testitem "json(req, T) in a handler: a bad body is a 400, not a logged 500 (#326)" tags=[:core, :security] setup=[NitroCommon] begin
