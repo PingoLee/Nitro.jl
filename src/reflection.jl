@@ -375,7 +375,14 @@ function extract_struct_info(T::Type)
 end
 
 const KW_CONSTRUCTIBLE = TypeMemo()
-__init__() = reset!(KW_CONSTRUCTIBLE)
+# #984 spike: `NITRO_SPIKE_DEFAULTS=literal` runs a whole process (the test suite) in the literal-only
+# mode. Read at load, in `__init__`, never in the module body (CONTRIBUTING: no runtime side effects
+# in module bodies).
+function __init__()
+    reset!(KW_CONSTRUCTIBLE)
+    DEFAULTS_MODE[] = Symbol(get(ENV, "NITRO_SPIKE_DEFAULTS", "omit"))
+    return nothing
+end
 
 """
     kw_constructible(T) :: Bool
