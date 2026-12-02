@@ -60,12 +60,12 @@ Base.get(::BoundaryStore, ::String, default) =
     @testset "Custom Cookie Name" begin
         # Define a route with a custom cookie name
         urlpatterns("",
-            path("/custom", function(req, session = Session{User}("auth_token"))
+            path("/custom", function(req, session::Session{User})
                 if isnothing(session.payload)
                     return "Unauthorized"
                 end
                 return "ID: $(session.payload.id)"
-            end, method="GET"),
+            end, method="GET", cookie_names = (session = "auth_token",)),
         )
 
         req = Request("GET", "/custom", ["Cookie" => "auth_token=session-abc-123"])

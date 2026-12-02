@@ -116,8 +116,8 @@ when the route is registered.
 `claims_unauthorized` and `claims_denied` replace, for this route, the
 [`App`](@ref Nitro.Core.AppContext.App)'s denial factories of its
 [`Claims`](@ref Nitro.Core.Extractors.Claims) parameters: each a function
-`(req, reason) -> HTTP.Response`. One left out falls back to the `App`'s. A parameter default
-that carries its own, `c = Claims(T; denied = …)`, takes precedence over both.
+`(req, reason) -> HTTP.Response`. One left out falls back to the `App`'s. (A parameter default
+that carries its own, `c = Claims(T; denied = …)`, is refused at registration.)
 """
 function path(pattern::String, handler::Function;
     method::String = "GET",

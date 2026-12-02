@@ -1,6 +1,6 @@
 module Handlers
 using HTTP
-using ..Types: Nullable
+using ..Types: Nullable, BoundKeywords
 using ..Constants: SPECIAL_METHODS, TYPE_ALIASES
 # `getcontext` and `_upgrade_websocket!` are forward declarations in src/core.jl, above this
 # file's include -- the stub block exists precisely so submodules can bind Core names at include
@@ -12,6 +12,24 @@ export select_handler, first_arg_type
 # Union type of supported Handlers
 const HandlerArgType = Union{HTTP.Request, HTTP.WebSockets.WebSocket, HTTP.Stream}
 
+
+# ── Call assembly (#984, #987) ──────────────────────────────────────────────────────────────────
+#
+# `parameters` holds the bound positional values, then, when the handler has keywords bound from the
+# request, one `BoundKeywords` carrying them. Every argument is passed: a parameter the request did
+# not carry was bound to its literal default at registration, so the call is the same static call
+# whatever the request held.
+
+# `func(args...; extra...)`, without a keyword call when there are no keywords.
+@inline _call(func::F, args::Tuple, extra::NamedTuple) where {F} =
+    isempty(extra) ? func(args...) : func(args...; extra...)
+
+@inline function _invoke(func::F, arg, params::Tuple, extra::NamedTuple) where {F}
+    isempty(params) && return _call(func, (arg,), extra)
+    k = last(params)
+    k isa BoundKeywords && return _call(func, (arg, Base.front(params)...), merge(k.values, extra))
+    return _call(func, (arg, params...), extra)
+end
 
 """ 
 Determine how to call each handler based on the arguments it takes.
@@ -46,19 +64,19 @@ function get_invoker_strategy(has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path
     elseif has_path_params
         if has_req_kwarg && has_ctx_kwarg
             return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...; request=req, context=getcontext(req))
+                _invoke(func, arg, parameters, (; request=req, context=getcontext(req)))
             end
         elseif has_req_kwarg
             return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...; request=req)
+                _invoke(func, arg, parameters, (; request=req))
             end
         elseif has_ctx_kwarg
             return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...; context=getcontext(req))
+                _invoke(func, arg, parameters, (; context=getcontext(req)))
             end
         else
             return function (func::Function, arg::HandlerArgType, _::HTTP.Request, parameters::Nullable{Tuple})
-                func(arg, parameters...)
+                _invoke(func, arg, parameters, NamedTuple())
             end
         end
     else
