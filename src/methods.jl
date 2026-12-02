@@ -254,6 +254,12 @@ is explicit introspection, not accidental disclosure.)
   starts. These are a floor, not a replacement for your reverse proxy's own timeouts — see
   *Behind a Reverse Proxy* in the docs.
 
+`reuseaddr` and the four timeouts, in either spelling, are the only keywords forwarded to
+`HTTP.listen!`. Any keyword not listed here is an `ArgumentError` at this call, before anything
+starts, and the message names it (#963). That includes HTTP.jl's `invokelatest` (use
+`revise = :lazy` or `:eager` instead), its deprecated `readtimeout` (use `read_timeout`), and
+`queuesize`, which the server never used.
+
 Calling `serve` on an app that is **already serving** throws an `ArgumentError`: the second
 call would overwrite the running server's handle and strand its port. Terminate that app
 first, or give the second listener its own `App`. The same refusal holds while the app is still
@@ -1040,7 +1046,8 @@ end
 The keywords that decide the server's handler type are read: `middleware`, `handler`,
 `serialize`, `catch_errors`, `show_errors`, `access_log`, `access_log_query`, `access_log_skip`
 and `security_headers`. Every other keyword `serve` takes is accepted and ignored, so one
-`NamedTuple` serves both calls. **They must match the ones given to `serve`:** with a different
+`NamedTuple` serves both calls. A keyword `serve` refuses is refused here too, with the same
+`ArgumentError`, so the two calls cannot accept different keywords. **They must match the ones given to `serve`:** with a different
 middleware stack, or a flag given to one call and not the other, the workload compiles a type no
 server runs, nothing fails, and the first request compiles the loop again.
 

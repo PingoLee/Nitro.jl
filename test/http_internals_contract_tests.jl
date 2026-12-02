@@ -513,6 +513,12 @@ end
     # to land on this field, which `test/server_lifecycle_tests.jl` asserts against.
     @test :reuseaddr in fieldnames(HTTP.Server)
     @test fieldtype(HTTP.Server, :reuseaddr) === Bool
+    # `serve` forwards only an allowlist to `listen!` (`_LISTEN_KWARGS`, #963), and documents each
+    # keyword on it as a `serve` option. A release that dropped one from `listen!` would turn a
+    # documented `serve` keyword into a `MethodError` at bind time, after the App was mutated.
+    for k in Nitro.Core._LISTEN_KWARGS
+        @test hasmethod(HTTP.listen!, Tuple{Function, String, Int}, (k,))
+    end
 end
 
 @testset "swallow-deadline surface (src/core/transport.jl `_bound_swallow!`)" begin

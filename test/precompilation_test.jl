@@ -126,6 +126,13 @@ app = App()
 # A development shape is not warmed, and says so rather than warming the `:none` one.
 @test Nitro.precompile_server(app; middleware = (audit,), revise = :lazy) === false
 @test_throws "Invalid `revise` value :lazzy" Nitro.precompile_server(app; revise = :lazzy)
+# It refuses what `serve` refuses (#963), so a workload and the server it warms cannot accept
+# different keywords. The forwarded ones are accepted, as `serve` accepts them.
+for refused in (:invokelatest, :queuesize, :readtimeout, :made_up_option)
+    @test_throws "`$refused`" Nitro.precompile_server(app; NamedTuple{(refused,)}((true,))...)
+end
+@test Nitro.precompile_server(app; reuseaddr = true, read_header_timeout = 1, read_timeout = 2,
+                              idle_timeout = 3, write_timeout_ns = 4, allow_h2c = false) === true
 @test Base.ispublic(Nitro, :precompile_server)
 @test !Base.isexported(Nitro, :precompile_server)
 end

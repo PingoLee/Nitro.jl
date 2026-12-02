@@ -641,24 +641,110 @@ end
     @test Nitro.Core.preprocesskwargs(pairs((;)))[:reuseaddr] == !Sys.iswindows()
     @test Nitro.Core.preprocesskwargs(pairs((; reuseaddr = true)))[:reuseaddr]  === true
     @test Nitro.Core.preprocesskwargs(pairs((; reuseaddr = false)))[:reuseaddr] === false
-    # Existing behavior must survive the edit.
-    @test !haskey(Nitro.Core.preprocesskwargs(pairs((; queuesize = 100))), :queuesize)
 end
 
 @testset "the keywords serve hands listen! keep a concrete type (docs/design/juliac-trim.md §3)" begin
     # A `Dict{Symbol,Any}` here made the keyword call into `HTTP.listen!` one `juliac --trim`
     # cannot resolve. Each shape covers one branch: nothing passed, a default's `_ns` spelling
-    # (the default is skipped), an explicit value (the default is overridden), and a keyword
-    # `listen!` does not take, which must still reach it for its own `MethodError` (#525).
-    for kw in (pairs((;)), pairs((; idle_timeout_ns = 5, queuesize = 1)),
+    # (the default is skipped), an explicit value (the default is overridden), and every
+    # forwarded keyword at once. `@inferred` also shows the allowlist check (#963) folds: it works
+    # on the key names, which are part of the type, so it leaves nothing behind at run time.
+    for kw in (pairs((;)), pairs((; idle_timeout_ns = 5)),
                pairs((; reuseaddr = false, read_header_timeout = 0, read_timeout = 2.5)),
-               pairs((; parallel = true)))
+               pairs((; reuseaddr = true, read_header_timeout = 1, read_timeout = 2,
+                        idle_timeout = 3, write_timeout = 4, allow_h2c = false)),
+               pairs((; read_header_timeout_ns = 1, read_timeout_ns = 2, idle_timeout_ns = 3,
+                        write_timeout_ns = 4)))
         @test isconcretetype(only(Base.return_types(Nitro.Core.preprocesskwargs, (typeof(kw),))))
+        @test (@inferred Nitro.Core.preprocesskwargs(kw)) isa NamedTuple
     end
-    got = Nitro.Core.preprocesskwargs(pairs((; idle_timeout_ns = 5, read_timeout = 2.5, parallel = true)))
+    got = Nitro.Core.preprocesskwargs(pairs((; idle_timeout_ns = 5, read_timeout = 2.5)))
     @test got.idle_timeout_ns === 5 && !haskey(got, :idle_timeout)   # no default beside `_ns`
     @test got.read_header_timeout == Nitro.Core.Constants.DEFAULT_READ_HEADER_TIMEOUT_SECONDS
-    @test got.read_timeout === 2.5 && got.parallel === true && got.allow_h2c === false
+    @test got.read_timeout === 2.5 && got.allow_h2c === false
+    # A keyword off the list never reaches `listen!`, even through this function on its own.
+    @test_throws ArgumentError Nitro.Core.preprocesskwargs(pairs((; parallel = true)))
+end
+
+@testset "serve refuses a keyword it does not own, before anything starts (#963)" begin
+    # `serve` used to hand every keyword it did not know to `HTTP.listen!`, so each HTTP.jl minor
+    # could widen it: 2.16's `invokelatest` was accepted, and changed behavior. Now only the
+    # allowlist is forwarded. Each refusal must come at the call, with the `App` left exactly as
+    # it was and no port bound, so the caller can fix the call and serve again.
+    snapshot(ctx) = (ctx.service.phase[], ctx.service.server[], ctx.service.cookies[],
+                     ctx.service.external_url[], ctx.service.prefix[], ctx.service.max_fields[],
+                     ctx.service.shutdown_timeout[])
+    hints = (invokelatest = "revise", queuesize = "no request queue", readtimeout = "read_timeout",
+             made_up_option = "reuseaddr")
+    for (name, hint) in pairs(hints)
+        ctx = Nitro.Core.App()
+        Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[path("/x", req -> "x")])
+        before = snapshot(ctx)
+        port = get_free_port()
+        err = try
+            _serve(ctx, port; NamedTuple{(name,)}((true,))...)
+            nothing
+        catch e
+            e
+        end
+        try
+            @test err isa ArgumentError
+            msg = sprint(showerror, err)
+            @test occursin("`$name`", msg)
+            @test occursin(hint, msg)
+            # Every forwarded keyword is listed, so the message is the whole answer.
+            @test all(k -> occursin(String(k), msg), Nitro.Core._LISTEN_KWARGS)
+            @test snapshot(ctx) == before
+            @test !isopen(ctx.service)
+            # The port was never bound: binding it ourselves succeeds.
+            sock = Sockets.listen(Sockets.IPv4(HOST), port)
+            close(sock)
+            # And the App serves normally once the call is fixed.
+            srv = _serve(ctx, port)
+            @test isopen(srv)
+        finally
+            Nitro.Core.terminate(ctx)
+        end
+    end
+end
+
+@testset "every forwarded keyword reaches listen! (#963)" begin
+    # The other half of the allowlist: what it admits still lands on the `HTTP.Server`, which
+    # stores every timeout in nanoseconds.
+    ctx = Nitro.Core.App()
+    srv = _serve(ctx, get_free_port(); reuseaddr = false, read_header_timeout = 1,
+                 read_timeout = 2, idle_timeout = 3, write_timeout = 4)
+    try
+        @test srv.reuseaddr === false
+        @test srv.read_header_timeout_ns == 1_000_000_000
+        @test srv.read_timeout_ns == 2_000_000_000
+        @test srv.idle_timeout_ns == 3_000_000_000
+        @test srv.write_timeout_ns == 4_000_000_000
+    finally
+        Nitro.Core.terminate(ctx)
+    end
+    ctx2 = Nitro.Core.App()
+    srv2 = _serve(ctx2, get_free_port(); reuseaddr = true, read_header_timeout_ns = 5,
+                  read_timeout_ns = 6, idle_timeout_ns = 7, write_timeout_ns = 8)
+    try
+        @test srv2.reuseaddr === true
+        @test (srv2.read_header_timeout_ns, srv2.read_timeout_ns, srv2.idle_timeout_ns,
+               srv2.write_timeout_ns) == (5, 6, 7, 8)
+    finally
+        Nitro.Core.terminate(ctx2)
+    end
+end
+
+@testset "the keyword lists cover serve's whole signature (#963)" begin
+    # `precompile_server` accepts what `serve` owns and refuses the rest through
+    # `_SERVE_OWN_KWARGS`, a hand-kept copy of `serve`'s keywords. A keyword added to `serve` and
+    # not to the copy would make `precompile_server` refuse a valid `serve` call; this fails first.
+    m = only(methods(Nitro.Core.serve, (Nitro.Core.App,)))
+    declared = Set(filter(k -> !endswith(String(k), "..."), Base.kwarg_decl(m)))
+    pipeline = (:middleware, :handler, :serialize, :catch_errors, :show_errors, :access_log,
+                :access_log_query, :access_log_skip, :security_headers, :revise, :_won_run)
+    @test declared == Set((Nitro.Core._SERVE_OWN_KWARGS..., pipeline...))
+    @test isempty(intersect(Set(Nitro.Core._SERVE_OWN_KWARGS), Set(Nitro.Core._LISTEN_KWARGS)))
 end
 
 @testset "reuseaddr reaches the Server" begin
@@ -710,15 +796,13 @@ end
     end
     mentions(logs, pat) = any(r -> occursin(pat, string(r.message)), logs)
 
-    logs = serve_logs(; queuesize = 100)
-    @test any(r -> r.level == Base.CoreLogging.Warn &&
-                   occursin("queuesize", string(r.message)) &&
-                   occursin("serve()", string(r.message)), logs)
+    # `queuesize` used to be warned about and dropped; it is refused now (#963), before any
+    # record is logged.
+    @test_throws "`queuesize`" serve_logs(; queuesize = 100)
 
     # One thread is a valid deployment: nothing warns about it, on any thread count.
     logs = serve_logs()
     @test !mentions(logs, "thread available")
-    @test !mentions(logs, "queuesize")
 end
 
 @testset "serve() logs the no-GC-target warning in prod only, even with the banner off (#299)" begin
@@ -746,8 +830,9 @@ end
 end
 
 @testset "serve() has no `parallel` keyword: passing one is refused, and binds nothing (#525)" begin
-    # The per-request spawn is unconditional. No shim: the keyword falls through to HTTP.jl's
-    # `listen!`, whose MethodError names it -- the string the upgrading/ entry tells apps to grep.
+    # The per-request spawn is unconditional. No shim: the keyword used to fall through to HTTP.jl's
+    # `listen!`, whose MethodError named it. Since #963 `serve` refuses it at the call itself, with
+    # an `ArgumentError` that still names it, before the App is touched.
     ctx = Nitro.Core.App()
     port = get_free_port()
     try
@@ -757,8 +842,8 @@ end
         catch e
             e
         end
-        @test err isa MethodError
-        @test occursin("\"parallel\"", sprint(showerror, err))
+        @test err isa ArgumentError
+        @test occursin("`parallel`", sprint(showerror, err))
         @test ctx.service.server[] === nothing
         # The port is free again: a refused call leaves no listener behind.
         srv = _serve(ctx, port)
