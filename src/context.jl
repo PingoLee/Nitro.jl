@@ -12,7 +12,7 @@ using ..Constants: SHUTDOWN_TIMEOUT_SECONDS, DEFAULT_MAX_FIELDS, AbstractApp, Sh
 # The serve task, a shutdown and a Revise hook log what they caught as `loggable(e)`, never `e`:
 # each logs whatever reached it, and the rule holds everywhere in `src/` (#658).
 using ..Errors: loggable
-using ..Util: _locked
+using ..Util: _locked, _check_denial_factory, _claims_function, _claims_unauthorized, _claims_forbidden
 
 export App, EagerReviseService, Service, wait, close, isopen
 export set_extension!, get_extension, delete_extension!, has_extension
@@ -280,7 +280,8 @@ end
 end
 
 """
-    App(; mod = nothing, not_found = HTTP.Response(404), method_not_allowed = HTTP.Response(405)) -> App
+    App(; mod = nothing, not_found = HTTP.Response(404), method_not_allowed = HTTP.Response(405),
+        claims_unauthorized = <401 Unauthorized>, claims_denied = <403 Forbidden>) -> App
 
 A Nitro application: its own router, middleware, cookie config, lifecycle hooks and app
 context. Several can coexist in one process, each serving independently.
@@ -326,6 +327,15 @@ otherwise have to mutate that global.
   vary a miss per request, use a middleware that checks `route_missed(req)` on the response's
   way out. A miss outside `serve(prefix = …)` is the one it cannot reach: that is answered before
   any middleware passed to `serve`, a router or a route runs.
+- `claims_unauthorized`, `claims_denied`: the denial factories of every
+  [`Claims`](@ref Nitro.Core.Extractors.Claims) parameter in this app, each a function
+  `(req, reason) -> HTTP.Response`, the signature `BearerAuth`'s `unauthorized` and the guards'
+  `denied` take. `claims_unauthorized` answers a request with no token principal (reason
+  `:missing_credentials`), `claims_denied` one whose claims do not bind to the struct or fail its
+  `validate` (reason `:forbidden`). By default they answer `401` and a `403` that names the claim
+  that failed. A route overrides either one with
+  [`path`](@ref Nitro.Core.Routing.path)`(…; claims_unauthorized = …, claims_denied = …)`. Each is
+  read when a route is registered, so set them when the `App` is built.
 
 The remaining fields are internal: `service` holds the router and per-server state, and
 `app_context` carries the payload passed to `serve(context = ...)` — read that through
@@ -343,10 +353,20 @@ removed.
     # (`_handoff_copy` in src/core/transport.jl, #628).
     not_found          :: MissResponse = HTTP.Response(404)
     method_not_allowed :: MissResponse = HTTP.Response(405)
+    # The app-wide denial factories of every `Claims{T}` parameter (#988). Read once, when a route
+    # is registered, and overridden per route by `path(…; claims_unauthorized, claims_denied)`.
+    # `Function`, like the factory a `Claims` default carried before: it is called only on a
+    # denial, through `_deny`, which checks what it returns.
+    claims_unauthorized :: Function = _claims_unauthorized
+    claims_denied       :: Function = _claims_forbidden
 
-    function App(service, mod, app_context, not_found, method_not_allowed)
+    function App(service, mod, app_context, not_found, method_not_allowed,
+                 claims_unauthorized = _claims_unauthorized, claims_denied = _claims_forbidden)
         return new(service, mod, app_context, miss_response(:not_found, not_found),
-                   miss_response(:method_not_allowed, method_not_allowed))
+                   miss_response(:method_not_allowed, method_not_allowed),
+                   _check_denial_factory(_claims_function(claims_unauthorized, :claims_unauthorized),
+                                         :claims_unauthorized),
+                   _check_denial_factory(_claims_function(claims_denied, :claims_denied), :claims_denied))
     end
 end
 

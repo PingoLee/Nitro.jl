@@ -567,6 +567,24 @@ function _deny(f, req::HTTP.Request, reason::Symbol)::HTTP.Response
                         "it must return an `HTTP.Response`"))
 end
 
+# The built-in denial factories of `Claims{T}` (#515's contract): 401 when there is no token
+# principal, 403 when there is one whose claims do not bind. A module-level `const` response is
+# reuse-safe (nitro-core §4). The built-in `denied` is a sentinel as much as a factory: `extract`
+# recognizes it and builds its 403 per request instead, naming the claim that failed. They live
+# here, below `AppContext`, because `App(claims_unauthorized = …, claims_denied = …)` defaults to
+# them (#988); `Extractors` imports them.
+const CLAIMS_UNAUTHORIZED = HTTP.Response(401, "Unauthorized")
+
+# The `Claims` factory options (`App(claims_…)`, `path(…; claims_…)`) hold a `Function`, as a
+# `Claims(T; denied = …)` default did; a callable struct is refused by name here rather than by a
+# `TypeError` from the field.
+_claims_function(f::Function, ::Symbol) = f
+_claims_function(f, keyword::Symbol) = throw(ArgumentError(
+    "`$keyword` must be a function `(req::HTTP.Request, reason::Symbol) -> HTTP.Response`, " *
+    "got a $(typeof(f))"))
+_claims_unauthorized(::HTTP.Request, ::Symbol) = CLAIMS_UNAUTHORIZED
+_claims_forbidden(::HTTP.Request, ::Symbol) = HTTP.Response(403, "Forbidden")
+
 """
     own_response_headers(resp::HTTP.Response) -> HTTP.Response
 

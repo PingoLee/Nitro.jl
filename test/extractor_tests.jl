@@ -2388,3 +2388,207 @@ end
     end
 end
 end
+
+# -- #988 -----------------------------------------------------------------------------------
+#
+# The typed homes for what a default used to configure. A `Cookie{T}` parameter reads the cookie
+# named after it, and `path(…; cookie_names = …)` maps it to any other name, one that is not a Julia
+# identifier included. The mapping is checked at registration: a name that matches no cookie
+# parameter would otherwise leave the parameter reading its default cookie, silently.
+@testitem "Cookie{T} names come from the parameter, or from cookie_names (#988)" tags=[:core] setup=[NitroCommon] begin
+
+using Test
+using HTTP
+using Nitro
+using Nitro: App, Cookie
+
+prefs(req, theme::Cookie{String}) = Res.send(something(theme.value, "absent"))
+count_(req, n::Cookie{Int}) = Res.send(string(something(n.value, -1)))
+
+app = App(mod = @__MODULE__)
+urlpatterns(app, "",
+    path("/plain", prefs),
+    path("/renamed", prefs; cookie_names = (theme = "ui-theme",)),
+    path("/typed", count_; cookie_names = (n = "item-count",)),
+    include_routes("/group", [path("/renamed", prefs; cookie_names = (theme = "ui-theme",))])...,
+)
+get_(a, t, cookie = nothing) = internalrequest(a,
+    HTTP.Request("GET", t, isnothing(cookie) ? Pair{String,String}[] : ["Cookie" => cookie]))
+
+@testset "a Cookie{T} parameter reads the cookie named after it" begin
+    @test Nitro.text(get_(app, "/plain", "theme=blue")) == "blue"
+    @test Nitro.text(get_(app, "/plain", "ui-theme=blue")) == "absent"
+    @test Nitro.text(get_(app, "/plain")) == "absent"
+end
+
+@testset "cookie_names maps it to a name that is not an identifier" begin
+    @test Nitro.text(get_(app, "/renamed", "ui-theme=blue")) == "blue"
+    # The mapped name replaces the parameter's: a cookie called `theme` is not read.
+    @test Nitro.text(get_(app, "/renamed", "theme=blue")) == "absent"
+    @test Nitro.text(get_(app, "/renamed")) == "absent"
+    @test Nitro.text(get_(app, "/group/renamed", "ui-theme=blue")) == "blue"
+end
+
+@testset "the mapped cookie still parses as T" begin
+    @test Nitro.text(get_(app, "/typed", "item-count=7")) == "7"
+    @test get_(app, "/typed", "item-count=seven").status == 400
+end
+
+@testset "a sealed cookie opens under the mapped name" begin
+    sealed = App(mod = @__MODULE__)
+    configcookies(sealed; secret_key = "k"^32)
+    urlpatterns(sealed, "", path("/renamed", prefs; cookie_names = (theme = "ui-theme",)))
+    seal(name) = begin
+        res = HTTP.Response(200)
+        set_cookie!(sealed, res, name, "dark")
+        first(split(HTTP.header(res, "Set-Cookie"), ';'))
+    end
+    @test Nitro.text(get_(sealed, "/renamed", seal("ui-theme"))) == "dark"
+    # Sealed for the parameter's own name, then sent under the mapped one: it does not open.
+    wrong = replace(seal("theme"), r"^theme=" => "ui-theme=")
+    @test Nitro.text(get_(sealed, "/renamed", wrong)) == "absent"
+end
+
+@testset "cookie_names is refused at registration when it matches nothing" begin
+    bad = App(mod = @__MODULE__)
+    err = try
+        urlpatterns(bad, "", path("/x", prefs; cookie_names = (them = "ui-theme",)))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("'them'", err.msg) && occursin("/x", err.msg) && occursin("`theme`", err.msg)
+    refusal(r) = try
+        urlpatterns(bad, "", r)
+        nothing
+    catch e
+        e
+    end
+    # A parameter that is not a cookie is not a target either.
+    err = refusal(path("/y", (req, page::Int) -> "x"; cookie_names = (page = "p",)))
+    @test err isa ArgumentError && occursin("is not a Cookie{T} or Session{T}", err.msg)
+    # A default that already names the cookie and a mapping would disagree.
+    err = refusal(path("/z", (req, theme::Cookie{String} = Cookie("a", String)) -> "x";
+                       cookie_names = (theme = "b",)))
+    @test err isa ArgumentError && occursin("names its cookie twice", err.msg)
+end
+
+@testset "a cookie name a client cannot send is refused when the route is declared" begin
+    @test_throws ArgumentError path("/x", prefs; cookie_names = (theme = "ui theme",))
+    @test_throws ArgumentError path("/x", prefs; cookie_names = (theme = "",))
+    @test_throws ArgumentError path("/x", prefs; cookie_names = (theme = :ui,))
+end
+end
+
+# `Claims{T}`'s denial factories: an app-wide default on the `App`, a per-route override at
+# registration, and the built-in 401/403 under both. Each factory resolves on its own.
+@testitem "Claims{T} denial factories: route, then App, then built-in (#988)" tags=[:core, :auth, :security] setup=[NitroCommon] begin
+
+using Test
+using HTTP
+using Nitro
+using Nitro: App, Claims
+
+struct HomeClaims
+    sub::String
+    org_id::Int
+end
+# A callable struct with the factory signature, which the options refuse: they hold a `Function`.
+struct Callable end
+(::Callable)(req::HTTP.Request, reason::Symbol) = HTTP.Response(401)
+
+secret = jwtkey("home-secret")
+validator = Nitro.Auth.jwt_validator(secret)
+bearer(target, claims) = HTTP.Request("GET", target,
+    ["Authorization" => "Bearer $(Nitro.Auth.encode_jwt(claims, secret; expires_in = 60))"])
+deny(status) = (req, reason) -> Res.json(Dict("error" => String(reason)); status)
+h(req, c::Claims{HomeClaims}) = Res.send("org $(c.payload.org_id)")
+auth = [BearerAuth(validator)]
+good = Dict("sub" => "u1", "org_id" => 7)
+unbound = Dict("sub" => "u1")   # no `org_id`: the claims do not bind
+
+open_(a, t) = internalrequest(a, HTTP.Request("GET", t))
+call(a, t, claims) = internalrequest(a, bearer(t, claims))
+
+@testset "built-in: 401, and a 403 naming the claim" begin
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/x", h), path("/auth", h; middleware = auth))
+    @test open_(app, "/x").status == 401
+    r = call(app, "/auth", unbound)
+    @test r.status == 403
+    @test occursin("claim 'org_id'", Nitro.text(r))
+    @test Nitro.text(call(app, "/auth", good)) == "org 7"
+end
+
+@testset "App default replaces the built-in" begin
+    app = App(mod = @__MODULE__; claims_unauthorized = deny(418), claims_denied = deny(451))
+    urlpatterns(app, "", path("/x", h), path("/auth", h; middleware = auth))
+    r = open_(app, "/x")
+    @test r.status == 418 && Nitro.json(r) == Dict("error" => "missing_credentials")
+    r = call(app, "/auth", unbound)
+    @test r.status == 451 && Nitro.json(r) == Dict("error" => "forbidden")
+    @test Nitro.text(call(app, "/auth", good)) == "org 7"
+end
+
+@testset "per-route override beats the App, one factory at a time" begin
+    app = App(mod = @__MODULE__; claims_unauthorized = deny(418), claims_denied = deny(451))
+    urlpatterns(app, "",
+        path("/both", h; claims_unauthorized = deny(419), claims_denied = deny(452), middleware = auth),
+        path("/open-only", h; claims_unauthorized = deny(419)),
+        path("/open-only-auth", h; claims_unauthorized = deny(419), middleware = auth),
+        path("/denied-only", h; claims_denied = deny(452), middleware = auth),
+        include_routes("/group", [path("/x", h; claims_unauthorized = deny(420))])...)
+    @test call(app, "/both", unbound).status == 452
+    @test open_(app, "/open-only").status == 419
+    # `claims_denied` is not overridden on this route, so the App's applies.
+    @test call(app, "/open-only-auth", unbound).status == 451
+    @test call(app, "/denied-only", unbound).status == 452
+    @test open_(app, "/group/x").status == 420
+end
+
+@testset "per-route override over the built-in" begin
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/auth", h; claims_denied = deny(452), middleware = auth),
+                         path("/open", h; claims_denied = deny(452)))
+    @test call(app, "/auth", unbound).status == 452
+    # `claims_unauthorized` falls through to the built-in 401.
+    @test open_(app, "/open").status == 401
+end
+
+@testset "a parameter default's own factory still wins (until #984 refuses it)" begin
+    app = App(mod = @__MODULE__; claims_unauthorized = deny(418), claims_denied = deny(451))
+    own(req, c = Claims(HomeClaims; denied = deny(453))) = "x"
+    urlpatterns(app, "", path("/own", own; claims_denied = deny(452), middleware = auth),
+                         path("/own-open", own))
+    @test call(app, "/own", unbound).status == 453
+    # Its `unauthorized` is the built-in, so the App's replaces it.
+    @test open_(app, "/own-open").status == 418
+end
+
+@testset "a factory without the (req, reason) signature is refused" begin
+    @test_throws ArgumentError App(claims_unauthorized = req -> nothing)
+    @test_throws ArgumentError App(claims_denied = () -> nothing)
+    @test_throws ArgumentError path("/x", h; claims_denied = req -> nothing)
+    @test_throws ArgumentError path("/x", h; claims_unauthorized = 5)
+    # A callable struct is refused by name, not by a `TypeError` from the field.
+    err = try App(claims_denied = Callable()) catch e; e end
+    @test err isa ArgumentError && occursin("claims_denied", err.msg)
+    err = try path("/x", h; claims_unauthorized = Callable()) catch e; e end
+    @test err isa ArgumentError && occursin("claims_unauthorized", err.msg)
+end
+
+@testset "the denial call is static: the factory types are parameters of the strategy" begin
+    app = App(mod = @__MODULE__; claims_denied = deny(451))
+    details = Nitro.Core.parse_func_params("/x", h)
+    s = Nitro.Core.claims_strategy(app, only(details.info.args), Nitro.Core.RouteOptions())
+    @test isconcretetype(typeof(s))
+    @test typeof(s).parameters[2] === typeof(Nitro.Core.Util._claims_unauthorized)
+end
+
+@testset "a factory that returns no response fails closed" begin
+    app = App(mod = @__MODULE__; claims_unauthorized = (req, reason) -> nothing)
+    urlpatterns(app, "", path("/x", h))
+    @test open_(app, "/x").status == 500
+end
+end

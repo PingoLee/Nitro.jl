@@ -783,14 +783,18 @@ HTTP.jl also exports a `Cookie`, so in a module that has `using HTTP` too, write
 or import it explicitly (`using Nitro: Cookie`).
 
 The cookie is looked up by the **parameter name** (`theme` above). To read a cookie under
-another name, including one that is not a legal Julia identifier, give the parameter a
-`Cookie(name, T)` default:
+another name, including one that is not a legal Julia identifier, map the parameter to it where
+the route is declared, with `path(…; cookie_names = …)`:
 
 ```julia
-path("/prefs", function(req, theme::Cookie{String} = Cookie("ui-theme", String))
-    Res.json(Dict("theme" => something(theme.value, "light")))
-end)
+prefs(req, theme::Cookie{String}) = Res.json(Dict("theme" => something(theme.value, "light")))
+
+path("/prefs", prefs; cookie_names = (theme = "ui-theme",))
 ```
+
+A `cookie_names` entry that names no `Cookie` or `Session` parameter of the handler is refused when
+the route is registered. The older spelling, a `Cookie(name, T)` default
+(`theme::Cookie{String} = Cookie("ui-theme", String)`), still reads the named cookie.
 
 The default also carries an extractor-local validator, as it does for every other extractor:
 `Cookie("ui-theme", String, t -> t in ("light", "dark"))`. A present cookie that fails it is a
@@ -835,8 +839,10 @@ end)
 serve(context = store)   # the store the extractor reads from
 ```
 
-The session id comes from the cookie named `"session"` (decrypted when a cookie `secret_key` is
-configured); give the parameter a `Session("sid", T)` default to read another cookie name. The
+The session id comes from the cookie named `"session"`, whatever the parameter is called
+(decrypted when a cookie `secret_key` is configured). To read it from another cookie, map the
+parameter at registration: `path("/profile", profile; cookie_names = (session = "sid",))`. (The
+older `Session("sid", T)` default still works.) The
 id is looked up in the **app context**, which must be an
 [`AbstractSessionStore`](@ref)`{String}` such as `MemoryStore{String, User}`; it is read through
 `get_session`, so an expired entry counts as absent.
@@ -1860,8 +1866,9 @@ multipartbody(request::LazyRequest) = multipartbody(request.req)
 
 One route, as returned by `path`: the `pattern` (already converted from the Django-style
 `<int:id>` to the router's `{id}` form), the `handler`, the HTTP `methods` it answers, an
-optional reverse-lookup `name` (see `url`), optional route `middleware`, and the `type_hints`
-parsed from the pattern's converters (`<int:id>` → `id => Int`).
+optional reverse-lookup `name` (see `url`), optional route `middleware`, the `type_hints`
+parsed from the pattern's converters (`<int:id>` → `id => Int`), and the `cookie_names`,
+`claims_unauthorized` and `claims_denied` options `path` takes.
 
 A `RouteDefinition` registers nothing on its own. Pass it to `urlpatterns`, or collect several
 in a `Vector` and prefix them with `include_routes`.
@@ -1873,6 +1880,12 @@ in a `Vector` and prefix them with `include_routes`.
     name::Nullable{String} = nothing
     middleware::Nullable{Vector} = nothing
     type_hints::Dict{Symbol, Type} = Dict{Symbol, Type}()
+    # `path(…; cookie_names = (param = "cookie-name",))`, as a parameter => cookie name map (#988).
+    cookie_names::Dict{Symbol, String} = Dict{Symbol, String}()
+    # `path(…; claims_unauthorized, claims_denied)`: this route's `Claims{T}` denial factories, in
+    # place of the `App`'s (#988). `nothing` defers to the `App`.
+    claims_unauthorized::Nullable{Function} = nothing
+    claims_denied::Nullable{Function} = nothing
 end
 
 """

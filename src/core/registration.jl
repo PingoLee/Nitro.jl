@@ -173,7 +173,39 @@ end
 # `fieldnames(Any)` throws, so `Body{Any}`/`Json{Any}` could not even be registered (#327).
 bound_fieldnames(T) = isconcretetype(T) ? fieldnames(T) : ()
 
-function parse_func_params(route::String, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
+"""
+    refuse_unmatched_cookie_names(route, info, cookie_names)
+
+Throw an `ArgumentError` at registration for a `path(…; cookie_names = …)` entry that names no
+`Cookie{T}` or `Session{T}` parameter of the handler (#988): a typo there would otherwise leave the
+parameter reading its default cookie, silently. Also refused: an entry for a parameter whose
+default already names its cookie (`Cookie("ui-theme", T)`), since the two would disagree.
+"""
+function refuse_unmatched_cookie_names(route::String, info, cookie_names::Dict{Symbol, String})
+    isempty(cookie_names) && return nothing
+    cookie_params = Symbol[p.name for p in info.args if p.type <: Cookie || p.type <: Session]
+    for (name, cookie) in cookie_names
+        if name ∉ cookie_params
+            known = isempty(cookie_params) ? "it has none" :
+                    "it has " * join(("`$p`" for p in cookie_params), ", ")
+            throw(ArgumentError(
+                "cookie_names of route $route maps '$name' to the cookie \"$cookie\", but '$name' " *
+                "is not a Cookie{T} or Session{T} parameter of the handler ($known)"))
+        end
+        param = info.args[findfirst(p -> p.name === name, info.args)]
+        d = param.default
+        if param.hasdefault && (d isa Cookie || d isa Session) && !isempty(d.name)
+            throw(ArgumentError(
+                "Parameter '$name' of route $route names its cookie twice: its default reads " *
+                "\"$(d.name)\" and cookie_names maps it to \"$cookie\". Keep cookie_names and " *
+                "declare the parameter without a default, `$name::$(param.type)`"))
+        end
+    end
+    return nothing
+end
+
+function parse_func_params(route::String, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}(),
+                           options::RouteOptions = RouteOptions())
     info = splitdef(func, start=2)
     refuse_unevaluable_extractor_defaults(route, info)
 
@@ -235,6 +267,8 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
         end
     end
 
+    refuse_unmatched_cookie_names(route, info, options.cookie_names)
+
     if !isempty(route_params)
         missing_params = [
             route_param
@@ -252,13 +286,14 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
         querynames=querynames, headers=header_params,
         headernames=headernames, cookies=cookie_params,
         cookienames=cookienames, bodyargs=body_params,
-        bodynames=bodynames,
+        bodynames=bodynames, options=options,
     )
 end
 
-function register(ctx::App, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
+function register(ctx::App, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}(),
+                  options::RouteOptions = RouteOptions())
     route = Util._canonical_route(parse_route(httpmethod, route))
-    func_details = parse_func_params(route, func; type_hints)
+    func_details = parse_func_params(route, func; type_hints, options)
     registerhandler(ctx, ctx.service.router, httpmethod, route, func, func_details)
 end
 

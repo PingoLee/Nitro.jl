@@ -33,7 +33,8 @@ using UUIDs: UUID
 
 using ..AppContext: App
 using ..Types: Nullable, RouteDefinition, NamedRoute
-using ..Util: join_url_path, parseparam, _canonical_route
+using ..Util: join_url_path, parseparam, _canonical_route, _check_denial_factory, _claims_function
+using ..Cookies: _validate_cookie_name
 using ..Errors: is_unrecoverable
 using ..RouterHOF: genkey, process_middleware, publish_route_middleware!, _has_layers
 
@@ -98,18 +99,64 @@ is registered explicitly for the same path. That route wins whatever the registr
 `middleware` runs top-down in list order, after global middleware and the middleware of any
 [`include_routes`](@ref) group the route is in, so authenticate
 before you authorize: `middleware = [BearerAuth(validator), GuardMiddleware(login_required())]`.
+
+`cookie_names` maps a `Cookie{T}` or `Session{T}` parameter to the cookie it reads, for a name that
+is not the default: a `Cookie{T}` parameter reads the cookie named after it, and a `Session{T}`
+parameter the session id in the cookie `"session"`. A cookie name that is not a Julia identifier
+needs it:
+
+```julia
+prefs(req, theme::Cookie{String}) = Res.json(Dict("theme" => something(theme.value, "light")))
+path("/prefs", prefs; cookie_names = (theme = "ui-theme",))
+```
+
+A name in `cookie_names` that matches no `Cookie` or `Session` parameter of the handler is refused
+when the route is registered.
+
+`claims_unauthorized` and `claims_denied` replace, for this route, the
+[`App`](@ref Nitro.Core.AppContext.App)'s denial factories of its
+[`Claims`](@ref Nitro.Core.Extractors.Claims) parameters: each a function
+`(req, reason) -> HTTP.Response`. One left out falls back to the `App`'s. A parameter default
+that carries its own, `c = Claims(T; denied = …)`, takes precedence over both.
 """
-function path(pattern::String, handler::Function; 
+function path(pattern::String, handler::Function;
     method::String = "GET",
     methods::Nullable{Vector{String}} = nothing,
     name::Nullable{String} = nothing,
-    middleware::Nullable{Vector} = nothing)
-    
+    middleware::Nullable{Vector} = nothing,
+    cookie_names::NamedTuple = NamedTuple(),
+    claims_unauthorized = nothing,
+    claims_denied = nothing)
+
     nitro_path, type_hints = convert_django_path(pattern)
     http_methods = !isnothing(methods) ? methods : [method]
-    
-    return RouteDefinition(nitro_path, handler, http_methods, name, middleware, type_hints)
+
+    return RouteDefinition(;
+        pattern = nitro_path, handler, methods = http_methods, name, middleware, type_hints,
+        cookie_names = _cookie_names(cookie_names),
+        claims_unauthorized = _route_factory(claims_unauthorized, :claims_unauthorized),
+        claims_denied = _route_factory(claims_denied, :claims_denied))
 end
+
+# `cookie_names = (theme = "ui-theme",)` as the map `RouteDefinition` holds. Each value must be a
+# cookie name a client can send, checked here so a typo fails where the route is declared.
+function _cookie_names(names::NamedTuple)::Dict{Symbol, String}
+    out = Dict{Symbol, String}()
+    for (param, cookie) in pairs(names)
+        cookie isa AbstractString || throw(ArgumentError(
+            "cookie_names: the cookie name for parameter '$param' must be a String, got $(typeof(cookie))"))
+        out[param] = try
+            _validate_cookie_name(String(cookie))
+        catch e
+            e isa ArgumentError || rethrow()
+            throw(ArgumentError("cookie_names: the cookie name for parameter '$param' is not valid: $(e.msg)"))
+        end
+    end
+    return out
+end
+
+_route_factory(::Nothing, ::Symbol) = nothing
+_route_factory(f, keyword::Symbol) = _check_denial_factory(_claims_function(f, keyword), keyword)
 
 # ─── urlpatterns() — Group routes under a prefix ─────────────────────
 
@@ -161,9 +208,10 @@ logging, in `serve(middleware = ...)`.
 function include_routes(prefix::String, routes::Vector{RouteDefinition};
                         middleware::Nullable{Vector} = nothing)
     return [
-        RouteDefinition(
-            join_url_path(prefix, r.pattern),
-            r.handler, r.methods, r.name, _group_middleware(middleware, r.middleware), r.type_hints
+        RouteDefinition(;
+            pattern = join_url_path(prefix, r.pattern),
+            r.handler, r.methods, r.name, middleware = _group_middleware(middleware, r.middleware),
+            r.type_hints, r.cookie_names, r.claims_unauthorized, r.claims_denied
         )
         for r in routes
     ]
@@ -351,7 +399,9 @@ function register_route(ctx::App, prefix::String, route_def::RouteDefinition)
     # Call Core.register via the parent module
     core = parentmodule(Routing)
     for method in route_def.methods
-        core.register(ctx, method, full_path, route_def.handler; type_hints=route_def.type_hints)
+        core.register(ctx, method, full_path, route_def.handler; type_hints=route_def.type_hints,
+                      options = core.RouteOptions(route_def.cookie_names, route_def.claims_unauthorized,
+                                                  route_def.claims_denied))
     end
 end
 

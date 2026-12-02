@@ -10,7 +10,7 @@ using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded,
     is_multipart_form_media_type, is_form_media_type
 using ..Util: TypeMemo, memoized, reset!
 using ..Reflection: struct_builder, extract_struct_info, kw_construct, kw_constructible
-using ..Util: _check_denial_factory, _deny
+using ..Util: _check_denial_factory, _deny, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, is_unrecoverable
 # The Core stubs `getjson`/`getform`/`getprincipal` bind to (their bodies are in core/request.jl,
 # included later).
@@ -80,14 +80,10 @@ end
 
 ## Principal Extractors
 
-# The defaults of `Claims{T}`'s two denial factories (#515's contract): 401 when there is no token
-# principal, 403 when there is one whose claims do not bind. A module-level `const` response is
-# reuse-safe (nitro-core §4). The default `denied` is a sentinel as much as a factory: `extract`
-# recognizes it and builds its 403 per request instead, naming the claim that failed (see
-# `_claims_forbidden_response`).
-const CLAIMS_UNAUTHORIZED = HTTP.Response(401, "Unauthorized")
-_claims_unauthorized(::HTTP.Request, ::Symbol) = CLAIMS_UNAUTHORIZED
-_claims_forbidden(::HTTP.Request, ::Symbol) = HTTP.Response(403, "Forbidden")
+# The built-in denial factories of `Claims{T}` (`CLAIMS_UNAUTHORIZED`, `_claims_unauthorized`,
+# `_claims_forbidden`) are defined in `Util` (src/utilities/misc.jl), because `App` defaults to them
+# and loads before this module (#988). The built-in `denied` is a sentinel as much as a factory:
+# `_claims_forbidden_response` recognizes it and names the claim that failed.
 
 # Hand-written rather than `@extractor`: a `Claims` default also carries the two denial factories,
 # which `extract` reads off `param.default`. The bound value never needs them, so the
@@ -215,13 +211,19 @@ and the token it gets back has the same shape. The default `403` body names the 
 value: `Forbidden: claim 'org_id' is missing`, or `… is not of type Int64`. A failed validator is a
 `403` too, not the `400` other extractors answer, since the principal is not client input.
 
-Pass the app's own factories through the parameter's default, as in `BearerAuth` and the guards:
+Pass the app's own factories on the [`App`](@ref Nitro.Core.AppContext.App), for every `Claims`
+parameter in it, and override either one for a route at registration, as `BearerAuth` and the
+guards take theirs:
 
 ```julia
-report(req, claims = Claims(ApiClaims; unauthorized = UNAUTHORIZED, denied = UNAUTHORIZED)) = ...
+app = App(mod = @__MODULE__; claims_unauthorized = UNAUTHORIZED, claims_denied = UNAUTHORIZED)
+path("/report", report; claims_denied = REPORT_DENIED)   # this route only
 ```
 
-Each is a `(req, reason) -> HTTP.Response`, and is told only the reason. Which claim failed is
+Each factory resolves on its own: the route's, then the `App`'s, then the built-in `401`/`403`. The
+older spelling, a parameter default `claims = Claims(ApiClaims; unauthorized = …, denied = …)`,
+still works and takes precedence. Each is a `(req, reason) -> HTTP.Response`, and is told only the
+reason. Which claim failed is
 logged at `@debug`; a factory of the app's own does not receive it.
 """
 Claims
@@ -783,8 +785,16 @@ end
 Binds the verified token claims of `getprincipal(req)` into a custom struct (#527).
 """
 function extract(param::Param{Claims{T}}, request::LazyRequest) :: Claims{T} where {T}
-    req = request.request
     unauthorized, denied = claims_factories(param)
+    return extract(param, request, unauthorized, denied)
+end
+
+# The form a route's binding calls (#988): the factories resolved when the route was registered --
+# the parameter's own default, then the route's `path(…; claims_…)`, then the `App`'s
+# (`Core.claims_strategy`).
+function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
+                 denied::D) :: Claims{T} where {T, U, D}
+    req = request.request
     principal = getprincipal(req)
     if principal === nothing
         @debug "Claims{T} refused: no token principal" parameter = param.name type = T
@@ -817,8 +827,9 @@ function extract(param::Param{Claims{T}}, request::LazyRequest) :: Claims{T} whe
     return Claims{T}(valid_instance, nothing)
 end
 
-# The factories the parameter's default declared, else the defaults. Folds to a constant for a
-# parameter with no default.
+# The factories the parameter's default declared, else the built-in ones. Folds to a constant for
+# a parameter with no default. A route registered through `path` resolves them with the route's and
+# the `App`'s instead (`Core.claims_strategy`, #988).
 function claims_factories(param::Param{Claims{T}}) where {T}
     default = param.default
     (param.hasdefault && default isa Claims{T}) || return (_claims_unauthorized, _claims_forbidden)
@@ -826,7 +837,7 @@ function claims_factories(param::Param{Claims{T}}) where {T}
 end
 
 # The default `denied` names the claim that failed; an app's factory is told only the reason.
-function _claims_forbidden_response(denied::Function, req::HTTP.Request, why::String) :: HTTP.Response
+function _claims_forbidden_response(denied::D, req::HTTP.Request, why::String) :: HTTP.Response where {D}
     denied === _claims_forbidden && return HTTP.Response(403, "Forbidden: " * why)
     return _deny(denied, req, :forbidden)
 end
@@ -918,12 +929,23 @@ Extracts a cookie from a request and converts it into a custom type.
 This is a helper used by the cookie strategy in Core.
 """
 function extract(param::Param{Cookie{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing}) :: Cookie{T} where {T}
-    # The cookie name is either explicitly set in the Cookie struct or defaults to the parameter name
-    cookie_name = if param.hasdefault && !isnothing(param.default.name) && !isempty(param.default.name)
-        param.default.name
-    else
-        string(param.name)
+    return extract(param, request, secret_key, cookie_param_name(param, string(param.name)))
+end
+
+# The cookie a `Cookie{T}` or `Session{T}` parameter reads, from its default: the name a
+# `Cookie(name, T)`/`Session(name, T)` default gives, else `fallback` (the parameter's own name for
+# a `Cookie`, `"session"` for a `Session`). A route registered through `path` resolves it with
+# `cookie_names` first (`Core._cookie_name`, #988), and passes the result in.
+function cookie_param_name(param::Param, fallback::String)::String
+    d = param.default
+    if param.hasdefault && (d isa Cookie || d isa Session) && !isempty(d.name)
+        return d.name
     end
+    return fallback
+end
+
+function extract(param::Param{Cookie{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing},
+                 cookie_name::String) :: Cookie{T} where {T}
 
     # Use get_cookie to handle parsing, decryption and type conversion
     # We pass T() or a representative value of type T as default to trigger type parsing if needed,
@@ -954,12 +976,13 @@ end
 Extracts a session from a request using the application context as a store.
 """
 function extract(param::Param{Session{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing}, app_context::Any) :: Session{T} where {T}
-    # 1. Get the session cookie name
-    session_cookie_name = if param.hasdefault && !isnothing(param.default.name) && !isempty(param.default.name)
-        param.default.name
-    else
-        "session" # default session cookie name
-    end
+    return extract(param, request, secret_key, app_context, cookie_param_name(param, "session"))
+end
+
+function extract(param::Param{Session{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing},
+                 app_context::Any, session_cookie_name::String) :: Session{T} where {T}
+    # 1. The session cookie name: resolved when the route was registered (`cookie_names`, then the
+    # parameter's default, then "session"), and passed in.
 
     # 2. Extract the session ID from cookies
     val = Cookies.get_cookie(request.req, session_cookie_name; encrypted=!isnothing(secret_key), secret_key=secret_key)

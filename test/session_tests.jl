@@ -570,3 +570,48 @@ end
 
 end
 
+
+# #988: a `Session{T}` parameter reads the session id from the cookie "session" whatever the
+# parameter is called; `path(…; cookie_names = …)` names another cookie, as it does for `Cookie{T}`.
+@testitem "Session{T} reads \"session\", or the cookie cookie_names gives (#988)" tags=[:core] setup=[NitroCommon] begin
+
+using Test
+using HTTP
+using Nitro
+using Nitro: App, Session
+using Nitro.Types: MemoryStore, set_session!
+
+struct Member
+    id::Int
+end
+
+store = MemoryStore{String, Member}()
+set_session!(store, "sid-1", Member(1); ttl = 3600)
+whoami(req, s::Session{Member}) = isnothing(s.payload) ? "anonymous" : "member $(s.payload.id)"
+
+app = App(mod = @__MODULE__)
+urlpatterns(app, "",
+    path("/default", whoami),
+    path("/renamed", whoami; cookie_names = (s = "auth-token",)))
+get_(t, cookie) = Nitro.text(internalrequest(app, HTTP.Request("GET", t, ["Cookie" => cookie]); context = store))
+
+@testset "the parameter name is not the cookie: \"session\" is" begin
+    @test get_("/default", "session=sid-1") == "member 1"
+    @test get_("/default", "s=sid-1") == "anonymous"
+end
+
+@testset "cookie_names names the session cookie" begin
+    @test get_("/renamed", "auth-token=sid-1") == "member 1"
+    @test get_("/renamed", "session=sid-1") == "anonymous"
+end
+
+@testset "refused when it matches no Session or Cookie parameter" begin
+    err = try
+        urlpatterns(App(mod = @__MODULE__), "", path("/x", whoami; cookie_names = (session = "auth-token",)))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError && occursin("is not a Cookie{T} or Session{T}", err.msg)
+end
+end

@@ -24,6 +24,20 @@
 #
 # `App` is a concrete struct, so carrying it by value costs no indirection.
 
+"""
+    RouteOptions(cookie_names, claims_unauthorized, claims_denied)
+
+The binding options a route declares through `path` (#988), carried to `register`: the
+`cookie_names` map (parameter => cookie name), and the route's own `Claims{T}` denial factories,
+`nothing` where the `App`'s apply. Internal.
+"""
+struct RouteOptions
+    cookie_names::Dict{Symbol, String}
+    claims_unauthorized::Nullable{Function}
+    claims_denied::Nullable{Function}
+end
+RouteOptions() = RouteOptions(Dict{Symbol, String}(), nothing, nothing)
+
 # Carries no `App` (#31): the app context now travels on the request, so this
 # strategy is stateless and reads the same carrier every other consumer does. Returns the
 # `Context{T}` WRAPPER, not the payload — the bound parameter is declared `ctx::Context{T}`
@@ -36,19 +50,54 @@ struct ExtractorStrategy{T}
 end
 (s::ExtractorStrategy)(lr::LazyRequest) = extract(s.param, lr)
 
+# `name` is the cookie the parameter reads, resolved once at registration (`_cookie_name`, #988).
 struct CookieStrategy{T}
     param::Param{T}
     ctx::App
+    name::String
 end
 (s::CookieStrategy)(lr::LazyRequest) =
-    extract(s.param, lr, s.ctx.service.cookies[].cookie_key)
+    extract(s.param, lr, s.ctx.service.cookies[].cookie_key, s.name)
 
 struct SessionStrategy{T}
     param::Param{T}
     ctx::App
+    name::String
 end
 (s::SessionStrategy)(lr::LazyRequest) =
-    extract(s.param, lr, s.ctx.service.cookies[].cookie_key, request_app_context(lr.request))
+    extract(s.param, lr, s.ctx.service.cookies[].cookie_key, request_app_context(lr.request), s.name)
+
+# The `Claims{T}` denial factories, resolved once at registration (`claims_strategy`, #988). Their
+# types are parameters, so the call to a factory on a denial stays static, as it was when a
+# parameter with no default folded them to constants; a `Function` field would make it dynamic,
+# which `juliac --trim` refuses (the #747 shape).
+struct ClaimsStrategy{T, U, D}
+    param::Param{T}
+    unauthorized::U
+    denied::D
+end
+(s::ClaimsStrategy)(lr::LazyRequest) = extract(s.param, lr, s.unauthorized, s.denied)
+
+# The cookie a `Cookie{T}`/`Session{T}` parameter reads (#988): the route's `cookie_names` entry,
+# else the name its default gives, else the parameter's own name (`Cookie`) or `"session"`
+# (`Session`).
+function _cookie_name(param::Param, options::RouteOptions, fallback::String)::String
+    mapped = get(options.cookie_names, param.name, nothing)
+    mapped === nothing || return mapped
+    return Extractors.cookie_param_name(param, fallback)
+end
+
+# Each `Claims{T}` denial factory, resolved on its own (#988): the parameter's default, when it
+# names one of its own; else the route's `path(…; claims_unauthorized, claims_denied)`; else the
+# `App`'s, which default to the built-in `401`/`403`.
+function claims_strategy(ctx::App, param::Param, options::RouteOptions)
+    own_unauthorized, own_denied = Extractors.claims_factories(param)
+    unauthorized = own_unauthorized !== Util._claims_unauthorized ? own_unauthorized :
+                   something(options.claims_unauthorized, ctx.claims_unauthorized)
+    denied = own_denied !== Util._claims_forbidden ? own_denied :
+             something(options.claims_denied, ctx.claims_denied)
+    return ClaimsStrategy(param, unauthorized, denied)
+end
 
 struct PathParamStrategy{T}
     param::Param{T}
@@ -113,6 +162,7 @@ function create_param_parser(ctx::App, func_details)
     info = func_details.info
     pathparams = func_details.pathnames
     queryparams = func_details.querynames
+    options = get(func_details, :options, RouteOptions())::RouteOptions
 
     strategies = Any[]
 
@@ -124,9 +174,11 @@ function create_param_parser(ctx::App, func_details)
         if param.type <: Context
             push!(strategies, ContextStrategy())
         elseif param.type <: Session
-            push!(strategies, SessionStrategy(param, ctx))
+            push!(strategies, SessionStrategy(param, ctx, _cookie_name(param, options, "session")))
         elseif param.type <: Cookie
-            push!(strategies, CookieStrategy(param, ctx))
+            push!(strategies, CookieStrategy(param, ctx, _cookie_name(param, options, str_name)))
+        elseif param.type <: Claims
+            push!(strategies, claims_strategy(ctx, param, options))
         elseif param.type <: Extractor
             push!(strategies, ExtractorStrategy(param))
         elseif name in pathparams
