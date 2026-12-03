@@ -135,7 +135,9 @@ uncached parser underneath it.
 """
 getform(req::HTTP.Request) = request_cache!(req, REQUEST_FORM_CACHE_KEY) do
     Types.formbody(req)
-end
+    # Asserted, as `queryvars` is (#983): the cache returns `Any`, so `length(getform(req))` was
+    # a dynamic call.
+end :: Dict{String,String}
 
 """
     getfiles(req::HTTP.Request) -> Dict{String, Union{FormFile, Vector{FormFile}}}
