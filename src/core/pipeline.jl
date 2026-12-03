@@ -12,8 +12,9 @@
 # must win — this layer supplies the server's default, it does not overwrite a caller's
 # choice.
 #
-# There are exactly two reads of `ctx.app_context[]` left on the request path — this one and
-# `internalrequest`'s — plus `serve`'s one-shot startup write (src/core/lifecycle.jl). Both
+# There are exactly two reads of the app-context cell (`ctx.app_context`) left on the request
+# path — this one and `internalrequest`'s — plus `serve`'s one-shot startup write
+# (src/core/lifecycle.jl). Both
 # reads happen ONCE per request, before any middleware or handler runs, and each immediately
 # copies the value onto the request. Nothing downstream of here touches the shared cell, which
 # is what removes the window a concurrent request could observe.
@@ -30,12 +31,18 @@
 # The `@with` itself is still dynamic under `juliac --trim`, inside Base: the `ScopedValue` HAMT
 # insert hashes a key of the abstract type `AbstractScopedValue`. That is upstream's, and nothing
 # here works around it (docs/design/juliac-trim.md §3.5).
+#
+# The per-request closure captures the app-context CELL, not the `App` (#993). It reads nothing
+# else of the app, and the `App` captured by value made the served path pay for the `App`'s size:
+# #989's two denial-factory fields alone cost every request about 30 ns, with the same compiled
+# code. `serve` writes into the same cell, so the read is unchanged.
 function _app_context_seed(ctx::App)
     scope = Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[])
+    cell = ctx.app_context
     return function(handler::Function)
         return function(req::HTTP.Request)
             haskey(req.context, REQUEST_CONTEXT_KEY) ||
-                (req.context[REQUEST_CONTEXT_KEY] = ctx.app_context[])
+                (req.context[REQUEST_CONTEXT_KEY] = cell[])
             return @with Constants.REQUEST_SCOPE => scope handler(req)
         end
     end
