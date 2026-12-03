@@ -133,15 +133,15 @@ function refuse_json_body_type(route::String, param::Param)
         "Declare it Json{$T}, which requires a JSON Content-Type, or read raw bytes with binary(req)."))
 end
 
-# A default that is a `const` holding an extractor (`claims = ADMIN_ONLY`, with
-# `const ADMIN_ONLY = Claims(T, f)`): the lowered code reads a global rather than building one, so
-# `Reflection._extractor_build` does not match it, but it is refused the same way -- as configured
-# when the instance carries a validator or a cookie name, as an undeclared extractor otherwise.
-# Without this an untyped parameter took the instance's type and bound with its validator dropped.
+# A default that is a `const` holding an extractor (`theme = THEME`, with
+# `const THEME = Cookie("ui-theme", String)`): the lowered code reads a global rather than building
+# one, so `Reflection._extractor_build` does not match it, but it is refused the same way -- as
+# configured when the instance carries a cookie name, as an undeclared extractor otherwise. Without
+# this an untyped parameter took the instance's type and bound with its configuration dropped. No
+# other extractor can carry configuration: none takes a validator since #992.
 _const_extractor_default(@nospecialize(v)) = nothing
 function _const_extractor_default(v::Extractor)
-    configured = (hasfield(typeof(v), :validate) && getfield(v, :validate) !== nothing) ||
-                 v isa Cookie || v isa Session
+    configured = v isa Cookie || v isa Session
     return Reflection.ExtractorDefault(Base.typename(typeof(v)).wrapper, configured)
 end
 
@@ -151,10 +151,11 @@ end
 Throw an `ArgumentError` at registration for a parameter default that builds an extractor Nitro
 would have to read (#984). Nitro does not read default values beyond literals, so:
 
-- a default that CONFIGURES an extractor -- a validator (`Json(T, f)`, `Json{T}(f)`), a cookie name
-  (`Cookie("ui-theme", T)`, `Session("sid", T)`), `Claims` denial factories
-  (`Claims(T; denied = …)`) -- would be silently ignored. It is refused, and the message gives the
-  typed spelling (#988);
+- a default that CONFIGURES an extractor -- a cookie name (`Cookie("ui-theme", T)`,
+  `Session("sid", T)`), `Claims` denial factories (`Claims(T; denied = …)`), or arguments no
+  constructor takes, such as a validator (`Json(T, f)`, `Json{T}(f)`, removed in #992) -- would be
+  silently ignored. It is refused, and the message gives the typed spelling (#988). The default is
+  never run, so the refusal names the typed spelling rather than surfacing a `MethodError`;
 - an UNTYPED parameter whose default builds any extractor would bind as a query parameter named
   after it. It is refused too: the type has to be declared.
 

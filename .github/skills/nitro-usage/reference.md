@@ -160,8 +160,9 @@ Nitro.validate(p::Person) = p.age >= 18      # every extractor that binds a Pers
 function handler(req, body::Json{Person}) ... end
 ```
 
-A default that builds an extractor (`body = Json{Person}(p -> …)`) is refused at registration
-(#984); a stricter check for one route is a wrapper type with its own `validate`.
+A default that builds an extractor (`body = Json(Person)`) is refused at registration (#984). No
+extractor constructor takes a validator (`Json(T, f)` and `Json{T}(f)` were removed in #992); a
+stricter check for one route is a wrapper type with its own `validate`.
 
 `T` must be constructible from its fields in declaration order (a plain `struct`) or by keyword (a
 `@kwdef struct`, which also honors field defaults for absent keys). A failing `validate` raises
