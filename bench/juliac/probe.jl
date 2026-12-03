@@ -15,6 +15,15 @@
 # and the access log. Each runs as route middleware on a group of its own (`MW_ROUTES`) and, in a
 # second pipeline, as global middleware passed as a `Tuple` (`GLOBAL_TARGETS`). The first six
 # requests and their answers are unchanged, so counts before and after the extension compare.
+#
+# `POST /upload` reads a `multipart/form-data` body through `getpost` and `getfiles` (#983), so the
+# count covers the multipart readers, and a well-formed body (200) and a malformed one (400) are
+# answers the probe checks. A probe with a body sends it as a `Vector{UInt8}`, which makes the
+# `Request{HTTP.BytesBody{Vector{UInt8}}}` the transport builds. `HTTP.Request(…, body::String)`
+# makes a `BytesBody{CodeUnits{UInt8,String}}` instead, which no socket delivers, and a trimmed
+# `RouteEndpoint` refuses it with an `ArgumentError` before the handler runs
+# (`_call_exported`, src/routeendpoint.jl). That refusal was half of #983's 500; the other half
+# was `getpost`/`getfiles` themselves, which a trimmed image could not call statically.
 using Nitro
 const Second = Nitro.Core.Dates.Second   # Dates is not a dependency of bench/juliac either
 const HTTP = Nitro.Core.HTTP     # not a dependency of bench/juliac in its own right
@@ -102,6 +111,17 @@ const GLOBAL_MIDDLEWARE = (
     AccessLog(records -> nothing),
 )
 
+# ── Multipart (#983) ─────────────────────────────────────────────────────────────────────────────
+function upload(req::HTTP.Request)
+    return Res.send(string(length(getpost(req)), ":", length(getfiles(req))))
+end
+urlpatterns(app, "", path("/upload", upload; method = "POST"))
+const MP_HEADERS = ["Content-Type" => "multipart/form-data; boundary=b"]
+# One text field and one file: `upload` answers "1:1".
+const MP_GOOD = "--b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nv\r\n" *
+                "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n" *
+                "Content-Type: text/plain\r\n\r\nx\r\n--b--\r\n"
+
 struct Probe
     method::String
     target::String
@@ -109,9 +129,10 @@ struct Probe
     expect::Int
     cookie_from::Int     # take the `Cookie` from this earlier probe's `Set-Cookie` (0: none)
     body::String         # the expected body, when it says something ("" = not checked)
+    send::Vector{UInt8}  # the request's body (empty: none, an `EmptyBody` request)
 end
-Probe(method, target, expect; headers = Pair{String,String}[], cookie_from = 0, body = "") =
-    Probe(method, target, headers, expect, cookie_from, body)
+Probe(method, target, expect; headers = Pair{String,String}[], cookie_from = 0, body = "", send = "") =
+    Probe(method, target, headers, expect, cookie_from, body, Vector{UInt8}(send))
 
 const AUTH = ["Authorization" => "Bearer " * TOKEN]
 const MW_ROUTES = (
@@ -128,6 +149,8 @@ const MW_ROUTES = (
     Probe("GET", "/auth/me", 200; headers = AUTH),
     Probe("GET", "/auth/me", 401),
     Probe("GET", "/auth/admin", 403; headers = AUTH),
+    Probe("POST", "/upload", 200; headers = MP_HEADERS, send = MP_GOOD, body = "1:1"),
+    Probe("POST", "/upload", 400; headers = MP_HEADERS, send = "garbage"),
 )
 const GLOBAL_TARGETS = (
     Probe("GET", "/plaintext", 200; headers = ["Origin" => ORIGIN]),
@@ -165,7 +188,9 @@ function run_probes(pipeline, probes, label::String)::Int
         headers = copy(p.headers)
         p.cookie_from > 0 && !isempty(cookies[p.cookie_from]) &&
             push!(headers, "Cookie" => cookies[p.cookie_from])
-        req = HTTP.Request(p.method, p.target, headers)
+        # The two request types the transport builds: no body, or its bytes (see the header).
+        req = isempty(p.send) ? HTTP.Request(p.method, p.target, headers) :
+                                HTTP.Request(p.method, p.target, headers, copy(p.send))
         setip!(req, PEER)
         res = pipeline(req)
         push!(cookies, cookie_of(res.headers))

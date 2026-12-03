@@ -155,11 +155,20 @@ getfiles(req::HTTP.Request) = request_cache!(req, REQUEST_FILES_CACHE_KEY) do
     parsed = Types.multipartbody(req)
     # Its own vectors, not the parse's (#539): the `Files`/`MultipartForm` extractors read that
     # parse too, so a `push!` here must not show up in a parameter bound after it.
-    Dict{String, Union{FormFile, Vector{FormFile}}}(
-        k => (v isa Vector{FormFile} ? copy(v) : v) for (k, v) in parsed
-        if v isa FormFile || v isa Vector{FormFile}
-    )
-end
+    # A loop, not a filtered generator, and the result asserted (#983): a generator's filter does
+    # not narrow the value in its mapped expression, so `setindex!` was a call on a `Union` with
+    # `String` in it, and the cache returns `Any`. The JIT dispatched both at run time; a
+    # `juliac --trim` image had compiled neither, and answered 500.
+    files = Dict{String, Union{FormFile, Vector{FormFile}}}()
+    for (k, v) in parsed
+        if v isa FormFile
+            files[k] = v
+        elseif v isa Vector{FormFile}
+            files[k] = copy(v)
+        end
+    end
+    files
+end :: Dict{String, Union{FormFile, Vector{FormFile}}}
 
 """
     getpost(req::HTTP.Request) -> Dict{String, Union{String, Vector{String}}}
@@ -177,12 +186,18 @@ together, so it is not a drop-in substitute.
 getpost(req::HTTP.Request) = request_cache!(req, REQUEST_POST_CACHE_KEY) do
     parsed = Types.multipartbody(req)
     # Its own vectors, as in `getfiles` (#539): `payload` merges these values, and a `push!`
-    # through either must not reach a `MultipartForm{T}` field bound after it.
-    Dict{String, Union{String, Vector{String}}}(
-        k => (v isa Vector{String} ? copy(v) : v) for (k, v) in parsed
-        if v isa String || v isa Vector{String}
-    )
-end
+    # through either must not reach a `MultipartForm{T}` field bound after it. A loop and an
+    # asserted result, as in `getfiles` (#983).
+    post = Dict{String, Union{String, Vector{String}}}()
+    for (k, v) in parsed
+        if v isa String
+            post[k] = v
+        elseif v isa Vector{String}
+            post[k] = copy(v)
+        end
+    end
+    post
+end :: Dict{String, Union{String, Vector{String}}}
 
 # HTTP.jl v1 shipped `queryparams(::Request)` / `queryparams(::Response)`; v2 only provides
 # the URIs `queryparams(::AbstractString)` / `(::URI)`. Re-add the message overloads (which
