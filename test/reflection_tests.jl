@@ -208,10 +208,9 @@ const StrictBody = Json{CIn}
 strict_body() = Json{CIn}(positive)
 sid_session() = Session{CIn}("sid")
 # Extractors held in constants: the default reads a global instead of building one.
-const ADMIN_ONLY = Claims(CIn, c -> c.n > 100)
-const STRICT_JSON = Json(CIn, positive)
 const THEME_COOKIE = Cookie("ui-theme", String)
 const PLAIN_JSON = Json(CIn)
+const PLAIN_CLAIMS = Claims(CIn)
 
 function refusal(handler)
     try
@@ -230,6 +229,8 @@ function refused_with(handler, needles...)
 end
 
 @testset "a validator: Nitro.validate(::T)" begin
+    # These constructors have no method since #992. The default is never run, so registration
+    # still refuses it with the typed spelling rather than leaving a `MethodError` to the reader.
     @test refused_with((req, body = Json(CIn, positive)) -> 1, "'body'", "Nitro.validate")
     @test refused_with((req, body = Json{CIn}(positive)) -> 1, "'body'", "Nitro.validate")
     @test refused_with((req, body::Json{CIn} = Json{CIn}(x -> x.n > 0)) -> 1, "Nitro.validate")
@@ -273,12 +274,16 @@ end
 end
 
 @testset "an extractor held in a const is refused too, not bound without its configuration" begin
-    # Before: the untyped parameter took the constant's type, and its validator was dropped, so
-    # `ADMIN_ONLY` admitted any token whose claims bound -- an authorization check gone silently.
-    @test refused_with((req, claims = ADMIN_ONLY) -> 1, "'claims'", "claims_denied", "Nitro.validate")
-    @test refused_with((req; claims = ADMIN_ONLY) -> 1, "'claims'", "Nitro.validate")
-    @test refused_with((req, claims::Claims{CIn} = ADMIN_ONLY) -> 1, "'claims'", "Nitro.validate")
-    @test refused_with((req, body = STRICT_JSON) -> 1, "'body'", "Nitro.validate")
+    # Before #992: an untyped parameter defaulting to `const ADMIN_ONLY = Claims(T, f)` took the
+    # constant's type, and its validator was dropped, so it admitted any token whose claims bound
+    # -- an authorization check gone silently (#990 refused it). Such a constant cannot be built
+    # any more: no extractor constructor takes a validator.
+    @test_throws MethodError Claims(CIn, c -> c.n > 100)
+    @test_throws MethodError Json(CIn, positive)
+    # A constant that can be built is still refused untyped, whether or not it carries
+    # configuration, so it never binds as something other than what it names.
+    @test refused_with((req, claims = PLAIN_CLAIMS) -> 1, "'claims'", "not declared as one")
+    @test refused_with((req; claims = PLAIN_CLAIMS) -> 1, "'claims'", "not declared as one")
     @test refused_with((req, theme = THEME_COOKIE) -> 1, "'theme'", "cookie_names")
     @test refused_with((req, body = PLAIN_JSON) -> 1, "'body'", "not declared as one")
 end

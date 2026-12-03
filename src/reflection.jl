@@ -68,7 +68,8 @@ end
 
 A default that builds an extractor, as matched in lowered code: the extractor `type` it names
 (`Json`, `Cookie`, `Claims`, …, possibly a `UnionAll`), and whether the call `configured` it, that is
-passes anything besides the payload type: a validator, a `Claims` denial factory, a cookie name.
+passes anything besides the payload type: a `Claims` denial factory, a cookie name, or arguments no
+constructor takes (a validator, `Json(T, f)`, since #992).
 """
 struct ExtractorDefault
     type::Type
@@ -100,6 +101,8 @@ _is_extractor_type(@nospecialize(x)) = x isa Type && x <: Extractor
 
 # The extractor a lowered value builds, if any: `X(T)` and `X{T}()` are plain; `X(T, f)`,
 # `X{T}(f)` and every keyword form (`Claims{T}(; denied = …)`, through `Core.kwcall`) configure it.
+# `X(T, f)` and `X{T}(f)` have no method since #992; the call is never run, so it is still refused
+# here with the typed spelling rather than left to fail as a `MethodError`.
 function _extractor_build(@nospecialize(x), code::Vector{Any})::Union{ExtractorDefault, Nothing}
     x isa Core.SSAValue && (x = code[x.id])
     (x isa Expr && x.head === :call) || return nothing

@@ -250,10 +250,12 @@ A failing predicate raises `ValidationError` and Nitro answers 400 — do not ca
 own response unless you need a custom body.
 
 **Declare an extractor by its type, never by a default.** Since #984 a default that builds or
-configures one (`body = Json{T}(f)`, `theme = Cookie("ui-theme", String)`,
-`c = Claims(T; denied = f)`) is refused at registration. Their homes: `validate(::T)`,
+configures one (`body = Json{T}()`, `theme = Cookie("ui-theme", String)`,
+`c = Claims(T; denied = f)`) is refused at registration. Their homes: the type,
 `path(…; cookie_names = (theme = "ui-theme",))`, and `App(; claims_unauthorized, claims_denied)` /
-`path(…; claims_denied = f)`. A plain default must be a literal or a `const` (`page::Int = 1`); a
+`path(…; claims_denied = f)`. No extractor constructor takes a validator (`Json(T, f)`,
+`Json{T}(f)`, `Claims(T, f)` were removed in #992): a check is `validate(::T)`, or a wrapper type
+with its own `validate`. A plain default must be a literal or a `const` (`page::Int = 1`); a
 computed one is refused too. Keyword parameters bind from the query like positional ones:
 `h(req; page::Int = 1)`.
 

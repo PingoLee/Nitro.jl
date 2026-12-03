@@ -31,34 +31,26 @@ Given a classname, build a new Extractor class
 """
 macro extractor(class_name)
     quote
-        struct $(Symbol(class_name)){T} <: Extractor{T} 
+        struct $(Symbol(class_name)){T} <: Extractor{T}
             payload::Union{T, Nothing}
-            validate::Union{Function, Nothing}
             type::Type{T}
-        
-            # Neither -- a default that only declares the extractor (#423)
-            $(Symbol(class_name)){T}() where T = new{T}(nothing, nothing, T)
 
-            # Only pass a validator
-            $(Symbol(class_name)){T}(f::Function) where T = new{T}(nothing, f, T)
+            # No payload -- a default that only declares the extractor (#423)
+            $(Symbol(class_name)){T}() where T = new{T}(nothing, T)
 
             # Pass Type for payload
-            $(Symbol(class_name))(::Type{T}) where T = new{T}(nothing, nothing, T)
-
-            # Pass Type for payload & validator
-            $(Symbol(class_name))(::Type{T}, f::Function) where T = new{T}(nothing, f, T)
+            $(Symbol(class_name))(::Type{T}) where T = new{T}(nothing, T)
 
             # Pass object directly
-            $(Symbol(class_name))(payload::T) where T = new{T}(payload, nothing, T)
-
-            # Pass object directly & validator
-            $(Symbol(class_name))(payload::T, f::Function) where T = new{T}(payload, f, T)
+            $(Symbol(class_name))(payload::T) where T = new{T}(payload, T)
 
             # The declared type, whatever the value's runtime type. `extract` builds its result
             # with this: `X(payload)` is an `X{typeof(payload)}`, which a handler declaring
             # `X{Any}` (or any abstract `T`) could not accept -- a 500 (#327, the #293 family).
-            $(Symbol(class_name)){T}(payload, validate::Union{Function, Nothing}) where T = new{T}(payload, validate, T)
+            $(Symbol(class_name)){T}(payload) where T = new{T}(payload, T)
 
+            # No constructor takes a validator (#992): a check goes on the type,
+            # `Nitro.validate(x::T)`, or on a wrapper type with a `validate` of its own.
         end
     end |> esc
 end
@@ -91,21 +83,18 @@ end
 # that carried them, `Claims(T; denied = …)`, is refused at registration (#984).
 struct Claims{T} <: Extractor{T}
     payload::Nullable{T}
-    validate::Union{Function, Nothing}
     type::Type{T}
 
-    Claims{T}(payload, validate::Union{Function, Nothing}) where {T} = new{T}(payload, validate, T)
+    Claims{T}(payload) where {T} = new{T}(payload, T)
 end
 
-Claims{T}() where {T} = Claims{T}(nothing, nothing)
-Claims{T}(f::Function) where {T} = Claims{T}(nothing, f)
-Claims(::Type{T}) where {T} = Claims{T}(nothing, nothing)
-Claims(::Type{T}, f::Function) where {T} = Claims{T}(nothing, f)
+Claims{T}() where {T} = Claims{T}(nothing)
+Claims(::Type{T}) where {T} = Claims{T}(nothing)
 
 # Every extractor is a thin wrapper: declare a handler parameter of the wrapped type, and the
-# bound value arrives in `.payload`. Its check is on the type, `Nitro.validate(x::T)`. A parameter
-# default that builds an extractor is never read: one that configures it (`Json(T, f)`) is refused
-# at registration, and so is an untyped one (#984).
+# bound value arrives in `.payload`. Its check is on the type, `Nitro.validate(x::T)`: no extractor
+# constructor takes a validator (#992). A parameter default that builds an extractor is never read:
+# one that configures it is refused at registration, and so is an untyped one (#984).
 # A value that fails to bind, or fails `validate`, is a `ValidationError` → 400.
 
 """
@@ -367,17 +356,13 @@ function try_validate(param::Param{U}, instance) :: T where {T, U <: Extractor{T
     # This matches what `parseparam_checked` (src/utilities/misc.jl) already does for
     # query and path parameters.
 
-    # Case 1: Use global validate function - returns true if one isn't defined for this type
+    # The type-level `validate`, the only validator (#984, #992): `true` when the type defines none.
     passed = validator_verdict(validate, instance)
     if passed !== true
         passed === nothing && throw(validator_fault(param, T, global_validate_identity(instance)))
         impl = Base.which(validate, (typeof(instance),))
         throw(ValidationError("Validation failed for parameter '$(param.name)': $T rejected by $(impl.module).validate"))
     end
-
-    # There is no Case 2 any more (#984): a validator attached through the parameter's default
-    # (`Json(T, f)`) is refused at registration (`refuse_default_configuration`), so the type-level
-    # `validate` above is the only one.
 
     return instance
 end
@@ -491,7 +476,7 @@ function extract(param::Param{Json{T}}, request::LazyRequest) :: Json{T} where {
         Base.inferencebarrier(json_binder(T))(_body_view(request.request.body)) :: T
     end
     valid_instance = try_validate(param, instance)
-    return Json{T}(valid_instance, nothing)
+    return Json{T}(valid_instance)
 end
 
 """
@@ -675,7 +660,7 @@ function extract(param::Param{JsonFragment{T}}, request::LazyRequest) :: JsonFra
         struct_builder(T, getjson(request.request)[string(param.name)])
     end
     valid_instance = try_validate(param, instance)
-    return JsonFragment{T}(valid_instance, nothing)
+    return JsonFragment{T}(valid_instance)
 end
 
 """
@@ -687,7 +672,7 @@ function extract(param::Param{Body{T}}, request::LazyRequest) :: Body{T} where {
         parsebody(T, textbody(request))
     end
     valid_instance = try_validate(param, instance)
-    return Body{T}(valid_instance, nothing)
+    return Body{T}(valid_instance)
 end
 
 """
@@ -702,7 +687,7 @@ function extract(param::Param{Form{T}}, request::LazyRequest) :: Form{T} where {
         struct_builder(T, form) 
     end
     valid_instance = try_validate(param, instance)
-    return Form{T}(valid_instance, nothing)
+    return Form{T}(valid_instance)
 end
 
 """
@@ -714,7 +699,7 @@ function extract(param::Param{Path{T}}, request::LazyRequest) :: Path{T} where {
         struct_builder(T, params) 
     end
     valid_instance = try_validate(param, instance)
-    return Path{T}(valid_instance, nothing)
+    return Path{T}(valid_instance)
 end
 
 """
@@ -726,7 +711,7 @@ function extract(param::Param{Query{T}}, request::LazyRequest) :: Query{T} where
         struct_builder(T, params) 
     end
     valid_instance = try_validate(param, instance)
-    return Query{T}(valid_instance, nothing)
+    return Query{T}(valid_instance)
 end
 
 """
@@ -738,7 +723,7 @@ function extract(param::Param{Header{T}}, request::LazyRequest) :: Header{T}  wh
         struct_builder(T, headers) 
     end
     valid_instance = try_validate(param, instance)
-    return Header{T}(valid_instance, nothing)
+    return Header{T}(valid_instance)
 end
 
 """
@@ -782,7 +767,7 @@ function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
         @debug "Claims{T} refused: a validator rejected the claims" message = e.msg
         throw(AuthDenial(_claims_forbidden_response(denied, req, "a validator rejected the claims")))
     end
-    return Claims{T}(valid_instance, nothing)
+    return Claims{T}(valid_instance)
 end
 
 # The default `denied` names the claim that failed; an app's factory is told only the reason.
@@ -1079,7 +1064,7 @@ function extract(param::Param{MultipartForm{T}}, request::LazyRequest) :: Multip
         multipart_struct_builder(T, parsed)
     end
     valid_instance = try_validate(param, instance)
-    return MultipartForm{T}(valid_instance, nothing)
+    return MultipartForm{T}(valid_instance)
 end
 
 """

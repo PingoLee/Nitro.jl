@@ -804,8 +804,8 @@ A `cookie_names` entry that names no `Cookie` or `Session` parameter of the hand
 the route is registered, and so is a `Cookie(name, T)` default: the name goes in `cookie_names`.
 
 A check on the value goes on its type, [`validate`](@ref Nitro.Core.Extractors.validate)`(x::T)`,
-as for every other extractor. A present cookie that fails it is a `ValidationError` (400); the
-validator does not run when the cookie is absent.
+as for every other extractor; no `Cookie` constructor takes a validator (#992). A present cookie
+that fails it is a `ValidationError` (400); the validator does not run when the cookie is absent.
 
 `value` is `nothing` when the request carries no such cookie; a present cookie that does not
 parse as `T` is a `ValidationError` (400). When the app has a cookie `secret_key` configured
@@ -817,19 +817,17 @@ percent-decoded.
 struct Cookie{T} <: Extractor{T}
     name::String
     value::Nullable{T}
-    validate::Union{Function, Nothing}
 
-    function Cookie(name::String, val_or_type::Any, validate::Union{Function, Nothing}=nothing)
+    function Cookie(name::String, val_or_type::Any)
         if val_or_type isa Type
-            return new{val_or_type}(name, nothing, validate)
+            return new{val_or_type}(name, nothing)
         else
-            return new{typeof(val_or_type)}(name, val_or_type, validate)
+            return new{typeof(val_or_type)}(name, val_or_type)
         end
     end
 
     # Also allow explicit type specification
-    Cookie{T}(name::String, value::Nullable{T}=nothing, validate::Union{Function, Nothing}=nothing) where T =
-        new{T}(name, value, validate)
+    Cookie{T}(name::String, value::Nullable{T}=nothing) where T = new{T}(name, value)
 end
 
 """
@@ -866,18 +864,17 @@ This is the store-on-the-context shape. Behind `SessionMiddleware`, read the ses
 struct Session{T} <: Extractor{T}
     name::String
     payload::Nullable{T}
-    validate::Union{Function, Nothing}
     type::Type{T}
 
     function Session(name::String, val_or_type::Any)
         if val_or_type isa Type
-            return new{val_or_type}(name, nothing, nothing, val_or_type)
+            return new{val_or_type}(name, nothing, val_or_type)
         else
-            return new{typeof(val_or_type)}(name, val_or_type, nothing, typeof(val_or_type))
+            return new{typeof(val_or_type)}(name, val_or_type, typeof(val_or_type))
         end
     end
-    
-    Session{T}(name::String, payload::Nullable{T}=nothing, validate::Union{Function, Nothing}=nothing) where T = new{T}(name, payload, validate, T)
+
+    Session{T}(name::String, payload::Nullable{T}=nothing) where T = new{T}(name, payload, T)
 end
 
 """

@@ -52,18 +52,65 @@ struct AdultPerson
     age::Int
 end
 validate(p::AdultPerson) = p.age > 25
+struct AdultPerson992
+    name::String
+    age::Int
+end
 
 @testset "Extactor builder sytnax" begin 
 
-    @test Json{Person}(x -> x.age >= 25) isa Extractor
-
+    @test Json{Person}() isa Extractor
     @test Json(Person) isa Extractor
-    @test Json(Person, x -> x.age >= 25) isa Extractor
 
     p = Person("joe", 25)
 
     @test Json(p) isa Extractor
-    @test Json(p, x -> x.age >= 25) isa Extractor
+    @test Json(p).payload === p
+end
+
+# #992: no extractor constructor takes a validator, and no extractor type has a `validate` field.
+# A check goes on the type, `Nitro.validate(::T)`, or on a wrapper type with its own `validate`.
+@testset "extractor constructors take no validator (#992)" begin
+    f = x -> true
+    p = Person("joe", 25)
+    for X in (Nitro.Path, Nitro.Query, Nitro.Header, Nitro.Json, Nitro.JsonFragment, Nitro.Form,
+              Nitro.Body, Nitro.Files, Nitro.MultipartForm)
+        @test X{Person}() isa X{Person}
+        @test X(Person) isa X{Person}
+        @test X(p).payload === p
+        @test_throws MethodError X{Person}(f)
+        @test_throws MethodError X(Person, f)
+        @test_throws MethodError X(p, f)
+        @test !hasfield(X{Person}, :validate)
+    end
+    @test Nitro.Claims{Person}() isa Nitro.Claims{Person}
+    @test Nitro.Claims(Person) isa Nitro.Claims{Person}
+    @test_throws MethodError Nitro.Claims{Person}(f)
+    @test_throws MethodError Nitro.Claims(Person, f)
+    @test !hasfield(Nitro.Claims{Person}, :validate)
+    @test Cookie("a", String) isa Cookie{String}
+    @test_throws MethodError Cookie("a", String, f)
+    @test_throws MethodError Cookie{Int}("a", 3, f)
+    @test !hasfield(Cookie{Int}, :validate)
+    @test Nitro.Session("sid", Int) isa Nitro.Session{Int}
+    @test_throws MethodError Nitro.Session{Int}("sid", 3, f)
+    @test !hasfield(Nitro.Session{Int}, :validate)
+end
+
+# A typed default that only names its extractor still registers and binds, and the type-level
+# `validate` is what checks it: a failing one answers what it did before #992.
+validate(p::AdultPerson992) = p.age > 25
+adult992(req, body::Json{AdultPerson992} = Json{AdultPerson992}()) = Res.send(body.payload.name)
+@testset "a typed default naming its extractor binds; validate(::T) checks it (#992)" begin
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/adult", adult992; method = "POST"))
+    ok = internalrequest(app, HTTP.Request("POST", "/adult", JSON_CT, """{"name":"ann","age":30}"""))
+    @test ok.status == 200
+    @test String(ok.body) == "ann"
+    no = internalrequest(app, HTTP.Request("POST", "/adult", JSON_CT, """{"name":"kid","age":3}"""))
+    @test no.status == 400
+    @test String(no.body) == """{"message":"400: Bad Request"}"""
+    @test HTTP.header(no, "Content-Type") == "application/json; charset=utf-8"
 end
 
 @testset "JSON extract" begin 
@@ -919,17 +966,16 @@ end
     @test get_("/typed", "count=seven").status == 400
 end
 
-@testset "constructors carry the validator" begin
-    f = t -> true
-    @test Cookie("a", String).validate === nothing
-    @test Cookie("a", String, f).validate === f
-    @test Cookie("a", "v", f).value == "v"
-    @test Cookie{Int}("a", 3, f).validate === f
+@testset "constructors take a name and a type or a value, no validator (#992)" begin
+    @test Cookie("a", String).value === nothing
+    @test Cookie("a", "v").value == "v"
+    @test Cookie{Int}("a", 3).value == 3
     @test Cookie{Int}("a").value === nothing
+    @test_throws MethodError Cookie("a", String, t -> true)
 end
 
-# The class, not just `Cookie`: an extractor type with no `validate` field (`ProtoBuffer{T}`
-# is one) must not turn its own default into a 500.
+# An extractor type defined outside `src/extractors.jl` (`ProtoBuffer{T}` is one) goes through the
+# same type-level `validate`, and must not turn its own default into a 500.
 struct NoValidatorExtractor{T} <: Nitro.Types.Extractor{T}
     payload::T
 end
@@ -1862,6 +1908,8 @@ r = internalrequest(app, HTTP.Request("POST", "/body", json_ct, """{"q":"y","lim
 
 # Every default that builds or configures an extractor, on a named handler or an anonymous one, is
 # refused at registration with the parameter named: none of them can bind as a query parameter.
+# `Query{SP}(f)` has had no method since #992; the default is never run, so it is refused the same
+# way rather than failing as a `MethodError`.
 predicate(req, p = Query{SP}(x -> x.limit > 0)) = p
 bare(req, p = Query{SP}()) = p
 unevaluable(req, p = Query{SP}("x", "y")) = p

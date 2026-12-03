@@ -123,8 +123,10 @@ end
 ```
 
 The extractor is declared by its type, never by a parameter default: a default that builds one
-(`payload = Json(ProductSearch, f)`) is refused when the route is registered, and the message gives
-the typed spelling.
+(`payload = Json(ProductSearch)`) is refused when the route is registered, and the message gives
+the typed spelling. No extractor constructor takes a validator (`Json(T, f)` and `Json{T}(f)` were
+removed): the check is `Nitro.validate(::T)`, as above, or a wrapper type with a `validate` of its
+own.
 
 ### Members your type does not declare
 
