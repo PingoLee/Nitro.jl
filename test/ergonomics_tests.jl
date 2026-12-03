@@ -297,7 +297,7 @@ end
 end
 end
 
-@testitem "getfiles and getpost resolve statically, as a trimmed image needs (#983)" tags=[:core] setup=[NitroCommon] begin
+@testitem "getfiles, getpost and getform resolve statically, as a trimmed image needs (#983)" tags=[:core] setup=[NitroCommon] begin
     using Test
     using Nitro
     using HTTP
@@ -314,6 +314,12 @@ end
         @test isempty(dynamic_calls(getpost, (R,)))
         # A handler's use of the result, as the probe's `/upload` makes it.
         @test isempty(dynamic_calls(req -> length(getfiles(req)) + length(getpost(req)), (R,)))
+        # `getform` read the same cache unasserted, so a handler's `length(getform(req))` was a
+        # call on `Any`: the same gap that made the probe's `/upload` answer 500 in a trimmed
+        # image (#983). Its own trimmed build has not been run; this holds the inference.
+        @test Base.infer_return_type(getform, Tuple{R}) === Dict{String,String}
+        @test isempty(dynamic_calls(getform, (R,)))
+        @test isempty(dynamic_calls(req -> length(getform(req)), (R,)))
     end
 
     # Repeated names take the `Vector` branches, on the request type the transport builds.
@@ -334,4 +340,12 @@ end
     parsed = T.multipartbody(req)
     @test files["f"] == parsed["f"] && files["f"] !== parsed["f"]
     @test post["t"] == parsed["t"] && post["t"] !== parsed["t"]
+
+    # `getform` on a urlencoded body: the cache miss and the cache hit both pass the assertion.
+    freq = HTTP.Request("POST", "/f", ["Content-Type" => "application/x-www-form-urlencoded"],
+                        Vector{UInt8}("a=1&b=2"))
+    @test freq isa T.BytesRequest
+    form = getform(freq)
+    @test form == Dict("a" => "1", "b" => "2")
+    @test getform(freq) === form
 end
