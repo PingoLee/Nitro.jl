@@ -296,3 +296,42 @@ end
     end
 end
 end
+
+@testitem "getfiles and getpost resolve statically, as a trimmed image needs (#983)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    using Nitro
+    using HTTP
+    T = Nitro.Core.Types
+    # #983: `getfiles` and `getpost` built their `Dict` from a filtered generator. The filter does
+    # not narrow the value inside the mapped expression, so `k => v` and the `Dict`'s `setindex!`
+    # were calls on a `Union` that included `String` (resp. `FormFile`); and both returned the
+    # request cache's `Any`. The JIT dispatched both at run time. A `juliac --trim` image had
+    # compiled neither, so a well-formed multipart body answered 500 (a `MethodError`) there.
+    for R in (T.EmptyRequest, T.BytesRequest)
+        @test Base.infer_return_type(getfiles, Tuple{R}) === Dict{String, Union{FormFile, Vector{FormFile}}}
+        @test Base.infer_return_type(getpost, Tuple{R}) === Dict{String, Union{String, Vector{String}}}
+        @test isempty(dynamic_calls(getfiles, (R,)))
+        @test isempty(dynamic_calls(getpost, (R,)))
+        # A handler's use of the result, as the probe's `/upload` makes it.
+        @test isempty(dynamic_calls(req -> length(getfiles(req)) + length(getpost(req)), (R,)))
+    end
+
+    # Repeated names take the `Vector` branches, on the request type the transport builds.
+    body = "--b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\n1\r\n" *
+           "--b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\n2\r\n" *
+           "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n" *
+           "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\n\r\ny\r\n" *
+           "--b\r\nContent-Disposition: form-data; name=\"one\"; filename=\"c.txt\"\r\n\r\nz\r\n--b--\r\n"
+    req = HTTP.Request("POST", "/u", ["Content-Type" => "multipart/form-data; boundary=b"], Vector{UInt8}(body))
+    @test req isa T.BytesRequest
+    files = getfiles(req)
+    post = getpost(req)
+    @test files["f"] isa Vector{FormFile}
+    @test [f.filename for f in files["f"]] == ["a.txt", "b.txt"]
+    @test files["one"] isa FormFile
+    @test post == Dict{String, Union{String, Vector{String}}}("t" => ["1", "2"])
+    # Their own vectors, not the shared parse's (#539).
+    parsed = T.multipartbody(req)
+    @test files["f"] == parsed["f"] && files["f"] !== parsed["f"]
+    @test post["t"] == parsed["t"] && post["t"] !== parsed["t"]
+end
