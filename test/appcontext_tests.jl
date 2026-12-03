@@ -201,6 +201,27 @@ end
 end
 end
 
+@testitem "The served pipeline holds the app-context cell, not the App (#993)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    using Nitro
+    # The outermost layer captured the whole `App` by value, though it reads only its context
+    # cell, so every served request paid for the `App`'s size: two fields added to `App` (#989)
+    # cost about 30 ns a request with the same compiled code. The layer holds the cell now.
+    app = App()
+    seed = Nitro.Core._app_context_seed(app)(identity)
+    @test !(App in fieldtypes(typeof(seed)))
+    @test Base.RefValue{Any} in fieldtypes(typeof(seed))
+    @test !(App in fieldtypes(typeof(Nitro.Core.setupmiddleware(app))))
+    # Still the same cell `serve` writes: a context set after the pipeline is built is the one a
+    # request through that pipeline sees.
+    served = App()
+    urlpatterns(served, "", path("/ctx", req -> Res.send(string(getcontext(req)))))
+    pipeline = Nitro.Core.setupmiddleware(served)
+    @test Nitro.text(pipeline(Nitro.Core.HTTP.Request("GET", "/ctx"))) == "nothing"
+    served.app_context[] = Nitro.Context(42)
+    @test Nitro.text(pipeline(Nitro.Core.HTTP.Request("GET", "/ctx"))) == "42"
+end
+
 @testitem "The app-context seed reads the context cell without a dynamic call" tags=[:core] setup=[NitroCommon] begin
     using Test
     using Nitro
