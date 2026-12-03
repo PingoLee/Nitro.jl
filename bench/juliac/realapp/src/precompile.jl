@@ -73,11 +73,11 @@ _partB(precompile(Res.json, (Dict{Symbol,Any},)), "Res.json(::Dict{Symbol,Any})"
 
 # json_validate, write: the `Json{ItemIn}` binder over the served body. Internal name.
 # The binder is a callable struct: the call is on an instance, so the tuple names its type.
-# json_validate's route leaf is NOT warmed, although the workload above posts to it. While this
-# package precompiles, Nitro cannot evaluate `validated`'s `Json{ItemIn}(…)` default: it evaluates
-# it into its own module, which is closed during another package's precompilation. The workload's
-# route therefore binds a required query parameter, its POSTs answer 400, and the leaf in this
-# image is not the one `serve` calls (2026-11-30).
+# `validated` declares `body::Json{ItemIn}` with no default since #990 refused it (the check is
+# `Nitro.validate(::ItemIn)`), so nothing is evaluated at registration and the workload's route is
+# the one `serve` registers: its two POSTs answered 200 and 400 while this package precompiled
+# (2026-12-03). Before, the `Json{ItemIn}(…)` default could not be evaluated during another
+# package's precompilation, the route bound a required query parameter, and both answered 400.
 _partB(precompile(Tuple{Nitro.Core.Extractors.JsonBinder{ItemHandlers.ItemIn}, Vector{UInt8}}),
        "JsonBinder{ItemIn}(::Vector{UInt8})")
 

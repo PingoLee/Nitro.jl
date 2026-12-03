@@ -15,6 +15,12 @@ struct SearchQuery
     min_qty::Int
 end
 
+# The type's own check, run by every extractor that binds an `ItemIn` (#992): `validated` and the
+# write route both refuse a negative quantity or an empty name with a 400. One check on the type,
+# not a wrapper type for one route, so the bench keeps one binder, `JsonBinder{ItemIn}`, which
+# precompile.jl warms by name.
+Nitro.validate(i::ItemIn) = i.quantity >= 0 && !isempty(i.name)
+
 const ITEM_FIELDS = ("id", "name", "category", "quantity")
 
 # A model read, list: `objects.filter(…)`, a fixed first page, so the write route cannot grow it.
@@ -36,8 +42,8 @@ function create_item(req::HTTP.Request, body::Json{ItemIn})
     return Res.json(Dict("created" => item.name); status = 201)
 end
 
-# `Json{T}` with `validate`: bound and checked, nothing stored.
-validated(req::HTTP.Request, body = Json{ItemIn}(i -> i.quantity >= 0 && !isempty(i.name))) =
+# `Json{T}` checked by `Nitro.validate(::ItemIn)` above: bound and checked, nothing stored.
+validated(req::HTTP.Request, body::Json{ItemIn}) =
     Res.json(Dict("name" => body.payload.name, "quantity" => body.payload.quantity))
 
 # `Query{T}` and a path parameter.
