@@ -40,8 +40,18 @@ struct Login
     password::String
 end
 validate(l::Login) = length(l.password) >= 12
-# A named extractor-local validator, for the message-identity check (#327).
-reject_all_logins(::Login) = false
+# A stricter check for the same payload is a wrapper type with its own `validate` (#984): there is
+# no extractor-local validator any more.
+struct StrictLogin
+    username::String
+    password::String
+end
+validate(::StrictLogin) = false
+struct AdultPerson
+    name::String
+    age::Int
+end
+validate(p::AdultPerson) = p.age > 25
 
 @testset "Extactor builder sytnax" begin 
 
@@ -120,10 +130,9 @@ end
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 
 
-    # Test that age < 25 trips the local validator
+    # Test that age < 25 trips the wrapper type's stricter validator
     req = HTTP.Request("GET", "/", [], """name=joe&age=10""")
-    default_value = Form{Person}(x -> x.age > 25)
-    param = Param(:form, Form{Person}, default_value, true)
+    param = Param(:form, Form{AdultPerson}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
 
@@ -146,10 +155,9 @@ end
     @test p.name == "joe"
     @test p.age == 30
 
-    # test custom instance validator
+    # test a wrapper type's stricter validator
     req = HTTP.Request("GET", "/person?name=joe&age=30", [])
-    default_value = Query{Person}(x -> x.age > 25)
-    param = Param(:query, Query{Person}, default_value, true)
+    param = Param(:query, Query{AdultPerson}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
     @test p.age == 30
@@ -195,11 +203,24 @@ struct Parameters
     b::Int
 end
 
+# The routes' stricter checks, as wrapper types with their own `validate` (#984).
+@kwdef struct LimitedSample
+    limit::Int
+    skip::Int = 33
+end
+validate(s::LimitedSample) = s.limit > 5
+@kwdef struct BoundedPerson
+    name::String
+    age::Int
+    value::Float64 = 1.5
+end
+validate(s::BoundedPerson) = s.value < 10
+
 @testset "Api tests" begin
 
     urlpatterns("",
         path("/", function() Res.send("home") end, method="GET"),
-        path("/headers", function(req, headers = Header(Sample, s -> s.limit > 5))
+        path("/headers", function(req, headers::Header{LimitedSample})
             return headers.payload
         end, method="GET"),
         path("/form", function(req, form::Form{Sample})
@@ -214,7 +235,7 @@ end
         path("/body/float", function(req, body::Body{Float64})
             return body.payload
         end, method="POST"),
-        path("/json", function(req, data = Json{PersonWithDefault}(s -> s.value < 10))
+        path("/json", function(req, data::Json{BoundedPerson})
             return data.payload
         end, method="POST"),
         path("/protobuf", function(req, data::ProtoBuffer{MyMessage})
@@ -584,8 +605,8 @@ end
     # Case 1 — the global `validate(::Login)` rejects: password shorter than 12.
     err1 = extract_err(Param(:credentials, Json{Login}, missing, false),
                        """{"username":"u-c1-sentinel","password":"pw-c1"}""")
-    # Case 2 — the global validator passes; an extractor-local validator rejects.
-    err2 = extract_err(Param(:credentials, Json{Login}, Json{Login}(l -> false), true),
+    # Case 2 — a wrapper type's own `validate` rejects (a stricter check for the same payload).
+    err2 = extract_err(Param(:credentials, Json{StrictLogin}, missing, false),
                        """{"username":"u-c2-sentinel","password":"pw-c2-long-enough"}""")
 
     for (err, secret, user) in ((err1, "pw-c1", "u-c1-sentinel"),
@@ -599,26 +620,18 @@ end
         @test occursin("Login", err.msg)
     end
 
-    # ...and the validator that rejected it, however it identifies itself: the global
-    # `validate` method by its module, a named extractor-local one by `Module.name`, an
-    # anonymous one by the parameter it guards. Neither identification carries a
-    # submitted value.
+    # ...and the validator that rejected it: the `validate` method, by its module. The
+    # identification carries no submitted value.
     #
     # This used to pin the SOURCE LOCATION (`occursin("extractor_tests.jl", err2.msg)`),
     # with a note that hardening it "must supply a replacement rather than simply dropping
     # it". #327 is that hardening -- `.msg` reaches clients, and `Base.which` rendered the
-    # validator's absolute path -- and the parameter-based identity below is the replacement.
-    @test occursin("validate", err1.msg)
-    @test occursin("extractor-local validator of parameter 'credentials'", err2.msg)
+    # validator's absolute path -- and the module-based identity below is the replacement.
     for err in (err1, err2)
+        @test occursin("validate", err.msg)
         @test !occursin(".jl", err.msg)
         @test !occursin('/', err.msg) && !occursin('\\', err.msg)
     end
-    # A NAMED extractor-local validator is reported by its module-qualified name.
-    err3 = extract_err(Param(:credentials, Json{Login}, Json{Login}(reject_all_logins), true),
-                       """{"username":"u-c4-sentinel","password":"pw-c4-long-enough"}""")
-    @test occursin("reject_all_logins", err3.msg)
-    @test !occursin(".jl", err3.msg)
 
     # The other branch: `safe_extract` wraps a deserialization failure and attaches the
     # underlying exception as `.cause`. Its `.msg` is value-free too, which is what makes
@@ -856,26 +869,31 @@ end
 
 # -- #293 -----------------------------------------------------------------------------------
 #
-# A `Cookie(name, T)` default is how a `Cookie{T}` parameter reads a cookie under a name other
-# than its own. `try_validate` read `.validate` off every extractor default, and `Cookie` had
-# no such field, so the route answered 500 whenever the cookie was *present*. The absent case
-# returns before `try_validate`, which is why the direct-call test in cookies_tests.jl never
-# saw it -- these go through a real route.
-@testitem "Cookie{T} with a Cookie(name, T) default (#293)" tags=[:core] setup=[NitroCommon] begin
+# A `Cookie{T}` parameter reads a cookie under a name other than its own. That name used to come
+# from a `Cookie(name, T)` default, whose validator `try_validate` read off the default: `Cookie` had
+# no such field at first, so the route answered 500 whenever the cookie was *present*. The absent
+# case returns before `try_validate`, which is why the direct-call test in cookies_tests.jl never
+# saw it -- these go through a real route. Since #984 the name is `path(…; cookie_names = …)` and
+# the check is on the type (#988).
+@testitem "Cookie{T} under another name, through cookie_names (#293)" tags=[:core] setup=[NitroCommon] begin
 
 using Test
 using HTTP
 using Nitro
 using Nitro: path, Cookie
 
+@enum Shade light dark neon
+Nitro.validate(s::Shade) = s != neon
+
+theme_(req, theme::Cookie{String}) = Res.send(something(theme.value, "absent"))
+shade_(req, theme::Cookie{Shade}) = Res.send(string(something(theme.value, "absent")))
+count_(req, n::Cookie{Int}) = Res.send(string(something(n.value, -1)))
+
 ctx = Nitro.Core.App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/renamed", (req, theme::Cookie{String} = Cookie("ui-theme", String)) ->
-        Res.send(something(theme.value, "absent"))),
-    path("/validated", (req, theme::Cookie{String} = Cookie("ui-theme", String, t -> t in ("light", "dark"))) ->
-        Res.send(something(theme.value, "absent"))),
-    path("/typed", (req, n::Cookie{Int} = Cookie("count", Int)) ->
-        Res.send(string(something(n.value, -1)))),
+    path("/renamed", theme_; cookie_names = (theme = "ui-theme",)),
+    path("/validated", shade_; cookie_names = (theme = "ui-theme",)),
+    path("/typed", count_; cookie_names = (n = "count",)),
 ])
 get_(t, cookie=nothing) = Nitro.Core.internalrequest(ctx,
     HTTP.Request("GET", t, isnothing(cookie) ? Pair{String,String}[] : ["Cookie" => cookie]))
@@ -885,12 +903,13 @@ get_(t, cookie=nothing) = Nitro.Core.internalrequest(ctx,
     @test r.status == 200
     @test Nitro.text(r) == "blue"
     @test Nitro.text(get_("/renamed")) == "absent"
-    # The default's name replaces the parameter's -- a cookie called `theme` is not read.
+    # The mapped name replaces the parameter's -- a cookie called `theme` is not read.
     @test Nitro.text(get_("/renamed", "theme=blue")) == "absent"
 end
 
-@testset "the default's validator runs on a present cookie" begin
+@testset "the type's validator runs on a present cookie" begin
     @test Nitro.text(get_("/validated", "ui-theme=dark")) == "dark"
+    @test get_("/validated", "ui-theme=neon").status == 400
     @test get_("/validated", "ui-theme=blue").status == 400
     @test Nitro.text(get_("/validated")) == "absent"
 end
@@ -956,12 +975,18 @@ end
     scale  :: Float64 = id * 2.0               # a default computed from another field
 end
 struct Plain; q::String; limit::Int; end
+# The tutorial's validated search: the same fields, with the check on the type (#984).
+@kwdef struct CheckedSearch
+    name     :: String = ""
+    category :: String = ""
+    limit    :: Int    = 20
+end
+Nitro.validate(q::CheckedSearch) = !isempty(q.name) || !isempty(q.category)
 
 ctx = Nitro.Core.App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/search", (req, s::Json{ProductSearch}) -> Res.json(s.payload); method = "POST"),
-    path("/validated", (req, s = Json(ProductSearch, q -> !isempty(q.name) || !isempty(q.category))) ->
-        Res.json(s.payload); method = "POST"),
+    path("/validated", (req, s::Json{CheckedSearch}) -> Res.json(s.payload); method = "POST"),
     path("/mixed", (req, m::Json{Mixed}) -> Res.json(m.payload); method = "POST"),
     path("/plain", (req, p::Json{Plain}) -> Res.json(p.payload); method = "POST"),
 ])
@@ -1783,45 +1808,51 @@ end
 end
 end
 
-@testitem "Default-argument extractors bind on named handlers (#423)" tags=[:core] setup=[NitroCommon] begin
+@testitem "Extractor parameters bind on named and anonymous handlers (#423, #984)" tags=[:core] setup=[NitroCommon] begin
 using Base: @kwdef
 using Test
 using HTTP
 using Nitro
 using Nitro: App, Json, Query
 
-# A default-argument extractor bound on an anonymous handler but not on a named one: Julia
-# 1.12 names a closure written in `f`'s default arguments `#f##0#f##1`, and reflection took
-# that for `f` itself and dropped the default. `p` then bound as a required scalar query
-# parameter, so every request was a 400. `Query{T}()` failed on both kinds, for want of a
-# nullary constructor -- silently, because a default that threw was simply skipped.
+# #423: a default-argument extractor bound on an anonymous handler but not on a named one: Julia
+# 1.12 names a closure written in `f`'s default arguments `#f##0#f##1`, and reflection took that
+# for `f` itself and dropped the default, so `p` bound as a required scalar query parameter and
+# every request was a 400. Since #984 an extractor is declared by its TYPE, and a default that
+# builds one is refused at registration rather than read, so no shape of it is dropped silently.
 @kwdef struct SP
     q::String = ""
     limit::Int = 10
 end
+@kwdef struct CheckedSP
+    q::String = ""
+    limit::Int = 10
+end
+Nitro.validate(x::CheckedSP) = x.limit > 0
 
-predicate(req, p = Query{SP}(x -> x.limit > 0)) = Res.json(Dict("q" => p.payload.q))
-bare(req, p = Query{SP}()) = Res.json(Dict("q" => p.payload.q))
 annotated(req, p::Query{SP}) = Res.json(Dict("q" => p.payload.q))
-body(req, b = Json(SP, x -> x.limit > 0)) = Res.json(Dict("q" => b.payload.q))
+checked(req, p::Query{CheckedSP}) = Res.json(Dict("q" => p.payload.q))
+body(req, b::Json{CheckedSP}) = Res.json(Dict("q" => b.payload.q))
+named_default(req, p::Query{SP} = Query{SP}()) = Res.json(Dict("q" => p.payload.q))
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "",
-    path("/anonymous", (req, p = Query{SP}(x -> x.limit > 0)) -> Res.json(Dict("q" => p.payload.q))),
-    path("/predicate", predicate),
-    path("/bare", bare),
+    path("/anonymous", (req, p::Query{CheckedSP}) -> Res.json(Dict("q" => p.payload.q))),
     path("/annotated", annotated),
+    path("/checked", checked),
+    path("/named-default", named_default),
     path("/body", body; method = "POST"),
 )
 
-for route in ("/anonymous", "/predicate", "/bare", "/annotated")
+for route in ("/anonymous", "/annotated", "/checked", "/named-default")
     r = internalrequest(app, HTTP.Request("GET", "$route?q=x&limit=5"))
     @test r.status == 200
     @test Nitro.json(r)["q"] == "x"
 end
 
-# The default's validator still runs -- the extractor binds AND validates.
-@test internalrequest(app, HTTP.Request("GET", "/predicate?q=x&limit=0")).status == 400
+# The type's validator runs -- the extractor binds AND validates.
+@test internalrequest(app, HTTP.Request("GET", "/checked?q=x&limit=0")).status == 400
+@test internalrequest(app, HTTP.Request("GET", "/anonymous?q=x&limit=0")).status == 400
 
 json_ct = ["Content-Type" => "application/json"]
 r = internalrequest(app, HTTP.Request("POST", "/body", json_ct, """{"q":"y","limit":5}"""))
@@ -1829,21 +1860,15 @@ r = internalrequest(app, HTTP.Request("POST", "/body", json_ct, """{"q":"y","lim
 @test Nitro.json(r)["q"] == "y"
 @test internalrequest(app, HTTP.Request("POST", "/body", json_ct, """{"q":"y","limit":0}""")).status == 400
 
-# A handler built by a factory: the validator reads a CAPTURED variable, which lowers to
-# `Core.getfield(#self#, :maxlim)` -- evaluable, because reflection holds the closure.
-factory(maxlim) = function (req, p = Query(SP, x -> x.limit <= maxlim))
-    return Res.json(Dict("q" => p.payload.q))
-end
-app3 = App(mod = @__MODULE__)
-urlpatterns(app3, "", path("/factory", factory(5)))
-@test internalrequest(app3, HTTP.Request("GET", "/factory?q=z&limit=5")).status == 200
-@test internalrequest(app3, HTTP.Request("GET", "/factory?q=z&limit=6")).status == 400
-
-# A default that cannot be evaluated at registration is refused there, not dropped.
+# Every default that builds or configures an extractor, on a named handler or an anonymous one, is
+# refused at registration with the parameter named: none of them can bind as a query parameter.
+predicate(req, p = Query{SP}(x -> x.limit > 0)) = p
+bare(req, p = Query{SP}()) = p
 unevaluable(req, p = Query{SP}("x", "y")) = p
 captures(req, n::Int, p = Query{SP}(x -> x.limit < n)) = p
 typed(req, p::Query{SP} = Query{SP}("x", "y")) = p
-for handler in (unevaluable, captures, typed)
+for handler in (predicate, bare, unevaluable, captures, typed,
+                (req, p = Query{SP}(x -> x.limit > 0)) -> p)
     err = try
         urlpatterns(App(mod = @__MODULE__), "", path("/x", handler))
         nothing
@@ -1852,15 +1877,12 @@ for handler in (unevaluable, captures, typed)
     end
     @test err isa ArgumentError
     @test occursin("parameter 'p'", err.msg)
-    @test occursin("#423", err.msg)
+    @test occursin("#984", err.msg)
 end
 
-# A non-extractor default that throws keeps its old meaning: the parameter is required.
+# A non-extractor default that is computed is refused too: Nitro no longer runs it.
 plain(req, n::Int = error("not at registration")) = Res.json(Dict("n" => n))
-app2 = App(mod = @__MODULE__)
-urlpatterns(app2, "", path("/plain", plain))
-@test internalrequest(app2, HTTP.Request("GET", "/plain?n=4")).status == 200
-@test internalrequest(app2, HTTP.Request("GET", "/plain")).status == 400
+@test_throws ArgumentError urlpatterns(App(mod = @__MODULE__), "", path("/plain", plain))
 end
 
 @testitem "Claims{T} binds the verified token claims (#527)" tags=[:core, :auth, :security] setup=[NitroCommon] begin
@@ -1881,6 +1903,13 @@ end
     org_id::Nullable{Int} = nothing
     scopes::Vector{String} = String[]
 end
+# The same claims with a stricter check, as a wrapper type (#984): an org is required.
+@kwdef struct GatedClaims
+    sub::String
+    role::String = "viewer"
+    org_id::Nullable{Int} = nothing
+end
+Nitro.validate(c::GatedClaims) = c.role != "banned" && c.org_id !== nothing
 
 secret = jwtkey("claims-secret")
 validator = Nitro.Auth.jwt_validator(secret)
@@ -1957,12 +1986,12 @@ end
 @testset "the app's factories decide the response" begin
     seen = Symbol[]
     deny(status) = (req, reason) -> (push!(seen, reason); Res.json(Dict("error" => "no"); status))
-    custom(req, c = Claims(ApiClaims; unauthorized = deny(401), denied = deny(401))) = c.payload.role
-    app3 = App(mod = @__MODULE__)
+    custom(req, c::Claims{ApiClaims}) = c.payload.role
+    app3 = App(mod = @__MODULE__; claims_unauthorized = deny(401), claims_denied = deny(401))
     urlpatterns(app3, "",
         path("/open", custom),
         path("/auth", custom; middleware = [BearerAuth(validator)]),
-        path("/broken", (req, c = Claims(ApiClaims; denied = (req, reason) -> nothing)) -> "x";
+        path("/broken", custom; claims_denied = (req, reason) -> nothing,
              middleware = [BearerAuth(validator)]),
     )
     r = internalrequest(app3, HTTP.Request("GET", "/open"))
@@ -1976,7 +2005,7 @@ end
 
 @testset "a validator that rejects the claims is a 403, not a 400" begin
     Nitro.validate(c::OptionalClaims) = c.role != "banned"
-    gated(req, c = Claims(OptionalClaims, c -> c.org_id !== nothing)) = "ok"
+    gated(req, c::Claims{GatedClaims}) = "ok"
     app4 = App(mod = @__MODULE__)
     urlpatterns(app4, "", path("/gated", gated; middleware = [BearerAuth(validator)]))
     @test internalrequest(app4, bearer("/gated", token(Dict("sub" => "u1", "org_id" => 1)))).status == 200
@@ -2019,9 +2048,11 @@ end
     end
     @test err isa ArgumentError
     @test occursin("#306", err.msg)
-    # A one-argument factory is refused where it is built, as on the middlewares and guards.
-    @test_throws ArgumentError Claims(ApiClaims; denied = req -> HTTP.Response(403))
-    @test_throws ArgumentError Claims(ApiClaims; unauthorized = req -> HTTP.Response(401))
+    # A one-argument factory is refused where it is built, as on the middlewares and guards: on
+    # the `App` and on the route, where the factories live since #984/#988.
+    @test_throws ArgumentError App(claims_denied = req -> HTTP.Response(403))
+    @test_throws ArgumentError path("/s", (req, c::Claims{ApiClaims}) -> "x";
+                                    claims_unauthorized = req -> HTTP.Response(401))
 end
 
 @testset "the bound argument is type-stable" begin
@@ -2106,13 +2137,30 @@ using HTTP
 using Nitro
 using Nitro: App, Claims, Json
 
-struct FaultLogin
+# One payload type per faulting validator: the check lives on the type (#984), so each fault is a
+# wrapper of its own.
+struct ThrowsLogin
     password::String
 end
+Nitro.validate(l::ThrowsLogin) = l.password > 3
+# Returns the value itself: `!value` was the `MethodError` that rendered it.
+struct NonBoolLogin
+    password::String
+end
+Nitro.validate(l::NonBoolLogin) = l.password
+struct OwnLogin
+    password::String
+end
+Nitro.validate(::OwnLogin) = throw(Nitro.ValidationError("too short"))
+struct InterruptLogin
+    password::String
+end
+Nitro.validate(::InterruptLogin) = throw(InterruptException())
 struct FaultClaims
     sub::String
     role::String
 end
+Nitro.validate(c::FaultClaims) = c.role > 3
 # The global hook, for a type of this item's own. `>` against an `Int` is a `MethodError` whose
 # arguments are the submitted password.
 struct GlobalLogin
@@ -2137,14 +2185,13 @@ post(target) = HTTP.Request("POST", target, ["Content-Type" => "application/json
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "",
-    path("/throws", (req, b = Json(FaultLogin, l -> l.password > 3)) -> "ok"; method = "POST"),
+    path("/throws", (req, b::Json{ThrowsLogin}) -> "ok"; method = "POST"),
     path("/global", (req, b::Json{GlobalLogin}) -> "ok"; method = "POST"),
-    # Returns the value itself: `!value` was the `MethodError` that rendered it.
-    path("/nonbool", (req, b = Json(FaultLogin, l -> l.password)) -> "ok"; method = "POST"),
-    path("/own", (req, b = Json(FaultLogin, l -> throw(Nitro.ValidationError("too short")))) -> "ok"; method = "POST"),
+    path("/nonbool", (req, b::Json{NonBoolLogin}) -> "ok"; method = "POST"),
+    path("/own", (req, b::Json{OwnLogin}) -> "ok"; method = "POST"),
     path("/ambiguous", (req, b::Json{AmbLogin{String, String}}) -> "ok"; method = "POST"),
-    path("/interrupt", (req, b = Json(FaultLogin, l -> throw(InterruptException()))) -> "ok"; method = "POST"),
-    path("/claims", (req, c = Claims(FaultClaims, c -> c.role > 3)) -> "ok"; middleware = [BearerAuth(validator)]),
+    path("/interrupt", (req, b::Json{InterruptLogin}) -> "ok"; method = "POST"),
+    path("/claims", (req, c::Claims{FaultClaims}) -> "ok"; middleware = [BearerAuth(validator)]),
 )
 
 # Everything a log sink could render: the message, every kwarg as `show` prints it, and an
@@ -2238,9 +2285,10 @@ app = App(mod = @__MODULE__)
 urlpatterns(app, "",
     path("/open", (req, c::Claims{GateClaims}) -> Res.send("ok")),
     path("/auth", (req, c::Claims{GateClaims}) -> Res.send("ok"); middleware = [BearerAuth(validator)]),
-    path("/custom", (req, c = Claims(GateClaims; unauthorized = deny(418), denied = deny(451))) -> Res.send("ok");
+    path("/custom", (req, c::Claims{GateClaims}) -> Res.send("ok");
+         claims_unauthorized = deny(418), claims_denied = deny(451),
          middleware = [BearerAuth(validator)]),
-    path("/custom-open", (req, c = Claims(GateClaims; unauthorized = deny(418))) -> Res.send("ok")),
+    path("/custom-open", (req, c::Claims{GateClaims}) -> Res.send("ok"); claims_unauthorized = deny(418)),
     path("/boom", req -> error("not a refusal")),
     # A Claims route with a second extractor: only the refusal is caught around the parse.
     path("/both", (req, c::Claims{GateClaims}, b::Json{GateBody}) -> Res.send("ok");
@@ -2468,10 +2516,10 @@ end
     # A parameter that is not a cookie is not a target either.
     err = refusal(path("/y", (req, page::Int) -> "x"; cookie_names = (page = "p",)))
     @test err isa ArgumentError && occursin("is not a Cookie{T} or Session{T}", err.msg)
-    # A default that already names the cookie and a mapping would disagree.
+    # A default that names the cookie is refused whatever cookie_names says (#984).
     err = refusal(path("/z", (req, theme::Cookie{String} = Cookie("a", String)) -> "x";
                        cookie_names = (theme = "b",)))
-    @test err isa ArgumentError && occursin("names its cookie twice", err.msg)
+    @test err isa ArgumentError && occursin("cookie_names", err.msg) && occursin("#984", err.msg)
 end
 
 @testset "a cookie name a client cannot send is refused when the route is declared" begin
@@ -2556,14 +2604,16 @@ end
     @test open_(app, "/open").status == 401
 end
 
-@testset "a parameter default's own factory still wins (until #984 refuses it)" begin
-    app = App(mod = @__MODULE__; claims_unauthorized = deny(418), claims_denied = deny(451))
+@testset "a parameter default that carries factories is refused, naming their homes (#984)" begin
     own(req, c = Claims(HomeClaims; denied = deny(453))) = "x"
-    urlpatterns(app, "", path("/own", own; claims_denied = deny(452), middleware = auth),
-                         path("/own-open", own))
-    @test call(app, "/own", unbound).status == 453
-    # Its `unauthorized` is the built-in, so the App's replaces it.
-    @test open_(app, "/own-open").status == 418
+    err = try
+        urlpatterns(App(mod = @__MODULE__), "", path("/own", own))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("claims_denied", err.msg) && occursin("App(", err.msg)
 end
 
 @testset "a factory without the (req, reason) signature is refused" begin

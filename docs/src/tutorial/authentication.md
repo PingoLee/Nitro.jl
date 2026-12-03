@@ -246,8 +246,8 @@ urlpatterns(app, "",
 ```
 
 Each factory resolves on its own: the route's, else the `App`'s, else the built-in `401` or
-`403`. The older spelling, a parameter default `claims = Claims(ApiClaims; unauthorized = …,
-denied = …)`, still works and takes precedence over both.
+`403`. A parameter default that carries them, `claims = Claims(ApiClaims; denied = …)`, is
+refused when the route is registered.
 
 **Claims that do not bind are `:forbidden` and a `403`, not `:invalid_credentials` and a
 `401`.** The token's signature, expiry and issuer all verified, so the credential is valid,

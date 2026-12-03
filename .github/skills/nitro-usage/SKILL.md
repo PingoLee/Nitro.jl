@@ -235,17 +235,27 @@ Available extractors: `Path{T}`, `Query{T}`, `Header{T}`, `Json{T}`, `JsonFragme
 - **`Session{T}` reads only a session store** as the app context (`serve(context = MemoryStore{…}())`);
   a `Dict` or config context binds no session.
 
-**Validation** attaches a predicate by writing the extractor as a *default argument* rather than a
-type annotation:
+**Validation** goes on the type: a `Nitro.validate(::T)` method runs for every extractor that binds
+a `T`. A stricter check for one route is a wrapper type with a `validate` of its own.
 
 ```julia
-path("/api/products", function(req, body = Json{ProductCreate}(p -> p.price > 0))
+Nitro.validate(p::ProductCreate) = p.price > 0
+
+path("/api/products", function(req, body::Json{ProductCreate})
     return Res.json(save(body.payload); status=201)
 end, method="POST")
 ```
 
 A failing predicate raises `ValidationError` and Nitro answers 400 — do not catch it to build your
 own response unless you need a custom body.
+
+**Declare an extractor by its type, never by a default.** Since #984 a default that builds or
+configures one (`body = Json{T}(f)`, `theme = Cookie("ui-theme", String)`,
+`c = Claims(T; denied = f)`) is refused at registration. Their homes: `validate(::T)`,
+`path(…; cookie_names = (theme = "ui-theme",))`, and `App(; claims_unauthorized, claims_denied)` /
+`path(…; claims_denied = f)`. A plain default must be a literal or a `const` (`page::Int = 1`); a
+computed one is refused too. Keyword parameters bind from the query like positional ones:
+`h(req; page::Int = 1)`.
 
 > **Mass assignment.** Binding a request body straight to a struct that carries privileged fields
 > (`is_admin`, `role`, `user_id`, ownership keys) lets a client set them. Use a separate input struct

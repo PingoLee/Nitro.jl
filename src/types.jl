@@ -255,6 +255,14 @@ Param(name::Symbol, type::Type{T}, default, hasdefault::Bool) where {T} =
 
 isrequired(param::Param) = !param.hasdefault
 
+# The keyword parameters bound for one request (#987), as the last element of the tuple a route's
+# parameter parser returns. `NT` is a concrete `NamedTuple`, one type per route: every keyword is
+# always present, a missing one bound to its literal default at registration, so the keyword call in
+# `Handlers._invoke` is static. Internal, not exported.
+struct BoundKeywords{NT <: NamedTuple}
+    values::NT
+end
+
 function get_session(store::AbstractSessionStore{K, V}, session_id::K) where {K, V}
     payload = _store_call(Base.get, store, session_id, nothing)
     if isnothing(payload)
@@ -793,12 +801,11 @@ path("/prefs", prefs; cookie_names = (theme = "ui-theme",))
 ```
 
 A `cookie_names` entry that names no `Cookie` or `Session` parameter of the handler is refused when
-the route is registered. The older spelling, a `Cookie(name, T)` default
-(`theme::Cookie{String} = Cookie("ui-theme", String)`), still reads the named cookie.
+the route is registered, and so is a `Cookie(name, T)` default: the name goes in `cookie_names`.
 
-The default also carries an extractor-local validator, as it does for every other extractor:
-`Cookie("ui-theme", String, t -> t in ("light", "dark"))`. A present cookie that fails it is a
-`ValidationError` (400); the validator does not run when the cookie is absent.
+A check on the value goes on its type, [`validate`](@ref Nitro.Core.Extractors.validate)`(x::T)`,
+as for every other extractor. A present cookie that fails it is a `ValidationError` (400); the
+validator does not run when the cookie is absent.
 
 `value` is `nothing` when the request carries no such cookie; a present cookie that does not
 parse as `T` is a `ValidationError` (400). When the app has a cookie `secret_key` configured
@@ -841,8 +848,7 @@ serve(context = store)   # the store the extractor reads from
 
 The session id comes from the cookie named `"session"`, whatever the parameter is called
 (decrypted when a cookie `secret_key` is configured). To read it from another cookie, map the
-parameter at registration: `path("/profile", profile; cookie_names = (session = "sid",))`. (The
-older `Session("sid", T)` default still works.) The
+parameter at registration: `path("/profile", profile; cookie_names = (session = "sid",))`. The
 id is looked up in the **app context**, which must be an
 [`AbstractSessionStore`](@ref)`{String}` such as `MemoryStore{String, User}`; it is read through
 `get_session`, so an expired entry counts as absent.

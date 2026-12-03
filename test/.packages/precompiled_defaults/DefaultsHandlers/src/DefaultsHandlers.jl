@@ -15,17 +15,18 @@ end
 const VALIDATIONS = Threads.Atomic{Int}(0)
 counted(ok::Bool) = (Threads.atomic_add!(VALIDATIONS, 1); ok)
 
-valid_item(item::ItemIn) = counted(item.quantity >= 0)
+# The check is on the type (#984): `Nitro.validate(::ItemIn)` runs for every route that binds an
+# `ItemIn`, and a stricter check for one route is a wrapper type with a `validate` of its own.
+Nitro.validate(item::ItemIn) = counted(item.quantity >= 0)
+struct StrictItemIn
+    name::String
+    quantity::Int
+end
+Nitro.validate(item::StrictItemIn) = counted(item.quantity >= 0 && !isempty(item.name))
 
-# Untyped parameters defaulting to an extractor: the shape #971 reports. The first one's validator
-# is a closure (lowered as `%new` of its type), the second a named function (a `GlobalRef`).
-create_item(req, body = Json{ItemIn}(item -> counted(item.quantity >= 0))) =
-    Dict("name" => body.payload.name)
-create_item_named(req, body = Json{ItemIn}(valid_item)) = Dict("name" => body.payload.name)
-# A conditional default (#974): `STRICT` picks the validating extractor. Before #974 both branches
-# ran at registration and the last one, without a validator, was bound.
-const STRICT = true
-create_item_strict(req, body = STRICT ? Json{ItemIn}(valid_item) : Json{ItemIn}()) =
-    Dict("name" => body.payload.name)
+# The extractor declared by its type, positionally and as a keyword (#987), and a wrapper type.
+create_item(req, body::Json{ItemIn}) = Dict("name" => body.payload.name)
+create_item_named(req; body::Json{ItemIn}) = Dict("name" => body.payload.name)
+create_item_strict(req, body::Json{StrictItemIn}) = Dict("name" => body.payload.name)
 
 end # module

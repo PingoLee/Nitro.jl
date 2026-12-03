@@ -70,13 +70,14 @@ function merge_pathparam_type_hints(route::String, info::NamedTuple, route_param
     end
 
     args = [resolve_param(param) for param in info.args]
+    kwargs = [resolve_param(param) for param in info.kwargs]
     sig = [resolve_param(param) for param in info.sig]
     sig_map = Dict{Symbol, Param}(param.name => param for param in sig)
 
     return (
         name=info.name,
         args=args,
-        kwargs=info.kwargs,
+        kwargs=kwargs,
         sig=sig,
         sig_map=sig_map,
     )
@@ -132,41 +133,142 @@ function refuse_json_body_type(route::String, param::Param)
         "Declare it Json{$T}, which requires a JSON Content-Type, or read raw bytes with binary(req)."))
 end
 
-"""
-    refuse_unevaluable_extractor_defaults(route, info)
+# A default that is a `const` holding an extractor (`claims = ADMIN_ONLY`, with
+# `const ADMIN_ONLY = Claims(T, f)`): the lowered code reads a global rather than building one, so
+# `Reflection._extractor_build` does not match it, but it is refused the same way -- as configured
+# when the instance carries a validator or a cookie name, as an undeclared extractor otherwise.
+# Without this an untyped parameter took the instance's type and bound with its validator dropped.
+_const_extractor_default(@nospecialize(v)) = nothing
+function _const_extractor_default(v::Extractor)
+    configured = (hasfield(typeof(v), :validate) && getfield(v, :validate) !== nothing) ||
+                 v isa Cookie || v isa Session
+    return Reflection.ExtractorDefault(Base.typename(typeof(v)).wrapper, configured)
+end
 
-Throw an `ArgumentError` at registration when a handler parameter's default may build an
-extractor, or the parameter is declared as one, but the default could not be evaluated -- it
-threw, or it refers to another parameter (#423). Without it, the parameter would bind with no
-default: an untyped one as a required query parameter named after the argument, so the route
-answered 400 to every request; a typed one without the validator its default attached. A default
-whose callee cannot be resolved may build one (`Reflection.builds_extractor`, #971).
-
-A default whose conditional could not be followed at registration -- its condition is not
-evaluable there or not a `Bool`, or it loops, or it holds a `try` -- is refused whatever it builds,
-positional or keyword (#974): which branch it takes is unknown, so binding it any way would be a
-guess, and binding it as a required parameter would be silent.
 """
-function refuse_unevaluable_extractor_defaults(route::String, info)
-    # `info.sig` holds the keywords too; `info.kwargs` is cut by `start` like the positionals.
+    refuse_default_configuration(route, info)
+
+Throw an `ArgumentError` at registration for a parameter default that builds an extractor Nitro
+would have to read (#984). Nitro does not read default values beyond literals, so:
+
+- a default that CONFIGURES an extractor -- a validator (`Json(T, f)`, `Json{T}(f)`), a cookie name
+  (`Cookie("ui-theme", T)`, `Session("sid", T)`), `Claims` denial factories
+  (`Claims(T; denied = …)`) -- would be silently ignored. It is refused, and the message gives the
+  typed spelling (#988);
+- an UNTYPED parameter whose default builds any extractor would bind as a query parameter named
+  after it. It is refused too: the type has to be declared.
+
+A typed parameter whose default only names the extractor (`body::Json{T} = Json{T}()`) is harmless,
+since an extractor parameter is always bound, and is allowed. Detection matches the lowered code of
+the default (`Reflection._extractor_build`); nothing is called.
+"""
+function refuse_default_configuration(route::String, info)
     for param in info.sig
-        failed = get(info.unevaluable, param.name, nothing)
-        (isnothing(failed) || !failed.control_flow) && continue
-        throw(ArgumentError(
-            "The default of parameter '$(param.name)' of route $route could not be evaluated when " *
-            "the route was registered: $(failed.message). A default is evaluated once, then, " *
-            "following only the branches its conditions take, so its control flow must be " *
-            "decidable at registration (#974)"))
-    end
-    for param in info.args
-        failed = get(info.unevaluable, param.name, nothing)
-        isnothing(failed) && continue
-        (failed.builds_extractor || param.type <: Extractor) || continue
-        throw(ArgumentError(
-            "The default of parameter '$(param.name)' of route $route may build an extractor, but it " *
-            "could not be evaluated when the route was registered (#423): $(failed.message)"))
+        d = something(get(info.extractor_defaults, param.name, nothing),
+                      _const_extractor_default(get(info.literal_defaults, param.name, nothing)),
+                      Some(nothing))
+        # An extractor parameter whose default is anything but the extractor named plainly -- a
+        # helper call, `strict_body()` -- would have its configuration dropped, silently.
+        computed = isnothing(d) || haskey(info.tainted_defaults, param.name)
+        if computed && param.hasdefault && param.type <: Extractor && !(param.type <: Context)
+            name = param.name
+            group = get(info.tainted_defaults, name, nothing)
+            group === nothing || throw(tainted_default_error(route, group))
+            throw(ArgumentError(
+                "The default of parameter '$name' of route $route is computed, and Nitro does not " *
+                "run a default (#984), so what it configures would be dropped. Declare the parameter " *
+                "without a default, `$name::$(param.type)`, and put its configuration on the type " *
+                "(`Nitro.validate(x::T) = …`) or where the route is declared (`cookie_names`, " *
+                "`claims_unauthorized`, `claims_denied`)."))
+        end
+        isnothing(d) && continue
+        name = param.name
+        if d.configured
+            X = nameof(d.type)
+            spelling = if d.type <: Claims
+                "declare `$name::Claims{T}` and set the denial factories on the app, " *
+                "`App(claims_unauthorized = …, claims_denied = …)`, or for this route, " *
+                "`path(…; claims_unauthorized = …, claims_denied = …)`. A check on the claims goes " *
+                "on the type, `Nitro.validate(c::T) = …`"
+            elseif d.type <: Session
+                "declare `$name::Session{T}`, which reads the session id from the cookie " *
+                "\"session\", and name another cookie where the route is declared, " *
+                "`path(…; cookie_names = ($name = \"sid\",))`"
+            elseif d.type <: Cookie
+                "declare `$name::Cookie{T}`, which reads the cookie named after the parameter, and " *
+                "map another name where the route is declared, " *
+                "`path(…; cookie_names = ($name = \"ui-theme\",))`. A check on the value goes on " *
+                "the type, `Nitro.validate(x::T) = …`"
+            else
+                "declare the type, `$name::$X{T}`, and put the check on the type, " *
+                "`Nitro.validate(x::T) = …`. A stricter check for one route is a wrapper type " *
+                "with a `validate` of its own"
+            end
+            throw(ArgumentError(
+                "The default of parameter '$name' of route $route configures a $X extractor (a " *
+                "validator, a cookie name or denial factories). Nitro does not read what a default " *
+                "configures (#984): $spelling."))
+        elseif !(param.type <: Extractor)
+            X = nameof(d.type)
+            throw(ArgumentError(
+                "The default of parameter '$name' of route $route builds a $X extractor, but the " *
+                "parameter is not declared as one, so it would bind as a query parameter named " *
+                "'$name'. Declare the type instead of the default (#984): `$name::$X{T}`."))
+        end
     end
     return nothing
+end
+
+# A forwarder that runs a statement before passing its values (`Reflection._runs_unused_statements`):
+# lowering does not say which of the defaults it supplies ran it, so the refusal names them all.
+function tainted_default_error(route::String, group::Vector{Symbol})
+    names = join(("'$n'" for n in group), ", ")
+    return ArgumentError(
+        "A default of route $route runs code before passing its value: one of the defaults of " *
+        "$names (Julia's lowering does not say which). Nitro reads a default only when it is a " *
+        "literal (`20`, `\"asc\"`, `nothing`) or a `const`, and never runs one at registration " *
+        "(#984). Write the value, name a `const`, or bind a `Query{T}` whose `@kwdef` field carries " *
+        "the default.")
+end
+
+"""
+    apply_literal_defaults(route, info)
+
+Give every parameter that has a default its value, read only when the default is a literal (`20`,
+`"asc"`, `nothing`), a quoted symbol (`:asc`) or a `const` (#984): `Reflection._literal_defaults`
+reads it from the lowered code without running anything. Any other default -- a call, a closure,
+control flow -- is refused here, naming the route and the parameter. An untyped parameter takes the
+literal's type, as before. Extractor and `Context` parameters are always bound, so their defaults
+are not consulted.
+"""
+function apply_literal_defaults(route::String, info)
+    function resolve(p::Param)
+        (p.hasdefault && !(p.type <: Extractor) && !(p.type <: Context)) || return p
+        group = get(info.tainted_defaults, p.name, nothing)
+        group === nothing || throw(tainted_default_error(route, group))
+        v = get(info.literal_defaults, p.name, Reflection.NotLiteral())
+        v isa Reflection.NotLiteral && throw(ArgumentError(
+            "The default of parameter '$(p.name)' of route $route is computed (a call, a closure or " *
+            "control flow). Nitro reads a default only when it is a literal (`20`, `\"asc\"`, " *
+            "`nothing`) or a `const`, and never runs one at registration (#984). " *
+            "Write the value, name a `const`, or bind a `Query{T}` whose `@kwdef` field carries the " *
+            "default."))
+        T = p.type === Any ? typeof(v) : p.type
+        value = try
+            convert(T, v)
+        catch e
+            e isa MethodError || e isa InexactError || rethrow()
+            throw(ArgumentError(
+                "The default of parameter '$(p.name)' of route $route, a $(typeof(v)), does not " *
+                "convert to its declared type $T"))
+        end
+        return Param(name = p.name, type = T, default = value, hasdefault = true)
+    end
+    args = Param[resolve(p) for p in info.args]
+    kwargs = Param[resolve(p) for p in info.kwargs]
+    sig = vcat(args, kwargs)
+    return (name = info.name, args = args, kwargs = kwargs, sig = sig,
+            sig_map = Dict{Symbol,Param}(p.name => p for p in sig))
 end
 
 # The field names an extractor's `T` binds, or none for a type that has no definite fields.
@@ -177,13 +279,12 @@ bound_fieldnames(T) = isconcretetype(T) ? fieldnames(T) : ()
     refuse_unmatched_cookie_names(route, info, cookie_names)
 
 Throw an `ArgumentError` at registration for a `path(…; cookie_names = …)` entry that names no
-`Cookie{T}` or `Session{T}` parameter of the handler (#988): a typo there would otherwise leave the
-parameter reading its default cookie, silently. Also refused: an entry for a parameter whose
-default already names its cookie (`Cookie("ui-theme", T)`), since the two would disagree.
+`Cookie{T}` or `Session{T}` parameter of the handler (#988), positional or keyword: a typo there
+would otherwise leave the parameter reading its default cookie, silently.
 """
 function refuse_unmatched_cookie_names(route::String, info, cookie_names::Dict{Symbol, String})
     isempty(cookie_names) && return nothing
-    cookie_params = Symbol[p.name for p in info.args if p.type <: Cookie || p.type <: Session]
+    cookie_params = Symbol[p.name for p in info.sig if p.type <: Cookie || p.type <: Session]
     for (name, cookie) in cookie_names
         if name ∉ cookie_params
             known = isempty(cookie_params) ? "it has none" :
@@ -192,14 +293,6 @@ function refuse_unmatched_cookie_names(route::String, info, cookie_names::Dict{S
                 "cookie_names of route $route maps '$name' to the cookie \"$cookie\", but '$name' " *
                 "is not a Cookie{T} or Session{T} parameter of the handler ($known)"))
         end
-        param = info.args[findfirst(p -> p.name === name, info.args)]
-        d = param.default
-        if param.hasdefault && (d isa Cookie || d isa Session) && !isempty(d.name)
-            throw(ArgumentError(
-                "Parameter '$name' of route $route names its cookie twice: its default reads " *
-                "\"$(d.name)\" and cookie_names maps it to \"$cookie\". Keep cookie_names and " *
-                "declare the parameter without a default, `$name::$(param.type)`"))
-        end
     end
     return nothing
 end
@@ -207,7 +300,8 @@ end
 function parse_func_params(route::String, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}(),
                            options::RouteOptions = RouteOptions())
     info = splitdef(func, start=2)
-    refuse_unevaluable_extractor_defaults(route, info)
+    refuse_default_configuration(route, info)
+    info = apply_literal_defaults(route, info)
 
     hasBraces = r"({)|(})"
     route_params = Vector{Symbol}()
@@ -232,7 +326,9 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
     cookie_params = []
     body_params = []
 
-    for param in info.args
+    # Positional parameters and keywords alike (#987): a keyword binds from the request by its name,
+    # from the path then the query, exactly like a positional one.
+    for param in info.sig
         refuse_client_symbols(route, param)
         refuse_json_body_type(route, param)
         if param.type <: Context
@@ -312,7 +408,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     info = func_details.info
     has_req_kwarg = :request in Base.kwarg_decl(method)
     has_ctx_kwarg = :context in Base.kwarg_decl(method)
-    has_path_params = !isempty(info.args)
+    has_path_params = !isempty(info.sig)
 
     arg_type = first_arg_type(method, httpmethod)
     func_handle = select_handler(arg_type, has_ctx_kwarg, has_req_kwarg, has_path_params; no_args=no_args)

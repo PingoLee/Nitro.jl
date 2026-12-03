@@ -1,13 +1,19 @@
-# Precompiled extractor defaults (#971)
+# Precompiled extractor parameters (#971, #984)
 
 Throwaway packages for `test/precompiled_defaults_tests.jl`. Each registers routes whose handler
-takes an **untyped** parameter that defaults to an extractor (`body = Json{ItemIn}(validator)`),
-in its module body, and requests them from a `PrecompileTools` workload: the shape
-`docs/src/tutorial/deployment.md` teaches under *Warming your own server shape* and *Warming your
-own routes*.
+binds a `Json{ItemIn}` body checked by `Nitro.validate(::ItemIn)`, in its module body, and requests
+them from a `PrecompileTools` workload: the shape `docs/src/tutorial/deployment.md` teaches under
+*Warming your own server shape* and *Warming your own routes*. A route registered while another
+package precompiles must bind and validate exactly as one registered at run time.
 
-`/items/strict` defaults through a conditional, `STRICT ? Json{ItemIn}(valid_item) : Json{ItemIn}()`
-(#974): only the branch the condition takes may be bound, here the validating one.
+The routes used to take an **untyped** parameter that defaulted to an extractor
+(`body = Json{ItemIn}(validator)`), which Nitro evaluated at registration, and which broke while
+the handlers' module was closed (#971). Since #984 such a default is refused, and the routes declare
+the type instead:
+
+- `/items` binds `body::Json{ItemIn}` positionally;
+- `/items/named` binds it as a keyword, `create_item_named(req; body::Json{ItemIn})` (#987);
+- `/items/strict` binds a wrapper type, `StrictItemIn`, whose own `validate` is stricter.
 
 - `DefaultsApp`: the handlers and the routes in one package.
 - `DefaultsHandlers` + `DefaultsHost`: the handlers in one package, the routes in another

@@ -60,6 +60,42 @@ faults. If you want the parameter to be genuinely optional, give it a default; d
 `Nullable{Int}` alone does not make an unparseable value acceptable (see
 [Path Parameters](path_parameters.md)).
 
+### Keyword Parameters
+
+Optional query parameters read naturally as keywords, and they bind exactly like positional ones:
+by name, from the path and then the query string, with the same conversions and the same `400`s.
+
+```julia
+# GET /products?page=3      ->  page = 3, size = 20
+# GET /products             ->  page = 1, size = 20
+# GET /products?page=abc    ->  400
+function list_products(req; page::Int = 1, size::Int = 20)
+    return Res.json(Dict("page" => page, "size" => size))
+end
+
+# A keyword without a default is required: GET /orders is a 400.
+get_orders(req; customer_id::Int) = Res.json(Dict("customer" => customer_id))
+```
+
+`request` and `context` are the exception: they are the keywords Nitro passes itself, never bound
+from the query string.
+
+### Defaults Are Literals
+
+A default is read when the route is registered, and only when it is a **literal** (`20`, `"asc"`,
+`nothing`) or a **`const`**:
+
+```julia
+const PAGE_SIZE = 50
+
+list_products(req; page::Int = 1, size::Int = PAGE_SIZE, order::String = "asc") = ...
+```
+
+Anything computed — a call, a closure, an `if` — is refused at registration, with a message naming
+the route and the parameter. Julia keeps no default values as data, so reading a computed one meant
+running it when the route was registered. Write the value, name a `const`, or bind a `Query{T}`
+struct whose `@kwdef` field carries the default.
+
 ---
 
 ## Recommended: The `Query{T}` Extractor
@@ -97,11 +133,14 @@ binds `nothing` if its type admits it, and is otherwise a `400`.
 
 ## Validation
 
-You can use the extractor's second argument to enforce business rules before the handler runs.
+Put business rules on the type, with a method of [`validate`](@ref): every extractor that binds
+it checks it before the handler runs, and a `false` answers `400`.
 
 ```julia
 # Limit results to 200 max to avoid expensive queries
-function list_products(req, f = Query(ProductFilters, q -> q.limit <= 200))
+Nitro.validate(f::ProductFilters) = f.limit <= 200
+
+function list_products(req, filters::Query{ProductFilters})
     # ... handler logic
 end
 ```

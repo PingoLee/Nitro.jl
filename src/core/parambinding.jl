@@ -79,23 +79,17 @@ end
 (s::ClaimsStrategy)(lr::LazyRequest) = extract(s.param, lr, s.unauthorized, s.denied)
 
 # The cookie a `Cookie{T}`/`Session{T}` parameter reads (#988): the route's `cookie_names` entry,
-# else the name its default gives, else the parameter's own name (`Cookie`) or `"session"`
-# (`Session`).
+# else the parameter's own name (`Cookie`) or `"session"` (`Session`).
 function _cookie_name(param::Param, options::RouteOptions, fallback::String)::String
-    mapped = get(options.cookie_names, param.name, nothing)
-    mapped === nothing || return mapped
-    return Extractors.cookie_param_name(param, fallback)
+    return get(options.cookie_names, param.name, fallback)
 end
 
-# Each `Claims{T}` denial factory, resolved on its own (#988): the parameter's default, when it
-# names one of its own; else the route's `path(…; claims_unauthorized, claims_denied)`; else the
-# `App`'s, which default to the built-in `401`/`403`.
+# Each `Claims{T}` denial factory, resolved on its own (#988): the route's
+# `path(…; claims_unauthorized, claims_denied)`, else the `App`'s, which default to the built-in
+# `401`/`403`.
 function claims_strategy(ctx::App, param::Param, options::RouteOptions)
-    own_unauthorized, own_denied = Extractors.claims_factories(param)
-    unauthorized = own_unauthorized !== Util._claims_unauthorized ? own_unauthorized :
-                   something(options.claims_unauthorized, ctx.claims_unauthorized)
-    denied = own_denied !== Util._claims_forbidden ? own_denied :
-             something(options.claims_denied, ctx.claims_denied)
+    unauthorized = something(options.claims_unauthorized, ctx.claims_unauthorized)
+    denied = something(options.claims_denied, ctx.claims_denied)
     return ClaimsStrategy(param, unauthorized, denied)
 end
 
@@ -112,18 +106,20 @@ function (s::PathParamStrategy{T})(lr::LazyRequest) where {T}
     return parseparam_checked(T, raw_pathparams[s.name], s.name, :path)
 end
 
-# Selected only when `param.hasdefault`, so an absent key means "use the declared
-# default". Returns `Union{T,Nothing}` by construction — that union is the declared
-# optionality of the parameter, not an inference failure.
+# Selected only when `param.hasdefault`. The default is the literal read at registration
+# (`apply_literal_defaults`, #984), already converted to `T`, so an absent key binds it and the
+# strategy returns a `T` either way: the parser is concretely typed, and every argument of the
+# handler call is passed.
 struct QueryParamStrategy{T}
-    param::Param{T}
     name::String
+    default::T
 end
 function (s::QueryParamStrategy{T})(lr::LazyRequest) where {T}
     raw_queryparams = Types.queryvars(lr)
-    haskey(raw_queryparams, s.name) || return s.param.default
-    return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)
+    haskey(raw_queryparams, s.name) || return s.default
+    return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)::T
 end
+_query_strategy(param::Param{T}, name::String) where {T} = QueryParamStrategy{T}(name, param.default)
 
 struct RequiredQueryParamStrategy{T}
     param::Param{T}
@@ -158,36 +154,63 @@ function _make_param_parser(strats::S) where {S<:Tuple}
     end
 end
 
+# The handler's keyword parameters, bound together (#987): one strategy that returns them as a
+# `BoundKeywords`, the last element of the parsed tuple, which `Handlers._invoke` passes as the
+# call's keywords. `NT` is the keywords' `NamedTuple` type, fixed at registration from what each
+# strategy returns, so the value has one concrete type per route and the keyword call is static.
+struct KeywordsStrategy{NT <: NamedTuple, S <: Tuple}
+    strats::S
+end
+(s::KeywordsStrategy{NT})(lr::LazyRequest) where {NT} = Types.BoundKeywords(NT(map(f -> f(lr), s.strats)))
+_keywords_strategy(::Type{NT}, strats::S) where {NT <: NamedTuple, S <: Tuple} =
+    KeywordsStrategy{NT, S}(strats)
+
+# What a strategy returns, declared: its parameter's type. An extractor strategy returns the
+# extractor the parameter declares (`Json{T}`, `Cookie{T}`, …); the context strategy, inferred.
+_bound_type(::QueryParamStrategy{T}) where {T} = T
+_bound_type(::RequiredQueryParamStrategy{T}) where {T} = T
+_bound_type(::PathParamStrategy{T}) where {T} = T
+_bound_type(::ExtractorStrategy{T}) where {T} = T
+_bound_type(::CookieStrategy{T}) where {T} = T
+_bound_type(::SessionStrategy{T}) where {T} = T
+_bound_type(::ClaimsStrategy{T}) where {T} = T
+_bound_type(s) = Base.promote_op(s, LazyRequest)
+
 function create_param_parser(ctx::App, func_details)
     info = func_details.info
-    pathparams = func_details.pathnames
-    queryparams = func_details.querynames
-    options = get(func_details, :options, RouteOptions())::RouteOptions
-
-    strategies = Any[]
-
-    for param in info.sig
-        name = param.name
-        str_name = String(name)
-        # Order matters: `Session` and `Cookie` are both `<: Extractor`, so they must be
-        # tested before the generic extractor branch.
-        if param.type <: Context
-            push!(strategies, ContextStrategy())
-        elseif param.type <: Session
-            push!(strategies, SessionStrategy(param, ctx, _cookie_name(param, options, "session")))
-        elseif param.type <: Cookie
-            push!(strategies, CookieStrategy(param, ctx, _cookie_name(param, options, str_name)))
-        elseif param.type <: Claims
-            push!(strategies, claims_strategy(ctx, param, options))
-        elseif param.type <: Extractor
-            push!(strategies, ExtractorStrategy(param))
-        elseif name in pathparams
-            push!(strategies, PathParamStrategy(param, str_name))
-        elseif name in queryparams
-            push!(strategies, param.hasdefault ? QueryParamStrategy(param, str_name) :
-                                                 RequiredQueryParamStrategy(param, str_name))
-        end
+    strategies = Any[_param_strategy(ctx, func_details, param) for param in info.args]
+    if !isempty(info.kwargs)
+        kw = Tuple(_param_strategy(ctx, func_details, param) for param in info.kwargs)
+        names = Tuple(param.name for param in info.kwargs)
+        NT = NamedTuple{names, Tuple{map(_bound_type, kw)...}}
+        push!(strategies, _keywords_strategy(NT, kw))
     end
-
     return _make_param_parser(Tuple(strategies))
+end
+
+# The strategy that binds one parameter, positional or keyword alike.
+function _param_strategy(ctx::App, func_details, param::Param)
+    options = get(func_details, :options, RouteOptions())::RouteOptions
+    name = param.name
+    str_name = String(name)
+    # Order matters: `Session`, `Cookie` and `Claims` are all `<: Extractor`, so they must be
+    # tested before the generic extractor branch.
+    if param.type <: Context
+        return ContextStrategy()
+    elseif param.type <: Session
+        return SessionStrategy(param, ctx, _cookie_name(param, options, "session"))
+    elseif param.type <: Cookie
+        return CookieStrategy(param, ctx, _cookie_name(param, options, str_name))
+    elseif param.type <: Claims
+        return claims_strategy(ctx, param, options)
+    elseif param.type <: Extractor
+        return ExtractorStrategy(param)
+    elseif name in func_details.pathnames
+        return PathParamStrategy(param, str_name)
+    elseif name in func_details.querynames
+        return param.hasdefault ? _query_strategy(param, str_name) :
+                                  RequiredQueryParamStrategy(param, str_name)
+    end
+    # `parse_func_params` sorts every parameter into one of the branches above.
+    throw(ArgumentError("no binding for parameter '$name'"))
 end

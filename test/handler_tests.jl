@@ -76,11 +76,13 @@ end
 @testset "the parser's return type is inferred concretely" begin
     # This is the subject of #37. The old parser filled a `Vector{Any}`, so every
     # parsed value was boxed and the downstream `func(arg, parameters...)` splat was a
-    # dynamic call. `Union{Nothing,Int}` on the third slot is the *declared*
-    # optionality of a defaulted query param — a small union Julia splits, not an
-    # inference failure. A regression here shows up as `Vector{Any}` or `Any`.
+    # dynamic call. A regression here shows up as `Vector{Any}` or `Any`.
+    #
+    # The third slot, a defaulted query param, is a plain `Int` since #984: its literal default is
+    # read at registration and bound when the key is absent. Before, an absent key returned the
+    # default as `param.default`, and the slot inferred `Union{Nothing, Int}`.
     inferred = Base.infer_return_type(parser, Tuple{HTTP.Request})
-    @test inferred === Tuple{Int, String, Union{Nothing, Int}}
+    @test inferred === Tuple{Int, String, Int}
 end
 
 @testset "strategies are stored concretely, never behind an abstract eltype" begin
@@ -143,7 +145,7 @@ end
     # parser). 1.13 infers these for the field read too, since it folds it; 1.14 inferred `Any`.
     @test Base.infer_return_type(strats[1], Tuple{L}) === Int
     @test Base.infer_return_type(strats[2], Tuple{L}) === String
-    @test Base.infer_return_type(strats[3], Tuple{L}) === Union{Nothing, Int}
+    @test Base.infer_return_type(strats[3], Tuple{L}) === Int   # its literal default is an `Int` (#984)
     # Where the conversion is not inlined (`Int`, not `String`), the call is a static invoke.
     @test invokes(strats[1], (L,), parseparam_checked)
     @test invokes(strats[3], (L,), parseparam_checked)
@@ -159,5 +161,75 @@ end
     # The parser builds it positionally: a keyword call is static only where the compiler
     # resolves it (#856).
     @test isempty(kwcalls(parser, (typeof(req),); optimize = false, to = LazyRequest))
+end
+end
+
+# #987: keyword parameters were never bound. `parse_func_params` walked only the positional ones,
+# so `h(req; page = 1)` with `?page=5` ran with `page = 1`, silently. They bind now exactly like a
+# positional parameter: by name, from the path then the query, with the same converters and the
+# same 400, and a literal default when the request has none.
+@testitem "Keyword parameters bind from the request (#987)" tags=[:core, :handler] setup=[NitroCommon] begin
+using Test
+using HTTP
+using Nitro
+using Nitro: App, Cookie
+using Nitro.Core: create_param_parser, parse_func_params
+using Nitro.Types: BoundKeywords
+
+search(req; page::Int = 1) = Res.json(Dict("page" => page))
+untyped(req; q = "a") = Res.send(q)
+required(req; id::Int) = Res.send(string(id))
+mixed(req, a::Int; b::Int = 2, request) = Res.send(string(a + b, " ", request.method))
+item(req; id::Int) = Res.send("item $id")
+prefs(req; theme::Cookie{String}) = Res.send(something(theme.value, "absent"))
+
+app = App(mod = @__MODULE__)
+urlpatterns(app, "",
+    path("/search", search),
+    path("/untyped", untyped),
+    path("/required", required),
+    path("/mixed", mixed),
+    path("/items/<int:id>", item),
+    path("/prefs", prefs; cookie_names = (theme = "ui-theme",)),
+)
+get_(t, hdrs = Pair{String,String}[]) = internalrequest(app, HTTP.Request("GET", t, hdrs))
+
+@testset "the issue's example: ?page=5 binds 5" begin
+    @test Nitro.json(get_("/search?page=5")) == Dict("page" => 5)
+    @test Nitro.json(get_("/search")) == Dict("page" => 1)
+    @test get_("/search?page=x").status == 400
+end
+
+@testset "an untyped keyword takes its literal's type" begin
+    @test Nitro.text(get_("/untyped?q=b")) == "b"
+    @test Nitro.text(get_("/untyped")) == "a"
+end
+
+@testset "a required keyword missing from the request is a 400" begin
+    @test get_("/required").status == 400
+    @test Nitro.text(get_("/required?id=7")) == "7"
+    @test get_("/required?id=seven").status == 400
+end
+
+@testset "positional and keyword together, with an injected request" begin
+    @test Nitro.text(get_("/mixed?a=1&b=5")) == "6 GET"
+    @test Nitro.text(get_("/mixed?a=1")) == "3 GET"
+end
+
+@testset "a keyword binds from a path brace" begin
+    @test Nitro.text(get_("/items/9")) == "item 9"
+end
+
+@testset "a keyword extractor binds too" begin
+    @test Nitro.text(get_("/prefs", ["Cookie" => "ui-theme=dark"])) == "dark"
+end
+
+@testset "the keywords arrive in one concretely typed value" begin
+    h(req, a::Int; b::Int = 2, c::String = "x") = a
+    parser = create_param_parser(App(), parse_func_params("/k", h))
+    @test Base.infer_return_type(parser, Tuple{HTTP.Request}) ===
+          Tuple{Int, BoundKeywords{NamedTuple{(:b, :c), Tuple{Int, String}}}}
+    @test parser(HTTP.Request("GET", "/k?a=1&c=y")) ===
+          (1, BoundKeywords((b = 2, c = "y")))
 end
 end

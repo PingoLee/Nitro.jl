@@ -85,43 +85,27 @@ end
 # and loads before this module (#988). The built-in `denied` is a sentinel as much as a factory:
 # `_claims_forbidden_response` recognizes it and names the claim that failed.
 
-# Hand-written rather than `@extractor`: a `Claims` default also carries the two denial factories,
-# which `extract` reads off `param.default`. The bound value never needs them, so the
-# `(payload, validate)` constructor `extract` uses fills in the defaults without checking them;
-# every constructor that takes a factory checks it, so a wrong one fails when the route is declared.
+# Hand-written rather than `@extractor`, because it is bound by `Core.ClaimsStrategy` with the
+# route's denial factories (#988) rather than by the generic extractor strategy. Its denial
+# factories are not part of the value: they live on the `App` and the route, so a `Claims` default
+# that carried them, `Claims(T; denied = …)`, is refused at registration (#984).
 struct Claims{T} <: Extractor{T}
     payload::Nullable{T}
     validate::Union{Function, Nothing}
     type::Type{T}
-    unauthorized::Function
-    denied::Function
 
-    Claims{T}(payload, validate::Union{Function, Nothing}) where {T} =
-        new{T}(payload, validate, T, _claims_unauthorized, _claims_forbidden)
-
-    function Claims{T}(payload, validate::Union{Function, Nothing}, unauthorized::Function,
-                       denied::Function) where {T}
-        _check_denial_factory(unauthorized, :unauthorized)
-        _check_denial_factory(denied, :denied)
-        return new{T}(payload, validate, T, unauthorized, denied)
-    end
+    Claims{T}(payload, validate::Union{Function, Nothing}) where {T} = new{T}(payload, validate, T)
 end
 
-Claims{T}(; unauthorized::Function = _claims_unauthorized, denied::Function = _claims_forbidden) where {T} =
-    Claims{T}(nothing, nothing, unauthorized, denied)
-Claims{T}(f::Function; unauthorized::Function = _claims_unauthorized, denied::Function = _claims_forbidden) where {T} =
-    Claims{T}(nothing, f, unauthorized, denied)
-Claims(::Type{T}; unauthorized::Function = _claims_unauthorized, denied::Function = _claims_forbidden) where {T} =
-    Claims{T}(nothing, nothing, unauthorized, denied)
-Claims(::Type{T}, f::Function; unauthorized::Function = _claims_unauthorized, denied::Function = _claims_forbidden) where {T} =
-    Claims{T}(nothing, f, unauthorized, denied)
+Claims{T}() where {T} = Claims{T}(nothing, nothing)
+Claims{T}(f::Function) where {T} = Claims{T}(nothing, f)
+Claims(::Type{T}) where {T} = Claims{T}(nothing, nothing)
+Claims(::Type{T}, f::Function) where {T} = Claims{T}(nothing, f)
 
 # Every extractor is a thin wrapper: declare a handler parameter of the wrapped type, and the
-# bound value arrives in `.payload`. They share one construction surface (from `@extractor`):
-# `X(T)`, `X{T}()`, `X(T, validator)` and `X{T}(validator)` build the parameter's *default*, which
-# is how an extractor-local validator is attached — `payload = Json(Search, s -> !isempty(s.q))`.
-# A default is evaluated once, when the route is registered; one that cannot be (it throws, or
-# refers to another parameter) is refused there rather than silently dropped (#423).
+# bound value arrives in `.payload`. Its check is on the type, `Nitro.validate(x::T)`. A parameter
+# default that builds an extractor is never read: one that configures it (`Json(T, f)`) is refused
+# at registration, and so is an untyped one (#984).
 # A value that fails to bind, or fails `validate`, is a `ValidationError` → 400.
 
 """
@@ -220,11 +204,10 @@ app = App(mod = @__MODULE__; claims_unauthorized = UNAUTHORIZED, claims_denied =
 path("/report", report; claims_denied = REPORT_DENIED)   # this route only
 ```
 
-Each factory resolves on its own: the route's, then the `App`'s, then the built-in `401`/`403`. The
-older spelling, a parameter default `claims = Claims(ApiClaims; unauthorized = …, denied = …)`,
-still works and takes precedence. Each is a `(req, reason) -> HTTP.Response`, and is told only the
-reason. Which claim failed is
-logged at `@debug`; a factory of the app's own does not receive it.
+Each factory resolves on its own: the route's, then the `App`'s, then the built-in `401`/`403`. A
+parameter default that carries them, `claims = Claims(ApiClaims; denied = …)`, is refused when the
+route is registered. Each is a `(req, reason) -> HTTP.Response`, and is told only the reason.
+Which claim failed is logged at `@debug`; a factory of the app's own does not receive it.
 """
 Claims
 
@@ -244,9 +227,9 @@ With a `@kwdef` struct, a field the body omits takes its declared default: `{"q"
 `limit = 20`, while a body without `q` is a 400. An omitted field with no default binds `nothing`
 (or `missing`) if its type admits one. A plain struct needs every field.
 
-Attach a validator by giving the parameter a default: `s = Json(Search, s -> s.limit <= 100)`.
-The *Request Body* guide has the walkthrough; use [`JsonFragment`](@ref) to bind one top-level
-key instead of the whole body.
+Put a check on the type, `Nitro.validate(s::Search) = s.limit <= 100`; a default that builds
+the extractor is refused at registration (#984). The *Request Body* guide has the walkthrough; use
+[`JsonFragment`](@ref) to bind one top-level key instead of the whole body.
 
 The request must declare a JSON body: `Content-Type: application/json` or an
 `application/*+json` type. Anything else, including no `Content-Type`, is a `415` (#327) — those
@@ -360,16 +343,16 @@ add a method for your own type and every extractor that binds a `T` enforces it:
 Nitro.validate(s::Search) = 1 <= s.limit <= 100
 ```
 
-Returning `false` is a `ValidationError` (400). An extractor-local validator, attached through the
-parameter's default (`Json(Search, f)`), runs *after* this one; both must pass. A validator that
+Returning `false` is a `ValidationError` (400). It is the only validator: a stricter check for the
+same payload on one route is a wrapper type with a `validate` of its own. A validator that
 throws anything but a `ValidationError`, or returns a non-`Bool`, is a server bug and a `500`; its
 exception is dropped, because it may render the value the validator was handed (#595).
 """
 validate(type::T) where {T} = true
 
 """
-This function will try to validate an instance of a type using both global and local validators.
-If both validators pass, the instance is returned. If either fails, a `ValidationError` is thrown.
+Validate an instance through the type-level `validate(::T)`. If it passes, the instance is
+returned; if not, a `ValidationError` is thrown.
 """
 function try_validate(param::Param{U}, instance) :: T where {T, U <: Extractor{T}}
     # `T` comes from the extractor, never from the instance: dispatching on `instance::T` bound
@@ -392,20 +375,9 @@ function try_validate(param::Param{U}, instance) :: T where {T, U <: Extractor{T
         throw(ValidationError("Validation failed for parameter '$(param.name)': $T rejected by $(impl.module).validate"))
     end
 
-    # Case 2: Use custom validate function from an Extractor (if defined).
-    #
-    # `hasfield` because not every extractor carries one: `Cookie{T}` did not until #293,
-    # and `ProtoBuffer{T}` (src/exts.jl) still does not. Reading `.validate` off such a
-    # default was a `FieldError`, which is not a `ValidationError`, so the route answered
-    # 500 whenever the value was present. It folds to a constant for a concrete `U`.
-    if param.hasdefault && param.default isa U && hasfield(U, :validate) && !isnothing(param.default.validate)
-        passed = validator_verdict(param.default.validate, instance)
-        if passed !== true
-            identity = validator_identity(param.default.validate, param)
-            passed === nothing && throw(validator_fault(param, T, identity))
-            throw(ValidationError("Validation failed for parameter '$(param.name)': $T rejected by $identity"))
-        end
-    end
+    # There is no Case 2 any more (#984): a validator attached through the parameter's default
+    # (`Json(T, f)`) is refused at registration (`refuse_default_configuration`), so the type-level
+    # `validate` above is the only one.
 
     return instance
 end
@@ -443,18 +415,6 @@ end
 
 validator_fault(param::Param, ::Type{T}, identity::String) where {T} = ValidatorFault(
     "Validator for parameter '$(param.name)' failed on a $T: $identity threw or returned a non-Bool")
-
-# Which validator rejected a value, for `ValidationError.msg`: a function and its module, never a
-# source location (#327). This used to interpolate `Base.which(...)`, which renders as
-# `validate(s::Login) @ Main ~/app/src/handlers.jl:12` -- and `.msg` is what an app returns to a
-# client (`JSON.json(err)` is documented as safe), so every rejection published the deployment's
-# directory layout. An anonymous validator has no name of its own; the parameter it guards is
-# its identity.
-function validator_identity(f::Function, param::Param) :: String
-    name = String(nameof(f))
-    startswith(name, '#') && return "the extractor-local validator of parameter '$(param.name)'"
-    return "$(parentmodule(f)).$name"
-end
 
 """
 A helper utility function to safely extract data from a function. If the function fails, a ValidationError is thrown
@@ -785,13 +745,11 @@ end
 Binds the verified token claims of `getprincipal(req)` into a custom struct (#527).
 """
 function extract(param::Param{Claims{T}}, request::LazyRequest) :: Claims{T} where {T}
-    unauthorized, denied = claims_factories(param)
-    return extract(param, request, unauthorized, denied)
+    return extract(param, request, _claims_unauthorized, _claims_forbidden)
 end
 
 # The form a route's binding calls (#988): the factories resolved when the route was registered --
-# the parameter's own default, then the route's `path(…; claims_…)`, then the `App`'s
-# (`Core.claims_strategy`).
+# the route's `path(…; claims_…)`, then the `App`'s (`Core.claims_strategy`).
 function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
                  denied::D) :: Claims{T} where {T, U, D}
     req = request.request
@@ -825,15 +783,6 @@ function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
         throw(AuthDenial(_claims_forbidden_response(denied, req, "a validator rejected the claims")))
     end
     return Claims{T}(valid_instance, nothing)
-end
-
-# The factories the parameter's default declared, else the built-in ones. Folds to a constant for
-# a parameter with no default. A route registered through `path` resolves them with the route's and
-# the `App`'s instead (`Core.claims_strategy`, #988).
-function claims_factories(param::Param{Claims{T}}) where {T}
-    default = param.default
-    (param.hasdefault && default isa Claims{T}) || return (_claims_unauthorized, _claims_forbidden)
-    return (default.unauthorized, default.denied)
 end
 
 # The default `denied` names the claim that failed; an app's factory is told only the reason.
@@ -929,21 +878,11 @@ Extracts a cookie from a request and converts it into a custom type.
 This is a helper used by the cookie strategy in Core.
 """
 function extract(param::Param{Cookie{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing}) :: Cookie{T} where {T}
-    return extract(param, request, secret_key, cookie_param_name(param, string(param.name)))
+    return extract(param, request, secret_key, string(param.name))
 end
 
-# The cookie a `Cookie{T}` or `Session{T}` parameter reads, from its default: the name a
-# `Cookie(name, T)`/`Session(name, T)` default gives, else `fallback` (the parameter's own name for
-# a `Cookie`, `"session"` for a `Session`). A route registered through `path` resolves it with
-# `cookie_names` first (`Core._cookie_name`, #988), and passes the result in.
-function cookie_param_name(param::Param, fallback::String)::String
-    d = param.default
-    if param.hasdefault && (d isa Cookie || d isa Session) && !isempty(d.name)
-        return d.name
-    end
-    return fallback
-end
-
+# The form a route's binding calls: `cookie_name` is resolved at registration, the route's
+# `cookie_names` entry or the parameter's own name (`Core._cookie_name`, #988).
 function extract(param::Param{Cookie{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing},
                  cookie_name::String) :: Cookie{T} where {T}
 
@@ -976,13 +915,13 @@ end
 Extracts a session from a request using the application context as a store.
 """
 function extract(param::Param{Session{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing}, app_context::Any) :: Session{T} where {T}
-    return extract(param, request, secret_key, app_context, cookie_param_name(param, "session"))
+    return extract(param, request, secret_key, app_context, "session")
 end
 
 function extract(param::Param{Session{T}}, request::LazyRequest, secret_key::Union{AbstractString, SecretString, CookieKey, Nothing},
                  app_context::Any, session_cookie_name::String) :: Session{T} where {T}
-    # 1. The session cookie name: resolved when the route was registered (`cookie_names`, then the
-    # parameter's default, then "session"), and passed in.
+    # 1. The session cookie name: resolved when the route was registered (the route's
+    # `cookie_names` entry, else "session"), and passed in.
 
     # 2. Extract the session ID from cookies
     val = Cookies.get_cookie(request.req, session_cookie_name; encrypted=!isnothing(secret_key), secret_key=secret_key)
@@ -1107,7 +1046,7 @@ default). A required field (no default, no `Nothing` in its type) that is absent
 
 A request whose `Content-Type` is not `multipart/form-data` is an `UnsupportedMediaTypeError`
 (→ 415). Throws a `ValidationError` (→ 400) when a required field is missing, a value cannot be
-parsed, or `validate(::T)` / an extractor-local validator fails.
+parsed, or `validate(::T)` fails.
 
 ```julia
 struct ImportUpload

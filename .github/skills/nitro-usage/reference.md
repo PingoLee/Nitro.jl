@@ -152,21 +152,24 @@ Declared as a handler parameter. Unwrap with `.payload`.
 | `Files{FormFile}` / `Files{Vector{FormFile}}` | Multipart file parts |
 | `MultipartForm{T}` | Mixed multipart — text fields *and* files into one struct |
 
-Two forms, and the difference matters:
+Declared by the parameter's type, and checked by the type:
 
 ```julia
-# Type annotation — bind only
-function handler(req, body::Json{Person}) ... end
+Nitro.validate(p::Person) = p.age >= 18      # every extractor that binds a Person runs it
 
-# Default argument — bind AND validate (predicate returns Bool)
-path("/x", function(req, body = Json{Person}(p -> p.age >= 18))
-    body.payload
-end, method="POST")
+function handler(req, body::Json{Person}) ... end
 ```
 
+A default that builds an extractor (`body = Json{Person}(p -> …)`) is refused at registration
+(#984); a stricter check for one route is a wrapper type with its own `validate`.
+
 `T` must be constructible from its fields in declaration order (a plain `struct`) or by keyword (a
-`@kwdef struct`, which also honors field defaults for absent keys). A failing predicate raises
+`@kwdef struct`, which also honors field defaults for absent keys). A failing `validate` raises
 `ValidationError` → HTTP 400.
+
+Scalar parameters, positional or keyword, bind from the path then the query by name. A default must
+be a literal (`20`, `"asc"`, `nothing`) or a `const`; a computed one is refused at
+registration. A keyword without a default is required (400 when absent).
 
 ### Binding rules that hold for every extractor
 
