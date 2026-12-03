@@ -37,6 +37,12 @@ Read `nitro-config.instructions.md` for config ownership rules before recommendi
       in an executable `pkgdir` names the temporary build copy, which is gone. Set it in the
       unit file / Dockerfile, and confirm the image does not carry `db/connection.yml`: the
       models are included in the module body and loaded only in `main()`.
+- [ ] **If you ship a JuliaC `--trim=no` bundle: it was built with `--bundle` for the server's
+      CPU target, inside a memory-limited scope, and `grep -a -r -l -F` for each secret on the
+      bundle prints nothing.** Set `JULIA_CPU_TARGET` (`x86-64-v3` or `native`), never JuliaC's
+      default list on a 16 GB box, and never `--verbose`; the unbundled form needs the build
+      machine's Julia at the same path. The recipe is in the deployment guide, under
+      *Deploying an untrimmed executable*.
 - [ ] **`NITRO_ENV` is set on the target box**, to one of `dev` / `prod` / `test`. Unset
       resolves to `dev`, and `serve()` now *rejects* anything outside that set — so a
       `staging` value that used to boot no longer does. Confirm it from the unit file /

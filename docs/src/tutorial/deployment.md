@@ -798,8 +798,122 @@ Julia can compile an application into a standalone executable with `juliac` (on 
 [JuliaC.jl](https://github.com/JuliaLang/JuliaC.jl) app), and
 `--trim` drops every method the program cannot reach. Nitro is working towards `--trim=safe`, but
 it does not build a Nitro app cleanly today. What is left, and how it is measured, is recorded in
-`docs/design/juliac-trim.md` in the repository. This section covers the rules that hold
-whatever the build reports.
+`docs/design/juliac-trim.md` in the repository. This section covers how to build and ship an
+untrimmed executable, and then the rules that hold whatever the build reports.
+
+### Deploying an untrimmed executable (`--trim=no`)
+
+**When it is worth it.** An untrimmed executable starts much faster than the same app under the
+JIT, and holds less memory at rest. [#744](https://github.com/PingoLee/Nitro.jl/issues/744#issuecomment-7308251539)
+measured it on a PormG + PostgreSQL app, with Julia 1.13, JuliaC 0.3.12 and 8 threads:
+
+| | executable (`--trim=no`) | the same app under the JIT |
+|---|--:|--:|
+| launch to listening socket | 4.4 s | 25.9 s |
+| RSS at rest | about 605 MiB | about 950 MiB |
+
+Once warm, throughput was the same on the routes that query the database, and 5–7% higher on the
+others. Every route answered correctly. The first request to a route is a different matter: it costs
+what the app's precompile workload left uncompiled, **in both builds**, because both start from
+the same package image. Warm it as *Warming your own server shape* and *Warming your own routes*
+describe above. [#971](https://github.com/PingoLee/Nitro.jl/issues/971) and
+[#972](https://github.com/PingoLee/Nitro.jl/issues/972) track what a workload cannot reach yet.
+The full method is on #744.
+
+**What `--trim=no` keeps.** Nothing is trimmed, so the compiler stays in the binary. That is why a
+dependency that generates code at run time, such as PormG, still works. It is also why the
+executable alone is about 640 MB. `--trim=safe` does not build a Nitro app today
+(`docs/design/juliac-trim.md`).
+
+**The entry point.** The program is a `(@main)` function that catches what escapes and prints
+`Nitro.startup_failure_text`, as shown further down this section. `main.jl` from `Nitro.newapp`
+is one. Two more things matter for a deployed executable:
+
+- **Tell it where the app lives.** In an executable, `pkgdir` and `@__DIR__` name the temporary
+  copy of the project JuliaC built from, which is gone at run time. Pass the folder that holds
+  `db/` (with its `connection.yml`) and any static files in an environment variable. The generated
+  `main.jl` reads `APP_ROOT`, else the working directory. That folder is the *deploy root*: it
+  ships next to the executable, never inside it.
+- **Pass `serve`'s `middleware` as a `Tuple`**, as the generated `main.jl` does. The listener's
+  type then infers from `main`, so HTTP.jl's connection loop for it is compiled into the image. A
+  `Vector` is converted at run time, so the listener's type is known only then, and its loop is
+  compiled at run time instead.
+
+**The build.** `juliac` is the [JuliaC.jl](https://github.com/JuliaLang/JuliaC.jl) app
+(`pkg> app add JuliaC`, under Julia 1.13). Instantiate the project's environment first. Then, from
+the folder the build should write to:
+
+```bash
+export JULIA_CPU_TARGET=x86-64-v3
+systemd-run --user --scope -p MemoryHigh=12G -p MemoryMax=14G -p MemorySwapMax=7G \
+    juliac --project /srv/build/myapp --output-exe myapp --bundle /srv/build/myapp-bundle \
+           --trim=no --experimental /srv/build/myapp/main.jl
+```
+
+- **`--bundle <dir>`** writes a self-contained directory, with the executable at
+  `<dir>/bin/myapp`. Leave it out for the unbundled form below.
+- **`JULIA_CPU_TARGET`:** `native` builds for the build machine's own CPU. `x86-64-v3` runs on
+  any Haswell-or-newer x86-64 server. **Do not leave it unset on a 16 GB machine.** JuliaC then
+  builds for every target in Julia's own list, and that build was OOM-killed twice on #744.
+- **Memory:** the build peaks at about 12 GiB. On a machine that also runs other things, build
+  inside the memory-limited scope above, or on a CI runner sized for it. Inside that scope, the
+  `x86-64-v3` build of the measured app took about 5.5 minutes (331 s), peaked at 12 GiB, and
+  used about 3 GiB of swap, with no OOM kill.
+- **Never pass `--verbose`:** it prints the whole environment, secrets included.
+
+**Secrets stay out of the build.** Read configuration and secrets when the executable starts,
+never while it is built: `ENV` in `main`, and `db/connection.yml` loaded by `main` from the deploy
+root. Do not load them in the module body, which runs while the image is built and would put
+them in it (see *Setting up PormG models* in [Bigger Applications](bigger_applications.md)).
+#744 and [#975](https://github.com/PingoLee/Nitro.jl/issues/975) checked that the measured
+image holds none of them. Run the same check on your own bundle, once per secret. It prints
+nothing when the secret is absent:
+
+```bash
+grep -a -r -l -F -- "$JWT_SECRET" /srv/build/myapp-bundle
+```
+
+**Shipping it.** There are two forms.
+
+- **Bundled (recommended):** copy the whole directory to the server, for example with
+  `cp -a /srv/build/myapp-bundle /srv/myapp-bundle` or `rsync -a`. It needs no Julia.
+  - **Measured on #975:** the bundle was 967,565,834 bytes (about 970 MB), in 690 files and 57
+    symlinks.
+  - **How it ran:** copied to another directory and started under `env -i` with only its
+    environment variables set, it served every route of the measured app. Under `strace` it
+    opened nothing under `~/.julia` or the Julia install.
+  - **What `ldd` showed:** `ldd /srv/myapp-bundle/bin/myapp` resolved every non-system library
+    inside the bundle (`RUNPATH $ORIGIN/../lib:$ORIGIN/../lib/julia`). The executable needs only
+    the system's libc, libm, libdl, libpthread and librt.
+- **Unbundled:** the executable links the build machine's Julia install by absolute path. It also
+  reads files from that install (its OpenSSL libraries and stdlib caches) and an artifact from the
+  build machine's depot (TZJData's time-zone database, under `~/.julia/artifacts`).
+  - **What the server needs:** **the same Julia build at the same absolute path** (a release
+    tarball unpacked to, say, `/opt/julia-1.13.4`, outside juliaup), and that artifact at the same
+    path.
+  - **When to rebuild:** whenever that Julia changes.
+  - **What was checked:** this was read from `ldd` and the binary on #975. The unbundled form has
+    not been run on another machine.
+
+Start it from the unit in *systemd* above. Keep that unit, change its `ExecStart`, and add the
+deploy root, the thread count and an environment file that holds the secrets:
+
+```ini
+Environment=APP_ROOT=/srv/myapp
+Environment=JULIA_NUM_THREADS=8,1
+EnvironmentFile=/etc/myapp/secrets.env
+ExecStart=/srv/myapp-bundle/bin/myapp
+```
+
+**One build per OS and CPU target:** an executable runs only on the operating system it was
+built on, and on CPUs that have its `JULIA_CPU_TARGET`.
+
+**What it does not change:**
+- the reverse proxy in front;
+- HTTP/1.x only;
+- the memory and GC guidance above, which applies to the executable as it does to the JIT.
+
+### Errors and logs in an executable
 
 **A fatal error in a juliac executable prints its raw fields.** Under the JIT, an exception that
 escapes your program is printed through `showerror` and the `show` methods. Nitro gives those
