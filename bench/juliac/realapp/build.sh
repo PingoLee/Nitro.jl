@@ -18,6 +18,10 @@
 # process, which put the database password into the image (#744).
 # Output goes through `tee` to bench/results/juliac-<stamp>-realapp-<entry>-<mode>-<cpu>.log;
 # never JuliaC's --verbose (it prints the whole environment).
+# This project has no tracked manifest (bench/.gitignore), so a build instantiates whatever manifest
+# is present, or resolves fresh; the `deps:` line after the environment step names the versions it
+# got (#982). Exit code: 3 when a step before JuliaC fails, as in bench/juliac/build.sh (#982);
+# otherwise the frontend's.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -38,6 +42,8 @@ FRONTEND="JuliaC $($JULIA --startup-file=no -e '
   using TOML
   e = isfile(ARGS[1]) ? only(TOML.parsefile(ARGS[1])["deps"]["JuliaC"]) : nothing
   print(e === nothing ? "(version unknown)" : string(e["version"], " (tree ", e["git-tree-sha1"], ")"))' "$APP_MANIFEST") at $JULIAC_BIN"
+JULIAC_VERSION=${FRONTEND#JuliaC }; JULIAC_VERSION=${JULIAC_VERSION%% *}
+[ "$JULIAC_VERSION" = "(version" ] && JULIAC_VERSION=unknown
 JULIA_APPS_JULIA_CMD=$($JULIA --startup-file=no -e 'print(joinpath(Sys.BINDIR, Base.julia_exename()))')
 export JULIA_APPS_JULIA_CMD
 
@@ -51,6 +57,8 @@ if [ -n "${BUNDLE:-}" ]; then
   BUNDLE_ARGS=(--bundle "$BUNDLE"); EXE="$BUNDLE/bin/$NAME"
 fi
 read -r -a FLAGS <<< "${JULIAC_FLAGS:-}"
+# Stops the build, exit 3, when a step before JuliaC failed: its status is $1 (#982).
+step_ok() { [ "$1" -eq 0 ] || { echo "$2 failed; see $LOG" | tee -a "$LOG"; exit 3; }; }
 {
   echo "julia:    $($JULIA --startup-file=no -e 'print(VERSION)')"
   echo "frontend: $FRONTEND"
@@ -61,9 +69,16 @@ read -r -a FLAGS <<< "${JULIAC_FLAGS:-}"
   echo "flags:    ${JULIAC_FLAGS:-(none)}${BUNDLE:+, bundled in $BUNDLE}"
   echo "nitro:    $(git -C "$ROOT" rev-parse --short HEAD)"
 } | tee "$LOG"
+step_ok "$?" "writing the log header"
 
 START=$(date +%s)
 $JULIA --startup-file=no --project="$HERE" -e 'using Pkg; Pkg.instantiate()' 2>&1 | tee -a "$LOG"
+step_ok "${PIPESTATUS[0]}" "environment step"
+DEPS=$($JULIA --startup-file=no --project="$HERE" "$HERE/../resolved_versions.jl" 2>&1)
+DEPS_RC=$?
+[ "$DEPS_RC" -eq 0 ] || printf '%s\n' "$DEPS" | tee -a "$LOG"
+step_ok "$DEPS_RC" "reading the resolved versions"
+echo "deps:     $DEPS, JuliaC $JULIAC_VERSION" | tee -a "$LOG"
 rm -f "$EXE"
 # `--output-exe` takes a file name: JuliaC writes it to the working directory. Unbundled, as
 # bench/juliac/build.sh builds: the exe links against JULIA's own lib/ by absolute path.

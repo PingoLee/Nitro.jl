@@ -27,11 +27,17 @@
 #        with the libraries it needs beside it, which is what a bundle size or file count reads.
 # The environment is instantiated under JULIA first, into its own Manifest-v<major>.<minor>.toml
 # (gitignored), so builds under two Julia minors never re-resolve each other's manifest. JuliaC
-# compiles against a temporary copy of --project=bench/juliac.
+# compiles against a temporary copy of --project=bench/juliac. The manifest is not tracked, so a
+# build resolves within Nitro's `[compat]` on the day it runs; the `deps:` line the log carries
+# after the environment step names the versions it resolved (#982).
 # Everything the build prints goes to bench/results/juliac-<stamp>-<entry>-<mode>.log (gitignored)
 # through `tee`. Keep the pipe: on 1.13 a build whose stderr went straight to a file lost the tail
 # of the verifier's output, summary line included. Do not add JuliaC's --verbose either: it prints
-# the whole process environment, tokens and all, into the log. The exit code is the frontend's.
+# the whole process environment, tokens and all, into the log.
+# Exit code: 3 when a step before JuliaC fails (the log header, the environment step, reading the
+# resolved versions), so a build never runs against an environment that did not resolve (#982);
+# otherwise the frontend's. Each step's status is checked explicitly rather than with `set -e`,
+# so that a JuliaC failure still writes its `build: rc=…` line.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -52,6 +58,8 @@ FRONTEND="JuliaC $($JULIA --startup-file=no -e '
   using TOML
   e = isfile(ARGS[1]) ? only(TOML.parsefile(ARGS[1])["deps"]["JuliaC"]) : nothing
   print(e === nothing ? "(version unknown)" : string(e["version"], " (tree ", e["git-tree-sha1"], ")"))' "$APP_MANIFEST") at $JULIAC_BIN"
+JULIAC_VERSION=${FRONTEND#JuliaC }; JULIAC_VERSION=${JULIAC_VERSION%% *}
+[ "$JULIAC_VERSION" = "(version" ] && JULIAC_VERSION=unknown
 JULIA_APPS_JULIA_CMD=$($JULIA --startup-file=no -e 'print(joinpath(Sys.BINDIR, Base.julia_exename()))')
 export JULIA_APPS_JULIA_CMD
 
@@ -66,6 +74,8 @@ if [ -n "${BUNDLE:-}" ]; then
   BUNDLE_ARGS=(--bundle "$BUNDLE"); EXE="$BUNDLE/bin/$NAME"
 fi
 read -r -a FLAGS <<< "${JULIAC_FLAGS:-}"
+# Stops the build, exit 3, when a step before JuliaC failed: its status is $1 (#982).
+step_ok() { [ "$1" -eq 0 ] || { echo "$2 failed; see $LOG" | tee -a "$LOG"; exit 3; }; }
 {
   echo "julia:    $($JULIA --startup-file=no -e 'print(VERSION)')"
   echo "frontend: $FRONTEND"
@@ -76,6 +86,7 @@ read -r -a FLAGS <<< "${JULIAC_FLAGS:-}"
   echo "flags:    ${JULIAC_FLAGS:-(none)}${BUNDLE:+, bundled in $BUNDLE}"
   echo "nitro:    $(git -C "$ROOT" rev-parse --short HEAD)"
 } | tee "$LOG"
+step_ok "$?" "writing the log header"
 
 START=$(date +%s)
 $JULIA --startup-file=no --project="$PROJ" -e '
@@ -83,6 +94,14 @@ $JULIA --startup-file=no --project="$PROJ" -e '
   m = joinpath(dirname(Base.active_project()), "Manifest-v$(VERSION.major).$(VERSION.minor).toml")
   isfile(m) || touch(m)
   Pkg.resolve(); Pkg.instantiate()' 2>&1 | tee -a "$LOG"
+step_ok "${PIPESTATUS[0]}" "environment step"
+# The versions this build resolved, for the packages a trim count moves with (#982). The manifest
+# is gitignored, so this line is the only record of them.
+DEPS=$($JULIA --startup-file=no --project="$PROJ" "$HERE/resolved_versions.jl" 2>&1)
+DEPS_RC=$?
+[ "$DEPS_RC" -eq 0 ] || printf '%s\n' "$DEPS" | tee -a "$LOG"
+step_ok "$DEPS_RC" "reading the resolved versions"
+echo "deps:     $DEPS, JuliaC $JULIAC_VERSION" | tee -a "$LOG"
 rm -f "$EXE"
 # `--output-exe` takes a file name, not a path: JuliaC writes it to the working directory.
 # Unbundled by default, the exe links against JULIA's own lib/ by absolute path, which is what a
