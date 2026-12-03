@@ -228,20 +228,34 @@ auth middleware takes `unauthorized`, and every shipped guard takes `denied`: a 
 #### `Claims{T}` and the error contract
 
 An extractor runs inside the route, after the auth middleware, so it cannot reach the
-middleware's factory. [`Claims`](@ref) takes its own two, through the parameter's default,
-and is told the same reasons:
+middleware's factory. [`Claims`](@ref) has its own two, `claims_unauthorized` and
+`claims_denied`, and is told the same reasons. Set them once for the whole app on the
+[`App`](@ref), and override either one for a route where it registers:
 
 ```julia
-report(req, claims = Claims(ApiClaims; unauthorized = UNAUTHORIZED, denied = UNAUTHORIZED)) = ...
+app = App(mod = @__MODULE__; claims_unauthorized = UNAUTHORIZED, claims_denied = UNAUTHORIZED)
+
+report(req, claims::Claims{ApiClaims}) = ...
+
+urlpatterns(app, "",
+    path("/report", report; middleware = [BearerAuth(jwt_validator(keyset))]),
+    # This route answers a token whose claims do not bind with its own response.
+    path("/audit", report; claims_denied = AUDIT_DENIED,
+         middleware = [BearerAuth(jwt_validator(keyset))]),
+)
 ```
+
+Each factory resolves on its own: the route's, else the `App`'s, else the built-in `401` or
+`403`. The older spelling, a parameter default `claims = Claims(ApiClaims; unauthorized = …,
+denied = …)`, still works and takes precedence over both.
 
 **Claims that do not bind are `:forbidden` and a `403`, not `:invalid_credentials` and a
 `401`.** The token's signature, expiry and issuer all verified, so the credential is valid,
 and `:invalid_credentials` would say otherwise. What the token lacks is what this route
 requires: the guards' "authenticated but not authorized", and RFC 6750's
 `insufficient_scope`. A `401` would also send a well-behaved client to sign in again, for a
-token of the same shape. If your clients know only `401`, pass `denied = UNAUTHORIZED`, as
-above. Your factory is told only the reason. Which claim failed goes to a `@debug` log line,
+token of the same shape. If your clients know only `401`, pass
+`claims_denied = UNAUTHORIZED`, as above. Your factory is told only the reason. Which claim failed goes to a `@debug` log line,
 and only the default `403` body names it.
 
 **The refusal is the route's response under every setting.** Your factory's response is served as

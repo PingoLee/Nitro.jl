@@ -283,7 +283,9 @@ Guards: `login_required(; redirect_url, session_key, denied)`, `role_required(ro
 
 An app with its own error shape passes a factory `(req, reason) -> HTTP.Response`:
 `BearerAuth(v; unauthorized = f)` / `CookieAuthMiddleware(v; unauthorized = f)` and
-`denied = f` on every guard above. Reasons are `:missing_credentials`, `:invalid_credentials`,
+`denied = f` on every guard above. A `Claims{T}` parameter's are
+`App(; claims_unauthorized = f, claims_denied = g)` for the whole app, overridable per route with
+`path(…; claims_denied = g)`. Reasons are `:missing_credentials`, `:invalid_credentials`,
 `:forbidden`, `:login_required` — never finer. The factory must return a response (anything else
 is a `500`, never an admission). Do not write an outer middleware that rewrites Nitro's `401`/`403`.
 

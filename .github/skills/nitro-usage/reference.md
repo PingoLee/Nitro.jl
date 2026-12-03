@@ -16,8 +16,14 @@ path(pattern::String, handler::Function;
      method::String     = "GET",
      methods            = nothing,        # Vector{String}; overrides `method`
      name               = nothing,        # for reverse lookup via url()
-     middleware         = nothing)        # Vector; route-scoped
+     middleware         = nothing,        # Vector; route-scoped
+     cookie_names       = (;),            # (param = "cookie-name",) for Cookie{T}/Session{T}
+     claims_unauthorized = nothing,       # this route's Claims{T} factories; nothing = the App's
+     claims_denied      = nothing)
 ```
+
+A `cookie_names` key that names no `Cookie{T}`/`Session{T}` parameter of the handler is refused at
+registration, and so is a value that is not a valid cookie name.
 
 ```julia
 urlpatterns(app::App, prefix::String, routes...)       # prefix is REQUIRED — "" for root
@@ -141,8 +147,8 @@ Declared as a handler parameter. Unwrap with `.payload`.
 | `JsonFragment{T}` | One named object *inside* the JSON body (parameter name = key) |
 | `Form{T}` | urlencoded form body |
 | `Body` | Raw body |
-| `Cookie` | A cookie (name = parameter name unless set) |
-| `Session` | The app context, which must be an `AbstractSessionStore{String}` (e.g. `MemoryStore`); any other context binds no session |
+| `Cookie` | A cookie: the one named after the parameter, or the name `path(…; cookie_names = (param = "ui-theme",))` gives |
+| `Session` | The app context, which must be an `AbstractSessionStore{String}` (e.g. `MemoryStore`), keyed by the session id in the cookie `"session"` (or the one `cookie_names` gives); any other context binds no session |
 | `Files{FormFile}` / `Files{Vector{FormFile}}` | Multipart file parts |
 | `MultipartForm{T}` | Mixed multipart — text fields *and* files into one struct |
 
@@ -357,7 +363,8 @@ object. A `kid` header on a single-secret token is never trusted — only keyset
 ### Error contract
 
 These are the **defaults**. Each one is replaceable per site: `unauthorized` on the auth
-middleware, `denied` on every guard.
+middleware, `denied` on every guard, and for `Claims{T}`, `App(; claims_unauthorized,
+claims_denied)` app-wide with `path(…; claims_unauthorized, claims_denied)` per route.
 
 | Default | Meaning | `reason` passed to the factory |
 |--------|---------|--------------------------------|
