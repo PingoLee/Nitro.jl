@@ -654,7 +654,6 @@ of these sites call (a user's `validate_token`, a user's session store):
 |---|---|
 | `src/middleware/auth_middleware.jl` ×2 | the user's `validate_token` (reaches `decode_jwt` → `JSON.parse`) |
 | `src/utilities/bodyparsers.jl` ×5 | `_parse_json_bounded` — plus `HTTP.queryparams`, which does NOT recurse and rides along so the parsers in one file cannot drift apart; the fifth is `json(req, T)`'s wrap into a `ValidationError` (#326). `multipart` no longer needs one: it catches only the multipart parser's own exception types, and rethrows everything else (#965) |
-| `src/utilities/multipart.jl` ×1 | `_mp_parse_part`'s header regexes over a part's client bytes, which turn every other failure into a malformed body (#965); they do not recurse, and ride along as the multipart catch did |
 | `src/utilities/misc.jl` ×4 | `parseparam`'s `_parse_json_bounded(str, T)` fall-through — reached by **any** scalar path/query parameter, since `parse(Int, str)` fails first and lands there — plus `parsebody_union`'s member loop, the same shape for `Body{T}` (#345) |
 | `src/extractors.jl` ×8 | `safe_extract`'s `f()` (the extractor body, i.e. the parsers above), the app's session store, `Claims{T}`'s bind and the three in its refusal diagnosis (#527), and `validator_verdict`'s call of an app validator with `global_validate_identity`'s method lookup for its fault (#595) |
 | `src/middleware/csrf_middleware.jl` ×2 | `getform`/`getjson` |
