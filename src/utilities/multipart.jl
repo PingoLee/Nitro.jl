@@ -5,7 +5,9 @@
 # HTTP.jl stays the reference: for every body HTTP 2.16's parser accepts, this one returns the same
 # parts (names, filenames, content types, bytes), including HTTP 2.15.3's rule that a part which
 # starts with the blank line has no headers, so no name, and is skipped. A body HTTP's parser
-# throws on is refused here with `MultipartMalformed`, which `multipart` answers with a `400`.
+# throws on is refused here with `MultipartMalformed`, which `multipart` answers with a `400`,
+# with one exception: a closing delimiter that ends the body with no CRLF after it, which RFC 2046
+# allows and this parser accepts (#981).
 # `test/multipart_parser_tests.jl` holds the differential test that keeps the two in step. The one
 # refusal HTTP does not have is the per-part header cap (`MULTIPART_MAX_PART_HEADERS`,
 # `MULTIPART_MAX_PART_HEADER_BYTES`).
@@ -130,7 +132,8 @@ function MultipartDelimiter(boundary::AbstractString)
 end
 
 # The next delimiter at or after `start`: whether it is the closing one, the index its line starts
-# at (the CR before it, unless it opens the body), and the index of the LF that ends its line. The
+# at (the CR before it, unless it opens the body), and the index of the LF that ends its line (the
+# body's last byte, for a closing delimiter that ends the body). The
 # first occurrence of `--boundary` is the one HTTP.jl's scan found too: a match that fails a check
 # below throws, rather than scanning on, in both.
 function _mp_find_delimiter(bytes::AbstractVector{UInt8}, delimiter::MultipartDelimiter, start::Int)::Tuple{Bool, Int, Int}
@@ -178,7 +181,9 @@ end
 end
 
 # The checks on a delimiter found at `i:end_index`, as HTTP.jl's `find_multipart_boundary` makes
-# them.
+# them, with one loosening: a closing delimiter may end the body, with nothing but transport
+# padding after it (RFC 2046 §5.1.1, `close-delimiter transport-padding [CRLF epilogue]`), where
+# HTTP.jl requires a CRLF (#981).
 function _mp_delimiter_line(bytes::AbstractVector{UInt8}, i::Int, end_index::Int)::Tuple{Bool, Int, Int}
     n = length(bytes)
     if i > 1
@@ -193,6 +198,7 @@ function _mp_delimiter_line(bytes::AbstractVector{UInt8}, i::Int, end_index::Int
         end_index += 1
         (end_index & (_MP_SCAN_WINDOW - 1)) == 0 && GC.safepoint()
     end
+    terminating && end_index == n && return true, i, n
     (end_index < n - 1 && bytes[end_index+1] == _MP_CR && bytes[end_index+2] == _MP_LF) ||
         throw(MultipartMalformed("a boundary delimiter is not followed by CRLF"))
     return terminating, i, end_index + 2
@@ -495,7 +501,8 @@ end
 The named parts of the `multipart/form-data` body `bytes` (RFC 7578, RFC 2046 §5.1.1), delimited
 by `boundary`, in body order. Throws `MultipartTooManyParts` past `max_parts` parts (`0` for no
 cap), `MultipartHeaderTooLarge` for a part over the header cap, and `MultipartMalformed` for a
-body HTTP.jl's parser rejects. A part with no `Content-Disposition: form-data; name="…"` is
+body HTTP.jl's parser rejects, except a closing delimiter that ends the body (RFC 2046 §5.1.1),
+which is accepted (#981). A part with no `Content-Disposition: form-data; name="…"` is
 skipped, and so is a part with no headers at all.
 """
 function multipart_parts(bytes::AbstractVector{UInt8}, boundary::AbstractString, max_parts::Integer)::Vector{MultipartPart}

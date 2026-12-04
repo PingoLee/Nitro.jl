@@ -4,7 +4,8 @@
 # `Util.multipart_parts` (`src/utilities/multipart.jl`). The rule is parity with HTTP 2.16: every
 # body HTTP's parser accepts parses to the same parts, and every body it throws on is refused --
 # a `400` through `multipart`, where it used to be "no fields". The one new refusal is the per-part
-# header cap.
+# header cap; the one new acceptance is a closing delimiter that ends the body with no CRLF after it
+# (#981), classified in the differential item.
 #
 # The cases in the first item are ported from HTTP.jl's own tests (`test/http_forms_tests.jl`,
 # `test/http_multipart_tests.jl`, HTTP 2.16.0), which are MIT-licensed:
@@ -235,8 +236,21 @@ using Random
 # them that break the framing. Bodies stay under the per-part header cap, Nitro's one refusal
 # HTTP.jl does not have; that cap has its own item.
 
-# Each entry: (description, predicate on (bytes, boundary, nitro answer, http answer), reason).
-const CLASSIFIED_DIVERGENCES = Tuple{String, Function, String}[]
+# Each entry: (description, predicate on (bytes, boundary, cap, nitro answer, http answer), reason).
+# `ends_closed` says the body's last bytes are the closing delimiter and transport padding.
+function ends_closed(bytes, boundary)
+    s = String(copy(bytes))
+    t = rstrip(s, [' ', '\t'])
+    return endswith(t, "--" * boundary * "--")
+end
+const CLASSIFIED_DIVERGENCES = Tuple{String, Function, String}[
+    ("a closing delimiter that ends the body, with no CRLF after it (#981)",
+     # Classified only when Nitro's parts are the ones HTTP.jl gives the same body with the CRLF.
+     (bytes, boundary, cap, nitro, http) -> http === REFUSED && nitro !== REFUSED && ends_closed(bytes, boundary) &&
+         nitro == http_parts(vcat(bytes, Vector{UInt8}("\r\n")), boundary; max_parts = cap),
+     "Nitro right: RFC 2046 §5.1.1 allows `close-delimiter transport-padding [CRLF epilogue]`, so " *
+     "the CRLF is optional at the end of the body; HTTP.jl requires it."),
+]
 
 const BCHARS = collect("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?")
 const NAMECHARS = collect("abcdefghijklmnopqrstuvwxyz0123456789_-. []")
@@ -350,7 +364,7 @@ end
 # A part cap on some of them, the same for both parsers.
 caps = [rand(rng) < 0.15 ? rand(rng, 1:4) : 0 for _ in corpus]
 
-# Compare both parsers on one body; tally it in `stats` (accepted, refused, with parts).
+# Compare both parsers on one body; tally it in `stats` (accepted, refused, with parts, classified).
 function compare!(stats, unclassified, body, boundary, cap)
     ours = nitro_parts(body, boundary; max_parts = cap)
     theirs = http_parts(body, boundary; max_parts = cap)
@@ -364,18 +378,21 @@ function compare!(stats, unclassified, body, boundary, cap)
         ours !== REFUSED && !isempty(ours) && (stats[3] += 1)
         return
     end
-    any(((_, pred, _),) -> pred(body, boundary, ours, theirs), CLASSIFIED_DIVERGENCES) && return
+    if any(((_, pred, _),) -> pred(body, boundary, cap, ours, theirs), CLASSIFIED_DIVERGENCES)
+        stats[4] += 1
+        return
+    end
     length(unclassified) < 5 && push!(unclassified,
         "boundary=$(repr(boundary)) cap=$cap body=$(repr(String(copy(body)))) nitro=$(repr(ours)) http=$(repr(theirs))")
     return
 end
 
-stats = [0, 0, 0]
+stats = [0, 0, 0, 0]
 unclassified = String[]
 for ((body, boundary), cap) in zip(corpus, caps)
     compare!(stats, unclassified, body, boundary, cap)
 end
-accepted, refused, with_parts = stats
+accepted, refused, with_parts, classified = stats
 @test isempty(unclassified)
 isempty(unclassified) || foreach(println, unclassified)
 # The corpus exercises both sides: many bodies accepted (most with parts to compare), many refused.
@@ -461,7 +478,7 @@ for _ in 1:300
     body, boundary = aimed[rand(rng2, 1:length(aimed))]
     push!(aimed, (mutate(rng2, body, boundary), boundary))
 end
-stats2 = [0, 0, 0]
+stats2 = [0, 0, 0, 0]
 unclassified2 = String[]
 for (body, boundary) in aimed
     compare!(stats2, unclassified2, body, boundary, 0)
@@ -471,6 +488,8 @@ isempty(unclassified2) || foreach(println, unclassified2)
 @test stats2[1] >= 400
 @test stats2[3] >= 300
 @test stats2[2] >= 100
+# The classified divergence is live: the mutations that drop the closing CRLF reach it.
+@test classified + stats2[4] >= 1
 end
 
 @testitem "Multipart parser -- the header readers answer as HTTP.jl's regexes (#981)" tags=[:core, :security] setup=[NitroCommon] begin
@@ -610,7 +629,7 @@ good = named("title", "ok") * "$d--\r\n"
 malformed = [
     "no boundary delimiter" => "garbage",
     "a missing closing delimiter" => named("title", "ok"),
-    "a delimiter not followed by CRLF" => named("title", "ok") * "$d--",
+    "a delimiter not followed by CRLF" => named("title", "ok") * "$d--x",
     "a part with no blank line after its headers" => "$d\r\nContent-Disposition: form-data; name=\"title\"\r\nok\r\n$d--\r\n",
     "an empty part" => "$d\r\n$d--\r\n",
     "a delimiter inside a line" => named("title", "ok x$d\r\nmore") * "$d--\r\n",
@@ -638,6 +657,19 @@ ask(target, body) = internalrequest(app, mp_request(body, b) |> r -> (r.target =
 
 @test ask("/post", good).status == 200
 @test ask("/form", good).status == 200 && String(ask("/form", good).body) == "ok"
+
+# A closing delimiter may end the body with no CRLF after it, padding or not (RFC 2046 §5.1.1).
+# HTTP.jl refuses it; Nitro accepts it since #981, the one classified divergence.
+for closed in (named("title", "ok") * "$d--", named("title", "ok") * "$d-- \t")
+    @test try
+        HTTP.parse_multipart_body(Vector{UInt8}(closed), b); false
+    catch
+        true
+    end
+    @test ask("/form", closed).status == 200 && String(ask("/form", closed).body) == "ok"
+    @test ask("/files", closed).status == 200
+    @test length(multipart(mp_request(closed, b))) == 1
+end
 
 for (what, body) in malformed
     # `multipart` itself throws a ValidationError naming what is wrong, and no body bytes.
