@@ -64,6 +64,7 @@ const TEST_FILES = [
     "newapp_tests.jl",
     "examples_tests.jl",
     "precompiled_defaults_tests.jl",
+    "precompiled_routes_tests.jl",
     "docs_deploy_tests.jl",
     "docs_lint_tests.jl",
     "cookies_tests.jl",

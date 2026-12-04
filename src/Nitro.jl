@@ -127,6 +127,10 @@ public newapp
 # `Nitro.precompile_server(app; …)`, and the bare name would read as HTTP.jl's own.
 public precompile_server
 
+# Public, not exported (#972): beside `precompile_server` in a workload, it compiles every
+# registered route's leaf without calling it.
+public precompile_routes
+
 # Public, not exported (#921): beside it in a workload, `Nitro.precompile_request(method, target;
 # …)` builds a request in the type the transport serves. It takes no `App`, so it lives in Core
 # beside `internalrequest`, not in methods.jl.
