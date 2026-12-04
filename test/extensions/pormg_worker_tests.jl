@@ -869,6 +869,13 @@ function Base.getproperty(qs::InterloperQuerySet, name::Symbol)
             # land in (#514).
             any(p -> first(p) == "status" && last(p) == "CANCELLED", pairs) &&
                 _run_hook!(qs, :before_cancel_update)
+            # Any write of a status, by the status written (`:before_status_RUNNING`, ...), and any
+            # write of a column (`:before_set_watchers`, ...): where a test throws what the driver
+            # would, at the one statement it is about (#917).
+            for p in pairs
+                first(p) == "status" && _run_hook!(qs, Symbol(:before_status_, last(p)))
+                _run_hook!(qs, Symbol(:before_set_, first(p)))
+            end
             return inner.update(pairs...)
         end
     end
@@ -1064,6 +1071,8 @@ function _mock_transaction(f::Function, mdb::MockDB)
 end
 PormGExt._store_transaction(f::Function, m::Union{MockTaskModel, InterloperModel, FlakyReadModel},
                             ::String) = _mock_transaction(f, getfield(m, :mdb))
+# No transactions at all: the body runs, and its first query throws (#917).
+PormGExt._store_transaction(f::Function, ::ThrowingTaskModel, ::String) = f()
 
 # FAIL, do not skip (#128). This branch used to be
 # `@test_skip "PormG is not available, ..."`, which the Test stdlib reports as
@@ -2239,6 +2248,140 @@ else
             end
             # A Ctrl-C is not a store failure: none of them logs "failed to …" on the way out.
             @test isempty(logger.logs)
+        end
+
+        @testset "a Ctrl-C in PormG's wrapper leaves the store methods with no catch of their own bare too (#917)" begin
+            # #904 fixed every CATCH in the ext; the methods with none handed the wrapper up as it
+            # came, and several callers in src/Workers match only a bare `InterruptException`. Each
+            # method below now opens the same policy catch.
+            wrapped = PormG.StatementError("SQLite", InterruptException())
+            throwing() = RealPormGWorkerStore(model=ThrowingTaskModel(wrapped))
+            store_i = throwing()
+            t = TaskInfo("alice::ctrl-c-917"; queue_name = "heavy", external = true)
+            now917 = DateTime(2026, 1, 1)
+            policies = Dict("heavy" => LeasePolicy(:requeue))
+            row = Dict{String, Any}("id" => t.id, "run_id" => string(t.run_id))
+            direct = (
+                () -> try_transition!(store_i, t.id, (PENDING,), RUNNING; run_id = t.run_id),
+                () -> try_delete_task!(store_i, t.id, (PENDING,); run_id = t.run_id),
+                () -> claim_next!(store_i, "heavy", "c1"; lease_seconds = 60),
+                () -> PormGExt._fail_undecodable_head!(store_i, row, now917, ErrorException),
+                () -> renew_leases!(store_i, "c1", [LeaseRenewal((t.id, t.run_id, 0.0))]; lease_seconds = 60),
+                () -> release_claim!(store_i, t.id, t.run_id; policy = LeasePolicy(:requeue)),
+                () -> count_external_runs(store_i, [PENDING]),
+                () -> requeue_expired!(store_i, now917; policies),
+                () -> PormGExt.PormGSessionStore(model = ThrowingTaskModel(wrapped), max_sessions = 10),
+            )
+            logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+            Base.CoreLogging.with_logger(logger) do
+                for call in direct
+                    @test_throws InterruptException call()
+                end
+            end
+            # Nothing logs the interrupt as a store failure. The one record is
+            # `_fail_undecodable_head!`'s own warning, which it writes before its statement runs.
+            @test [r.message for r in logger.logs] ==
+                  ["PormGWorkerStore: failing an external task whose stored record does not decode, so its queue can move"]
+
+            # The two whose statement follows a read that succeeds: the watcher CAS, and the
+            # claim's fenced write.
+            m = InterloperModel()
+            s = RealPormGWorkerStore(model = m)
+            replace_task!(s, t.id, t)
+            m.hooks[:before_set_watchers] = _ -> throw(wrapped)
+            @test_throws InterruptException add_watcher!(s, t.id, "bob")
+            m.hooks[:before_claim_update] = _ -> throw(wrapped)
+            @test_throws InterruptException claim_next!(s, "heavy", "c1"; lease_seconds = 60, now = now917)
+
+            # One per path in #917's table: where the wrapped interrupt was handed, and that a
+            # bare `InterruptException` now reaches that caller.
+            W = Nitro.Workers
+            # The completion write: `_complete_task!` -> `try_transition!`, whose caller
+            # `_record_outcome!` records an unrecoverable exception FAILED, by its type. The
+            # wrapper took the other arm, and the record named `StatementError`.
+            rt = WorkerRuntime(throwing())
+            @test_throws InterruptException W._complete_task!(rt, t, "done")
+            reset_runtime!(rt)
+            m1 = InterloperModel()
+            s1 = RealPormGWorkerStore(model = m1)
+            done = TaskInfo("alice::complete-917")
+            replace_task!(s1, done.id, done)
+            rt1 = WorkerRuntime(s1)
+            m1.hooks[:before_status_COMPLETED] = _ -> throw(wrapped)
+            try
+                Base.CoreLogging.with_logger(Test.TestLogger()) do
+                    W._record_outcome!(rt1, done, "done", (i, r) -> W._complete_task!(rt1, i, r),
+                                       (i, e) -> W._record_unstored_outcome!(rt1, i, e))
+                end
+                @test m1._table[done.id]["status"] == "FAILED"
+                @test occursin("(InterruptException)", m1._table[done.id]["error"])
+            finally
+                reset_runtime!(rt1)
+            end
+
+            # The queued start CAS in `_execute_queued_task`, after its claiming read succeeded.
+            m2 = InterloperModel()
+            s2 = RealPormGWorkerStore(model = m2)
+            queued = TaskInfo("alice::queued-917"; queue_name = "reports")
+            replace_task!(s2, queued.id, queued)
+            rt2 = WorkerRuntime(s2)
+            ran = Threads.Atomic{Bool}(false)
+            m2.hooks[:before_status_RUNNING] = _ -> throw(wrapped)
+            try
+                item = W.QueueItem(queued.id, queued.run_id, () -> (ran[] = true; "done"), TaskOptions())
+                @test_throws InterruptException W._execute_queued_task(rt2, item)
+                @test ran[] == false
+            finally
+                reset_runtime!(rt2)
+            end
+
+            # The periodic zombie sweep's fenced write: `_recover_zombie_tasks!` rethrows only a
+            # bare interrupt, and used to log the wrapper as a failed sweep and keep ticking.
+            m3 = InterloperModel()
+            s3 = RealPormGWorkerStore(model = m3)
+            zombie = TaskInfo("alice::zombie-917")
+            zombie.status = RUNNING
+            zombie.started_at = now917
+            replace_task!(s3, zombie.id, zombie)
+            rt3 = WorkerRuntime(s3)
+            m3.hooks[:before_status_FAILED] = _ -> throw(wrapped)
+            try
+                @test_throws InterruptException W._recover_zombie_tasks!(rt3, nothing, 10; periodic = true)
+            finally
+                reset_runtime!(rt3)
+            end
+
+            # The requeue tick: `_requeue_expired_tick!` -> `requeue_expired!`, under the
+            # retention tick's `e isa InterruptException` catch.
+            rt4 = WorkerRuntime(throwing())
+            rt4.external_queues["heavy"] = W.External(on_lease_expiry = :requeue)
+            try
+                @test_throws InterruptException W._requeue_expired_tick!(rt4)
+                # `_warn_stranded_external` -> `count_external_runs`, whose caller logged the
+                # wrapper as a failed count and went on with the start.
+                logs = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+                Base.CoreLogging.with_logger(logs) do
+                    @test_throws InterruptException W._warn_stranded_external(rt4, ["heavy" => 1])
+                end
+                @test isempty(logs.logs)
+            finally
+                reset_runtime!(rt4)
+            end
+
+            # `cancel_task` -> `try_transition!` on the request path, where the wrapper became a
+            # logged 500 at the error boundary.
+            m5 = InterloperModel()
+            s5 = RealPormGWorkerStore(model = m5)
+            owner = Owner("u-917")
+            id5 = scoped_task_key("job", owner)
+            replace_task!(s5, id5, TaskInfo(id5))
+            m5.hooks[:before_cancel_update] = _ -> throw(wrapped)
+            rt5 = WorkerRuntime(s5)
+            try
+                @test_throws InterruptException cancel_task(id5, owner; runtime = rt5)
+            finally
+                reset_runtime!(rt5)
+            end
         end
 
         @testset "an unrecoverable error while decoding propagates (#254, #344)" begin

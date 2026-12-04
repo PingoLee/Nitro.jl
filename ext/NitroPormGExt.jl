@@ -277,8 +277,13 @@ _capped(store::PormGSessionStore) = store.max_sessions !== nothing
 # The exact row count, read into `store.count` (#440). Expired rows included: they hold the disk
 # until the janitor deletes them. Called at construction and on every prune tick, never per request.
 function _recount_sessions!(store::PormGSessionStore)
-    store.count[] = Int(_session_objects(store).count())
-    return nothing
+    try
+        store.count[] = Int(_session_objects(store).count())
+        return nothing
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 # Called on the request path, before every anonymous insert: an atomic read, never a query.
@@ -622,9 +627,14 @@ raises `TransactionError` inside an open transaction on that connection.
 one.
 """
 function _ensure_session_table!(db_key::String, model)
-    outcome = PormG.Migrations.ensure_table!(model, db_key; force = true)
-    outcome === :exists && _upgrade_session_table!(PormG.connection(key = db_key))
-    return outcome
+    try
+        outcome = PormG.Migrations.ensure_table!(model, db_key; force = true)
+        outcome === :exists && _upgrade_session_table!(PormG.connection(key = db_key))
+        return outcome
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 """
@@ -1217,31 +1227,36 @@ const _WATCHER_CAS_ATTEMPTS = 8
 # running task, whose watchers could already differ from what was stored, so this comment used
 # to be a warning rather than a statement of fact (#167).
 function add_watcher!(store::PormGWorkerStore, task_id::String, user_id::String)
-    for _ in 1:_WATCHER_CAS_ATTEMPTS
-        task = get_task_info(store, task_id)
-        task === nothing && return false
+    try
+        for _ in 1:_WATCHER_CAS_ATTEMPTS
+            task = get_task_info(store, task_id)
+            task === nothing && return false
 
-        if user_id in task.watchers
-            return true
+            if user_id in task.watchers
+                return true
+            end
+
+            expected = JSON.json(task.watchers)
+            updated = JSON.json(vcat(task.watchers, user_id))
+
+            # The `watchers` term in the filter is the *compare* half of the CAS: if another
+            # process wrote between our read and this statement, zero rows match and we retry
+            # against the value they left. So we can never overwrite an append we did not see.
+            matched = _task_objects(store).filter("id" => task_id, "watchers" => expected)
+            changed = matched.update("watchers" => updated)
+
+            if changed isa Integer && changed >= 1
+                return true
+            end
         end
 
-        expected = JSON.json(task.watchers)
-        updated = JSON.json(vcat(task.watchers, user_id))
-
-        # The `watchers` term in the filter is the *compare* half of the CAS: if another
-        # process wrote between our read and this statement, zero rows match and we retry
-        # against the value they left. So we can never overwrite an append we did not see.
-        matched = _task_objects(store).filter("id" => task_id, "watchers" => expected)
-        changed = matched.update("watchers" => updated)
-
-        if changed isa Integer && changed >= 1
-            return true
-        end
+        error("PormGWorkerStore: could not append watcher '$user_id' to task '$task_id' after " *
+              "$(_WATCHER_CAS_ATTEMPTS) attempts — either the row is under heavy contention, or its " *
+              "`watchers` column is not in the canonical JSON form this store writes")
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
     end
-
-    error("PormGWorkerStore: could not append watcher '$user_id' to task '$task_id' after " *
-          "$(_WATCHER_CAS_ATTEMPTS) attempts — either the row is under heavy contention, or its " *
-          "`watchers` column is not in the canonical JSON form this store writes")
 end
 
 function try_transition!(store::PormGWorkerStore, task_id::String, from, to::TaskStatus;
@@ -1251,33 +1266,38 @@ function try_transition!(store::PormGWorkerStore, task_id::String, from, to::Tas
                          started_at::Union{Nothing, DateTime}=nothing,
                          result=UNSUPPLIED,
                          progress::Union{Nothing, Real}=nothing)
-    columns = Pair{String, Any}["status" => string(to)]
-    error === nothing || push!(columns, "error" => _storable_text(error))
-    completed_at === nothing || push!(columns, "completed_at" => completed_at)
-    started_at === nothing || push!(columns, "started_at" => started_at)
-    # The completing write of a callback's return value. Too deep to read back, it throws before
-    # the UPDATE (#344): the run's retry/failure path records it, the same as any other result
-    # that cannot be stored.
-    result === UNSUPPLIED ||
-        push!(columns, "result" => isnothing(result) ? "" : _json_for_storage(result))
-    progress === nothing || push!(columns, "progress" => Float64(progress))
+    try
+        columns = Pair{String, Any}["status" => string(to)]
+        error === nothing || push!(columns, "error" => _storable_text(error))
+        completed_at === nothing || push!(columns, "completed_at" => completed_at)
+        started_at === nothing || push!(columns, "started_at" => started_at)
+        # The completing write of a callback's return value. Too deep to read back, it throws before
+        # the UPDATE (#344): the run's retry/failure path records it, the same as any other result
+        # that cannot be stored.
+        result === UNSUPPLIED ||
+            push!(columns, "result" => isnothing(result) ? "" : _json_for_storage(result))
+        progress === nothing || push!(columns, "progress" => Float64(progress))
 
-    # The status precondition lives in the WHERE clause, so the compare and the write are
-    # one statement. Zero rows affected means the task was absent or had already left
-    # `from` — and, crucially, that nothing was written.
-    #
-    # `run_id` joins the same WHERE clause, so "is this still my run?" is answered by the very
-    # statement that writes — not by a read the answer could go stale between (#108). `nothing`
-    # is the named opt-out and omits the term entirely.
-    matched = run_id === nothing ?
-        _task_objects(store).filter("id" => task_id,
-                                    "status__@in" => [string(s) for s in from]) :
-        _task_objects(store).filter("id" => task_id,
-                                    "run_id" => string(run_id),
-                                    "status__@in" => [string(s) for s in from])
-    changed = matched.update(columns...)
+        # The status precondition lives in the WHERE clause, so the compare and the write are
+        # one statement. Zero rows affected means the task was absent or had already left
+        # `from` — and, crucially, that nothing was written.
+        #
+        # `run_id` joins the same WHERE clause, so "is this still my run?" is answered by the very
+        # statement that writes — not by a read the answer could go stale between (#108). `nothing`
+        # is the named opt-out and omits the term entirely.
+        matched = run_id === nothing ?
+            _task_objects(store).filter("id" => task_id,
+                                        "status__@in" => [string(s) for s in from]) :
+            _task_objects(store).filter("id" => task_id,
+                                        "run_id" => string(run_id),
+                                        "status__@in" => [string(s) for s in from])
+        changed = matched.update(columns...)
 
-    return changed isa Integer && changed >= 1
+        return changed isa Integer && changed >= 1
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 function delete_task!(store::PormGWorkerStore, task_id::String)
@@ -1310,14 +1330,19 @@ end
 # not matched and survives.
 function try_delete_task!(store::PormGWorkerStore, task_id::String, from;
                           run_id::Union{Nothing, UUIDs.UUID})
-    statuses = String[string(s) for s in from]
-    isempty(statuses) && return false
-    matched = run_id === nothing ?
-        _task_objects(store).filter("id" => task_id, "status__@in" => statuses) :
-        _task_objects(store).filter("id" => task_id, "run_id" => string(run_id),
-                                    "status__@in" => statuses)
-    deleted, _ = matched.delete()
-    return deleted isa Integer && deleted >= 1
+    try
+        statuses = String[string(s) for s in from]
+        isempty(statuses) && return false
+        matched = run_id === nothing ?
+            _task_objects(store).filter("id" => task_id, "status__@in" => statuses) :
+            _task_objects(store).filter("id" => task_id, "run_id" => string(run_id),
+                                        "status__@in" => statuses)
+        deleted, _ = matched.delete()
+        return deleted isa Integer && deleted >= 1
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 # Retention reads the old-enough ids a keyset page at a time and deletes each page before reading
@@ -1648,101 +1673,121 @@ const _CLAIM_ATTEMPTS = 8
 
 function claim_next!(store::PormGWorkerStore, queue_name::String, consumer_id::String;
                      lease_seconds::Real, now::DateTime=current_time_utc())
-    _check_claim_queue(queue_name)
-    _check_consumer_id(consumer_id)
-    lease = _lease_period(lease_seconds)
-    lost = 0
-    poisoned = false
-    while lost < _CLAIM_ATTEMPTS
-        # Bound once per iteration, so the closure captures a value, not the reassigned
-        # `poisoned` itself, which would be a `Core.Box` (#364).
-        may_poison = !poisoned
-        outcome = _store_transaction(store.model, store.db_key) do
-            row = _claim_candidates(_task_objects(store), queue_name).first()
-            isnothing(row) && return :empty
-            return _claim_row!(store, row, queue_name, consumer_id, now, now + lease; may_poison)
+    try
+        _check_claim_queue(queue_name)
+        _check_consumer_id(consumer_id)
+        lease = _lease_period(lease_seconds)
+        lost = 0
+        poisoned = false
+        while lost < _CLAIM_ATTEMPTS
+            # Bound once per iteration, so the closure captures a value, not the reassigned
+            # `poisoned` itself, which would be a `Core.Box` (#364).
+            may_poison = !poisoned
+            outcome = _store_transaction(store.model, store.db_key) do
+                row = _claim_candidates(_task_objects(store), queue_name).first()
+                isnothing(row) && return :empty
+                return _claim_row!(store, row, queue_name, consumer_id, now, now + lease; may_poison)
+            end
+            outcome === :empty && return nothing
+            outcome isa TaskInfo && return outcome
+            # `:lost`, or `:poisoned` -- a head row that did not decode and was failed out of the way.
+            # Only a lost race counts toward the bound: a poisoned row is gone, so it cannot loop. At
+            # most ONE is failed per call, though: see `_claim_row!`.
+            outcome === :poisoned && (poisoned = true)
+            outcome === :lost && (lost += 1)
         end
-        outcome === :empty && return nothing
-        outcome isa TaskInfo && return outcome
-        # `:lost`, or `:poisoned` -- a head row that did not decode and was failed out of the way.
-        # Only a lost race counts toward the bound: a poisoned row is gone, so it cannot loop. At
-        # most ONE is failed per call, though: see `_claim_row!`.
-        outcome === :poisoned && (poisoned = true)
-        outcome === :lost && (lost += 1)
+        error("PormGWorkerStore: could not claim from queue '$queue_name' after $(_CLAIM_ATTEMPTS) " *
+              "lost races -- other consumers kept taking the head row between this one's read and " *
+              "its write")
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
     end
-    error("PormGWorkerStore: could not claim from queue '$queue_name' after $(_CLAIM_ATTEMPTS) " *
-          "lost races -- other consumers kept taking the head row between this one's read and " *
-          "its write")
 end
 
 function _claim_row!(store::PormGWorkerStore, row, queue_name::String, consumer_id::String,
                      now::DateTime, expires::DateTime; may_poison::Bool)
-    task = try
-        _from_db_record(row)
+    try
+        task = try
+            _from_db_record(row)
+        catch e
+            _unrecoverable(e) && rethrow(_bare(e))
+            # A SECOND head row that does not decode, in one call, says the cause is not the rows: a
+            # decode regression, or stored timestamps a new PormG reads differently. Failing every
+            # row in the queue would make that irreversible, so stop and say so instead. The type
+            # only: a decode error may have been about `result`, which is application data. Its own
+            # type, so a consumer stops claiming from this queue on it rather than retrying.
+            may_poison || throw(ClaimPoisonedError(queue_name, typeof(e)))
+            return _fail_undecodable_head!(store, row, now, typeof(e))
+        end
+        run = _successor_run(task)       # the new run: a fresh `run_id`, minted here
+        run.status = RUNNING
+        run.claimed_by = consumer_id
+        run.lease_expires_at = expires
+        run.attempt = task.attempt + 1
+        run.started_at = now
+        # Fenced on the run we READ. `attempt` is written as a literal, not `attempt + 1` in SQL: every
+        # writer of `attempt` also changes `run_id`, so the fence proves the value we read is current.
+        changed = _task_objects(store).filter(
+            "id" => task.id, "run_id" => string(task.run_id), "status" => string(PENDING),
+        ).update(
+            "status" => string(RUNNING),
+            "run_id" => string(run.run_id),
+            "claimed_by" => consumer_id,
+            "lease_expires_at" => expires,
+            "attempt" => run.attempt,
+            "started_at" => now,
+        )
+        return (changed isa Integer && changed >= 1) ? run : :lost
     catch e
         _unrecoverable(e) && rethrow(_bare(e))
-        # A SECOND head row that does not decode, in one call, says the cause is not the rows: a
-        # decode regression, or stored timestamps a new PormG reads differently. Failing every
-        # row in the queue would make that irreversible, so stop and say so instead. The type
-        # only: a decode error may have been about `result`, which is application data. Its own
-        # type, so a consumer stops claiming from this queue on it rather than retrying.
-        may_poison || throw(ClaimPoisonedError(queue_name, typeof(e)))
-        return _fail_undecodable_head!(store, row, now, typeof(e))
+        rethrow()
     end
-    run = _successor_run(task)       # the new run: a fresh `run_id`, minted here
-    run.status = RUNNING
-    run.claimed_by = consumer_id
-    run.lease_expires_at = expires
-    run.attempt = task.attempt + 1
-    run.started_at = now
-    # Fenced on the run we READ. `attempt` is written as a literal, not `attempt + 1` in SQL: every
-    # writer of `attempt` also changes `run_id`, so the fence proves the value we read is current.
-    changed = _task_objects(store).filter(
-        "id" => task.id, "run_id" => string(task.run_id), "status" => string(PENDING),
-    ).update(
-        "status" => string(RUNNING),
-        "run_id" => string(run.run_id),
-        "claimed_by" => consumer_id,
-        "lease_expires_at" => expires,
-        "attempt" => run.attempt,
-        "started_at" => now,
-    )
-    return (changed isa Integer && changed >= 1) ? run : :lost
 end
 
 # A head row that does not decode would be the head on every claim, so the queue would never move.
 # It is failed out of the way, fenced on the raw `run_id` it carries (no parse needed to compare),
 # with a value-free error: the decode failure may have been in `result`, which is application data.
 function _fail_undecodable_head!(store::PormGWorkerStore, row, now::DateTime, exception_type::Type)
-    id = something(_row_task_id(row), "")
-    raw_run_id = string(_row_or(row, :run_id, "run_id", ""))
-    @warn "PormGWorkerStore: failing an external task whose stored record does not decode, so its queue can move" task_id=id exception_type
-    changed = _task_objects(store).filter(
-        "id" => id, "run_id" => raw_run_id, "status" => string(PENDING),
-    ).update(
-        "status" => string(FAILED),
-        "error" => "Stored task record does not decode; failed by a consumer's claim",
-        "completed_at" => now,
-    )
-    return (changed isa Integer && changed >= 1) ? :poisoned : :lost
+    try
+        id = something(_row_task_id(row), "")
+        raw_run_id = string(_row_or(row, :run_id, "run_id", ""))
+        @warn "PormGWorkerStore: failing an external task whose stored record does not decode, so its queue can move" task_id=id exception_type
+        changed = _task_objects(store).filter(
+            "id" => id, "run_id" => raw_run_id, "status" => string(PENDING),
+        ).update(
+            "status" => string(FAILED),
+            "error" => "Stored task record does not decode; failed by a consumer's claim",
+            "completed_at" => now,
+        )
+        return (changed isa Integer && changed >= 1) ? :poisoned : :lost
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 function renew_leases!(store::PormGWorkerStore, consumer_id::String,
                        runs::AbstractVector{LeaseRenewal};
                        lease_seconds::Real, now::DateTime=current_time_utc())
-    _check_consumer_id(consumer_id)
-    expires = now + _lease_period(lease_seconds)
-    renewed = UUIDs.UUID[]
-    # One statement per run, so the answer says WHICH runs are still this consumer's -- a batched
-    # UPDATE returns only a count. Addressed by `id`, the primary key: `run_id` is not indexed.
-    for r in runs
-        changed = _task_objects(store).filter(
-            "id" => r.id, "run_id" => string(r.run_id), "status" => string(RUNNING),
-            "claimed_by" => consumer_id,
-        ).update("lease_expires_at" => expires, "progress" => r.progress)
-        changed isa Integer && changed >= 1 && push!(renewed, r.run_id)
+    try
+        _check_consumer_id(consumer_id)
+        expires = now + _lease_period(lease_seconds)
+        renewed = UUIDs.UUID[]
+        # One statement per run, so the answer says WHICH runs are still this consumer's -- a batched
+        # UPDATE returns only a count. Addressed by `id`, the primary key: `run_id` is not indexed.
+        for r in runs
+            changed = _task_objects(store).filter(
+                "id" => r.id, "run_id" => string(r.run_id), "status" => string(RUNNING),
+                "claimed_by" => consumer_id,
+            ).update("lease_expires_at" => expires, "progress" => r.progress)
+            changed isa Integer && changed >= 1 && push!(renewed, r.run_id)
+        end
+        return renewed
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
     end
-    return renewed
 end
 
 # The columns that hand a claimed run back to the queue as a new run of the same submission.
@@ -1757,37 +1802,47 @@ _back_to_pending_columns() = Pair{String, Any}[
 
 function release_claim!(store::PormGWorkerStore, task_id::String, run_id::UUIDs.UUID;
                         policy::LeasePolicy, now::DateTime=current_time_utc())
-    fence = ("id" => task_id, "run_id" => string(run_id), "status" => string(RUNNING), "external" => true)
-    # The attempt count decides which columns the write sets, so it is read first -- under the
-    # same fence the write repeats. The read cannot go stale unnoticed: every writer of `attempt`
-    # also changes `run_id`, so a write that lands between the two makes the fenced write below
-    # match nothing.
-    row = _task_objects(store).filter(fence...).values("queue_name", "attempt").first()
-    isnothing(row) && return false
-    queue = _db_optional_string(_row_or(row, :queue_name, "queue_name", nothing))
-    err = _release_bound_error(queue, policy, Int(_row_or(row, :attempt, "attempt", 0)))
-    columns = err === nothing ? _back_to_pending_columns() :
-        Pair{String, Any}["status" => string(FAILED), "error" => err, "completed_at" => now]
-    changed = _task_objects(store).filter(fence...).update(columns...)
-    return changed isa Integer && changed >= 1
+    try
+        fence = ("id" => task_id, "run_id" => string(run_id), "status" => string(RUNNING), "external" => true)
+        # The attempt count decides which columns the write sets, so it is read first -- under the
+        # same fence the write repeats. The read cannot go stale unnoticed: every writer of `attempt`
+        # also changes `run_id`, so a write that lands between the two makes the fenced write below
+        # match nothing.
+        row = _task_objects(store).filter(fence...).values("queue_name", "attempt").first()
+        isnothing(row) && return false
+        queue = _db_optional_string(_row_or(row, :queue_name, "queue_name", nothing))
+        err = _release_bound_error(queue, policy, Int(_row_or(row, :attempt, "attempt", 0)))
+        columns = err === nothing ? _back_to_pending_columns() :
+            Pair{String, Any}["status" => string(FAILED), "error" => err, "completed_at" => now]
+        changed = _task_objects(store).filter(fence...).update(columns...)
+        return changed isa Integer && changed >= 1
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 function count_external_runs(store::PormGWorkerStore, statuses::AbstractVector{TaskStatus};
                              queue_name::Union{Nothing, String}=nothing,
                              submitter::Union{Nothing, String}=nothing)
-    terms = Pair{String, Any}["external" => true, "status__@in" => String[string(s) for s in statuses]]
-    queue_name === nothing || push!(terms, "queue_name" => queue_name)
-    query = _task_objects(store).filter(terms...)
-    submitter === nothing && return Int(query.count())
-    # The FIRST element of the serialized watcher list, which every writer produces with
-    # `JSON.json`: the whole list is `["u"]`, or it starts `["u",`. The id is JSON-quoted, so
-    # `"bob"` cannot match `"bobby"`, and PormG renders `@startswith` with an ESCAPE clause, so a
-    # `%` or `_` in an id is matched literally.
-    quoted = JSON.json(submitter)
-    return Int(query.filter(PormG.Qor(
-        "watchers" => "[" * quoted * "]",
-        "watchers__@startswith" => "[" * quoted * ",",
-    )).count())
+    try
+        terms = Pair{String, Any}["external" => true, "status__@in" => String[string(s) for s in statuses]]
+        queue_name === nothing || push!(terms, "queue_name" => queue_name)
+        query = _task_objects(store).filter(terms...)
+        submitter === nothing && return Int(query.count())
+        # The FIRST element of the serialized watcher list, which every writer produces with
+        # `JSON.json`: the whole list is `["u"]`, or it starts `["u",`. The id is JSON-quoted, so
+        # `"bob"` cannot match `"bobby"`, and PormG renders `@startswith` with an ESCAPE clause, so a
+        # `%` or `_` in an id is matched literally.
+        quoted = JSON.json(submitter)
+        return Int(query.filter(PormG.Qor(
+            "watchers" => "[" * quoted * "]",
+            "watchers__@startswith" => "[" * quoted * ",",
+        )).count())
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 # A page of expired leases at a time, by keyset on the id, like retention. No wrapping
@@ -1798,47 +1853,52 @@ const _EXPIRY_PAGE = 500
 
 function requeue_expired!(store::PormGWorkerStore, now::DateTime;
                           policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail)
-    requeued = failed = unknown = lost = 0
-    expired = ("status" => string(RUNNING), "lease_expires_at__@lt" => now)
-    # Under `:skip`, the scan reads only the policies' queues, so another app's rows are never read.
-    scan = if _check_on_unknown_queue(on_unknown_queue) === :skip
-        isempty(policies) && return _ExpiryTally((0, 0, 0, 0))
-        (expired..., "queue_name__@in" => collect(String, keys(policies)))
-    else
-        expired
-    end
-    after = nothing
-    while true
-        query = _task_objects(store).filter(scan...).values("id", "run_id", "queue_name", "attempt")
-        rows = _keyset!(query, after, _EXPIRY_PAGE).list()
-        isempty(rows) && break
-        for row in rows
-            id = _row_task_id(row)
-            queue = _db_optional_string(_row_or(row, :queue_name, "queue_name", nothing))
-            attempt = Int(_row_or(row, :attempt, "attempt", 0))
-            policy = _lease_policy(policies, queue)
-            err = _lease_expiry_error(queue, policy, attempt)
-            columns = err === nothing ? _back_to_pending_columns() :
-                Pair{String, Any}["status" => string(FAILED), "error" => err, "completed_at" => now]
-            # The expiry is re-checked in the write's own WHERE, beside the run it read: a renew
-            # that committed since the read moved the lease past `now`, and this row is then not
-            # matched (PostgreSQL re-evaluates a waiting statement's WHERE on the row it finds).
-            changed = _task_objects(store).filter(
-                "id" => id, "run_id" => string(_row_or(row, :run_id, "run_id", "")), expired...,
-            ).update(columns...)
-            if !(changed isa Integer && changed >= 1)
-                lost += 1
-            elseif err === nothing
-                requeued += 1
-            else
-                failed += 1
-                policy === nothing && (unknown += 1)
-            end
+    try
+        requeued = failed = unknown = lost = 0
+        expired = ("status" => string(RUNNING), "lease_expires_at__@lt" => now)
+        # Under `:skip`, the scan reads only the policies' queues, so another app's rows are never read.
+        scan = if _check_on_unknown_queue(on_unknown_queue) === :skip
+            isempty(policies) && return _ExpiryTally((0, 0, 0, 0))
+            (expired..., "queue_name__@in" => collect(String, keys(policies)))
+        else
+            expired
         end
-        length(rows) < _EXPIRY_PAGE && break
-        after = _row_task_id(last(rows))
+        after = nothing
+        while true
+            query = _task_objects(store).filter(scan...).values("id", "run_id", "queue_name", "attempt")
+            rows = _keyset!(query, after, _EXPIRY_PAGE).list()
+            isempty(rows) && break
+            for row in rows
+                id = _row_task_id(row)
+                queue = _db_optional_string(_row_or(row, :queue_name, "queue_name", nothing))
+                attempt = Int(_row_or(row, :attempt, "attempt", 0))
+                policy = _lease_policy(policies, queue)
+                err = _lease_expiry_error(queue, policy, attempt)
+                columns = err === nothing ? _back_to_pending_columns() :
+                    Pair{String, Any}["status" => string(FAILED), "error" => err, "completed_at" => now]
+                # The expiry is re-checked in the write's own WHERE, beside the run it read: a renew
+                # that committed since the read moved the lease past `now`, and this row is then not
+                # matched (PostgreSQL re-evaluates a waiting statement's WHERE on the row it finds).
+                changed = _task_objects(store).filter(
+                    "id" => id, "run_id" => string(_row_or(row, :run_id, "run_id", "")), expired...,
+                ).update(columns...)
+                if !(changed isa Integer && changed >= 1)
+                    lost += 1
+                elseif err === nothing
+                    requeued += 1
+                else
+                    failed += 1
+                    policy === nothing && (unknown += 1)
+                end
+            end
+            length(rows) < _EXPIRY_PAGE && break
+            after = _row_task_id(last(rows))
+        end
+        return _ExpiryTally((requeued, failed, unknown, lost))
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
     end
-    return _ExpiryTally((requeued, failed, unknown, lost))
 end
 
 function get_queue_authorizer(store::PormGWorkerStore)
@@ -2018,9 +2078,14 @@ through its `Index` meta (`_TASK_COMPOSITE_INDEXES`). An existing one is left to
 `_upgrade_task_table!`. Returns `:created` or `:exists`.
 """
 function _ensure_task_table!(db_key::String, model)
-    outcome = PormG.Migrations.ensure_table!(model, db_key; force = true)
-    outcome === :exists && _upgrade_task_table!(PormG.connection(key = db_key))
-    return outcome
+    try
+        outcome = PormG.Migrations.ensure_table!(model, db_key; force = true)
+        outcome === :exists && _upgrade_task_table!(PormG.connection(key = db_key))
+        return outcome
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    end
 end
 
 """
