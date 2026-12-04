@@ -214,36 +214,39 @@ end
 """
     getsession(req::HTTP.Request) -> Union{Dict{String,Any}, Nothing}
 
-Returns the session dictionary from the request context, if present.
+Returns the session dictionary from the request context, or `nothing` when the request has none.
+
+The session is always a `Dict{String,Any}`: it is what `SessionMiddleware` stores, and
+[`setsession!`](@ref) accepts nothing else (#1001). So a handler's `getsession(req)["cart"]` or
+`length(getsession(req))` is a static call, which a `juliac --trim` image needs.
 """
-getsession(req::HTTP.Request) = Base.get(req.context, :session, nothing)
+function getsession(req::HTTP.Request)
+    session = Base.get(req.context, :session, nothing)
+    session isa Union{Dict{String,Any}, Nothing} && return session
+    _foreign_context(:session, session)
+end
+
+# A value of another type under `:session`, `:ip` or `:peer_ip`: only a direct write to
+# `req.context` can store one, since the setters take nothing else (#1001). Refused by its type's
+# name, never with the value, which can be a session (#612).
+@noinline function _foreign_context(key::Symbol, @nospecialize(value))
+    throw(ArgumentError("Nitro: `req.context[:$key]` holds a value of type " *
+                        "`$(nameof(typeof(value)))`; store it with `setsession!`/`setip!`, " *
+                        "which take a `Dict{String,Any}` and an `IPv4`/`IPv6`"))
+end
 
 """
     setsession!(req::HTTP.Request, val::Dict{String,Any})
 
-Assigns the session dictionary to the request context.
+Assigns the session dictionary to the request context. Any other value, a `Dict{String,Int}` or a
+`Symbol`-keyed dictionary included, is a `MethodError`: build the session as
+`Dict{String,Any}("user_id" => id)` (#1001).
 """
-setsession!(req::HTTP.Request, val) = (req.context[:session] = val)
+setsession!(req::HTTP.Request, val::Dict{String,Any}) = (req.context[:session] = val)
 
-# `f(getsession(req), args...)`, with the session at its concrete type when it is the
-# `Dict{String,Any}` `SessionMiddleware` stores, so Nitro's own readers make a static call on it
-# (docs/design/juliac-trim.md §3): `req.context` is a `Dict{Symbol,Any}`, and an untyped read made
-# every use of the session dynamic. An app may store a session of its own shape (the guards read a
-# `Symbol`-keyed one too); that keeps the JIT's dynamic call, and a trimmed image refuses it, as
-# `with_response` refuses a body it does not list.
-function with_session(f::F, req::HTTP.Request, args::Vararg{Any,N}) where {F,N}
-    session = getsession(req)
-    session === nothing && return f(nothing, args...)
-    session isa Dict{String,Any} && return f(session, args...)
-    return _with_foreign_session(f, session, args...)
-end
-
-@noinline function _with_foreign_session(f::F, @nospecialize(session), args::Vararg{Any,N}) where {F,N}
-    Types._trimmed() && throw(ArgumentError(
-        "Nitro: a trimmed image reads only the Dict{String,Any} session SessionMiddleware stores; " *
-        "got a $(nameof(typeof(session)))"))
-    return f(session, args...)
-end
+# `f(getsession(req), args...)`: the session at its concrete type, or `nothing`, so Nitro's own
+# readers make a static call on it (docs/design/juliac-trim.md §3).
+with_session(f::F, req::HTTP.Request, args::Vararg{Any,N}) where {F,N} = f(getsession(req), args...)
 
 """
     getuser(req::HTTP.Request) -> Any
@@ -299,9 +302,10 @@ function getprincipal(req::HTTP.Request)::Nullable{Principal}
 end
 
 """
-    getip(req::HTTP.Request) -> Union{Sockets.IPAddr, Nothing}
+    getip(req::HTTP.Request) -> Union{IPv4, IPv6, Nothing}
 
-Returns the caller's IP address from the request context, if present.
+Returns the caller's IP address from the request context, if present: an `IPv4` or an `IPv6`,
+since that is all `serve` seeds and [`setip!`](@ref) accepts (#1001).
 
 The address is **canonical**: a dual-stack listener that reports an IPv4 client as
 `::ffff:203.0.113.7` is seeded as `203.0.113.7`, so one host has one spelling whether it arrived
@@ -314,17 +318,23 @@ If `serve` cannot read the socket peer at all, it seeds the unspecified address 
 and logs once. That address is never a trusted proxy, so no forwarding header is believed for
 such a request (#404).
 """
-getip(req::HTTP.Request) = Base.get(req.context, :ip, nothing)
+function getip(req::HTTP.Request)
+    ip = Base.get(req.context, :ip, nothing)
+    ip isa Union{IPv4, IPv6, Nothing} && return ip
+    _foreign_context(:ip, ip)
+end
 
 """
-    setip!(req::HTTP.Request, val::Sockets.IPAddr)
+    setip!(req::HTTP.Request, val::Union{IPv4, IPv6})
 
-Assigns the caller's IP address to the request context.
+Assigns the caller's IP address to the request context. Any other value, a `String` included, is a
+`MethodError`: parse it first, `setip!(req, parse(IPAddr, s))` with `using Sockets: IPAddr`
+(#1001).
 """
-setip!(req::HTTP.Request, val) = (req.context[:ip] = val)
+setip!(req::HTTP.Request, val::Union{IPv4, IPv6}) = (req.context[:ip] = val)
 
 """
-    getpeerip(req::HTTP.Request) -> Union{Sockets.IPAddr, Nothing}
+    getpeerip(req::HTTP.Request) -> Union{IPv4, IPv6, Nothing}
 
 Returns the address of the socket that actually connected, as opposed to the client address
 `getip` reports.
@@ -340,7 +350,12 @@ an access log usable after an incident, since a forged forwarding header changes
 never change the socket peer. Note that a custom middleware calling `setip!` directly, rather
 than through `ExtractIP`, overwrites `getip` without recording a peer here.
 """
-getpeerip(req::HTTP.Request) = Base.get(req.context, :peer_ip, getip(req))
+function getpeerip(req::HTTP.Request)
+    haskey(req.context, :peer_ip) || return getip(req)
+    peer = req.context[:peer_ip]
+    peer isa Union{IPv4, IPv6, Nothing} && return peer
+    _foreign_context(:peer_ip, peer)
+end
 
 """
     route_missed(req::HTTP.Request) -> Bool

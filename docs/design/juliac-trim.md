@@ -850,8 +850,10 @@ Three things the extended probe taught that hold beyond it:
   through `with_response`. Taking the whole tail through `with_response` instead compiles it
   once per listed body: seven copies of `set_cookie!` per site, and its own walls seven times.
 - **`req.context` is a `Dict{Symbol,Any}`, so every value read from it needs a closed dispatch**:
-  `with_session` for the session (a supported Symbol-keyed session keeps the JIT's dynamic call
-  and is refused in a trimmed image), concrete types for the session id and the client address.
+  the session and the client address are typed by their setters (`setsession!` takes a
+  `Dict{String,Any}`, `setip!` an `IPv4`/`IPv6`, #1001), so `getsession`/`getip` return those
+  types and refuse a value written to `req.context` directly by its type's name; the session id
+  is checked by `_stored_session_id`.
   Asserting them instead puts the value in a `TypeError`, which for a session is #612's leak;
   `_stored_session` and `_stored_session_id` raise a value-free `SessionStoreFault`.
 - **A `::Function` return annotation, or a `reduce` over a `Vector{Function}`, erases a chain's

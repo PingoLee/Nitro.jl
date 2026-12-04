@@ -334,7 +334,7 @@ end
 #
 # The deprecated IPv4-COMPATIBLE form (`::a.b.c.d`, no `ffff`) is deliberately NOT demoted,
 # matching `_norm`: it is not a reliable indicator of an IPv4 peer.
-function _ipaddr_from_bytes(bytes)::IPAddr
+function _ipaddr_from_bytes(bytes)::Union{IPv4, IPv6}
     length(bytes) == 4 && return IPv4(bytes[1], bytes[2], bytes[3], bytes[4])
     acc = UInt128(0)
     for b in bytes
@@ -348,7 +348,7 @@ end
 # the concrete octet tuples of `SocketAddrV4`/`SocketAddrV6` without naming a Reseau type (a
 # transitive dep that must not leak into `src/`), which keeps `_ipaddr_from_bytes` statically
 # dispatched (nitro-core §7). Any other shape is a structural break, and raises.
-function _socketaddr_ip(addr)::IPAddr
+function _socketaddr_ip(addr)::Union{IPv4, IPv6}
     ip = getfield(addr, :ip)
     ip isa NTuple{4, UInt8}  && return _ipaddr_from_bytes(ip)
     ip isa NTuple{16, UInt8} && return _ipaddr_from_bytes(ip)
@@ -381,9 +381,9 @@ end
 # `lookup` is the seam the tests drive both branches through without a live socket.
 const _UNKNOWN_PEER = IPv4(0)
 
-_peer_ip(stream::HTTP.Stream)::IPAddr = _peer_ip(HTTP.peeraddr, stream)
+_peer_ip(stream::HTTP.Stream)::Union{IPv4, IPv6} = _peer_ip(HTTP.peeraddr, stream)
 
-function _peer_ip(lookup::F, stream)::IPAddr where {F}
+function _peer_ip(lookup::F, stream)::Union{IPv4, IPv6} where {F}
     try
         addr = lookup(stream)
         if addr === nothing
@@ -1359,7 +1359,7 @@ function stream_handler(middleware::Function; max_body_bytes::Int64 = DEFAULT_MA
                 adm === nothing || _release_request_slot!(adm)
                 return _reject_oversized_body!(stream, max_body_bytes, req.drain, rejection_headers)
             end
-            req.context[:ip] = ip
+            setip!(req, ip)
             req.context[:stream] = stream
             # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
             if max_upgraded_connections > 0

@@ -349,3 +349,58 @@ end
     @test form == Dict("a" => "1", "b" => "2")
     @test getform(freq) === form
 end
+
+@testitem "getsession, getip and getpeerip resolve statically; their setters take only what they read (#1001)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    using Nitro
+    using HTTP
+    using Sockets: IPv4, IPv6, IPAddr
+    T = Nitro.Core.Types
+    # #1001: the three read `req.context`, a `Dict{Symbol,Any}`, and returned its `Any`, so a
+    # handler's `getsession(req)["cart"]` or `getip(req)` was a dynamic call, which a
+    # `juliac --trim` image may not have compiled (the #983 shape). The setters now take only the
+    # types Nitro itself stores, so the reads can say so.
+    for R in (T.EmptyRequest, T.BytesRequest)
+        @test Base.infer_return_type(getsession, Tuple{R}) === Union{Dict{String,Any}, Nothing}
+        @test Base.infer_return_type(getip, Tuple{R}) === Union{IPv4, IPv6, Nothing}
+        @test Base.infer_return_type(getpeerip, Tuple{R}) === Union{IPv4, IPv6, Nothing}
+        @test isempty(dynamic_calls(getsession, (R,)))
+        @test isempty(dynamic_calls(getip, (R,)))
+        @test isempty(dynamic_calls(getpeerip, (R,)))
+        # A handler's use of the results.
+        @test isempty(dynamic_calls(req -> getsession(req)["k"], (R,)))
+        @test isempty(dynamic_calls(req -> length(getsession(req)), (R,)))
+        @test isempty(dynamic_calls(req -> string(getip(req)), (R,)))
+    end
+
+    # The setters refuse anything else, at the call: a session of another value or key type, and
+    # an address that is not an `IPv4`/`IPv6` (a `String` included).
+    req = HTTP.Request("GET", "/")
+    @test_throws MethodError setsession!(req, Dict("user_id" => 123))
+    @test_throws MethodError setsession!(req, Dict{Symbol,Any}(:user_id => 123))
+    @test_throws MethodError setsession!(req, nothing)
+    @test_throws MethodError setip!(req, "203.0.113.7")
+    @test_throws MethodError setip!(req, nothing)
+    @test isnothing(getsession(req)) && isnothing(getip(req)) && isnothing(getpeerip(req))
+
+    # What they take, they hand back as is: the same session, the same address.
+    session = Dict{String,Any}("user_id" => 123)
+    setsession!(req, session)
+    @test getsession(req) === session
+    setip!(req, IPv4("203.0.113.7"))
+    @test getip(req) === IPv4("203.0.113.7") && getpeerip(req) === IPv4("203.0.113.7")
+    setip!(req, parse(IPAddr, "2001:db8::1"))
+    @test getip(req) === IPv6("2001:db8::1")
+    req.context[:peer_ip] = IPv4("10.0.0.1")
+    @test getpeerip(req) === IPv4("10.0.0.1")
+
+    # A direct write of another type is refused on read, by the type's name, never the value.
+    for (key, value, read) in ((:session, Dict("token" => "s3cret-424242"), getsession),
+                               (:ip, "s3cret-424242", getip), (:peer_ip, "s3cret-424242", getpeerip))
+        bad = HTTP.Request("GET", "/")
+        bad.context[key] = value
+        err = try read(bad); nothing catch e; e end
+        @test err isa ArgumentError && occursin("req.context[:$key]", err.msg)
+        @test !occursin("424242", sprint(showerror, err))
+    end
+end

@@ -81,7 +81,7 @@ const TEST_FILE_PATH = joinpath(@__DIR__, "content", "test.txt")
         @test req.target == "/test"
 
         # Test session access
-        setsession!(req, Dict("user_id" => 123))
+        setsession!(req, Dict{String,Any}("user_id" => 123))
         @test getsession(req)["user_id"] == 123
 
         # Test IP access

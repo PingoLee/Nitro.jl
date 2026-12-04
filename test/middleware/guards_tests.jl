@@ -164,9 +164,13 @@ using Nitro: GuardMiddleware, login_required, role_required, permission_required
         req_zero = HTTP.Request("GET", "/test")
         req_zero.context[:session] = Dict{String,Any}("user_id" => 0)
         @test isnothing(guard(req_zero))
+        # A `Symbol`-keyed session can no longer be stored: `setsession!` takes a
+        # `Dict{String,Any}` only, and a direct write is refused when the guard reads it, by the
+        # type's name (#1001). It used to authorize on `:user_id`.
         req_sym = HTTP.Request("GET", "/test")
-        req_sym.context[:session] = Dict{Symbol,Any}(:user_id => 5)
-        @test isnothing(guard(req_sym))
+        req_sym.context[:session] = Dict{Symbol,Any}(:user_id => 424242)
+        err = try guard(req_sym); nothing catch e; e end
+        @test err isa ArgumentError && occursin("req.context[:session]", err.msg) && !occursin("424242", err.msg)
     end
 
     @testset "role_required guard" begin
@@ -391,10 +395,14 @@ using Nitro: GuardMiddleware, login_required, role_required, permission_required
             # ...and the marker gates the source, it does not grant the claim.
             @test role_required("superuser")(req).status == 403
         end
-        # The marker lookup falls back to a Symbol key, as `login_required`'s does; the claim
-        # itself is still read by its String name.
-        @test isnothing(role_required("admin")(session_req(Dict{Any,Any}(:user_id => 5, "role" => "admin"))))
-        @test role_required("admin")(session_req(Dict{Any,Any}(:user_id => nothing, "role" => "admin"))).status == 403
+        # The marker lookup used to fall back to a Symbol key. A session is a `Dict{String,Any}`
+        # since #1001, so a mixed-key one can only be written to `req.context` directly, and the
+        # claim guards refuse it on read, by its type's name.
+        for marker in (5, nothing)
+            err = try role_required("admin")(session_req(Dict{Any,Any}(:user_id => marker, "role" => "admin"))); nothing
+            catch e; e end
+            @test err isa ArgumentError && occursin("req.context[:session]", err.msg)
+        end
 
         # A custom `session_key` is honored on every claim guard, and the default key is then
         # not a login for it.

@@ -412,13 +412,11 @@ function _session_persists(req::HTTP.Request, binding_before::Nullable{String},
     Base.get(req.context, :session_new, false) === true || return true
     Base.get(req.context, :session_modified, false) === true && return true
     binding_before == binding_after || return true          # rotated: saved under the new id
-    # Asserted: the foreign-session fallback is an `Any` under the JIT, and the `::Bool` return
-    # type would otherwise convert it with a dynamic call.
-    return with_session(_holds_data, req)::Bool
+    return with_session(_holds_data, req)
 end
 
-_holds_data(session::AbstractDict) = !isempty(session)
-_holds_data(_) = false
+_holds_data(session::Dict{String,Any}) = !isempty(session)
+_holds_data(::Nothing) = false
 
 function _presented_token(req::HTTP.Request, header_name::String, form_field::String)
     header_token = HTTP.header(req, header_name, "")
