@@ -427,7 +427,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
 # A bare any-method leaf, registered on the router directly so no `DeclaredMethodHandler` wraps
 # it -- the shape the method guard exists for. It keys on `req.method`, so it has an entry for
 # each method this item sends it. Wrapped the way `registerhandler` wraps every leaf (#718).
-HTTP.register!(ctx.service.router, "*", "/raw",
+Nitro.Core.Types.register_route!(ctx.service.router, "*", "/raw",
                RouteEndpoint((req::HTTP.Request) -> HTTP.Response(200, "raw")))
 for m in ["POST"; ["X-JUNK-$i" for i in 1:5]]
     Nitro.Core.RouterHOF.publish_route_middleware!(ctx, "$m|/raw",

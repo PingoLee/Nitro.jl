@@ -6,6 +6,8 @@ import ..Res
 using ..Util: join_url_path, _canonical_route
 using ..AppContext: App, Service
 using ..Constants: HTTP_METHODS
+using ..Types: NitroRouter, RouteNode, RouteLeaf, EMPTY_PARAMS, EXACT_SCAN_MAX, route_lookup,
+                _exact_child, _method_leaf_index
 using ..Types: Nullable, LifecycleMiddleware, CopyOnWriteDict, snapshot,
                 publish!, RouteResolution, ROUTE_RESOLUTION_KEY,
                 RouteMiddleware, NO_ROUTE_MIDDLEWARE, DeclaredMethodHandler,
@@ -28,68 +30,33 @@ export router, compose, genkey, process_middleware, HOFRouter, OuterRouter, Inne
 const EMPTY_LAYERS = Function[]
 
 """
-    EMPTY_PARAMS :: HTTP.Handlers.Params
+    _gethandler(r::NitroRouter, req) -> (handler, route, params)
 
-The path parameters of every route [`_gethandler`](@ref) resolves on its exact fast path: one
-shared, empty `Dict`. **Never mutate it.** It is safe to share only because nothing does:
-`_route_call` and `_dispatch_resolved` (src/core/pipeline.jl) write `:params` onto the request
-only when it is non-empty, which is upstream's own rule, so this object never reaches
-`req.context` or a handler.
+The route `r` serves `req` with: the leaf's handler, its registered path, and its path parameters
+(the shared, empty `EMPTY_PARAMS` for a route with no variables). The handler is `nothing` for a
+miss and `missing` for a method mismatch, with route `""`.
+
+**The fast path** (#445) applies to an origin-form target with no query and no `%`. It walks the
+tree through exact children only, segment by segment, without collecting the segments, and takes
+the leaf of the node it ends on. That is the leaf the general lookup (`route_lookup`) would pick:
+it tries a node's exact children before its pattern, variable and `**` children, at every level,
+so when an all-exact chain ends in a leaf for this method that leaf is the first one it reaches.
+Anything else -- a segment with no exact child, a node with no leaf for the method, a query, a
+`%`, an absolute-form or `*` target -- takes the general lookup.
+
+The `%` rule (#868): the tree stores literal segments percent-decoded and decodes a request's
+segments before matching, while this walk compares the raw target. Without `%` the two are the same
+bytes; with one they are not (`/a%252F` is stored `a%2F`, which a raw `/a%2F` would hit here).
 """
-const EMPTY_PARAMS = HTTP.Handlers.Params()
-
-# The segment list `match` takes, already exhausted: `match(node, m, NO_SEGMENTS, 1)` asks only
-# "which leaf of THIS node serves `m`", which is upstream's terminal step verbatim.
-const NO_SEGMENTS = SubString{String}[]
-
-# Up to this many exact children, `_exact_child` scans; past it, it binary-searches (#559).
-const EXACT_SCAN_MAX = 8
-
-"""
-    _gethandler(r::HTTP.Router, req) -> (handler, route, params)
-
-`HTTP.Handlers.gethandler`, without its two per-request allocations for a route with no
-variables (#445). Upstream `split`s the target into a `Vector{SubString}` and builds a fresh
-`Params()` on every call, whether the leaf it finds has variables or not.
-
-**The fast path** applies to an origin-form target with no query. It walks the trie through exact
-children only, segment by segment, without collecting the segments. At the node the path ends on
-it asks upstream's own `match` for the leaf, so the `"*"`-leaf and method-order rules are
-upstream's. A leaf found there is returned with [`EMPTY_PARAMS`](@ref).
-
-**Why that is the same leaf upstream picks.** `match` is depth-first and tries a node's exact
-children before its pattern, variable and `**` children, at every level. So when an all-exact
-chain ends in a leaf for this method, that leaf is the first one `match` would reach and return.
-A leaf reached that way has no variables, because its path has none.
-
-Anything else -- a segment with no exact child, a node with no leaf for this method (`match` would
-then try the other branches), a query string, a `%` anywhere (#868), an absolute-form or `*`
-target -- falls through to upstream `gethandler` unchanged. That keeps every miss, `405` and
-variable route on the code path it had before.
-
-`OriginFormMiddleware` (#341) has normally reduced the target to the canonical origin-form path the
-router will match, which is why the fast path sees nearly every request. It does not depend on
-that for correctness: a target it declines is one upstream resolves instead.
-
-Reads the `Node.exact`/`Node.segment` fields and `match`, and binary-searches `Node.exact` on the
-order upstream keeps it in (#559), all canaried in test/http_internals_contract_tests.jl.
-"""
-function _gethandler(r::HTTP.Router, req::HTTP.Request)
+function _gethandler(r::NitroRouter, req::HTTP.Request)
     leaf = _exact_leaf(r.routes, req.method, req.target)
     leaf === nothing || return leaf.handler, leaf.path, EMPTY_PARAMS
-    return HTTP.Handlers.gethandler(r, req)
+    return route_lookup(r, req.method, req.target)
 end
 
-# The leaf an all-exact walk of `target` reaches for `method`, or `nothing` when upstream must
-# decide. Empty segments are skipped, as upstream's `split(…; keepempty = false)` skips them.
-function _exact_leaf(root::HTTP.Handlers.Node, method::String, target::String)
-    # A `%` anywhere goes to upstream. Since HTTP 2.14 the router stores each literal route
-    # segment percent-decoded and decodes the request's segments before matching; this walk
-    # compares the raw target. Without `%` the two are the same bytes. With it they are not:
-    # the route `/a%252F` is stored as `a%2F`, which the raw request `/a%2F` would hit here,
-    # while upstream decodes that request to `a/` and finds no route. The cost: a route whose
-    # canonical spelling keeps an escape (a non-ASCII segment, `%2F`) is resolved by upstream, not
-    # by this walk.
+# The leaf an all-exact walk of `target` reaches for `method`, or `nothing` when the general lookup
+# must decide. Empty segments are skipped, as the general lookup's split skips them.
+function _exact_leaf(root::RouteNode, method::String, target::String)::Union{Nothing, RouteLeaf}
     (startswith(target, '/') && !occursin('?', target) && !occursin('%', target)) ||
         return nothing
     node = root
@@ -104,41 +71,8 @@ function _exact_leaf(root::HTTP.Handlers.Node, method::String, target::String)
         end
         i = stop + 1
     end
-    leaf = HTTP.Handlers.match(node, method, NO_SEGMENTS, 1)
-    return leaf isa HTTP.Handlers.Leaf ? leaf : nothing
-end
-
-# The exact child whose segment is `segment`, or `nothing`. Upstream `insert!` re-sorts
-# `node.exact` by segment after every insert, but its own `find` still scans it, so the last of
-# 500 sibling routes cost 2 µs against 61 ns for the first (#559); a binary search makes the
-# width logarithmic. The comparison is bytewise, the order `isless(::String, ::String)` sorts by.
-# Should that order ever break, the search can only miss, never pick a wrong node, and a miss is
-# a request upstream resolves: slower, never wrong. A node with a few children, the common
-# shape, keeps the plain scan, which is cheaper there than the search's `memcmp`s.
-function _exact_child(exact::Vector{HTTP.Handlers.Node}, segment::SubString{String})
-    if length(exact) <= EXACT_SCAN_MAX
-        for child in exact
-            child.segment == segment && return child
-        end
-        return nothing
-    end
-    lo, hi = 1, length(exact)
-    while lo <= hi
-        mid = (lo + hi) >>> 1
-        child = exact[mid]
-        order = _bytecmp(child.segment::String, segment)
-        order == 0 && return child
-        order < 0 ? (lo = mid + 1) : (hi = mid - 1)
-    end
-    return nothing
-end
-
-# `cmp` by bytes, then by length: what `cmp(::String, ::String)` computes.
-function _bytecmp(a::String, b::SubString{String})
-    na, nb = ncodeunits(a), ncodeunits(b)
-    c = GC.@preserve a b ccall(:memcmp, Cint, (Ptr{UInt8}, Ptr{UInt8}, Csize_t),
-                               pointer(a), pointer(b), min(na, nb))
-    return c == 0 ? cmp(na, nb) : Int(sign(c))
+    j = _method_leaf_index(node.methods, method)
+    return j === nothing ? nothing : node.methods[j]
 end
 
 # "This slot carries at least one middleware." Both registrars gate on this rather than on
@@ -357,8 +291,8 @@ Retract any [`RouteResolution`](@ref) an earlier pass left on `req` (#80).
 `gethandler` calls this instead, so the rule is "ran the lookup ⟹ wrote or cleared", with no
 third outcome. That is what makes a stale hand-off structurally impossible rather than
 impossible-by-argument — and the argument is why this exists: the first version reasoned that a
-pass which writes no stash is unreachable after a match, because `HTTP.register!` replaces a leaf
-rather than removing one. **That is not true in general.** Upstream `insert!` matches an existing
+pass which writes no stash is unreachable after a match, because registering replaces a leaf
+rather than removing one. **That is not true in general.** The tree's `_insert_route!` matches an existing
 leaf with `eq = (x, y) -> x == "*" || x == y`, so registering a method-specific route *replaces*
 a wildcard-method one — removing it for every other method. `path(…; method = "*")` reaches that,
 so a `(method, target)` that matched once really can stop matching:
@@ -607,9 +541,9 @@ function compose(service::Service, globalmiddleware::Tuple)
                 # `custommiddleware`, against this one. All three already exist, so the stash
                 # costs no lookup on the requests that never reroute.
                 #
-                # EVERY matched leaf stashes, including one that is not a `Function`. HTTP.jl
+                # EVERY matched leaf stashes, including one that is not a `Function`. The tree
                 # types `leaf.handler` as `Any`; everything Nitro registers is a closure, but a
-                # callable struct can arrive through `HTTP.register!` on the app's router. That
+                # callable struct can arrive through `register_route!` on the app's router. That
                 # case used to CLEAR the stash instead, to keep `RouteResolution.handler`
                 # concrete — and a cleared stash tells the terminal "no chain was chosen", so a
                 # route middleware on that leaf that rerouted the request reached a guarded leaf
@@ -648,7 +582,7 @@ function compose(service::Service, globalmiddleware::Tuple)
                 # the method it was registered with, so its entries are bounded by the route
                 # table. Every other leaf keys on `req.method`, which the router matched exactly —
                 # except a bare leaf that matches any token (a `"*"` route registered on the router
-                # directly with `HTTP.register!`, which bypasses the `DeclaredMethodHandler`).
+                # directly with `register_route!`, which bypasses the `DeclaredMethodHandler`).
                 # Caching those under every token a client sends would grow this table without
                 # bound, each insert copying the whole generation, so a method Nitro does not know
                 # is composed for that one request and never cached. The check sits on the miss

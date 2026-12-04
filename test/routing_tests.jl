@@ -790,7 +790,7 @@ using Nitro.Core.Routing: urlpatterns
 # Content-Type and Content-Length) is in "Response builders on the wire", test/response_tests.jl.
 
 head(ctx, target) = internalrequest(ctx, HTTP.Request("HEAD", target))
-leaf(ctx, method, target) = first(HTTP.Handlers.gethandler(ctx.service.router, HTTP.Request(method, target)))
+leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
 # The auto-HEAD leaf keys its middleware on the GET route's (#282 generalized it). An explicit HEAD
 # route's leaf is registered bare.
 is_auto_head(h) = h isa DeclaredMethodHandler && h.method == "GET"
@@ -942,7 +942,7 @@ using Nitro.Core.Routing: urlpatterns
 
 send(ctx, method, target) = internalrequest(ctx, HTTP.Request(method, target))
 allow(r) = HTTP.header(r, "Allow", nothing)
-leaf(ctx, method, target) = first(HTTP.Handlers.gethandler(ctx.service.router, HTTP.Request(method, target)))
+leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
 
 ok(req::HTTP.Request) = Res.status(200)
 ok_name(req::HTTP.Request, name::String) = Res.status(200)
@@ -1300,26 +1300,30 @@ const TARGETS = [
 ]
 const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "FOO"]
 
+# The table on Nitro's route tree, and on HTTP.jl's router as the oracle (#966), with the same
+# handler object per route.
 function table_router()
-    r = HTTP.Router()
+    hr, nr = HTTP.Router(), Nitro.Core.Types.nitro_router()
     for (m, p) in TABLE
-        HTTP.register!(r, m, p, req -> (m, p))
+        h = req -> (m, p)
+        HTTP.register!(hr, m, p, h)
+        Nitro.Core.Types.register_route!(nr, m, p, h)
     end
-    return r
+    return hr, nr
 end
 
 @testset "the same (handler, route, params) as upstream, for every method and target" begin
-    r = table_router()
+    hr, r = table_router()
     for t in TARGETS, m in METHODS
         req = HTTP.Request(m, t)
-        want = HTTP.Handlers.gethandler(r, req)
+        want = HTTP.Handlers.gethandler(hr, req)
         got = _gethandler(r, req)
         @test (m, t, got[1] === want[1], got[2], got[3]) == (m, t, true, want[2], want[3])
     end
 end
 
 @testset "an exact leaf gets the shared empty Params; a variable leaf still gets its own" begin
-    r = table_router()
+    _, r = table_router()
     @test _gethandler(r, HTTP.Request("GET", "/a/b"))[3] === EMPTY_PARAMS
     @test _gethandler(r, HTTP.Request("GET", "/a/7/c"))[3] === EMPTY_PARAMS   # exact beats {n}
     p = _gethandler(r, HTTP.Request("GET", "/a/zz"))[3]
@@ -1358,14 +1362,14 @@ end
 # tracks the HTTP.jl and Julia versions in use. Upstream pays a `Vector{SubString}` and a `Dict`.
 # Each side is the minimum of 5 runs of 1000 calls (`allocs`, #511).
 @testset "fewer allocations than upstream on an exact route, none extra on a variable one" begin
-    r = table_router()
+    hr, r = table_router()
     exact, variable = HTTP.Request("GET", "/a/b"), HTTP.Request("GET", "/a/zz")
     @testset let ours = allocs(() -> _gethandler(r, exact); calls = 1000),
-                 upstream = allocs(() -> HTTP.Handlers.gethandler(r, exact); calls = 1000)
+                 upstream = allocs(() -> HTTP.Handlers.gethandler(hr, exact); calls = 1000)
         @test ours.count + 2 <= upstream.count
     end
     @testset let ours = allocs(() -> _gethandler(r, variable); calls = 1000),
-                 upstream = allocs(() -> HTTP.Handlers.gethandler(r, variable); calls = 1000)
+                 upstream = allocs(() -> HTTP.Handlers.gethandler(hr, variable); calls = 1000)
         @test ours.count <= upstream.count + 0.5
     end
 end
@@ -1386,22 +1390,26 @@ const SIBLINGS = unique(vcat(
 ))
 const PROBES = vcat(SIBLINGS, ["r301", "r0000", "", "rr", "é\xff", "aa", "ac", "A", "zz"])
 
+# The siblings on Nitro's route tree, and on HTTP.jl's router as the oracle (#966).
 function wide_router(order)
-    r = HTTP.Router()
+    hr, nr = HTTP.Router(), Nitro.Core.Types.nitro_router()
     for s in order
-        HTTP.register!(r, "GET", "/api/$s", req -> s)
-        HTTP.register!(r, "GET", "/api/$s/{id}", req -> "$s/{id}")
+        h, hid = req -> s, req -> "$s/{id}"
+        HTTP.register!(hr, "GET", "/api/$s", h)
+        HTTP.register!(hr, "GET", "/api/$s/{id}", hid)
+        Nitro.Core.Types.register_route!(nr, "GET", "/api/$s", h)
+        Nitro.Core.Types.register_route!(nr, "GET", "/api/$s/{id}", hid)
     end
-    return r
+    return hr, nr
 end
 
 @testset "every sibling and every near miss resolves as upstream resolves it" begin
-    # Registration order must not matter: upstream re-sorts on insert.
+    # Registration order must not matter: the tree sorts on insert.
     for order in (SIBLINGS, reverse(SIBLINGS), shuffle(Random.Xoshiro(559), SIBLINGS))
-        r = wide_router(order)
+        hr, r = wide_router(order)
         for s in PROBES, tail in ("", "/42"), m in ("GET", "POST")
             req = HTTP.Request(m, "/api/$s$tail")
-            want = HTTP.Handlers.gethandler(r, req)
+            want = HTTP.Handlers.gethandler(hr, req)
             got = _gethandler(r, req)
             @test (s, tail, m, got[1] === want[1], got[2], got[3]) == (s, tail, m, true, want[2], want[3])
         end
@@ -1412,7 +1420,7 @@ end
     # Every width either side of the scan/search switch, and the wide table.
     for n in vcat(0:(EXACT_SCAN_MAX + 3), length(SIBLINGS))
         held = SIBLINGS[1:n]
-        api = n == 0 ? HTTP.Handlers.Node[] : only(wide_router(held).routes.exact).exact
+        api = n == 0 ? Nitro.Core.Types.RouteNode[] : only(last(wide_router(held)).routes.exact).exact
         for s in PROBES
             child = _exact_child(api, SubString(s))
             @test (n, s, child === nothing ? nothing : child.segment) ==
@@ -1421,18 +1429,12 @@ end
     end
 end
 
-# The order is upstream's, not Nitro's. If a release stopped keeping it, the search may miss a
-# sibling it holds, and a miss is a request upstream resolves: slower, never a wrong route.
-@testset "with the order broken, every answer is still upstream's" begin
-    r = wide_router(SIBLINGS)
-    api = only(r.routes.exact)
-    shuffle!(Random.Xoshiro(1), api.exact)
-    @test !issorted(api.exact; by = n -> codeunits(n.segment))
-    for s in PROBES, tail in ("", "/42")
-        req = HTTP.Request("GET", "/api/$s$tail")
-        want = HTTP.Handlers.gethandler(r, req)
-        got = _gethandler(r, req)
-        @test (s, tail, got[1] === want[1], got[2], got[3]) == (s, tail, true, want[2], want[3])
+# The order is Nitro's own since #966: the tree inserts each exact child at its sorted place, so
+# the search relies on no upstream invariant. Registration order cannot break it.
+@testset "the exact children are sorted whatever the registration order" begin
+    for order in (SIBLINGS, reverse(SIBLINGS), shuffle(Random.Xoshiro(1), SIBLINGS))
+        api = only(last(wide_router(order)).routes.exact)
+        @test issorted(api.exact; by = n -> codeunits(n.segment::String))
     end
 end
 end

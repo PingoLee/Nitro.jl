@@ -76,7 +76,7 @@ Returns the **same `Dict` for the lifetime of the request** — it is decoded on
 (#38), so the result is a live handle, not a snapshot. Mutating it *does* change what a later
 call returns, and is visible to [`payload`](@ref) and to every parameter binding that has not
 run yet. Treat it as read-only; pass values down a request through `req.context` instead. When
-no value needed decoding it is the router's own map, the one `HTTP.getparams(req)` returns, so a
+no value needed decoding it is the router's own map, the one in `req.context[:params]`, so a
 mutation shows there too (#558).
 
 This matches [`getjson`](@ref) and [`getform`](@ref), which have always been memoized this
@@ -115,7 +115,7 @@ same object — a live handle, not a snapshot. This is the accessor handler code
 
 Contrast [`json(req)`](@ref), the body *parser*: it re-reads and re-parses the body on every
 call, takes `kwargs`, has a typed `json(req, T)` form, and also works on an `HTTP.Response`.
-The relationship mirrors `getparams(req)` (cached, decoded) versus `HTTP.getparams(req)` (raw).
+The relationship mirrors `getparams(req)` (cached, decoded) versus `req.context[:params]` (raw).
 """
 getjson(req::HTTP.Request) = request_cache!(req, REQUEST_JSON_CACHE_KEY) do
     Util.BodyParsers.is_json_media_type(HTTP.header(req, "Content-Type", "")) || return nothing

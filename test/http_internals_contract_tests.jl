@@ -19,17 +19,6 @@ import Sockets
 #   • src/utilities/bodyparsers.jl — the `EmptyBody` / `BytesBody` body hierarchy. (It also
 #       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
 #       Nitro its own multipart parser.)
-#   • src/core/pipeline.jl — `_allowed_methods` walks the router's route tree to build a 405's
-#       `Allow` header (#281): `Router.routes`, the `Node`/`Leaf`/`Variable` fields, `match`,
-#       `_route_variable_matches`, `_router_request_path`, and `_decode_segment`, which it
-#       decodes the request's segments with as `gethandler` does (HTTP 2.14, #868).
-#   • src/types.jl — `NitroRouter` (#625) names the concrete router type as
-#       `Router{typeof(_404), typeof(_405), typeof(middleware)}`, which depends on `Router{T,S,F}`'s
-#       parameter order matching its positional constructor `Router(_404, _405, middleware)`.
-#   • src/routerhof.jl — `_gethandler` resolves an exact route without upstream's `split` and
-#       `Params()` (#445): `Node.exact`, `Node.segment`, `Params`, and `match` on an exhausted
-#       segment list; it binary-searches `Node.exact`, so it relies on `insert!` keeping that
-#       vector sorted by segment (#559).
 #   • src/core/transport.jl — `_upgrade_websocket!` (#374) runs the private
 #       `WebSockets._origin_allowed_default` with a proxy-reported scheme, mirrors `upgrade`'s
 #       `stream.tracked.conn isa TLS.Conn`, and classifies a refused handshake by
@@ -162,133 +151,13 @@ end
     @test :content_length in flds
 end
 
-@testset "`NitroRouter` is still the type `Router(_404, _405, nothing)` builds (#625)" begin
-    T = Nitro.Types
-    @test HTTP.Router(T._nitro_404, T._nitro_405, nothing) isa T.NitroRouter
-    @test isconcretetype(T.NitroRouter)
-    @test T.nitro_router().middleware === nothing
-end
-
-@testset "the route tree `_allowed_methods` walks is still shaped the same (#281)" begin
-    H = HTTP.Handlers
-    @test :routes in fieldnames(HTTP.Router)
-    @test fieldtype(HTTP.Router{Any,Any,Any}, :routes) === H.Node
-    for f in (:segment, :exact, :conditional, :wildcard, :doublestar, :methods)
-        @test f in fieldnames(H.Node)
-    end
-    @test :method  in fieldnames(H.Leaf)
-    @test :handler in fieldnames(H.Leaf)
-    @test :pattern in fieldnames(H.Variable)
-    @test hasmethod(H.match, Tuple{H.Node, String, Vector{SubString{String}}, Int})
-    @test hasmethod(H._route_variable_matches, Tuple{Regex, SubString{String}})
-    @test H._router_request_path("/a/b?x=1") == "/a/b"
-    # Since HTTP 2.14 the tree holds literal segments decoded, and `gethandler` decodes the
-    # request's with this, after the split, so `%2F` stays inside its segment (#868).
-    @test hasmethod(H._decode_segment, Tuple{SubString{String}})
-    @test H._decode_segment(SubString("%61dmin")) == "admin"
-    @test H._decode_segment(SubString("a%2Fb")) == "a/b"
-    @test H._decode_segment(SubString("%ZZ")) == "%ZZ"          # undecodable: matched as written
-    let d = HTTP.Router()
-        HTTP.register!(d, "GET", "/p/a%252F", req -> HTTP.Response(200))
-        @test only(only(d.routes.exact).exact).segment == "a%2F"  # stored decoded
-    end
-
-    # Behavior, not only shape: a plain variable, a pattern-constrained one, and a `**`.
-    r = HTTP.Router()
-    h = req -> HTTP.Response(200)
-    HTTP.register!(r, "GET",    "/a/{x}", h)
-    HTTP.register!(r, "DELETE", "/a/{n:[0-9]+}", h)
-    HTTP.register!(r, "PUT",    "/b/**", h)
-    @test Nitro.Core._allowed_methods(r, "/a/7") == ["DELETE", "GET"]
-    @test Nitro.Core._allowed_methods(r, "/a/z") == ["GET"]
-    @test Nitro.Core._allowed_methods(r, "/b/c/d?q") == ["PUT"]
-    # Decoded as `gethandler` decodes (#868): the walk agrees with `match` on an encoded target.
-    let e = HTTP.Router()
-        HTTP.register!(e, "GET", "/p/a%252F", h)
-        HTTP.register!(e, "PUT", "/admin", h)
-        @test Nitro.Core._allowed_methods(e, "/p/a%252F") == ["GET"]
-        @test isempty(Nitro.Core._allowed_methods(e, "/p/a%2F"))   # `match` serves no route here
-        @test Nitro.Core._allowed_methods(e, "/%61dmin") == ["PUT"]
-    end
-    @test isempty(Nitro.Core._allowed_methods(r, "/c"))
-end
-
-@testset "what `_gethandler`'s exact walk reads is still shaped the same (#445)" begin
-    H = HTTP.Handlers
-    # `src/routerhof.jl` `_exact_leaf`: walks `Node.exact` comparing `Node.segment`, then asks
-    # `match` with an exhausted segment list for the end node's leaf.
-    @test fieldtype(H.Node, :exact) === Vector{H.Node}
-    @test fieldtype(H.Node, :segment) === Union{String, H.Variable}
-    @test H.Params === Dict{String, String}
-    r = HTTP.Router()
-    h = req -> HTTP.Response(200)
-    HTTP.register!(r, "GET", "/a/b", h)
-    HTTP.register!(r, "*",   "/c", h)
-    child(node, s) = only(filter(n -> n.segment == s, node.exact))
-    a = child(r.routes, "a")
-    b = child(a, "b")
-    none = SubString{String}[]
-    leaf = H.match(b, "GET", none, 1)
-    @test leaf isa H.Leaf && leaf.handler === h && leaf.path == "/a/b" && isempty(leaf.variables)
-    @test H.match(b, "POST", none, 1) === missing            # a method mismatch, not a miss
-    @test H.match(a, "GET", none, 1) === nothing             # no leaf at all
-    @test H.match(child(r.routes, "c"), "PATCH", none, 1) isa H.Leaf   # a "*" leaf takes any method
-
-    # `_exact_child` binary-searches `Node.exact` (#559), which upstream `insert!` keeps sorted by
-    # segment, byte by byte. Losing the order costs only speed (a miss falls back to upstream),
-    # which no other test would notice, so this is where it shows.
-    w = HTTP.Router()
-    for s in ("r10", "b", "r9", "é", "a", "r1", "ab", "Z", "r100")
-        HTTP.register!(w, "GET", "/$s", h)
-    end
-    @test issorted(w.routes.exact; by = n -> codeunits(n.segment::String))
-    @test length(w.routes.exact) == 9
-end
-
-@testset "router hands over STILL-ENCODED path segments" begin
-    # Load-bearing for `Types.pathparams`, which owes path params their single percent-decode
-    # precisely because HTTP.jl's router does not perform one (it splits `req.target` without
-    # unescaping). If an HTTP.jl bump starts decoding here, `Types.pathparams` would decode a
-    # second time and silently reintroduce exactly the double-decode #70 removed -- so this
-    # fails loudly instead.
-    r = HTTP.Router()
-    seen = Ref{Any}(nothing)
-    HTTP.register!(r, "GET", "/f/{name}", req -> (seen[] = HTTP.getparams(req); HTTP.Response(200)))
-    r(HTTP.Request("GET", "/f/a%2Fb%20c"))
-    @test seen[]["name"] == "a%2Fb%20c"
-
-    # The mirror half of the invariant: `HTTP.queryparams` DOES decode, which is why
-    # `Types.queryvars` must not.
+@testset "HTTP.queryparams decodes, so `Types.queryvars` must not" begin
+    # The query half of the single-decode invariant (#70): `HTTP.queryparams` DOES decode, which
+    # is why `Types.queryvars` must not. (The path half, that the router hands parameters over
+    # still encoded, is Nitro's own since #966: test/route_tree_differential_tests.jl.)
     @test HTTP.queryparams(HTTP.URI("/s?q=100%25%20off").query)["q"] == "100% off"
-
-    # `getparams` yields `nothing` -- not an empty Dict -- for a request that never went
-    # through the router. `Types.pathparams` must pass that through untouched: `payload(req)`
-    # and `merge_request_input!` branch on it, and decoding blindly over it throws.
-    @test HTTP.getparams(HTTP.Request("GET", "/x")) === nothing
-    @test Nitro.Types.pathparams(HTTP.Request("GET", "/x")) === nothing
-    @test Nitro.getparams(HTTP.Request("GET", "/x")) === nothing
 end
 
-@testset "`getparams` hands back the router's `Params`" begin
-    # `Types._pathparams_uncached` takes its typed path when `HTTP.getparams(req) isa Params`:
-    # upstream reads it from the `Dict{Symbol,Any}` metadata table, so that test is what makes every
-    # later use of the map static (docs/design/juliac-trim.md §3.5). Every routed request takes it
-    # only while upstream reads `:params` and every router path stores a `Params` there.
-    H = HTTP.Handlers
-    @test H.Params === Dict{String, String}
-    req = HTTP.Request("GET", "/x")
-    req.context[:params] = H.Params("k" => "v")
-    @test HTTP.getparams(req) === req.context[:params]
-    # Upstream's router, which stores `:params` itself.
-    r = HTTP.Router()
-    seen = Ref{Any}(nothing)
-    HTTP.register!(r, "GET", "/f/{name}", req -> (seen[] = HTTP.getparams(req); HTTP.Response(200)))
-    r(HTTP.Request("GET", "/f/a"))
-    @test seen[] isa H.Params
-    # `gethandler`, which Nitro's terminal stores from (`_route_call`, `_dispatch_resolved`).
-    _, _, params = H.gethandler(r, HTTP.Request("GET", "/f/b"))
-    @test params isa H.Params && params["name"] == "b"
-end
 
 @testset "body type hierarchy still present" begin
     @test isdefined(HTTP, :EmptyBody)

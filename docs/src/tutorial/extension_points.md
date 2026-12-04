@@ -254,7 +254,7 @@ whose path matches but whose method does not (405). A route cannot opt out of it
 The `req.target` global middleware reads is the path the router will match. An absolute-form
 request line (`GET http://host/admin/users`) arrives reduced to `/admin/users`, and a path with
 an empty segment (`//admin/users`, `/admin//users`) is answered `400` before any middleware
-runs. HTTP.jl's router drops empty segments, so without that refusal `//admin/users` would reach
+runs. The router drops empty segments, so without that refusal `//admin/users` would reach
 `/admin/users` past a `startswith(req.target, "/admin/")` test.
 
 The path is also in **one canonical percent-encoding**. A static or SPA mount and a path

@@ -55,7 +55,7 @@ end
 # exceptions are the '/' held in an absolute-form query or fragment above, which the router took
 # for the start of the path.
 @testset "the router matches the path global middleware reads" begin
-    rsegs(t) = split(HTTP.Handlers._router_request_path(t), '/'; keepempty = false)
+    rsegs(t) = split(Nitro.Core.Types._router_request_path(t), '/'; keepempty = false)
     corpus = ("/", "/a", "/a/b/", "/a?x=//y", "/a;b/c", "http://h/a/b?q", "http://u:p@h:1/a",
               "https://h", "admin/users", "?q=1", "", "/%2F/a", "/a#f", "//a", "/a//b",
               "http://h//x")

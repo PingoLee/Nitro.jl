@@ -703,7 +703,7 @@ leaf(f) = Nitro.Core.Types.RouteEndpoint(f)
 
 function router_with(body::String)
     r = Nitro.Types.nitro_router()
-    HTTP.register!(r, "GET", "/x", leaf((::HTTP.Request) -> HTTP.Response(200, body)))
+    Nitro.Core.Types.register_route!(r, "GET", "/x", leaf((::HTTP.Request) -> HTTP.Response(200, body)))
     return r
 end
 
@@ -778,8 +778,8 @@ end
     # #80 the router resolved after every middleware layer, so such a rewrite changed which
     # handler ran; guarding on the method is what keeps that true.
     router = Nitro.Types.nitro_router()
-    HTTP.register!(router, "GET",  "/x", leaf((::HTTP.Request) -> HTTP.Response(200, "GET-ROUTER")))
-    HTTP.register!(router, "POST", "/x", leaf((::HTTP.Request) -> HTTP.Response(200, "POST-ROUTER")))
+    Nitro.Core.Types.register_route!(router, "GET",  "/x", leaf((::HTTP.Request) -> HTTP.Response(200, "GET-ROUTER")))
+    Nitro.Core.Types.register_route!(router, "POST", "/x", leaf((::HTTP.Request) -> HTTP.Response(200, "POST-ROUTER")))
 
     req = HTTP.Request("GET", "/x")
     stash!(req, router; handler = stash_handler("STASH"))
@@ -1150,7 +1150,7 @@ import Nitro: App, path, text
 # STREAM handler, is in test/streaming_tests.jl.
 
 status(ctx, method, target) = internalrequest(ctx, HTTP.Request(method, target)).status
-leaf(ctx, method, target) = first(HTTP.Handlers.gethandler(ctx.service.router, HTTP.Request(method, target)))
+leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
 
 deny = handle -> (req -> HTTP.Response(403))
 # `value` is captured, so every `tag(...)` is a distinct closure.
@@ -1252,7 +1252,7 @@ end
                                      ("WEBSOCKET", (ws::HTTP.WebSockets.WebSocket) -> nothing, "GET"))
         ctx = App()
         urlpatterns(ctx, "", path("/g", handler; method = method, middleware = [deny]))
-        leaf = first(HTTP.Handlers.gethandler(ctx.service.router, HTTP.Request(probe, "/g")))
+        leaf = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(probe, "/g")))
         @test leaf isa Nitro.Types.DeclaredMethodHandler
         @test leaf.method == method
     end
@@ -1490,7 +1490,7 @@ end
     app = App()
     urlpatterns(app, "",
         path("/g", (req::HTTP.Request) -> (guarded[] = true; Res.send("GUARDED")); middleware = [deny]))
-    HTTP.register!(app.service.router, "GET", "/raw", CallableLeaf())
+    Nitro.Core.Types.register_route!(app.service.router, "GET", "/raw", CallableLeaf())
     Nitro.Core.RouterHOF.publish_route_middleware!(app, "GET|/raw",
         (nothing, Function[handle -> (req::HTTP.Request -> (req.target = "/g"; handle(req)))]))
     r = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do

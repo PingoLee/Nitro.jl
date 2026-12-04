@@ -189,7 +189,7 @@ end
     app = App()
     urlpatterns(app, "", path("/ok", req -> Res.send("ok"); method = "GET"))
     ran = Ref(false)
-    HTTP.register!(app.service.router, "GET", "/raw", (req::HTTP.Request) -> (ran[] = true; HTTP.Response(200, "raw")))
+    Nitro.Core.Types.register_route!(app.service.router, "GET", "/raw", (req::HTTP.Request) -> (ran[] = true; HTTP.Response(200, "raw")))
 
     # `serve` refuses to start, before it changes anything, and says what to do instead.
     err = try
