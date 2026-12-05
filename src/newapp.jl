@@ -41,9 +41,9 @@ const _NEWAPP_NITRO_URL = "https://github.com/PingoLee/Nitro.jl.git"
 const _TEST_UUID = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 # A module named after a dependency (or `Main`) cannot coexist with it in the generated project.
-# `SQLite` and `LibPQ` are the database drivers the PormG branch may add.
+# `SQLite`, `LibPQ` and `Postgres` are the database drivers the PormG branch may add (#785).
 const _NEWAPP_TAKEN_NAMES =
-    ("Nitro", "HTTP", "PormG", "SQLite", "LibPQ", "Test", "Base", "Core", "Main")
+    ("Nitro", "HTTP", "PormG", "SQLite", "LibPQ", "Postgres", "Test", "Base", "Core", "Main")
 
 # A module's own name is bound inside it, so the generated module cannot be named after what it
 # defines or includes itself; Nitro's exports are refused separately, for the same reason.
@@ -96,7 +96,9 @@ holds `db/`, or start the executable there.
 
 Once Nitro's files are written PormG's own interactive `PormG.setup` asks for the database and
 writes `db/connection.yml`. Answer its questions in the REPL. PormG's database drivers are weak dependencies, so the adapter you choose decides which one
-the app installs and loads: `SQLite` for SQLite, `LibPQ` for PostgreSQL. If you leave the prompt,
+the app installs and loads: `SQLite` for SQLite. For PostgreSQL it is the driver named at `setup`'s
+driver prompt, `Postgres` (Postgres.jl) or `LibPQ`. An empty answer means LibPQ, PormG's default,
+unless `PORMG_POSTGRES_DRIVER` names the other one (#785). If you leave the prompt,
 the app is written without a driver; run `PormG.setup("db")` from the app directory and add the
 driver yourself. With `pormg = false` the boot uses an in-memory worker store and there is no
 `db/`.

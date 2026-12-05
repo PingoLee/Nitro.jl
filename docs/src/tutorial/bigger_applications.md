@@ -16,9 +16,12 @@ julia> Nitro.newapp("MyApp"; path = "myapp")
 ```
 
 With PormG loaded it runs PormG's interactive `PormG.setup` to write `db/connection.yml`, then adds
-the database driver for the adapter you chose: `SQLite` for SQLite, `LibPQ` for PostgreSQL. Pass
-`pormg = false` for an app with an in-memory worker store and no database. `path` must not exist
-yet, or must be an empty directory.
+the database driver for the adapter you chose. That is `SQLite` for SQLite. For PostgreSQL it is the
+driver you name at `setup`'s driver prompt: `Postgres` (Postgres.jl) or `LibPQ`. An empty answer
+means LibPQ, PormG's default, unless `PORMG_POSTGRES_DRIVER` names the other one. Postgres.jl gives
+more throughput under a server. LibPQ is needed for `passfile`, `service`, Unix-socket hosts, or the
+full `sslmode` set. Pass `pormg = false` for an app with an in-memory worker store and no database.
+`path` must not exist yet, or must be an empty directory.
 
 ```
 $ cd myapp
@@ -316,7 +319,8 @@ end # module
 Line by line:
 
 - `using Nitro, PormG, SQLite`: `SQLite` is the driver for the adapter in `db/connection.yml`. A
-  PostgreSQL app loads `LibPQ` instead.
+  PostgreSQL app loads `Postgres` or `LibPQ` instead, whichever `postgres_driver:` in that file
+  names (LibPQ when it names none).
 - `const app = App(mod = @__MODULE__)`: the application handle that every routing and serving call
   takes. `mod = @__MODULE__` is what `serve(revise = …)` tracks.
 - `env = something(sync_pormg_env!(), current_env())` is the environment PormG reads
