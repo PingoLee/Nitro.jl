@@ -409,9 +409,10 @@ end
 # that had already returned again: its email, charge or file once per attempt. A callback that
 # returned is never run again by this loop; `_record_outcome!` writes its outcome under its own
 # catch, and `on_complete_failed(task_info, exception)` is the third outcome a caller redirects.
-# In process the default records `FAILED` once (`_record_unstored_outcome!`); a consumer rethrows,
-# so its run task's catch leaves the row to its lease and `requeue_expired!` decides by the queue's
-# policy, as for any other store write that throws there.
+# Both paths record `FAILED` once (`_record_unstored_outcome!`): the default here, and a consumer's
+# redirect since #1007, which differs only in what a row is left to when that write throws too (the
+# consumer's lease, not the zombie sweep). Before #1007 a consumer rethrew, leaving the row to its
+# lease, and an `on_lease_expiry = :requeue` queue then ran the callback again.
 function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::Function,
                         options::TaskOptions, handoff::Base.RefValue{_RunHandoff};
                         on_complete::Function = (info, result) -> _complete_task!(runtime, info, result),
@@ -557,13 +558,19 @@ _unstored_outcome_message(e) =
 # dead run. Everything is caught, the three unrecoverable exceptions included, for #367's reason:
 # nothing waits on an executor, so a rethrow only fails a detached task or reaches the queue
 # processor's "aborted outside task execution" catch (#909 closed the same shape).
-function _record_unstored_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, error)
+#
+# A consumer run (#1007) takes the same path, so the guarantee holds whenever the store takes one
+# write. When it refuses both, the row is still under the consumer's lease, which is what reclaims
+# it: `left_for` names that in the log line ("its lease to expire"), where an in-process run is left
+# for the zombie sweep. Positional, not a keyword, so the call stays a plain static one.
+function _record_unstored_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, error,
+                                   left_for::String = "the zombie sweep")
     @error "Nitro.Workers: a run's callback returned, but its outcome could not be stored; recording it FAILED" task_id = task_info.id exception = (loggable(error), catch_backtrace())
     try
         return _fail_task!(runtime, task_info, _unstored_outcome_message(error))
     catch failure
         process_exiting() && return task_info
-        @error "Nitro.Workers: a run's outcome could not be stored, nor its failure; leaving it RUNNING for the zombie sweep" task_id = task_info.id exception = (loggable(failure), catch_backtrace())
+        @error "Nitro.Workers: a run's outcome could not be stored, nor its failure; leaving it RUNNING for $left_for" task_id = task_info.id exception = (loggable(failure), catch_backtrace())
         return task_info
     end
 end

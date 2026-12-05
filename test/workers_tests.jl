@@ -8075,28 +8075,63 @@ end
     end
 end
 
-# #918: the consumer keeps its rule for a store write that throws. The completing write's failure
-# is not recorded FAILED by the consumer and does not re-run the job: it reaches the run task's
-# catch, the lease runs out, and `requeue_expired!` decides by the queue's policy. `:fail` makes
-# that outcome the same whether the consumer's own tick or the call below adjudicates it.
-@testset "a completing write that throws is left to the lease, and the job ran once (#918)" begin
+# #1007: a completing write that throws is recorded `FAILED` once, through the same `run_id`-fenced
+# write an in-process run takes (#918), so the callback that returned is never run again. Before,
+# the consumer left such a run to its lease, and `:requeue` then ran the job a second time.
+@testset "a completing write that throws is recorded FAILED once, and :requeue never re-runs it (#1007)" begin
     store = SharedStore()
-    heavy = External(on_lease_expiry = :fail, options = TaskOptions(retry_on_failure = true, max_retries = 2))
+    heavy = External(on_lease_expiry = :requeue, options = TaskOptions(retry_on_failure = true, max_retries = 2))
     web, c, _ = pair(; store, heavy)
     try
-        store.transition_hook[] = (id, to) -> to == COMPLETED && throw(ErrorException("store down"))
+        # The completing write throws once; the failure write after it lands.
+        left = Threads.Atomic{Int}(1)
+        store.transition_hook[] = (id, to) -> to == COMPLETED && Threads.atomic_sub!(left, 1) > 0 &&
+                                              throw(ErrorException("store down"))
         id = submit(web, "cw", "count")
-        @test waitfor(() -> runs("cw") == 1)
+        @test waitfor(() -> status(store, id) == FAILED)
+        rec = get_task_info(store, id)
+        @test rec.error == "The callback returned, but its outcome could not be stored (ErrorException)"
+        @test left[] < 1
+        # Past the lease, under `:requeue`: there is nothing left to take back, so nothing re-runs.
+        tally = requeue_expired!(store, now(UTC) + Hour(1); policies = Dict("heavy" => LeasePolicy(:requeue)))
+        @test tally.requeued == 0
+        sleep(0.5)                                  # a re-queued run would have been claimed by now
+        @test runs("cw") == 1
+        @test status(store, id) == FAILED
+    finally
+        store.transition_hook[] = nothing
+        stop!(web, c)
+    end
+end
+
+# When the failure write throws too, the run is left to its lease, as before #1007, and the log line
+# says both writes failed. The consumer's tasks inherit the logger they were started under.
+@testset "a failure write that throws too leaves the run to its lease, and says so (#1007)" begin
+    store = SharedStore()
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+    web, c, _ = Base.CoreLogging.with_logger(logger) do
+        pair(; store, heavy = External(on_lease_expiry = :fail))
+    end
+    messages() = lock(() -> [string(l.message) for l in logger.logs], logger.lock)
+    try
+        store.transition_hook[] = (id, to) -> to in (COMPLETED, FAILED) && throw(ErrorException("store down"))
+        id = submit(web, "bw", "count")
+        @test waitfor(() -> runs("bw") == 1)
+        @test waitfor(() -> any(m -> occursin("nor its failure", m) && occursin("lease", m), messages()))
         @test waitfor(() -> (@atomic c.held_count) == 0)
+        @test !any(m -> occursin("zombie sweep", m), messages())
+        # `RUNNING` under its lease, or already `FAILED` by the consumer's own adjudication once the
+        # lease ran out; never the unstored outcome.
         rec = get_task_info(store, id)
         @test rec.status in (RUNNING, FAILED)
         @test !occursin("outcome could not be stored", something(rec.error, ""))
+        store.transition_hook[] = nothing
         requeue_expired!(store, now(UTC) + Hour(1); policies = Dict("heavy" => LeasePolicy(:fail)))
         rec = get_task_info(store, id)
         @test rec.status == FAILED
         @test rec.error == "Lease expired on queue 'heavy' (on_lease_expiry = :fail)"
         sleep(0.3)
-        @test runs("cw") == 1
+        @test runs("bw") == 1
     finally
         store.transition_hook[] = nothing
         stop!(web, c)

@@ -762,8 +762,8 @@ through `_fail_task!`, never rethrown (#367).
   same `process_exiting()` check: the three are recorded `FAILED` and never rethrown, on all three
   paths. Anything else goes to the caller's `on_complete_failed`: in process,
   `_record_unstored_outcome!` records `FAILED` once and, should that write throw too, catches
-  everything and leaves the record `RUNNING` for the zombie sweep; a consumer rethrows to its run
-  task's catch, which leaves the row to its lease.
+  everything and leaves the record `RUNNING` for the zombie sweep. A consumer calls the same
+  function (#1007), and there a row whose failure write threw too is left to its lease.
 
 Those three groups plus the sites in the table are every `e isa InterruptException && rethrow()`
 in `src/`; `grep -rn 'isa InterruptException && rethrow()' src/` is the audit, and a hit it

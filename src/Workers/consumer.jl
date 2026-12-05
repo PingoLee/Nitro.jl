@@ -670,16 +670,21 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
                                                                     _complete_task!(c.runtime, info, result),
                 on_cancel = info -> _gives_back(info) ? _hand_back!(c, info, queue) :
                                                         _cancel_task!(c.runtime, info),
-                # A completing write that threw (#918) is a store write like any other here: the
-                # catch below leaves the row to its lease, never records FAILED itself. An
-                # unrecoverable one (a Ctrl-C) never gets here: `_record_outcome!` records it FAILED,
-                # on this path as on the in-process one (#367; a wrapped one too since #917).
-                on_complete_failed = (_, _) -> rethrow())
+                # A completing write that threw: the callback returned, so it is recorded FAILED
+                # once, through the `run_id`-fenced write an in-process run takes (#918, #1007).
+                # Left to the lease instead, an `on_lease_expiry = :requeue` queue would run the
+                # callback again. When that write throws too, the row stays under this process's
+                # lease, as a crash would leave it, and the log line says both writes failed. An
+                # unrecoverable exception (a Ctrl-C) takes `_record_outcome!`'s own arm, on this
+                # path as on the in-process one (#367; a wrapped one too since #917).
+                on_complete_failed = (info, e) -> _record_unstored_outcome!(c.runtime, info, e,
+                                                                            "its lease to expire"))
         end
     catch e
         _is_interrupt(e) && throw(InterruptException())
-        # A store write that threw. The lease is still this process's and will run out, and
-        # `requeue_expired!` then decides the run by its queue's policy.
+        # A store write that threw outside the outcome's own handling (the completing write's
+        # failure is recorded above, #1007). The lease is still this process's and will run out,
+        # and `requeue_expired!` then decides the run by its queue's policy.
         @error "Nitro.Workers: a consumer run ended without a recorded outcome; its lease will expire" task_id = run.id exception = (loggable(e), catch_backtrace())
     finally
         # Whether the job saw a stop, and why: a drain that hangs after it began (#677) shows here

@@ -732,6 +732,11 @@ shared store, under a lease, and runs it.
   job must be idempotent**), and `:fail` records it `FAILED`. Omitting it is an `ArgumentError`,
   because only the application knows whether its job may run twice, and a default of `:requeue`
   would let an email or a charge repeat silently. See [`LeasePolicy`](@ref).
+
+  A run whose job returned but whose result the store refused is recorded `FAILED` once by its
+  consumer, and is not run again. The case left is a store that refuses that write too. The run
+  then waits for its lease to expire, and `:requeue` can still run it again, so a `:requeue` job
+  must be idempotent even here.
 - **`max_attempts`** bounds `:requeue`: a run claimed that many times is recorded `FAILED`.
 - **`max_pending`** bounds the backlog: a submit is refused with `WorkerCapacityError(:queue, …)`
   (a `503`) once the store holds that many `PENDING` runs of the queue. The default, 100, is an
