@@ -236,8 +236,9 @@ This blocks the thread and causes client timeouts.
 
     The number of *parts* is capped separately: more than `serve(app; max_fields = …)` parts
     (default 1000) is a `400`. Raise it for a form that uploads more files than that at once.
-    A part whose header section is over 32 lines or 16 KiB is a `400` as well; real clients send
-    one or two headers per part, and this cap is not configurable.
+    A part whose header section is over 32 headers or 16 KiB is a `400` as well (a header folded
+    over several lines counts once); real clients send one or two headers per part, and this cap
+    is not configurable.
 
 Instead, follow this **Stage & Work** pattern:
 
