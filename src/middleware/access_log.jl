@@ -19,7 +19,9 @@ module StructuredAccessLogMiddleware
 # persisted and HOW `context` (identity, tenant, session…) is populated. That keeps
 # Nitro free of any storage dependency.
 #
-# Client IP comes from `getip(req)` — set by the `ExtractIP` middleware, which derives
+# Client IP is the address `getip(req)` reports, read through the total `_peek_ip` (#1009), so a
+# value of another type that some middleware wrote to `req.context` is a record with no address
+# rather than a dropped record. It is set by the `ExtractIP` middleware, which derives
 # it from the socket peer and only trusts forwarding headers from configured proxies.
 # Put `ExtractIP` before `AccessLog` in the chain to get a trustworthy IP; without it,
 # `ip` is `nothing`.
@@ -27,7 +29,7 @@ module StructuredAccessLogMiddleware
 using HTTP
 using Dates
 using Sockets: IPv4, IPv6
-using ...Core: getip, route_missed, LifecycleMiddleware
+using ...Core: _peek_ip, route_missed, LifecycleMiddleware
 using ...Util: _log_target_path, _check_access_log_skip
 using ...Errors: loggable, is_unrecoverable
 using ..JanitorMiddleware: _janitor
@@ -238,8 +240,8 @@ function _ip_string(ip::IPv4)::String
 end
 _ip_string(ip)::String = string(ip)
 
-# The client address as text. `getip` returns only the two types `serve` and `setip!` store
-# (#1001), so the call is static (docs/design/juliac-trim.md §3).
+# The client address as text. `_peek_ip` returns only the two types `serve` and `setip!` store, or
+# `nothing` (#1001, #1009), so the call is static (docs/design/juliac-trim.md §3).
 _client_ip_string(ip::Union{IPv4, IPv6, Nothing})::Union{Nothing,String} =
     ip === nothing ? nothing : _ip_string(ip)
 
@@ -259,7 +261,7 @@ function _capture!(r::_Run, req::HTTP.Request, @nospecialize(resp), t0::UInt64, 
         path = _truncate_field(_log_target_path(target), max_field_bytes)
         query = log_query ? _truncate_field(_raw_query(target), max_field_bytes) : nothing
         status = resp isa HTTP.Response ? Int(resp.status) : (resp === nothing ? 500 : 200)
-        ip = _client_ip_string(getip(req))
+        ip = _client_ip_string(_peek_ip(req))
         ua = HTTP.header(req, "User-Agent", "")
         user_agent = isempty(ua) ? nothing : _truncate_field(ua, max_field_bytes)
         method = _truncate_field(req.method, max_field_bytes)
