@@ -209,6 +209,11 @@ because only you know whether your job may run twice:
 - `:requeue` runs it again, up to `max_attempts` claims (default 3), then records it `FAILED`.
   Choose it only for a job that is safe to repeat. Every hand-back at a deploy drain counts toward
   `max_attempts` too, so a long run interrupted by that many deploys is recorded `FAILED`.
+
+  A job that returned is not run again just because the store refused to record its result. The
+  consumer then records the run `FAILED` once, as an in-process run is recorded. But if the store
+  refuses that write too, the run is left to its lease, as a dead consumer's would be, and `:requeue`
+  runs it again. That is one more reason a `:requeue` job must be idempotent.
 - `:fail` records it `FAILED` on the first expiry. Choose it for a job with a side effect that must
   not repeat, such as an email or a charge.
 
@@ -923,7 +928,8 @@ has no request to poll.
 Tasks can also retry on failure by passing `TaskOptions`. `retry_on_failure` retries a callback
 that **threw**, never one that returned. If the callback returned but the store could not record
 its outcome, the task is recorded `FAILED` once, with the message *"The callback returned, but its
-outcome could not be stored (`<ExceptionType>`)"*, and the callback is not run again.
+outcome could not be stored (`<ExceptionType>`)"*, and the callback is not run again. A run on an
+`External(…)` queue gets the same record from its consumer.
 
 ```julia
 submit_task(
