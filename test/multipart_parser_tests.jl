@@ -26,25 +26,21 @@ export CURL_BOUNDARY, CURL_BODY, CHROMIUM_BOUNDARY, CHROMIUM_BODY, nitro_parts, 
 const CURL_BOUNDARY = "------------------------jKDVE9yGeVFk0dPOh8v6u7"
 const CURL_BODY = Vector{UInt8}("--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nQuarterly report\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\nline two\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"report\"; filename=\"report.csv\"\r\nContent-Type: text/csv\r\n\r\nid,name\n1,widget\r\n2,gadget\n\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\x00\x01\xff\xfe\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n--------------------------jKDVE9yGeVFk0dPOh8v6u7--\r\n")
 
-# A browser `FormData` body. Chromium could not be run headless on the machine these fixtures were
-# made on (its shell lacks libasound), so this one is BUILT BY HAND in the shape Chromium's
-# `FormData` encoder produces (Blink `FormDataEncoder`): a `----WebKitFormBoundary` + 16
-# alphanumerics boundary, a string value's line breaks normalized to CRLF, `"` in a name or
-# filename escaped as `%22` and CR/LF as `%0D%0A`, a `Content-Type` only on a file, repeated names
-# kept in order, and a CRLF after the closing delimiter.
-const CHROMIUM_BOUNDARY = "----WebKitFormBoundaryq3hX9vLm2RtY7cKp"
-const CHROMIUM_BODY = let d = "--" * CHROMIUM_BOUNDARY
-    Vector{UInt8}(
-        d * "\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nQuarterly report\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\r\nline two\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"report\"; filename=\"report.csv\"\r\nContent-Type: text/csv\r\n\r\nid,name\n1,widget\r\n2,gadget\n\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\x00\x01\xff\xfe\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\na\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nb\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"say %22hi%22\"\r\n\r\nquoted\r\n" *
-        d * "\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n" *
-        d * "--\r\n")
-end
+# Captured on 2026-12-05 from headless Chromium 158.0.8127.36 (Playwright's build, Linux x86-64), with
+# a page that appends the fields below to a `FormData` and sends it with `fetch(url, {method: "POST",
+# body: fd})` to a raw Python `http.server` listener that wrote the request body to a file; the
+# request head is stripped. The fields, in order: `title` = "Quarterly report", `note` =
+# "line one\nline two", `report` = File("id,name\n1,widget\r\n2,gadget\n", "report.csv",
+# text/csv), `image` = File(the 12 bytes the tests call `png`, "pixel.png", image/png), `attachments` twice
+# (File("a", "a.txt", text/plain), File("b", "b.txt", text/plain)), `say "hi"` = "quoted", and
+# `empty` = "". Blink's `FormDataEncoder` shows in it: a `----WebKitFormBoundary` + 16 alphanumerics
+# boundary, a string value's line breaks normalized to CRLF (a file's bytes left alone), `"` in a
+# name escaped as `%22`, a `Content-Type` only on a file, repeated names kept in order, and a CRLF
+# after the closing delimiter. Until #1008 this fixture was built by hand in that shape, because
+# Chromium could not start on the machine the other fixtures were made on (no libasound); the
+# capture matched it byte for byte, the boundary aside.
+const CHROMIUM_BOUNDARY = "----WebKitFormBoundaryopkOTRzuYIxheR0A"
+const CHROMIUM_BODY = Vector{UInt8}("------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nQuarterly report\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline one\r\nline two\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"report\"; filename=\"report.csv\"\r\nContent-Type: text/csv\r\n\r\nid,name\n1,widget\r\n2,gadget\n\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"image\"; filename=\"pixel.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\x00\x01\xff\xfe\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\na\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\nb\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"say %22hi%22\"\r\n\r\nquoted\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A\r\nContent-Disposition: form-data; name=\"empty\"\r\n\r\n\r\n------WebKitFormBoundaryopkOTRzuYIxheR0A--\r\n")
 
 const REFUSED = :refused
 
@@ -203,7 +199,7 @@ form = multipart(mp_request(CURL_BODY, CURL_BOUNDARY))
       ("report", "report.csv", "text/csv", csv)
 @test form["image"].data == png
 
-# A browser's FormData (hand-built in Chromium's shape, see the fixture).
+# A browser's FormData, captured from headless Chromium (see the fixture).
 parts = nitro_parts(CHROMIUM_BODY, CHROMIUM_BOUNDARY)
 @test parts == http_parts(CHROMIUM_BODY, CHROMIUM_BOUNDARY)
 @test [p[1] for p in parts] == ["title", "note", "report", "image", "attachments", "attachments", "say %22hi%22", "empty"]
