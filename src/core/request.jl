@@ -319,9 +319,41 @@ and logs once. That address is never a trusted proxy, so no forwarding header is
 such a request (#404).
 """
 function getip(req::HTTP.Request)
-    ip = Base.get(req.context, :ip, nothing)
-    ip isa Union{IPv4, IPv6, Nothing} && return ip
-    _foreign_context(:ip, ip)
+    ip = _peek_ip(req)
+    ip === nothing || return ip
+    _refuse_foreign_address(req, :ip)
+end
+
+# `req.context[:ip]` as an address, or `nothing` (#1009): total, never throws, no `try`. A value of
+# another type -- only a direct write to `req.context` can store one -- reads as `nothing`, the
+# same as no address. The accessors add #1001's refusal on top; the readers that run after the
+# response is built (the console access line, `AccessLog`'s capture) call this directly, so such a
+# value neither escapes them as a throw nor reaches them as `Any`. With `_peek_peer_ip`, one place
+# decides what counts as an address; the only other read of the keys is the accessors' refusal
+# below, which runs once a peek has said `nothing`.
+@inline function _peek_ip(req::HTTP.Request)::Union{IPv4, IPv6, Nothing}
+    v = Base.get(req.context, :ip, nothing)
+    v isa IPv4 && return v
+    v isa IPv6 && return v
+    return nothing
+end
+
+# `req.context[:peer_ip]` the same way. Absent, it falls back to `_peek_ip`, as `getpeerip` falls
+# back to `getip`; present but foreign, it is `nothing`, not the client address.
+@inline function _peek_peer_ip(req::HTTP.Request)::Union{IPv4, IPv6, Nothing}
+    haskey(req.context, :peer_ip) || return _peek_ip(req)
+    v = req.context[:peer_ip]
+    v isa IPv4 && return v
+    v isa IPv6 && return v
+    return nothing
+end
+
+# The accessors' half: a peek that read `nothing` saw either no address or a foreign value, and
+# only the second is refused. Out of line, so the accessors' fast path stays small.
+@noinline function _refuse_foreign_address(req::HTTP.Request, key::Symbol)::Nothing
+    v = Base.get(req.context, key, nothing)
+    v === nothing && return nothing
+    _foreign_context(key, v)
 end
 
 """
@@ -352,9 +384,9 @@ than through `ExtractIP`, overwrites `getip` without recording a peer here.
 """
 function getpeerip(req::HTTP.Request)
     haskey(req.context, :peer_ip) || return getip(req)
-    peer = req.context[:peer_ip]
-    peer isa Union{IPv4, IPv6, Nothing} && return peer
-    _foreign_context(:peer_ip, peer)
+    peer = _peek_peer_ip(req)
+    peer === nothing || return peer
+    _refuse_foreign_address(req, :peer_ip)
 end
 
 """

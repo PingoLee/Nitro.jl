@@ -71,15 +71,24 @@ function AccessLogMiddleware(; log_query::Bool=false, skip::Union{Nothing,Functi
             enabled || return handle(req)
             response = handle(req)
             _console_skips(skip, req, response) && return response
-            # Read raw, not through `getip`: this layer runs outside the error boundary and after
-            # the response is built, so a refusal of a value some middleware wrote to
-            # `req.context` directly must not escape here. It prints whatever is there (#1001).
-            ip = Base.get(req.context, :ip, nothing)
+            # Not through `getip`: this layer runs outside the error boundary and after the
+            # response is built, so a refusal of a value some middleware wrote to `req.context`
+            # directly must not escape here (#1001). `_console_ip_text` prints `-` for it, as for
+            # no address, and never the value (#1009).
+            ip = _console_ip_text(req)
             target = _log_escape(log_query ? req.target : _log_target_path(req.target))
             @info "$(_console_stamp()) - $ip - \"$(req.method) $target\" $(response.status)"
             return response
         end
     end
+end
+
+# The console line's address field (#1009): the address, or `-` when there is none or the key holds
+# a value of another type, the usual access-log spelling for a missing field. A `String` either way,
+# so the line is built from concrete values, never from `Any`.
+function _console_ip_text(req::HTTP.Request)::String
+    ip = _peek_ip(req)
+    return ip === nothing ? "-" : string(ip)
 end
 
 # `Dates.format(ts, "yyyy-mm-ddTHH:MM:SS")`, byte for byte, without the format-string machinery

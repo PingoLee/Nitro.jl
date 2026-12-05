@@ -724,7 +724,8 @@ logger = Test.TestLogger()
 Base.CoreLogging.with_logger(logger) do
     Nitro.Core.AccessLogMiddleware()(req -> HTTP.Response(200))(HTTP.Request("GET", "/x"))
 end
-@test occursin(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d - nothing - \"GET /x\" 200$",
+# No address is spelled `-` (#1009).
+@test occursin(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d - - - \"GET /x\" 200$",
                string(only(logger.logs).message))
 end
 
@@ -991,5 +992,116 @@ try
 finally
     isready(gate) || put!(gate, nothing)
     stopping === nothing ? terminate(app) : wait(stopping)
+end
+end
+
+# #1009: `:ip` / `:peer_ip` are read through one total, typed helper per key. The two readers that
+# run after the response is built, the console line and `AccessLog`'s capture, read through it, so a
+# value some middleware wrote to `req.context` directly neither escapes as a throw nor reaches them
+# as `Any`. The accessors keep their refusal (#1001).
+@testitem "A foreign :ip reaches the access logs as no address (#1009)" tags=[:middleware] setup=[NitroCommon] begin
+using Nitro
+using HTTP
+using Sockets
+using Nitro.Core: startup
+full_stop!(lf) = (Nitro.Core.Types.shutdown(lf); Nitro.Core.Types.stopped(lf); nothing)
+
+lines(mw, req) = begin
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Info)
+    Base.CoreLogging.with_logger(logger) do
+        mw(_req -> HTTP.Response(200))(req)
+    end
+    lock(() -> [string(l.message) for l in logger.logs], logger.lock)
+end
+with_ip(key, value) = (r = HTTP.Request("GET", "/x"); r.context[key] = value; r)
+SECRET = "s3cret-1009-7a7a"
+
+@testset "the console line" begin
+    mw = Nitro.Core.AccessLogMiddleware()
+    @test only(lines(mw, with_ip(:ip, IPv4("203.0.113.7")))) |> m -> occursin(" - 203.0.113.7 - \"GET /x\" 200", m)
+    @test only(lines(mw, with_ip(:ip, IPv6("2001:db8::1")))) |> m -> occursin(" - 2001:db8::1 - \"GET /x\" 200", m)
+    # A foreign value prints `-`, never the value, and nothing throws.
+    foreign = only(lines(mw, with_ip(:ip, SECRET)))
+    @test occursin(" - - - \"GET /x\" 200", foreign)
+    @test !occursin(SECRET, foreign)
+    # An absent address is spelled the same way.
+    @test occursin(" - - - \"GET /x\" 200", only(lines(mw, HTTP.Request("GET", "/x"))))
+end
+
+@testset "AccessLog keeps the record, with no address" begin
+    records = AccessRecord[]
+    lk = ReentrantLock()
+    lf = AccessLog(recs -> lock(() -> append!(records, recs), lk); batch = 10)
+    handler = lf.middleware(req -> (req.context[:ip] = SECRET; HTTP.Response(200, "ok")))
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+    Base.CoreLogging.with_logger(logger) do
+        startup(lf)
+        handler(HTTP.Request("GET", "/foreign"))
+        full_stop!(lf)
+    end
+    msgs = lock(() -> [string(l.message) for l in logger.logs], logger.lock)
+    @test !any(m -> occursin("failed to capture", m), msgs)
+    @test [(r.path, r.ip) for r in records] == [("/foreign", nothing)]
+end
+
+@testset "the accessors still refuse it, without the value" begin
+    for (key, read) in ((:ip, getip), (:peer_ip, getpeerip))
+        err = try read(with_ip(key, SECRET)); nothing catch e; e end
+        @test err isa ArgumentError && occursin("req.context[:$key]", err.msg)
+        @test !occursin(SECRET, sprint(showerror, err))
+    end
+end
+
+@testset "the helpers are total and typed" begin
+    peek, peek_peer = Nitro.Core._peek_ip, Nitro.Core._peek_peer_ip
+    for v in (IPv4("10.0.0.1"), IPv6("::1"))
+        @test @inferred(Union{IPv4, IPv6, Nothing}, peek(with_ip(:ip, v))) === v
+        @test @inferred(Union{IPv4, IPv6, Nothing}, peek_peer(with_ip(:peer_ip, v))) === v
+    end
+    @test @inferred(Union{IPv4, IPv6, Nothing}, peek(with_ip(:ip, SECRET))) === nothing
+    @test peek(HTTP.Request("GET", "/")) === nothing
+    # `:peer_ip` absent falls back to `:ip`, as `getpeerip` falls back to `getip`; present but
+    # foreign does not.
+    @test peek_peer(with_ip(:ip, IPv4("10.0.0.2"))) === IPv4("10.0.0.2")
+    r = with_ip(:ip, IPv4("10.0.0.2")); r.context[:peer_ip] = SECRET
+    @test peek_peer(r) === nothing
+    for R in (Nitro.Core.Types.EmptyRequest, Nitro.Core.Types.BytesRequest)
+        @test isempty(dynamic_calls(peek, (R,)))
+        @test isempty(dynamic_calls(peek_peer, (R,)))
+    end
+end
+
+# Static on the console line: no dynamic call in the layer's own body, and the line's text is
+# never built from an `Any` -- an interpolation of one is a `string`/`print_to_string` call
+# specialized on `Any`, whose every `print` then dispatches at run time.
+@testset "no dynamic call, no Any, on the console line or in the capture" begin
+    # The inferred type of every value a `string`/`print_to_string` call in `f` interpolates.
+    function interpolated(f, types)
+        found = Any[]
+        for (ci, _) in code_typed(f, types; optimize = true), st in ci.code
+            st isa Expr && st.head === :invoke || continue
+            mi = st.args[1]
+            mi isa Core.CodeInstance && (mi = mi.def)
+            mi isa Core.MethodInstance && mi.def isa Method &&
+                mi.def.name in (:string, :print_to_string) || continue
+            for a in st.args[3:end]
+                push!(found, a isa Core.SSAValue ? ci.ssavaluetypes[a.id] :
+                             a isa Core.Argument ? ci.slottypes[a.n] : typeof(a))
+            end
+        end
+        return found
+    end
+    # At the request types the transport builds (#921): `HTTP.Request` itself is abstract, and a
+    # call that takes one is dynamic for that reason alone.
+    h = Nitro.Core.AccessLogMiddleware()(_req -> HTTP.Response(200))
+    AL = Nitro.Core.Middleware.StructuredAccessLogMiddleware
+    for R in (Nitro.Core.Types.EmptyRequest, Nitro.Core.Types.BytesRequest)
+        @test isempty(dynamic_calls(h, (R,)))
+        texts = interpolated(h, (R,))
+        @test !isempty(texts) && !any(T -> T === Any, texts)
+        # The one dynamic call `_capture!` keeps is `loggable` in its catch, on an exception.
+        types = (AL._Run, R, Any, UInt64, Nothing, Bool, Int)
+        @test all(c -> occursin("loggable", c), dynamic_calls(AL._capture!, types))
+    end
 end
 end
