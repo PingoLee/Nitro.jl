@@ -489,3 +489,51 @@ if !Sys.iswindows()
 end
 
 end
+
+@testitem "Revise -- an edited handler is served with the server's `invokelatest` off (#1016)" tags=[:extension, :network] setup=[NitroCommon] begin
+
+using Test
+using Nitro
+using HTTP
+
+# #1016: Nitro serves with HTTP.jl's `invokelatest = false` and calls its stream handler directly
+# (`HTTP._call_handler` for `NitroStreamHandler`). A connection task runs in the world of the task
+# that started the server, so a method defined after `serve` is not visible to it on its own:
+# `serve(revise = :lazy)` reaches it through `ReviseHandler`'s own `invokelatest`, inside the
+# pipeline. The hooks above count calls; this one redefines the handler's body for real, in a
+# newer world, and the next request must answer with the new definition.
+rv_body() = "v1"
+
+original_revise_hooks = Nitro.revise_hooks()
+pending = Ref(false)
+Nitro.register_revise_hooks!(;
+    revise = () -> (Core.eval(@__MODULE__, :(rv_body() = "v2")); pending[] = false; nothing),
+    has_pending_revisions = () -> pending[],
+    wait_for_revision_event = () -> nothing,
+)
+
+app = App(mod = @__MODULE__)
+urlpatterns(app, "", path("/rv", req -> rv_body(); method = "GET"))
+port = get_free_port()
+try
+    srv = serve(app; host = HOST, port, async = true, show_banner = false, show_errors = false,
+                access_log = nothing, revise = :lazy)
+    @test srv.invokelatest === false
+    @test String(HTTP.get("http://$HOST:$port/rv").body) == "v1"
+    pending[] = true
+    @test String(HTTP.get("http://$HOST:$port/rv").body) == "v2"
+finally
+    terminate(app)
+    if original_revise_hooks === nothing
+        Nitro.clear_revise_hooks!()
+    else
+        Nitro.register_revise_hooks!(;
+            revise = original_revise_hooks.revise,
+            has_pending_revisions = original_revise_hooks.has_pending_revisions,
+            wait_for_revision_event = original_revise_hooks.wait_for_revision_event,
+            cancel_revision_wait = original_revise_hooks.cancel_revision_wait,
+        )
+    end
+end
+
+end
