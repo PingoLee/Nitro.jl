@@ -980,11 +980,12 @@ end
     end
 end
 
-# A method on a test-owned `IPAddr` subtype makes `_bucket_key` throw an interrupt from INSIDE
-# `decide`, i.e. inside the limiter's own `try`. The type is test-owned, so this is not piracy.
-struct F421Interrupt <: Sockets.IPAddr end
-Nitro.Core.Middleware.RateLimiterMiddleware._bucket_key(::F421Interrupt, ::UInt128, ::UInt128) =
-    throw(InterruptException())
+# An interrupt from INSIDE `decide`, i.e. inside the limiter's own `try`. `setip!` takes only an
+# `IPv4`/`IPv6` (#1001), so a test-owned value is written to `req.context` directly; `getip`, which
+# `decide` calls, refuses it and names its type with `nameof`, and this type's `nameof` throws the
+# interrupt. The type is test-owned, so the method is not piracy.
+struct F421Interrupt end
+Base.nameof(::Type{F421Interrupt}) = throw(InterruptException())
 
 @testset "Rate limiter: an interrupt inside the limiter propagates, never a 503 (unpatched)" begin
     # #254's carve-out: `InterruptException`/`StackOverflowError`/`OutOfMemoryError` are not
@@ -994,7 +995,7 @@ Nitro.Core.Middleware.RateLimiterMiddleware._bucket_key(::F421Interrupt, ::UInt1
         calls = Threads.Atomic{Int}(0)
         w = RateLimiter(; strategy, auto_extract_ip=false, fail_open).middleware(
             f421_counting(calls, _ -> HTTP.Response(200, "ok")))
-        r = HTTP.Request("GET", "/"); setip!(r, F421Interrupt())
+        r = HTTP.Request("GET", "/"); r.context[:ip] = F421Interrupt()
         out, msgs = f421_run(() -> w(r))
         @test (strategy, fail_open, out isa InterruptException, calls[], f421_limiter_logged(msgs)) ==
               (strategy, fail_open, true, 0, false)
@@ -1002,13 +1003,15 @@ Nitro.Core.Middleware.RateLimiterMiddleware._bucket_key(::F421Interrupt, ::UInt1
 end
 
 @testset "Rate limiter: its OWN failure still honours fail_open" begin
-    # A non-address in the `:ip` slot makes `_bucket_key` throw inside the limiter -- the
-    # failure `fail_open` is for. The fix narrows the `try`; it must not drop this path.
+    # A non-address in the `:ip` slot makes `getip` throw inside the limiter -- the failure
+    # `fail_open` is for. The fix narrows the `try`; it must not drop this path. `setip!` refuses
+    # a `String` (#1001), so it is written to `req.context` directly, as only a misbehaving
+    # middleware could.
     for strategy in (:fixed_window, :sliding_window), fail_open in (true, false)
         calls = Threads.Atomic{Int}(0)
         w = RateLimiter(; strategy, auto_extract_ip=false, fail_open).middleware(
             f421_counting(calls, _ -> HTTP.Response(200, "ok")))
-        bad = HTTP.Request("GET", "/"); setip!(bad, "not-an-ip")
+        bad = HTTP.Request("GET", "/"); bad.context[:ip] = "not-an-ip"
         out, msgs = f421_run(() -> w(bad))
         expected = fail_open ? (200, 1) : (503, 0)
         @test (strategy, fail_open, out.status, calls[], f421_limiter_logged(msgs)) ==

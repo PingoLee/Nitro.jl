@@ -16,10 +16,15 @@ through `req.context`.
 | `getfiles(req)` | File parts of a multipart body (Django `request.FILES`) |
 | `getpost(req)` | Text fields of a multipart body (Django `request.POST`) |
 | `payload(req)` | Merged input — `params > post > form > json > query` |
-| `getsession(req)` | Session dict, with `SessionMiddleware` in the pipeline |
+| `getsession(req)` | Session dict (a `Dict{String,Any}`), with `SessionMiddleware` in the pipeline |
 | `getuser(req)` | The authenticated user, once an auth middleware has run |
 | `getprincipal(req)` | The verified token `Principal` — its `id`, `kid` and claims — whichever validator flow put it there |
-| `getip(req)` | Client IP — the socket peer, or the forwarded client with `ExtractIP` |
+| `getip(req)` | Client IP (an `IPv4` or `IPv6`) — the socket peer, or the forwarded client with `ExtractIP` |
+
+The two writers take only those types: `setsession!(req, ::Dict{String,Any})` and
+`setip!(req, ::Union{IPv4,IPv6})`. Anything else, a `Dict("user_id" => 1)` or a `String` address
+included, is a `MethodError` at the call (#1001), so `getsession`, `getip` and `getpeerip` return
+what they document and a handler's use of them is a static call.
 
 `queryparams`, also exported, is `HTTP.queryparams` re-exported unchanged: it parses a URI's query
 string with no caching. Inside a handler, `getquery(req)` is the accessor to use.

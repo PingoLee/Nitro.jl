@@ -372,19 +372,21 @@ end
     @test M.CSRFMiddleware_._presented_token(json("{\"_csrf\": 123}"), "X-CSRF-Token", "_csrf") === nothing
 end
 
-@testset "the session reads: Nitro's shape is static, another shape still works under the JIT" begin
+@testset "the session reads: Nitro's shape only, another shape refused by its type's name (#1001)" begin
     req = HTTP.Request("GET", "/")
     @test Nitro.Core.with_session(s -> s, req) === nothing
     d = Dict{String,Any}("user_id" => 1)
     req.context[:session] = d
     @test Nitro.Core.with_session(s -> s, req) === d
-    req.context[:session] = Dict{Symbol,Any}(:user_id => 1)
-    @test Nitro.Core.with_session(s -> s[:user_id], req) == 1
+    # A `Symbol`-keyed session used to keep the JIT's dynamic call; `setsession!` now refuses it,
+    # and a direct write is refused on read, naming the type and never a value.
+    req.context[:session] = Dict{Symbol,Any}(:user_id => 424242)
+    err = try Nitro.Core.with_session(s -> s, req); nothing catch e; e end
+    @test err isa ArgumentError && occursin("Dict", err.msg) && !occursin("424242", err.msg)
     # Past `_session_persists`'s early answers (a new session, unrotated), so the answer is
-    # whether the session holds data, read through `with_session` for either shape.
+    # whether the session holds data, read through `with_session`.
     req.context[:session_new] = true
-    for (session, holds) in ((Dict{Symbol,Any}(), false), (Dict{Symbol,Any}(:a => 1), true),
-                             (Dict{String,Any}(), false), (Dict{String,Any}("a" => 1), true))
+    for (session, holds) in ((Dict{String,Any}(), false), (Dict{String,Any}("a" => 1), true))
         req.context[:session] = session
         @test M.CSRFMiddleware_._session_persists(req, "id", "id") === holds
     end

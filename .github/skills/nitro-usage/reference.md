@@ -67,12 +67,12 @@ param and body accessors (`getparams`, `getquery`, `getjson`, `getform`, `getpos
 | `getpost(req)` | `Dict{String, Union{String, Vector{String}}}` | Multipart *text* fields (Django `request.POST`) — **cached** |
 | `getfiles(req)` | `Dict{String, Union{FormFile, Vector{FormFile}}}` | Multipart *file* parts (Django `request.FILES`) — **cached** |
 | `payload(req)` | `Dict{String,Any}` | Merged: `params > post > form > json > query` |
-| `getsession(req)` | `Dict` or `nothing` | Needs `SessionMiddleware` |
+| `getsession(req)` | `Dict{String,Any}` or `nothing` | Needs `SessionMiddleware` |
 | `getuser(req)` | anything, or `nothing` | Set by an auth middleware; a `Principal` only when `jwt_validator` ran without a `user_validator`. For the verified token principal, use `getprincipal` |
 | `getprincipal(req)` | `Principal` or `nothing` | The verified token principal, whatever `user_validator` returned; `.kid` is set only for a keyset-verified token. `nothing` = unauthenticated, session-only, or a custom validator's non-`Principal` identity |
-| `getip(req)` | IP or `nothing` | Needs `ExtractIP`; `getpeerip(req)` for the socket peer |
+| `getip(req)` | `IPv4`/`IPv6` or `nothing` | Needs `ExtractIP`; `getpeerip(req)` for the socket peer (same types) |
 | `getcontext(req)` / `getcontext(req, T)` | app context | The object passed to `serve(context = …)`; use the typed form on the request path |
-| `setsession!(req, v)` / `setip!(req, v)` | — | The two writers |
+| `setsession!(req, v)` / `setip!(req, v)` | — | The two writers. `v` is a `Dict{String,Any}` / an `IPv4` or `IPv6`, nothing else (a `MethodError`): write `Dict{String,Any}("user_id" => id)`, and parse an address first |
 
 **There are no `req.<property>` shorthands.** `req.params`, `req.json`, `req.session` and the rest
 were removed in #151 — a same-signature `Base.getproperty(::HTTP.Request, ::Symbol)` replaced

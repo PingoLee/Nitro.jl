@@ -108,8 +108,6 @@ const COMPARES_JSON = "Nitro: a trimmed image compares only JSON-shaped session 
 const COPIES_JSON = "Nitro: a trimmed image copies only JSON-shaped session values; got a "          # jsonvalue.jl
 const READS_IDENTITY = "Nitro: a trimmed image reads an identity as a String or a Dict{String,Any}; got a "
 const LOADS_SESSION = "Nitro: a trimmed image loads only a Dict{String,Any} session; got a "
-const READS_SESSION = "Nitro: a trimmed image reads only the Dict{String,Any} session SessionMiddleware stores; got a "
-const READS_ADDRESS = "Nitro: a trimmed image reads the client address only as an IPv4 or IPv6; got a "
 const READS_CLAIMS = "Nitro: a trimmed image reads claims from a Principal or a Dict{String,Any}; got a "
 const READS_CONTAINS = "Nitro: a trimmed image reads a :contains claim as a JSON array; got a "
 const READS_TIME = "Nitro: a trimmed image reads a time claim as an Int64, a Float64 or a String; got a "
@@ -291,23 +289,6 @@ case!(SMF, "_copy_foreign_session", "a session of another shape",
       () -> SM._copy_session(Dict{Symbol, Any}(:k => SENTINEL)), :message, LOADS_SESSION * "Dict", :any)
 dynamic!(SMF, "_copy_foreign_session", SM._copy_foreign_session, Any)
 
-function foreign_session_request()
-    req = HTTP.Request("GET", "/")
-    req.context[:session] = Dict{Symbol, Any}(:user => SENTINEL)
-    return req
-end
-case!("src/core/request.jl", "_with_foreign_session", "a session of another shape",
-      () -> Nitro.Core.with_session(CSRF._holds_data, foreign_session_request()), :message, READS_SESSION * "Dict", true)
-dynamic!("src/core/request.jl", "_with_foreign_session", Nitro.Core._with_foreign_session, typeof(CSRF._holds_data), Any)
-dynamic!("src/core/request.jl", "_with_foreign_session", Nitro.Core._with_foreign_session, typeof(G._session_claims), Any, String)
-
-next_handler(req) = HTTP.Response(200)
-case!("src/middleware/extract_ip.jl", "_extract_foreign!", "a :ip of another type",
-      () -> EIP._extract_foreign!(next_handler, HTTP.Request("GET", "/"), EIP._NO_TRUST, TrimSentinel(SENTINEL)),
-      :message, READS_ADDRESS * "TrimSentinel", :any)
-dynamic!("src/middleware/extract_ip.jl", "_extract_foreign!", EIP._extract_foreign!,
-         typeof(next_handler), typeof(REQ), EIP._TrustPolicy, Any)
-
 const GF = "src/middleware/guards.jl"
 case!(GF, "_with_foreign_claims", "claims of another shape",
       () -> G._with_claims(G._claim_equals, Dict{Symbol, Any}(:role => SENTINEL), "role", "admin"),
@@ -353,12 +334,6 @@ case!(CF, "_foreign_field_token", "a parsed body of another shape",
       () -> CSRF._foreign_field_token(Dict{Symbol, Any}(:_csrf => SENTINEL), "_csrf"), :fallback, nothing, SENTINEL)
 dynamic!(CF, "_foreign_field_token", CSRF._foreign_field_token, Any, String)
 
-const ALF = "src/middleware/access_log.jl"
-case!(ALF, "_client_ip_string", "a :ip of another type", () -> AL._client_ip_string(SENTINEL),
-      :fallback, nothing, SENTINEL)
-case!(ALF, "_client_ip_string", "an IPv4", () -> AL._client_ip_string(Sockets.IPv4("10.0.0.1")),
-      :same, "10.0.0.1")
-dynamic!(ALF, "_client_ip_string", AL._client_ip_string, Any)
 
 const RE = "src/routeendpoint.jl"
 unformatted_endpoint() = T.RouteEndpoint(req -> SENTINEL, "", nothing, C_NULL, C_NULL)

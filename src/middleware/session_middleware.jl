@@ -16,6 +16,7 @@ using ...Crypto: secure_uuid4
 using ...Errors: ValidatorFault, is_unrecoverable
 using ...Util: _rebuild_with_headers, _cookie_on_raw_value
 using ...Util: _mark_private!
+using ...Core: setsession!
 
 export SessionMiddleware, SessionPruner, rehash_session!
 
@@ -450,7 +451,7 @@ function SessionMiddleware(;
             end
 
             # Expose the mutable session dictionary through the request context.
-            req.context[:session] = session_data
+            setsession!(req, session_data)
             req.context[:session_id] = session_id
             # Tells `regenerate_session!` whether this id is in the store: a minted one is not,
             # and moving it with `rotate_session!` would find nothing and read as a logout.

@@ -122,7 +122,7 @@ end
 # (a session, an app's claims dict). `_request_claims` can only say `AbstractDict`, and every read
 # of an abstract dict was a dynamic call, which `juliac --trim` rejects (#747,
 # docs/design/juliac-trim.md §3.11). An app's own dict type keeps the JIT's dynamic call, and a
-# trimmed image refuses it, as `with_session` refuses a session of its own shape.
+# trimmed image refuses it, as `with_response` refuses a body it does not list.
 #
 # `@nospecialize`, as in `with_response`: the argument arrives as `AbstractDict`, and a method
 # specialized per dict type made the call to it the dynamic dispatch this exists to remove.
@@ -178,16 +178,14 @@ end
 end
 
 # The session as a claims source, at its concrete type (`with_session`).
-_session_claims(session::AbstractDict, session_key::String) =
+_session_claims(session::Dict{String,Any}, session_key::String) =
 	_is_identity(_session_marker(session, session_key)) ? session : nothing
-_session_claims(_, ::String) = nothing
+_session_claims(::Nothing, ::String) = nothing
 
-# The login marker of a raw session: `session_key` as a String key, else as a Symbol key.
-# Shared by `login_required` and the claim guards so they cannot disagree about who is
-# logged in.
-_session_marker(session::AbstractDict, session_key::String) =
-	haskey(session, session_key) ? session[session_key] :
-		Base.get(session, Symbol(session_key), nothing)
+# The login marker of a raw session. Shared by `login_required` and the claim guards so they
+# cannot disagree about who is logged in. The session is the `Dict{String,Any}` `setsession!`
+# takes (#1001), so a `Symbol`-keyed marker can no longer be stored, and is not looked for.
+_session_marker(session::Dict{String,Any}, session_key::String) = Base.get(session, session_key, nothing)
 
 # `login_required`'s denial factory: the app's `denied`, else the redirect. Resolved in a function
 # rather than in branches of the guard factory, so the closure captures a variable assigned once
@@ -267,8 +265,8 @@ function login_required(; redirect_url::Nullable{String}=nothing, session_key::S
 end
 
 # Does the raw session carry the login marker? At the session's concrete type (`with_session`).
-_logged_in(session::AbstractDict, session_key::String) = _is_identity(_session_marker(session, session_key))
-_logged_in(_, ::String) = false
+_logged_in(session::Dict{String,Any}, session_key::String) = _is_identity(_session_marker(session, session_key))
+_logged_in(::Nothing, ::String) = false
 
 """
     claim_required(claim, value; kind=:equals, session_key="user_id", denied=<403 Forbidden>)

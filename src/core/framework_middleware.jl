@@ -71,6 +71,9 @@ function AccessLogMiddleware(; log_query::Bool=false, skip::Union{Nothing,Functi
             enabled || return handle(req)
             response = handle(req)
             _console_skips(skip, req, response) && return response
+            # Read raw, not through `getip`: this layer runs outside the error boundary and after
+            # the response is built, so a refusal of a value some middleware wrote to
+            # `req.context` directly must not escape here. It prints whatever is there (#1001).
             ip = Base.get(req.context, :ip, nothing)
             target = _log_escape(log_query ? req.target : _log_target_path(req.target))
             @info "$(_console_stamp()) - $ip - \"$(req.method) $target\" $(response.status)"
