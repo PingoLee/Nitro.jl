@@ -488,6 +488,66 @@ isempty(unclassified2) || foreach(println, unclassified2)
 @test stats2[1] >= 400
 @test stats2[3] >= 300
 @test stats2[2] >= 100
+
+# A third corpus (#1008): part headers folded with obs-fold (a line that starts with SP or HTAB
+# continues the previous header, RFC 7230 §3.2.4). Some parts fold a dozen headers over two or
+# three lines each, so they hold more than 32 CRLF lines but at most 32 headers: the cap counts
+# headers, not lines, so both parsers must accept them. Its own seed, so the corpora above do not
+# move.
+fold(rng) = "\r\n" * rand(rng, (" ", "\t", "  ", " \t"))
+function folded_part(rng, boundary)
+    name = randstr(rng, NAMECHARS, 1, 12)
+    kind = rand(rng, 1:4)
+    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, (" ", "", "\t")) * "form-data;"
+    if kind == 1                                         # folded before the name: no name, skipped
+        disposition *= fold(rng) * "name=\"" * name * "\""
+    elseif kind == 2                                     # folded after the name: filename lost
+        disposition *= " name=\"" * name * "\";" * fold(rng) * "filename=\"f.bin\""
+    elseif kind == 3                                     # folded right after the colon: skipped
+        disposition = header_case(rng, "Content-Disposition") * ":" * fold(rng) * "form-data; name=\"" * name * "\""
+    else
+        disposition *= " name=\"" * name * "\""
+    end
+    lines = [disposition]
+    for i in 1:rand(rng, 0:(rand(rng) < 0.4 ? 30 : 4))   # up to 31 more headers, so 32 in all
+        push!(lines, "X-F$i: " * randstr(rng, BCHARS, 0, 6) * join(fold(rng) * randstr(rng, BCHARS, 1, 6)
+                                                                    for _ in 1:rand(rng, 0:2)))
+    end
+    rand(rng) < 0.4 && push!(lines, header_case(rng, "Content-Type") * ":" *
+                                    rand(rng, (" text/plain", fold(rng) * "text/csv", " a/b;" * fold(rng) * "x=y")))
+    rand(rng) < 0.3 && reverse!(lines)
+    return vcat(Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n"), random_content(rng, boundary))
+end
+function folded_body(rng)
+    boundary = randstr(rng, BCHARS, 1, 70)
+    d = "--" * boundary
+    io = IOBuffer()
+    for _ in 1:rand(rng, 1:4)
+        write(io, d, "\r\n", folded_part(rng, boundary), "\r\n")
+    end
+    write(io, d, "--\r\n")
+    return take!(io), boundary
+end
+rng3 = Random.Xoshiro(1008)
+folded = Tuple{Vector{UInt8}, String}[folded_body(rng3) for _ in 1:400]
+for _ in 1:200
+    body, boundary = folded[rand(rng3, 1:length(folded))]
+    push!(folded, (mutate(rng3, body, boundary), boundary))
+end
+stats3 = [0, 0, 0, 0]
+unclassified3 = String[]
+for (body, boundary) in folded
+    compare!(stats3, unclassified3, body, boundary, 0)
+end
+@test isempty(unclassified3)
+isempty(unclassified3) || foreach(println, unclassified3)
+@test stats3[1] >= 300
+@test stats3[3] >= 250
+# The corpus reaches the case the count is about: a part over 32 lines and at most 32 headers.
+lines_over(body) = any(split(String(copy(body)), "\r\n\r\n")) do section
+    count("\r\n", section) >= 32
+end
+@test count(((body, _),) -> lines_over(body), folded[1:400]) >= 20
 # The classified divergence is live: the mutations that drop the closing CRLF reach it.
 @test classified + stats2[4] >= 1
 end
@@ -556,6 +616,15 @@ fixed = ["Content-Disposition: form-data; name=\"a\"\r\n\r\n",
          "Content-Type: \u00a0x\r\nContent-Disposition: form-data; name=\"c\"\r\ncontent-type: x/y\u2028z\r\n\r\n",
          "Content-Disposition: form-data; name=\"q\"x\"; é=\"1\"; name=\"r\"\r\n\r\n",
          "Content-Disposition: form-data; name=v; name=\"after-bare\"\r\n\r\n"]
+# Folded headers (#1008). The disposition regex's `(.*)\r\n` stops at the first line, and `^` never
+# matches a continuation line, so a parameter folded onto the next line is not read.
+append!(fixed, ["Content-Disposition: form-data;\r\n name=\"folded\"\r\n\r\n",
+                "Content-Disposition: form-data; name=\"a\";\r\n\tfilename=\"f\"\r\n\r\n",
+                "Content-Disposition:\r\n form-data; name=\"colon\"\r\n\r\n",
+                "Content-Type:\r\n text/plain\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n",
+                "X-Long: a\r\n\tb\r\n c\r\nContent-Disposition: form-data; name=\"c\"\r\n\r\n",
+                "Content-Disposition: form-data; name=\"d\"\r\n Content-Disposition: form-data; name=\"e\"\r\n\r\n",
+                "Content-Disposition: form-data; name=\"f\"\r\nContent-Type: a/b;\r\n charset=x\r\n\r\n"])
 for section in fixed
     ours, theirs = both(section)
     @test ours == theirs
@@ -571,6 +640,19 @@ rng = Random.Xoshiro(9810)
 mismatches = String[]
 for _ in 1:20_000
     section = join(rand(rng, PIECES, rand(rng, 1:14))) * "\r\n\r\n"
+    ours, theirs = both(section)
+    ours == theirs || length(mismatches) >= 5 ||
+        push!(mismatches, "$(repr(section)): nitro=$(repr(ours)) regexes=$(repr(theirs))")
+end
+@test isempty(mismatches)
+isempty(mismatches) || foreach(println, mismatches)
+
+# The same with continuation lines among the pieces (#1008), its own seed.
+FOLDS = vcat(PIECES, ["\r\n ", "\r\n\t", "\r\n  ", "\r\n \t", ";\r\n name=\"y\"", ":\r\n "])
+rng = Random.Xoshiro(1008)
+mismatches = String[]
+for _ in 1:20_000
+    section = join(rand(rng, FOLDS, rand(rng, 1:14))) * "\r\n\r\n"
     ours, theirs = both(section)
     ours == theirs || length(mismatches) >= 5 ||
         push!(mismatches, "$(repr(section)): nitro=$(repr(ours)) regexes=$(repr(theirs))")
@@ -685,10 +767,10 @@ for (what, body) in malformed
     end
 end
 
-# The per-part header cap: 32 header lines and 16 KiB of header section, Nitro's own refusal.
+# The per-part header cap: 32 headers and 16 KiB of header section, Nitro's own refusal.
 many = "$d\r\nContent-Disposition: form-data; name=\"title\"\r\n" * join(("X-H$i: v" for i in 1:31), "\r\n") *
        "\r\n\r\nok\r\n$d--\r\n"
-@test length(multipart(mp_request(many, b))) == 1                      # 32 header lines: admitted
+@test length(multipart(mp_request(many, b))) == 1                      # 32 headers: admitted
 toomany = replace(many, "X-H1: v" => "X-H0: v\r\nX-H1: v")
 for target in ("/post", "/files", "/form")
     @test ask(target, toomany).status == 400
@@ -707,6 +789,28 @@ end
 # HTTP.jl accepts both of those: the cap is the one refusal it does not have.
 @test length(HTTP.parse_multipart_body(Vector{UInt8}(toomany), b)) == 1
 @test length(HTTP.parse_multipart_body(Vector{UInt8}(pad(16384 - fixed + 1)), b)) == 1
+
+# The cap counts headers, not lines (#1008): a line that starts with SP or HTAB continues the
+# header before it. 32 headers, each folded over three lines, is 96 lines and is admitted; 33 is
+# refused; and the byte cap still bounds a header folded over many lines.
+folded_headers(n) = "$d\r\nContent-Disposition: form-data; name=\"title\"\r\n" *
+    join(("X-H$i: v\r\n\tw\r\n x" for i in 1:(n - 1)), "\r\n") * "\r\n\r\nok\r\n$d--\r\n"
+@test count("\r\n", split(folded_headers(32), "\r\n\r\n")[1]) > 32
+form = multipart(mp_request(folded_headers(32), b))
+@test length(form) == 1 && form["title"] == "ok"
+@test length(HTTP.parse_multipart_body(Vector{UInt8}(folded_headers(32)), b)) == 1
+err = try multipart(mp_request(folded_headers(33), b)); nothing catch e; e end
+@test err isa ValidationError && occursin("32 headers", err.msg)
+for target in ("/post", "/form")
+    @test ask(target, folded_headers(32)).status == 200
+end
+for target in ("/post", "/files", "/form")
+    @test ask(target, folded_headers(33)).status == 400
+end
+long_fold = "$d\r\nContent-Disposition: form-data; name=\"title\"\r\nX-Fold: a" *
+            join(("\r\n " * "b"^60 for _ in 1:300)) * "\r\n\r\nok\r\n$d--\r\n"
+err = try multipart(mp_request(long_fold, b)); nothing catch e; e end
+@test err isa ValidationError && occursin("16384 bytes", err.msg)
 
 # A well-formed body over the part cap keeps today's 400 and message.
 # (`test/max_fields_tests.jl` holds the cap itself; this is the same 400 through all three readers.)

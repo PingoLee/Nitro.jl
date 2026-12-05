@@ -63,8 +63,8 @@ Base.showerror(io::IO, e::MultipartMalformed) = print(io, "MultipartMalformed: "
 """
     MultipartHeaderTooLarge(reason)
 
-A part's header section is over `MULTIPART_MAX_PART_HEADERS` lines or
-`MULTIPART_MAX_PART_HEADER_BYTES` bytes.
+A part's header section is over `MULTIPART_MAX_PART_HEADERS` headers (a folded header counts
+once) or `MULTIPART_MAX_PART_HEADER_BYTES` bytes.
 """
 struct MultipartHeaderTooLarge <: Exception
     reason::String
@@ -244,13 +244,22 @@ function _mp_header_end(bytes::AbstractVector{UInt8}, first::Int, last::Int)::In
     throw(MultipartMalformed("a part has no blank line ending its headers"))
 end
 
-# The CRLF-terminated header lines in `first:first+header_end-1`, the blank line excluded.
-function _mp_header_lines(bytes::AbstractVector{UInt8}, first::Int, header_end::Int)::Int
-    lines = 0
+# The headers in `first:first+header_end-1`, the blank line excluded (#1008): its CRLF-terminated
+# lines, less the continuation lines. A line that starts with SP or HTAB continues the header before
+# it (obs-fold, RFC 7230 §3.2.4), so a folded header counts once, and `MULTIPART_MAX_PART_HEADERS`
+# means headers, as its name says. What folding costs stays bounded by the byte cap
+# `_mp_header_end` already applied. The first line counts whatever it starts with: there is no
+# header before it to continue.
+function _mp_header_count(bytes::AbstractVector{UInt8}, first::Int, header_end::Int)::Int
+    headers = 0
+    line = first
     @inbounds for k in first:(first + header_end - 4)
-        bytes[k] == _MP_CR && bytes[k+1] == _MP_LF && (lines += 1)
+        if bytes[k] == _MP_CR && bytes[k+1] == _MP_LF
+            (line == first || !_mp_is_blank(bytes[line])) && (headers += 1)
+            line = k + 2
+        end
     end
-    return lines
+    return headers
 end
 
 # ---------------------------------------------------------------------------------------------
@@ -429,7 +438,7 @@ end
 # The header bytes are read in place; only the name, filename and content type are copied.
 function _mp_parse_part(bytes::AbstractVector{UInt8}, first::Int, last::Int)::Union{MultipartPart, Nothing}
     header_end = _mp_header_end(bytes, first, last)
-    _mp_header_lines(bytes, first, header_end) > MULTIPART_MAX_PART_HEADERS &&
+    _mp_header_count(bytes, first, header_end) > MULTIPART_MAX_PART_HEADERS &&
         throw(MultipartHeaderTooLarge("a part has more than $MULTIPART_MAX_PART_HEADERS headers"))
     headers = _mp_part_headers(bytes, first, first + header_end - 1)
     headers === nothing && return nothing
