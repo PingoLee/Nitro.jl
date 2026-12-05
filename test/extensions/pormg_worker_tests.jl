@@ -2202,7 +2202,8 @@ else
 
         @testset "a result too deep to store fails the run once, and never re-runs it (#918)" begin
             # The completing write's own refusal, end to end: the callback returned, so a retry
-            # would only run it again to fail the same way. Recorded FAILED once, naming the type.
+            # would only run it again to fail the same way. Recorded FAILED once, naming the type,
+            # after the write's own three attempts (#1015), which all fail the same way.
             nested(k) = (v = Any[]; for _ in 2:k; v = Any[v]; end; v)
             m = MockTaskModel()
             store_dp = RealPormGWorkerStore(model=m)
@@ -2220,6 +2221,43 @@ else
                 @test ran[] == 1
             finally
                 reset_runtime!(rt_dp)
+            end
+        end
+
+        @testset "a completing write retried after it committed loses the CAS, and COMPLETED stands (#1015)" begin
+            # `_record_outcome!` retries a completing write that threw (#1015). When that write had
+            # committed before it threw, the retry is the same run's write again: PormG's fenced
+            # UPDATE matches no row and `try_transition!` answers `false`, as the in-memory store
+            # does, so `_finish_task!` returns the stored record and nothing is logged as a failure.
+            W = Nitro.Workers
+            m = InterloperModel()
+            s = RealPormGWorkerStore(model = m)
+            done = TaskInfo("alice::committed-1015")
+            replace_task!(s, done.id, done)
+            rt = WorkerRuntime(s)
+            attempts = Threads.Atomic{Int}(0)
+            committed_then_threw = function (i, r)
+                n = Threads.atomic_add!(attempts, 1) + 1
+                out = W._complete_task!(rt, i, r)
+                n == 1 && throw(ErrorException("the commit's reply was lost"))
+                return out
+            end
+            logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+            try
+                rec = Base.CoreLogging.with_logger(logger) do
+                    W._record_outcome!(rt, done, "done", committed_then_threw,
+                                       (i, e) -> W._record_unstored_outcome!(rt, i, e))
+                end
+                @test attempts[] == 2
+                @test rec.status == COMPLETED
+                @test m._table[done.id]["status"] == "COMPLETED"
+                # The lost CAS itself: `false`, no exception, nothing written.
+                @test try_transition!(s, done.id, (PENDING, RUNNING), FAILED; run_id = done.run_id) === false
+                @test m._table[done.id]["status"] == "COMPLETED"
+                @test count(l -> occursin("completing write failed; retrying", string(l.message)), logger.logs) == 1
+                @test !any(l -> l.level >= Base.CoreLogging.Error, logger.logs)
+            finally
+                reset_runtime!(rt)
             end
         end
 
