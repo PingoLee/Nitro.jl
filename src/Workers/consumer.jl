@@ -671,7 +671,9 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
                 on_cancel = info -> _gives_back(info) ? _hand_back!(c, info, queue) :
                                                         _cancel_task!(c.runtime, info),
                 # A completing write that threw (#918) is a store write like any other here: the
-                # catch below leaves the row to its lease, never records FAILED itself.
+                # catch below leaves the row to its lease, never records FAILED itself. An
+                # unrecoverable one (a Ctrl-C) never gets here: `_record_outcome!` records it FAILED,
+                # on this path as on the in-process one (#367; a wrapped one too since #917).
                 on_complete_failed = (_, _) -> rethrow())
         end
     catch e
