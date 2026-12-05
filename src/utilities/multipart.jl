@@ -5,14 +5,18 @@
 # HTTP.jl stays the reference: for every body HTTP 2.16's parser accepts, this one returns the same
 # parts (names, filenames, content types, bytes), including HTTP 2.15.3's rule that a part which
 # starts with the blank line has no headers, so no name, and is skipped. A body HTTP's parser
-# throws on is refused here with `MultipartMalformed`, which `multipart` answers with a `400`.
+# throws on is refused here with `MultipartMalformed`, which `multipart` answers with a `400`,
+# with one exception: a closing delimiter that ends the body with no CRLF after it, which RFC 2046
+# allows and this parser accepts (#981).
 # `test/multipart_parser_tests.jl` holds the differential test that keeps the two in step. The one
 # refusal HTTP does not have is the per-part header cap (`MULTIPART_MAX_PART_HEADERS`,
 # `MULTIPART_MAX_PART_HEADER_BYTES`).
 #
-# The delimiter scan, the header split and the three header regexes are ported from HTTP.jl's
+# The delimiter checks, the header split and the part rules are ported from HTTP.jl's
 # `src/http_forms.jl` (`find_multipart_boundary`, `find_multipart_boundaries`,
-# `find_header_boundary`, `parse_multipart_chunk`, HTTP 2.16.0), which is MIT-licensed:
+# `find_header_boundary`, `parse_multipart_chunk`, HTTP 2.16.0). The scan for the delimiter and the
+# readers of the part headers are this file's own since #981: they answer as HTTP.jl's loop and
+# regexes do, in linear time. HTTP.jl is MIT-licensed:
 # Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors. The notice is
 # reproduced in LICENSE.md.
 
@@ -77,53 +81,92 @@ const _MP_SPACE = 0x20
 # their own, and a collection another thread requests would wait for the whole scan of a large body.
 const _MP_SCAN_WINDOW = 1 << 16
 
-# HTTP.jl's header regexes, verbatim, so case, multiline and quoting behave the same.
-const _MP_DISPOSITION = r"^content-disposition:[ \t]*form-data;[ \t]*(.*)\r\n"imx
-const _MP_PAIR = r"""^
-        [ \t]*([!#$%&'*+\-.^_`|~[:alnum:]]+)[ \t]*=[ \t]*"(.*?)";?
-        """x
-const _MP_FLAG = r"""^
-        [ \t]*([!#$%&'*+\-.^_`|~[:alnum:]]+);?
-        """x
-const _MP_CONTENT_TYPE = r"^content-type:[ \t]*(\S*[^;\s])"im
+# The delimiter `"--" * boundary`, compiled once per body into the automaton that finds it (#981).
+# HTTP.jl's scan compared the boundary at every `--`, which on a body built to near-match it
+# everywhere cost a boundary's length of comparisons per body byte (~24 ms of CPU per MiB, 48× a
+# benign body). Here the Knuth–Morris–Pratt failure function is folded into a transition table, so
+# each body byte costs one lookup whatever the body holds, and no byte is read twice.
+# - `class[b + 1]` maps a byte to its column: `0` for a byte the delimiter does not contain, else
+#   one of its distinct bytes;
+# - with `q` delimiter bytes matched, for `q` in `0:length(pattern) - 1`, reading a byte of class
+#   `c` leads to `next[q * width + c + 1]`, which holds the new count times `width`: the scan keeps
+#   that row offset rather than the count, so its one dependent load per byte carries no multiply.
+# The table is at most 72 states × 73 columns of `UInt16`.
+struct MultipartDelimiter
+    pattern::Vector{UInt8}
+    class::Vector{UInt8}
+    width::Int
+    next::Vector{UInt16}
+end
 
-@inline function _mp_equal(bytes::AbstractVector{UInt8}, from::Int, to::Int, lit::Vector{UInt8})::Bool
-    l = 1
-    @inbounds for k in from:to
-        bytes[k] == lit[l] || return false
-        l += 1
+function MultipartDelimiter(boundary::AbstractString)
+    pattern = Vector{UInt8}(codeunits("--" * boundary))
+    m = length(pattern)
+    m <= 72 || throw(ArgumentError("a multipart boundary is at most 70 bytes"))
+    class = zeros(UInt8, 256)
+    width = 1
+    for b in pattern
+        if class[b+1] == 0
+            class[b+1] = width
+            width += 1
+        end
     end
-    return true
+    # The KMP failure function: `fail[q]`, the longest proper prefix of `pattern[1:q]` that is also
+    # its suffix.
+    fail = zeros(Int, m)
+    k = 0
+    for q in 2:m
+        while k > 0 && pattern[k+1] != pattern[q]
+            k = fail[k]
+        end
+        pattern[k+1] == pattern[q] && (k += 1)
+        fail[q] = k
+    end
+    state = zeros(Int, m * width)                 # the new count, before it becomes an offset
+    for q in 0:(m - 1), b in pattern
+        c = Int(class[b+1])
+        state[q * width + c + 1] = pattern[q+1] == b ? q + 1 : q == 0 ? 0 : state[fail[q] * width + c + 1]
+    end
+    next = UInt16[s * width for s in state]
+    return MultipartDelimiter(pattern, class, width, next)
 end
 
 # The next delimiter at or after `start`: whether it is the closing one, the index its line starts
-# at (the CR before it, unless it opens the body), and the index of the LF that ends its line.
-function _mp_find_delimiter(bytes::AbstractVector{UInt8}, boundary::Vector{UInt8}, start::Int)::Tuple{Bool, Int, Int}
+# at (the CR before it, unless it opens the body), and the index of the LF that ends its line (the
+# body's last byte, for a closing delimiter that ends the body). The
+# first occurrence of `--boundary` is the one HTTP.jl's scan found too: a match that fails a check
+# below throws, rather than scanning on, in both.
+function _mp_find_delimiter(bytes::AbstractVector{UInt8}, delimiter::MultipartDelimiter, start::Int)::Tuple{Bool, Int, Int}
     n = length(bytes)
-    i = start
-    end_index = i + length(boundary) + 1
-    while end_index <= n
-        window_end = min(n, end_index + _MP_SCAN_WINDOW)
-        while end_index <= window_end
-            if bytes[i] == _MP_DASH && bytes[i+1] == _MP_DASH && _mp_equal(bytes, i + 2, end_index, boundary)
-                if i > 1
-                    (i == 2 || bytes[i-2] != _MP_CR || bytes[i-1] != _MP_LF) &&
-                        throw(MultipartMalformed("a boundary delimiter is not at the start of a line"))
-                    i -= 2
-                end
-                end_index < n - 1 || throw(MultipartMalformed("a boundary delimiter is not followed by CRLF"))
-                terminating = bytes[end_index+1] == _MP_DASH && bytes[end_index+2] == _MP_DASH
-                terminating && (end_index += 2)
-                while end_index < n && (bytes[end_index+1] == _MP_HTAB || bytes[end_index+1] == _MP_SPACE)
-                    end_index += 1
-                    (end_index & (_MP_SCAN_WINDOW - 1)) == 0 && GC.safepoint()
-                end
-                (end_index < n - 1 && bytes[end_index+1] == _MP_CR && bytes[end_index+2] == _MP_LF) ||
-                    throw(MultipartMalformed("a boundary delimiter is not followed by CRLF"))
-                return terminating, i, end_index + 2
+    class = delimiter.class
+    next = delimiter.next
+    width = delimiter.width
+    first_byte = delimiter.pattern[1]
+    m = length(delimiter.pattern)
+    matched = m * width              # the row offset of a full match
+    q = 0                            # the row offset: delimiter bytes matched, times `width`
+    idle = 0                         # bytes read in a row with nothing matched
+    k = start
+    while k <= n
+        window_end = min(n, k + _MP_SCAN_WINDOW)
+        while k <= window_end
+            q = Int(@inbounds next[q + class[bytes[k] + 1] + 1])
+            # Branch-free on purpose: on a body of random dashes, a branch on `q == 0` would be
+            # mispredicted at every other byte.
+            idle = ifelse(q == 0, idle + 1, 0)
+            if idle >= 2
+                # Two bytes in a row with nothing matched: jump to the next byte that can start a
+                # match, with `memchr` where the bytes are contiguous, so a benign body is read at
+                # memory speed. (Measured over bodies of random alphanumerics, random bytes, text
+                # with dashes and 50% dashes, two keeps every one as fast as HTTP.jl's scan or
+                # faster; a longer run leaves sparse dashes on the table, whose lookups chain.)
+                idle = 0
+                j = k < window_end ? _mp_next_byte(bytes, first_byte, k + 1, window_end) : 0
+                k = j == 0 ? window_end + 1 : j
+                continue
             end
-            i += 1
-            end_index += 1
+            q == matched && return _mp_delimiter_line(bytes, k - m + 1, k)
+            k += 1
         end
         GC.safepoint()
     end
@@ -131,13 +174,43 @@ function _mp_find_delimiter(bytes::AbstractVector{UInt8}, boundary::Vector{UInt8
                                           "its closing boundary delimiter is missing"))
 end
 
+# The first index in `from:to` holding `b`, or `0`.
+@inline function _mp_next_byte(bytes::AbstractVector{UInt8}, b::UInt8, from::Int, to::Int)::Int
+    j = findnext(isequal(b), view(bytes, from:to), 1)
+    return j === nothing ? 0 : from + j - 1
+end
+
+# The checks on a delimiter found at `i:end_index`, as HTTP.jl's `find_multipart_boundary` makes
+# them, with one loosening: a closing delimiter may end the body, with nothing but transport
+# padding after it (RFC 2046 §5.1.1, `close-delimiter transport-padding [CRLF epilogue]`), where
+# HTTP.jl requires a CRLF (#981).
+function _mp_delimiter_line(bytes::AbstractVector{UInt8}, i::Int, end_index::Int)::Tuple{Bool, Int, Int}
+    n = length(bytes)
+    if i > 1
+        (i == 2 || bytes[i-2] != _MP_CR || bytes[i-1] != _MP_LF) &&
+            throw(MultipartMalformed("a boundary delimiter is not at the start of a line"))
+        i -= 2
+    end
+    end_index < n - 1 || throw(MultipartMalformed("a boundary delimiter is not followed by CRLF"))
+    terminating = bytes[end_index+1] == _MP_DASH && bytes[end_index+2] == _MP_DASH
+    terminating && (end_index += 2)
+    while end_index < n && (bytes[end_index+1] == _MP_HTAB || bytes[end_index+1] == _MP_SPACE)
+        end_index += 1
+        (end_index & (_MP_SCAN_WINDOW - 1)) == 0 && GC.safepoint()
+    end
+    terminating && end_index == n && return true, i, n
+    (end_index < n - 1 && bytes[end_index+1] == _MP_CR && bytes[end_index+2] == _MP_LF) ||
+        throw(MultipartMalformed("a boundary delimiter is not followed by CRLF"))
+    return terminating, i, end_index + 2
+end
+
 # Every delimiter, as `(line start, line end)`, refusing more than `max_parts` parts as soon as the
 # scan passes one too many: `n` delimiters enclose `n - 1` parts. `0` means no cap.
-function _mp_find_delimiters(bytes::AbstractVector{UInt8}, boundary::Vector{UInt8}, max_parts::Int)::Vector{Tuple{Int, Int}}
+function _mp_find_delimiters(bytes::AbstractVector{UInt8}, delimiter::MultipartDelimiter, max_parts::Int)::Vector{Tuple{Int, Int}}
     found = Tuple{Int, Int}[]
     start = 1
     while true
-        terminating, line_start, line_end = _mp_find_delimiter(bytes, boundary, start)
+        terminating, line_start, line_end = _mp_find_delimiter(bytes, delimiter, start)
         push!(found, (line_start, line_end))
         max_parts > 0 && length(found) - 1 > max_parts && throw(MultipartTooManyParts(max_parts))
         terminating && break
@@ -180,49 +253,247 @@ function _mp_header_lines(bytes::AbstractVector{UInt8}, first::Int, header_end::
     return lines
 end
 
+# ---------------------------------------------------------------------------------------------
+# The part headers, read byte by byte (#981). HTTP.jl reads them with four regexes:
+#
+#     disposition  r"^content-disposition:[ \t]*form-data;[ \t]*(.*)\r\n"imx
+#     pair         r"^[ \t]*([!#$%&'*+\-.^_`|~[:alnum:]]+)[ \t]*=[ \t]*"(.*?)";?"x
+#     flag         r"^[ \t]*([!#$%&'*+\-.^_`|~[:alnum:]]+);?"x
+#     content type r"^content-type:[ \t]*(\S*[^;\s])"im
+#
+# compiled with Julia's default PCRE options, which include UTF, UCP and MATCH_INVALID_UTF. The
+# readers below give the same answers, which is what the differential test in
+# `test/multipart_parser_tests.jl` holds them to, and what each rule mirrors:
+# - `^` in multiline mode is the header's start or the byte after an LF (PCRE's newline is LF
+#   alone, so `.` matches a CR);
+# - an invalid UTF-8 sequence matches nothing, so a match cannot run across one;
+# - caseless matching folds Unicode, so the `s` of `disposition` also matches `ſ` (U+017F);
+# - with UCP, `\s` is Unicode white space plus U+180E, and `[:alnum:]` is a letter or number.
+#   Here that is `isletter`/`isnumeric`, whose tables are newer than PCRE's: a letter assigned
+#   after PCRE's Unicode version is a token byte here and not there.
+# The pair loop re-ran a regex at each offset of the disposition line, and each run checked the
+# rest of the line's UTF-8 again, so a long parameter list cost quadratic time; these readers make
+# one pass.
+
+# The code point at `k` (no later than `last`) and its length, or `(0, 0)` for an invalid UTF-8
+# sequence: overlong, surrogate, past U+10FFFF or cut short.
+function _mp_codepoint(bytes::AbstractVector{UInt8}, k::Int, last::Int)::Tuple{UInt32, Int}
+    b = bytes[k]
+    b < 0x80 && return UInt32(b), 1
+    if 0xc2 <= b <= 0xdf
+        k + 1 <= last || return UInt32(0), 0
+        c = bytes[k+1]
+        0x80 <= c <= 0xbf || return UInt32(0), 0
+        return (UInt32(b & 0x1f) << 6) | UInt32(c & 0x3f), 2
+    elseif 0xe0 <= b <= 0xef
+        k + 2 <= last || return UInt32(0), 0
+        c, d = bytes[k+1], bytes[k+2]
+        lo = b == 0xe0 ? 0xa0 : 0x80
+        hi = b == 0xed ? 0x9f : 0xbf
+        (lo <= c <= hi && 0x80 <= d <= 0xbf) || return UInt32(0), 0
+        return (UInt32(b & 0x0f) << 12) | (UInt32(c & 0x3f) << 6) | UInt32(d & 0x3f), 3
+    elseif 0xf0 <= b <= 0xf4
+        k + 3 <= last || return UInt32(0), 0
+        c, d, e = bytes[k+1], bytes[k+2], bytes[k+3]
+        lo = b == 0xf0 ? 0x90 : 0x80
+        hi = b == 0xf4 ? 0x8f : 0xbf
+        (lo <= c <= hi && 0x80 <= d <= 0xbf && 0x80 <= e <= 0xbf) || return UInt32(0), 0
+        return (UInt32(b & 0x07) << 18) | (UInt32(c & 0x3f) << 12) | (UInt32(d & 0x3f) << 6) |
+               UInt32(e & 0x3f), 4
+    end
+    return UInt32(0), 0
+end
+
+# `\s` under UCP: Unicode White_Space, and U+180E, which PCRE still counts.
+function _mp_is_space(c::UInt32)::Bool
+    c < 0x80 && return (0x09 <= c <= 0x0d) || c == 0x20
+    return c == 0x85 || c == 0xa0 || c == 0x1680 || c == 0x180e || (0x2000 <= c <= 0x200a) ||
+           c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+end
+
+# A code point of the parameter token class `[!#$%&'*+\-.^_`|~[:alnum:]]`.
+function _mp_is_token(c::UInt32)::Bool
+    if c < 0x80
+        b = UInt8(c)
+        return (UInt8('a') <= b <= UInt8('z')) || (UInt8('A') <= b <= UInt8('Z')) ||
+               (UInt8('0') <= b <= UInt8('9')) || b in b"!#$%&'*+-.^_`|~"
+    end
+    ch = Char(c)
+    return isletter(ch) || isnumeric(ch)
+end
+
+_mp_is_blank(b::UInt8) = b == _MP_SPACE || b == _MP_HTAB
+
+# `k` past any `[ \t]`, no further than `last + 1`.
+function _mp_skip_blanks(bytes::AbstractVector{UInt8}, k::Int, last::Int)::Int
+    while k <= last && _mp_is_blank(bytes[k])
+        k += 1
+    end
+    return k
+end
+
+# The index past a caseless match of the lowercase ASCII literal `lit` at `k`, or `0`. A letter
+# matches either case, and `s` also matches `ſ` (U+017F, bytes C5 BF), as PCRE's caseless UTF
+# matching does; no other code point folds to a letter of the literals this reads.
+function _mp_caseless(bytes::AbstractVector{UInt8}, k::Int, last::Int, lit::Base.CodeUnits{UInt8, String})::Int
+    for c in lit
+        k <= last || return 0
+        b = bytes[k]
+        if UInt8('a') <= c <= UInt8('z')
+            if (b | 0x20) == c
+                k += 1
+            elseif c == UInt8('s') && b == 0xc5 && k + 1 <= last && bytes[k+1] == 0xbf
+                k += 2
+            else
+                return 0
+            end
+        else
+            b == c || return 0
+            k += 1
+        end
+    end
+    return k
+end
+
+# The next line start at or after `k` within `first:last`: `k` itself if it is `first` or follows
+# an LF, otherwise the byte after the next LF; `0` when there is none.
+function _mp_next_line(bytes::AbstractVector{UInt8}, k::Int, first::Int, last::Int)::Int
+    k > last && return 0
+    (k == first || bytes[k-1] == _MP_LF) && return k
+    while k <= last
+        bytes[k] == _MP_LF && return k + 1 <= last ? k + 1 : 0
+        k += 1
+    end
+    return 0
+end
+
+# The disposition's parameter text: the range after `form-data;[ \t]*` on the first line of
+# `first:last` that the disposition regex matches, or `nothing`. `(.*)\r\n` takes the line up to
+# the CR before its LF, and fails on a line an invalid sequence breaks before the LF.
+function _mp_disposition(bytes::AbstractVector{UInt8}, first::Int, last::Int)::Union{Nothing, UnitRange{Int}}
+    line = first
+    while line != 0
+        k = _mp_caseless(bytes, line, last, codeunits("content-disposition:"))
+        k == 0 || (k = _mp_caseless(bytes, _mp_skip_blanks(bytes, k, last), last, codeunits("form-data;")))
+        if k != 0
+            k = _mp_skip_blanks(bytes, k, last)
+            j = k
+            while j <= last && bytes[j] != _MP_LF
+                c, len = _mp_codepoint(bytes, j, last)
+                len == 0 && break
+                j += len
+            end
+            j <= last && bytes[j] == _MP_LF && j - 1 >= k && bytes[j-1] == _MP_CR && return k:(j - 2)
+        end
+        line = _mp_next_line(bytes, line + 1, first, last)
+    end
+    return nothing
+end
+
+# The end of the token at `k` (exclusive), or `k` itself when no token starts there.
+function _mp_token_end(bytes::AbstractVector{UInt8}, k::Int, last::Int)::Int
+    while k <= last
+        c, len = _mp_codepoint(bytes, k, last)
+        (len == 0 || !_mp_is_token(c)) && return k
+        k += len
+    end
+    return k
+end
+
+# The declared content type: the first line of `first:last` that the content-type regex matches,
+# as a range, or `nothing`. `(\S*[^;\s])` is the run of non-space code points after the colon,
+# less any `;` that ends it, and must keep at least one code point.
+function _mp_content_type(bytes::AbstractVector{UInt8}, first::Int, last::Int)::Union{Nothing, UnitRange{Int}}
+    line = first
+    while line != 0
+        k = _mp_caseless(bytes, line, last, codeunits("content-type:"))
+        if k != 0
+            k = _mp_skip_blanks(bytes, k, last)
+            j = k
+            keep = 0                       # the index past the last code point that is not `;`
+            while j <= last
+                c, len = _mp_codepoint(bytes, j, last)
+                (len == 0 || _mp_is_space(c)) && break
+                j += len
+                c == UInt32(';') || (keep = j)
+            end
+            keep > k && return k:(keep - 1)
+        end
+        line = _mp_next_line(bytes, line + 1, first, last)
+    end
+    return nothing
+end
+
 # One part, or `nothing` for a part HTTP.jl skips: no `Content-Disposition: form-data` header, or
 # one without a `name`. Mirrors `parse_multipart_chunk(chunk; require_contentdisposition = true)`.
+# The header bytes are read in place; only the name, filename and content type are copied.
 function _mp_parse_part(bytes::AbstractVector{UInt8}, first::Int, last::Int)::Union{MultipartPart, Nothing}
     header_end = _mp_header_end(bytes, first, last)
     _mp_header_lines(bytes, first, header_end) > MULTIPART_MAX_PART_HEADERS &&
         throw(MultipartHeaderTooLarge("a part has more than $MULTIPART_MAX_PART_HEADERS headers"))
-    header = String(bytes[first:(first + header_end - 1)])
+    headers = _mp_part_headers(bytes, first, first + header_end - 1)
+    headers === nothing && return nothing
+    name, filename, content_type = headers
     range = (first + header_end):last
-    name = nothing
-    filename = nothing
-    content_type = "text/plain"
-    # The regexes run over client bytes, which need not be valid UTF-8; where HTTP.jl's parser
-    # would throw on them, so does this one, as a malformed body rather than a crash.
-    try
-        disposition = match(_MP_DISPOSITION, header)
-        disposition === nothing && return nothing
-        rest = something(disposition.captures[1])
-        while !isempty(rest)
-            pair = match(_MP_PAIR, rest)
-            if pair !== nothing
-                key = pair.captures[1]
-                value = pair.captures[2]
-                if key == "name"
-                    name = String(something(value))
-                elseif key == "filename"
-                    filename = String(something(value))
-                end
-                rest = SubString(rest, sizeof(pair.match) + 1)
-                continue
-            end
-            flag = match(_MP_FLAG, rest)
-            flag === nothing && break
-            rest = SubString(rest, sizeof(flag.match) + 1)
-        end
-        name === nothing && return nothing
-        declared = match(_MP_CONTENT_TYPE, header)
-        declared === nothing || (content_type = String(something(declared.captures[1])))
-    catch e
-        is_unrecoverable(e) && rethrow()
-        throw(MultipartMalformed("a part's headers could not be read"))
-    end
     return MultipartPart(name, something(filename, ""), filename !== nothing, content_type, range)
 end
+
+# The name, filename (`nothing` when none is declared) and content type the header section
+# `first:hlast` declares, or `nothing` for a part HTTP.jl skips. No cap applies here: the caller
+# has checked the section against the header cap.
+function _mp_part_headers(bytes::AbstractVector{UInt8}, first::Int, hlast::Int)::Union{Nothing, Tuple{String, Union{Nothing, String}, String}}
+    params = _mp_disposition(bytes, first, hlast)
+    params === nothing && return nothing
+    name = nothing
+    filename = nothing
+    k = params.start
+    plast = params.stop
+    # `params` holds no LF and no invalid sequence, so every byte in it is part of a code point
+    # `.` matches.
+    while k <= plast
+        key = _mp_skip_blanks(bytes, k, plast)
+        key_end = _mp_token_end(bytes, key, plast)
+        key_end == key && break                              # neither a pair nor a flag
+        # A pair: `key[ \t]*=[ \t]*"value"`, the value up to the next quote, then an optional `;`.
+        eq = _mp_skip_blanks(bytes, key_end, plast)
+        if eq <= plast && bytes[eq] == UInt8('=')
+            open = _mp_skip_blanks(bytes, eq + 1, plast)
+            if open <= plast && bytes[open] == UInt8('"')
+                close = open + 1
+                while close <= plast && bytes[close] != UInt8('"')
+                    close += 1
+                end
+                if close <= plast
+                    if _mp_bytes_equal(bytes, key, key_end - 1, codeunits("name"))
+                        name = String(bytes[(open + 1):(close - 1)])
+                    elseif _mp_bytes_equal(bytes, key, key_end - 1, codeunits("filename"))
+                        filename = String(bytes[(open + 1):(close - 1)])
+                    end
+                    k = close + 1
+                    k <= plast && bytes[k] == UInt8(';') && (k += 1)
+                    continue
+                end
+            end
+        end
+        # A flag: the token, then an optional `;`.
+        k = key_end
+        k <= plast && bytes[k] == UInt8(';') && (k += 1)
+    end
+    name === nothing && return nothing
+    declared = _mp_content_type(bytes, first, hlast)
+    return name, filename, declared === nothing ? "text/plain" : String(bytes[declared])
+end
+
+@inline function _mp_bytes_equal(bytes::AbstractVector{UInt8}, from::Int, to::Int, lit::Base.CodeUnits{UInt8, String})::Bool
+    to - from + 1 == length(lit) || return false
+    l = 1
+    @inbounds for k in from:to
+        bytes[k] == lit[l] || return false
+        l += 1
+    end
+    return true
+end
+
 
 """
     multipart_parts(bytes, boundary, max_parts) -> Vector{MultipartPart}
@@ -230,13 +501,14 @@ end
 The named parts of the `multipart/form-data` body `bytes` (RFC 7578, RFC 2046 §5.1.1), delimited
 by `boundary`, in body order. Throws `MultipartTooManyParts` past `max_parts` parts (`0` for no
 cap), `MultipartHeaderTooLarge` for a part over the header cap, and `MultipartMalformed` for a
-body HTTP.jl's parser rejects. A part with no `Content-Disposition: form-data; name="…"` is
+body HTTP.jl's parser rejects, except a closing delimiter that ends the body (RFC 2046 §5.1.1),
+which is accepted (#981). A part with no `Content-Disposition: form-data; name="…"` is
 skipped, and so is a part with no headers at all.
 """
 function multipart_parts(bytes::AbstractVector{UInt8}, boundary::AbstractString, max_parts::Integer)::Vector{MultipartPart}
     Base.require_one_based_indexing(bytes)
     parts = MultipartPart[]
-    delimiters = _mp_find_delimiters(bytes, Vector{UInt8}(codeunits(boundary)), Int(max_parts))
+    delimiters = _mp_find_delimiters(bytes, MultipartDelimiter(boundary), Int(max_parts))
     for k in 1:(length(delimiters) - 1)
         part = _mp_parse_part(bytes, delimiters[k][2] + 1, delimiters[k+1][1] - 1)
         part === nothing || push!(parts, part)

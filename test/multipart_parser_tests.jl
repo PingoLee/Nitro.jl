@@ -4,7 +4,8 @@
 # `Util.multipart_parts` (`src/utilities/multipart.jl`). The rule is parity with HTTP 2.16: every
 # body HTTP's parser accepts parses to the same parts, and every body it throws on is refused --
 # a `400` through `multipart`, where it used to be "no fields". The one new refusal is the per-part
-# header cap.
+# header cap; the one new acceptance is a closing delimiter that ends the body with no CRLF after it
+# (#981), classified in the differential item.
 #
 # The cases in the first item are ported from HTTP.jl's own tests (`test/http_forms_tests.jl`,
 # `test/http_multipart_tests.jl`, HTTP 2.16.0), which are MIT-licensed:
@@ -235,8 +236,21 @@ using Random
 # them that break the framing. Bodies stay under the per-part header cap, Nitro's one refusal
 # HTTP.jl does not have; that cap has its own item.
 
-# Each entry: (description, predicate on (bytes, boundary, nitro answer, http answer), reason).
-const CLASSIFIED_DIVERGENCES = Tuple{String, Function, String}[]
+# Each entry: (description, predicate on (bytes, boundary, cap, nitro answer, http answer), reason).
+# `ends_closed` says the body's last bytes are the closing delimiter and transport padding.
+function ends_closed(bytes, boundary)
+    s = String(copy(bytes))
+    t = rstrip(s, [' ', '\t'])
+    return endswith(t, "--" * boundary * "--")
+end
+const CLASSIFIED_DIVERGENCES = Tuple{String, Function, String}[
+    ("a closing delimiter that ends the body, with no CRLF after it (#981)",
+     # Classified only when Nitro's parts are the ones HTTP.jl gives the same body with the CRLF.
+     (bytes, boundary, cap, nitro, http) -> http === REFUSED && nitro !== REFUSED && ends_closed(bytes, boundary) &&
+         nitro == http_parts(vcat(bytes, Vector{UInt8}("\r\n")), boundary; max_parts = cap),
+     "Nitro right: RFC 2046 §5.1.1 allows `close-delimiter transport-padding [CRLF epilogue]`, so " *
+     "the CRLF is optional at the end of the body; HTTP.jl requires it."),
+]
 
 const BCHARS = collect("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?")
 const NAMECHARS = collect("abcdefghijklmnopqrstuvwxyz0123456789_-. []")
@@ -350,9 +364,8 @@ end
 # A part cap on some of them, the same for both parsers.
 caps = [rand(rng) < 0.15 ? rand(rng, 1:4) : 0 for _ in corpus]
 
-accepted = refused = with_parts = 0
-unclassified = String[]
-for ((body, boundary), cap) in zip(corpus, caps)
+# Compare both parsers on one body; tally it in `stats` (accepted, refused, with parts, classified).
+function compare!(stats, unclassified, body, boundary, cap)
     ours = nitro_parts(body, boundary; max_parts = cap)
     theirs = http_parts(body, boundary; max_parts = cap)
     # The parser takes any `AbstractVector{UInt8}`: an offset view and a string's code units must
@@ -361,20 +374,239 @@ for ((body, boundary), cap) in zip(corpus, caps)
     @test nitro_parts(view(padded, 3:length(padded)), boundary; max_parts = cap) == ours
     @test nitro_parts(codeunits(String(copy(body))), boundary; max_parts = cap) == ours
     if ours == theirs
-        ours === REFUSED ? (refused += 1) : (accepted += 1)
-        ours !== REFUSED && !isempty(ours) && (with_parts += 1)
-        continue
+        ours === REFUSED ? (stats[2] += 1) : (stats[1] += 1)
+        ours !== REFUSED && !isempty(ours) && (stats[3] += 1)
+        return
     end
-    any(((_, pred, _),) -> pred(body, boundary, ours, theirs), CLASSIFIED_DIVERGENCES) && continue
+    if any(((_, pred, _),) -> pred(body, boundary, cap, ours, theirs), CLASSIFIED_DIVERGENCES)
+        stats[4] += 1
+        return
+    end
     length(unclassified) < 5 && push!(unclassified,
         "boundary=$(repr(boundary)) cap=$cap body=$(repr(String(copy(body)))) nitro=$(repr(ours)) http=$(repr(theirs))")
+    return
 end
+
+stats = [0, 0, 0, 0]
+unclassified = String[]
+for ((body, boundary), cap) in zip(corpus, caps)
+    compare!(stats, unclassified, body, boundary, cap)
+end
+accepted, refused, with_parts, classified = stats
 @test isempty(unclassified)
 isempty(unclassified) || foreach(println, unclassified)
 # The corpus exercises both sides: many bodies accepted (most with parts to compare), many refused.
 @test accepted >= 500
 @test with_parts >= 300
 @test refused >= 250
+
+# A second corpus, aimed at the scan and the header readers that replaced HTTP.jl's loop and
+# regexes (#981), from its own seed so the first corpus above stays the same 1,202 bodies:
+# boundaries a body can near-match at every position (dashes, a boundary that is a prefix of
+# itself, one that holds `--`), and part headers with many parameters, odd blanks, quotes, flags,
+# non-ASCII and invalid UTF-8.
+const NEAR_BOUNDARIES = ["-"^69 * "x", "-"^34 * "x", "-", "--", "x", "aaaaaaab", "abababac", "a--b--c",
+                         "--x--", "ab-ab-ab-", "-"^70]
+
+function nearmatch_content(rng, boundary)
+    delimiter = "--" * boundary
+    pieces = String[]
+    for _ in 1:rand(rng, 1:8)
+        k = rand(rng, 1:6)
+        push!(pieces, k == 1 ? "-"^rand(rng, 1:200) :
+                      k == 2 ? delimiter[1:rand(rng, 1:length(delimiter)-1)] :            # a near-match
+                      k == 3 ? "\r\n" * delimiter[1:rand(rng, 1:length(delimiter)-1)] :
+                      k == 4 ? boundary[1:rand(rng, 1:length(boundary))]^rand(rng, 1:5) :
+                      k == 5 ? "\r\n" : randstr(rng, BCHARS, 0, 20))
+    end
+    bytes = Vector{UInt8}(join(pieces))
+    # Never the delimiter itself, anywhere: a mid-line one is a refusal, and this corpus wants
+    # well-formed bodies to compare parts on (the mutations below break them).
+    while !isnothing(findfirst(Vector{UInt8}(delimiter), bytes))
+        bytes = bytes[1:end-1]
+    end
+    return bytes
+end
+
+const HEADER_PIECES = ["name=\"n\"", "filename=\"f.bin\"", "name = \"spaced\"", "name=\t\"tab\"",
+    "x-flag", "inline", "attachment", ";", "; ", ";\t", " ", "\t", "=", "\"", "\"\"", "name=\"a;b\"",
+    "name=\"q\"x\"", "key=\"v\";", "k=v", "é=\"u\"", "١", "\u00a0", "\xff", "\xc3", "\xed\xa0\x80", "ᜀ",
+    "name", "filename", "name=\"" * "z"^40 * "\""]
+
+function header_heavy_part(rng)
+    params = join(rand(rng, HEADER_PIECES, rand(rng, 0:24)))
+    lines = String[]
+    kind = rand(rng, 1:4)
+    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, ("", " ", "\t ")) *
+                  header_case(rng, "form-data") * ";" * rand(rng, ("", " ", "\t"))
+    if kind == 1
+        push!(lines, disposition * params)
+    elseif kind == 2
+        push!(lines, disposition * "name=\"first\"; " * params)
+    elseif kind == 3                                     # two dispositions: the first one wins
+        push!(lines, disposition * params, disposition * "name=\"second\"")
+    else
+        push!(lines, "X-Before: " * params, disposition * params * "; name=\"last\"")
+    end
+    if rand(rng) < 0.6
+        push!(lines, header_case(rng, "Content-Type") * ":" * rand(rng, ("", " ", "\t")) *
+              rand(rng, ("text/plain", "a;", ";;", "x;y", "image/png ;", "\u00a0b", "é/ü", "\xffx", "", ";")))
+    end
+    rand(rng) < 0.3 && reverse!(lines)
+    return Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n")
+end
+
+function aimed_body(rng)
+    near = rand(rng) < 0.5
+    boundary = near ? rand(rng, NEAR_BOUNDARIES) : randstr(rng, BCHARS, 1, 70)
+    d = "--" * boundary
+    io = IOBuffer()
+    for _ in 1:rand(rng, 1:4)
+        write(io, d, rand(rng, ("", "", " ")), "\r\n")
+        write(io, near ? vcat(Vector{UInt8}("Content-Disposition: form-data; name=\"p\"\r\n\r\n"),
+                              nearmatch_content(rng, boundary)) :
+                         vcat(header_heavy_part(rng), random_content(rng, boundary)))
+        write(io, "\r\n")
+    end
+    write(io, d, "--", rand(rng, ("", " ")), "\r\n")
+    return take!(io), boundary
+end
+
+rng2 = Random.Xoshiro(981)
+aimed = Tuple{Vector{UInt8}, String}[aimed_body(rng2) for _ in 1:600]
+for _ in 1:300
+    body, boundary = aimed[rand(rng2, 1:length(aimed))]
+    push!(aimed, (mutate(rng2, body, boundary), boundary))
+end
+stats2 = [0, 0, 0, 0]
+unclassified2 = String[]
+for (body, boundary) in aimed
+    compare!(stats2, unclassified2, body, boundary, 0)
+end
+@test isempty(unclassified2)
+isempty(unclassified2) || foreach(println, unclassified2)
+@test stats2[1] >= 400
+@test stats2[3] >= 300
+@test stats2[2] >= 100
+# The classified divergence is live: the mutations that drop the closing CRLF reach it.
+@test classified + stats2[4] >= 1
+end
+
+@testitem "Multipart parser -- the header readers answer as HTTP.jl's regexes (#981)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using Random
+using Nitro.Core.Util: _mp_parse_part, _mp_header_end
+
+# HTTP.jl reads a part's headers with these four regexes (HTTP 2.16.0, `parse_multipart_chunk`).
+# Nitro read them the same way until #981 replaced them with one-pass byte readers; the regexes
+# stay here as the oracle. Each generated header section is read both ways: the same name,
+# filename and content type, or both skipping the part. The pieces aim at what the regexes do
+# that a byte reader can get wrong: caseless matching (`ſ` folds to `s`), the multiline `^`, a CR
+# inside a line, `[ \t]` around `;` and `=`, the lazy quoted value, flags, the first disposition
+# winning, `(\S*[^;\s])` with Unicode white space, and invalid UTF-8, which the regexes cannot
+# match across.
+const DISPOSITION = r"^content-disposition:[ \t]*form-data;[ \t]*(.*)\r\n"imx
+const PAIR = r"""^
+        [ \t]*([!#$%&'*+\-.^_`|~[:alnum:]]+)[ \t]*=[ \t]*"(.*?)";?
+        """x
+const FLAG = r"""^
+        [ \t]*([!#$%&'*+\-.^_`|~[:alnum:]]+);?
+        """x
+const CONTENT_TYPE = r"^content-type:[ \t]*(\S*[^;\s])"im
+
+function oracle(header::String)
+    d = match(DISPOSITION, header)
+    d === nothing && return nothing
+    rest = something(d.captures[1])
+    name = filename = nothing
+    while !isempty(rest)
+        p = match(PAIR, rest)
+        if p !== nothing
+            p.captures[1] == "name" && (name = String(something(p.captures[2])))
+            p.captures[1] == "filename" && (filename = String(something(p.captures[2])))
+            rest = SubString(rest, sizeof(p.match) + 1)
+            continue
+        end
+        f = match(FLAG, rest)
+        f === nothing && break
+        rest = SubString(rest, sizeof(f.match) + 1)
+    end
+    name === nothing && return nothing
+    c = match(CONTENT_TYPE, header)
+    return (name, filename, c === nothing ? "text/plain" : String(something(c.captures[1])))
+end
+
+function both(section::String)
+    bytes = Vector{UInt8}(section * "content")
+    header_end = _mp_header_end(bytes, 1, length(bytes))
+    theirs = oracle(String(bytes[1:header_end]))
+    part = _mp_parse_part(bytes, 1, length(bytes))
+    ours = part === nothing ? nothing :
+           (part.name, part.has_filename ? part.filename : nothing, part.content_type)
+    return ours, theirs
+end
+
+# A few shapes written out, then generated ones.
+fixed = ["Content-Disposition: form-data; name=\"a\"\r\n\r\n",
+         "content-diſposition: form-data; name=\"long-s\"\r\n\r\n",
+         "CONTENT-DISPOSITION:\tFORM-DATA;\tname\t=\t\"t\" ; filename=\"f\"\r\n\r\n",
+         "Content-Disposition: form-data; name=\"a\r\"; x\r\n\r\n",
+         "Content-Disposition: form-data; inline; name=\"b\";filename=\"\"\r\nContent-Type: a/b;\r\n\r\n",
+         "Content-Disposition: form-data; name=\"\xff\"\r\nContent-Disposition: form-data; name=\"ok\"\r\n\r\n",
+         "Content-Type: \u00a0x\r\nContent-Disposition: form-data; name=\"c\"\r\ncontent-type: x/y\u2028z\r\n\r\n",
+         "Content-Disposition: form-data; name=\"q\"x\"; é=\"1\"; name=\"r\"\r\n\r\n",
+         "Content-Disposition: form-data; name=v; name=\"after-bare\"\r\n\r\n"]
+for section in fixed
+    ours, theirs = both(section)
+    @test ours == theirs
+end
+
+PIECES = ["content-disposition:", "Content-Disposition:", "CONTENT-DISPOSITION: ", "content-diſposition:",
+          "form-data;", "FORM-DATA;", " ", "\t", ";", "=", "\"", "name", "filename", "name=\"x\"",
+          "filename=\"f\"", "x", "é", "١", "\u00a0", "\u180e", "\u2028", "\xff", "\xc3", "\xed\xa0\x80",
+          "\r", "\n", "\r\n", "content-type:", "Content-Type: ", "text/plain", "a;b", ";;", "inline", "x-y",
+          "𝒜", "\u0085", "\u3000", "\u1680", "\u202f", "\xc0\x80", "\xc1\xbf", "\xe0\x80\x80",
+          "\xf0\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xf0\x9f\x98", "\xf4\x8f\xbf\xbf"]
+rng = Random.Xoshiro(9810)
+mismatches = String[]
+for _ in 1:20_000
+    section = join(rand(rng, PIECES, rand(rng, 1:14))) * "\r\n\r\n"
+    ours, theirs = both(section)
+    ours == theirs || length(mismatches) >= 5 ||
+        push!(mismatches, "$(repr(section)): nitro=$(repr(ours)) regexes=$(repr(theirs))")
+end
+@test isempty(mismatches)
+isempty(mismatches) || foreach(println, mismatches)
+end
+
+@testitem "Multipart parser -- a boundary built to near-match the body costs no more than another (#981)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using Nitro.Core.Util: multipart_parts
+
+# The worst case of HTTP.jl's delimiter scan, which Nitro's used to share: on a body of dashes, a
+# boundary of 69 dashes and an `x` near-matches at every position, so each body byte cost a
+# boundary's worth of comparisons (#981). The same body under a boundary that does not start with
+# a dash costs one comparison per byte. Measured at -O0 on the old scan, the first was 32x the
+# second; the scan that replaced it reads each byte once, whatever the boundary, and measured
+# 1.02x. The guard is that RATIO, of two timings taken in this item on the same body, in the same
+# process: the optimization level and the runner's load scale both sides, and nothing is compared
+# with an absolute time. 4x is far from both 32x and 1x.
+const SIZE = 4 * 1024 * 1024
+function body(boundary)
+    head = Vector{UInt8}("--$boundary\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f.bin\"\r\n" *
+                         "Content-Type: application/octet-stream\r\n\r\n")
+    return vcat(head, fill(UInt8('-'), SIZE), Vector{UInt8}("\r\n--$boundary--\r\n"))
+end
+near = "-"^69 * "x"
+other = "q7Rk2mZ9xW4tL8vN3pB6yH1cF5jD0gS"^2
+near_body = body(near)
+other_body = body(other)
+@test length(multipart_parts(near_body, near, 0)) == 1
+@test length(multipart_parts(other_body, other, 0)) == 1
+best(f) = minimum(@elapsed(f()) for _ in 1:3)
+t_near = best(() -> multipart_parts(near_body, near, 0))
+t_other = best(() -> multipart_parts(other_body, other, 0))
+@test t_near < 4 * t_other
 end
 
 @testitem "Multipart -- a malformed body is a 400 through every reader, not an empty form (#965)" tags=[:core, :security] setup=[NitroCommon] begin
@@ -397,7 +629,7 @@ good = named("title", "ok") * "$d--\r\n"
 malformed = [
     "no boundary delimiter" => "garbage",
     "a missing closing delimiter" => named("title", "ok"),
-    "a delimiter not followed by CRLF" => named("title", "ok") * "$d--",
+    "a delimiter not followed by CRLF" => named("title", "ok") * "$d--x",
     "a part with no blank line after its headers" => "$d\r\nContent-Disposition: form-data; name=\"title\"\r\nok\r\n$d--\r\n",
     "an empty part" => "$d\r\n$d--\r\n",
     "a delimiter inside a line" => named("title", "ok x$d\r\nmore") * "$d--\r\n",
@@ -425,6 +657,19 @@ ask(target, body) = internalrequest(app, mp_request(body, b) |> r -> (r.target =
 
 @test ask("/post", good).status == 200
 @test ask("/form", good).status == 200 && String(ask("/form", good).body) == "ok"
+
+# A closing delimiter may end the body with no CRLF after it, padding or not (RFC 2046 §5.1.1).
+# HTTP.jl refuses it; Nitro accepts it since #981, the one classified divergence.
+for closed in (named("title", "ok") * "$d--", named("title", "ok") * "$d-- \t")
+    @test try
+        HTTP.parse_multipart_body(Vector{UInt8}(closed), b); false
+    catch
+        true
+    end
+    @test ask("/form", closed).status == 200 && String(ask("/form", closed).body) == "ok"
+    @test ask("/files", closed).status == 200
+    @test length(multipart(mp_request(closed, b))) == 1
+end
 
 for (what, body) in malformed
     # `multipart` itself throws a ValidationError naming what is wrong, and no body bytes.

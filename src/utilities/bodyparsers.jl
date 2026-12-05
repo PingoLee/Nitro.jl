@@ -988,7 +988,8 @@ function multipart(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{For
     # cap (#327) is its part cap too: the delimiter scan stops one part past it, before any part
     # is built, and `0` lifts both. A body HTTP.jl's parser rejects is a 400 here, never "no
     # fields", so a handler cannot read a broken form as an empty one; so is a part over the
-    # header cap. Any other exception is a bug, and propagates.
+    # header cap. The one body HTTP.jl rejects and this parser accepts is a closing delimiter
+    # that ends the body with no CRLF after it, which RFC 2046 allows (#981). Any other exception is a bug, and propagates.
     cap = request_max_fields()
     parts = try
         multipart_parts(bytes, boundary, cap)
