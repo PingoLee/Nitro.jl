@@ -88,24 +88,69 @@ end
     @test project["compat"]["SQLite"] == pormg_project["compat"]["SQLite"]
     @test haskey(pormg_project["weakdeps"], "LibPQ")
     @test pormg_project["compat"]["LibPQ"] == "1"
+    @test haskey(pormg_project["weakdeps"], "Postgres")
+    @test pormg_project["compat"]["Postgres"] == "2.6"
 end
 
-@testset "PostgreSQL brings LibPQ" begin
-    pg = joinpath(mktempdir(), "pg")
+# A PostgreSQL app through the real `setup`: PostgreSQL, then name, host, user, password, port,
+# the driver (#785; empty is no `postgres_driver:` key), time zone, models file, AI skills.
+function generate_pg(name, driver_answer)
+    pg = joinpath(mktempdir(), lowercase(name))
     answers = joinpath(mktempdir(), "answers.txt")
-    # PostgreSQL, then name, host, user, password, port, time zone, models file, AI skills.
-    write(answers, "1\nshop\n\nshop\nplaceholder\n\n\n\nn\n")
+    write(answers, "1\nshop\n\nshop\nplaceholder\n\n$(driver_answer)\n\n\nn\n")
     open(answers) do io
         redirect_stdin(io) do
             redirect_stdout(devnull) do
-                Nitro.newapp("PgApp"; path = pg)
+                Nitro.newapp(name; path = pg)
             end
         end
     end
-    @test occursin("using Nitro, PormG, LibPQ", read(joinpath(pg, "src", "PgApp.jl"), String))
-    project = TOML.parsefile(joinpath(pg, "Project.toml"))
+    return pg
+end
+pg_project(pg) = TOML.parsefile(joinpath(pg, "Project.toml"))
+pg_drivers(pg) = sort!(filter(in(("LibPQ", "Postgres")), collect(keys(pg_project(pg)["deps"]))))
+
+@testset "PostgreSQL brings LibPQ when no driver is named, as PormG defaults to it" begin
+    pg = withenv(() -> generate_pg("PgApp", ""), "PORMG_POSTGRES_DRIVER" => nothing)
+    @test !occursin("postgres_driver", read(joinpath(pg, "db", "connection.yml"), String))
+    @test occursin("using Nitro, PormG, LibPQ\n", read(joinpath(pg, "src", "PgApp.jl"), String))
     pormg_project = TOML.parsefile(joinpath(pkgdir(PormG), "Project.toml"))
-    @test project["deps"]["LibPQ"] == pormg_project["weakdeps"]["LibPQ"]
+    @test pg_drivers(pg) == ["LibPQ"]
+    @test pg_project(pg)["deps"]["LibPQ"] == pormg_project["weakdeps"]["LibPQ"]
+    @test pg_project(pg)["compat"]["LibPQ"] == pormg_project["compat"]["LibPQ"]
+end
+
+@testset "PostgreSQL brings the driver setup recorded (#785)" begin
+    pormg_project = TOML.parsefile(joinpath(pkgdir(PormG), "Project.toml"))
+    for (answer, package) in (("Postgres", "Postgres"), ("postgres", "Postgres"), ("LibPQ", "LibPQ"))
+        pg = withenv(() -> generate_pg("PgDriver", answer), "PORMG_POSTGRES_DRIVER" => nothing)
+        yml = read(joinpath(pg, "db", "connection.yml"), String)
+        @test count("postgres_driver: $package", yml) == 3          # dev, prod, test
+        @test occursin("using Nitro, PormG, $package\n", read(joinpath(pg, "src", "PgDriver.jl"), String))
+        @test pg_drivers(pg) == [package]
+        @test pg_project(pg)["deps"][package] == pormg_project["weakdeps"][package]
+        @test pg_project(pg)["compat"][package] == pormg_project["compat"][package]
+    end
+end
+
+# No key: PormG decides at load time by `PORMG_POSTGRES_DRIVER`, then LibPQ, so the scaffold reads
+# the same variable, through PormG's own resolver.
+@testset "with no key, PORMG_POSTGRES_DRIVER decides, as it does for PormG" begin
+    pg = withenv(() -> generate_pg("PgEnv", ""), "PORMG_POSTGRES_DRIVER" => "Postgres")
+    @test !occursin("postgres_driver", read(joinpath(pg, "db", "connection.yml"), String))
+    @test pg_drivers(pg) == ["Postgres"]
+end
+
+@testset "the blocks of connection.yml, read without logging a line" begin
+    blocks = Base.get_extension(Nitro, :NitroPormGExt)._newapp_env_blocks
+    yml = "default_env: dev\n\ndev:\n  adapter: PostgreSQL\n  password: s3cret\n  postgres_driver: Postgres\n" *
+          "  config:\n    change_db: true\n\nprod:\n  adapter: 'PostgreSQL'\n\ntest:\n  adapter: SQLite\n"
+    @test blocks(yml) == [("PostgreSQL", "Postgres"), ("PostgreSQL", nothing), ("SQLite", nothing)]
+    resolve = Base.get_extension(Nitro, :NitroPormGExt)._newapp_postgres_driver
+    logger = Test.TestLogger()
+    got = Base.CoreLogging.with_logger(() -> resolve("Mysterious"), logger)
+    @test got === nothing
+    @test length(logger.logs) == 1 && !occursin("Mysterious", string(logger.logs[1].message))
 end
 
 # The single source for the tutorial's boot (#417) and entry (#798): `bigger_applications.md`

@@ -16,7 +16,7 @@ end
     for name in ("1x", "my-app", "Foo.jl", "", "end", "struct", "true")
         @test_throws "not a valid Julia module name" Nitro.newapp(name; path = target, pormg = false)
     end
-    for name in ("Nitro", "HTTP", "SQLite", "Main")
+    for name in ("Nitro", "HTTP", "SQLite", "LibPQ", "Postgres", "Main")
         @test_throws "depends on" Nitro.newapp(name; path = target, pormg = false)
     end
     # A module's own name is bound inside it: `App` would make `App(mod = …)` call the module,

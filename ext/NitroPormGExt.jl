@@ -2268,7 +2268,8 @@ end
 # `Nitro.newapp(name; pormg = true)` (#417). The template lives in `src/newapp.jl`; this supplies
 # its PormG half and hands `db/` to PormG's own interactive writer. PormG's drivers are weak
 # dependencies of PormG, so the adapter `setup` recorded decides which one the app loads, and the
-# app is written again once it is known.
+# app is written again once it is known. For PostgreSQL that is LibPQ or Postgres.jl (#785):
+# `setup` asks, and writes the answer as `postgres_driver:` in each environment block.
 function Nitro._newapp_pormg(write_app::Function, root::String)
     # The commit and compat Nitro itself pins: a tag can move (CONTRIBUTING, *Bumping the PormG
     # pin*), and Nitro is tested against this commit, not whichever PormG happens to be loaded.
@@ -2276,7 +2277,8 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
     # name => (uuid, compat). Kept equal to PormG's own `[weakdeps]`/`[compat]` by
     # `test/extensions/newapp_pormg_tests.jl`.
     drivers = Dict("SQLite" => ("0aa819cd-b072-5ff4-a722-6bc24af294d9", "1.6.1"),
-                   "LibPQ" => ("194296ae-ab2e-5f79-8cd4-7183a0a5a0d1", "1"))
+                   "LibPQ" => ("194296ae-ab2e-5f79-8cd4-7183a0a5a0d1", "1"),
+                   "Postgres" => ("8f23287e-300e-4f50-bc2b-9f1dfe95da84", "2.6"))
     db(names) = Nitro._NewappDB(
         usings = join(["using Nitro", "PormG", names...], ", "),
         # The models are included, not `@import_models`ed: since PormG 0.9 (#1226) registering
@@ -2338,19 +2340,62 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
     yml = joinpath(root, "db", "connection.yml")
     isfile(yml) || return nothing
     names = String[]
-    for m in eachmatch(r"(?m)^\s*adapter:\s*['\"]?([A-Za-z]+)", read(yml, String))
-        adapter = lowercase(m[1])
-        driver = startswith(adapter, "sqlite") ? "SQLite" :
-                 startswith(adapter, "postgres") ? "LibPQ" : nothing
+    for (adapter, postgres_driver) in _newapp_env_blocks(read(yml, String))
+        a = lowercase(adapter)
+        driver = startswith(a, "sqlite") ? "SQLite" :
+                 startswith(a, "postgres") ? _newapp_postgres_driver(postgres_driver) : nothing
         if driver === nothing
             @warn "newapp: no database driver added for this adapter; add the package it needs " *
-                  "to Project.toml and the app's `using` line" adapter = m[1]
+                  "to Project.toml and the app's `using` line" adapter
         elseif !(driver in names)
             push!(names, driver)
         end
     end
     isempty(names) || write_app(db(sort!(names)))
     return nothing
+end
+
+# `(adapter, postgres_driver)` for each environment block of the `connection.yml` `setup` wrote,
+# `postgres_driver` `nothing` where the block has no such key. Read line by line, as before #785,
+# rather than through a YAML parser Nitro does not otherwise need: `setup` writes top-level keys
+# with two-space indented settings. Never logs a line, which may be a password.
+function _newapp_env_blocks(text::AbstractString)
+    blocks = Tuple{String, Union{Nothing, String}}[]
+    adapter::Union{Nothing, String} = nothing
+    driver::Union{Nothing, String} = nothing
+    for line in eachline(IOBuffer(text))
+        if occursin(r"^\S", line)                         # a top-level key closes the block
+            adapter === nothing || push!(blocks, (adapter, driver))
+            adapter = driver = nothing
+        elseif (m = match(r"^\s+adapter:\s*['\"]?([A-Za-z]+)", line)) !== nothing
+            adapter = String(m[1])
+        elseif (m = match(r"^\s+postgres_driver:\s*['\"]?([A-Za-z]+)", line)) !== nothing
+            driver = String(m[1])
+        end
+    end
+    adapter === nothing || push!(blocks, (adapter, driver))
+    return blocks
+end
+
+# The package a PostgreSQL block needs (#785), decided by PormG's own resolver, the one `load` runs:
+# the block's `postgres_driver:` when set, else `PORMG_POSTGRES_DRIVER`, else LibPQ, PormG's
+# default. So the scaffold never writes a driver PormG would not open, and the accepted spellings are
+# PormG's one list. A value PormG refuses gets no driver and a warning that does not quote it.
+function _newapp_postgres_driver(postgres_driver::Union{Nothing, String})::Union{Nothing, String}
+    driver = try
+        PormG.Configuration._resolve_postgres_driver(postgres_driver; source = "db/connection.yml")
+    catch e
+        # not a PormG statement (#904): the resolver reads a setting and the environment.
+        e isa PormG.InvalidConfigurationError || rethrow()
+        @warn "newapp: the PostgreSQL driver named by `postgres_driver:` in db/connection.yml, or " *
+              "else by PORMG_POSTGRES_DRIVER, is not one PormG knows (LibPQ or Postgres); no " *
+              "PostgreSQL driver added"
+        return nothing
+    end
+    postgres_driver === nothing && driver !== :libpq &&
+        @info "newapp: no `postgres_driver:` in db/connection.yml, so PORMG_POSTGRES_DRIVER picked the " *
+              "driver; set the key to keep it when that variable is unset" driver
+    return String(PormG._PG_DRIVER_PACKAGES[driver])
 end
 
 end # module NitroPormGExt
