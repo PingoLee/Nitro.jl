@@ -766,8 +766,31 @@ the type a served request has: a body is held as a `Vector{UInt8}`, and no body 
 type, one no socket delivers. The workload then compiles the body parsing, the typed extractors and
 the route's handler for that type, and the first real request compiles them again.
 
-A route whose first request needs a database connection stays out of the workload: the workload
-runs while your package precompiles, where no connection should be opened.
+A route whose first request needs a database connection stays out of that loop: the workload
+runs while your package precompiles, where no connection should be opened. Such a route can still
+have its handler compiled, without being called, by [`Nitro.precompile_routes`](@ref) (#972):
+
+```julia
+@compile_workload begin
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", routes...)          # the table `serve` will serve, database routes too
+    Nitro.precompile_routes(app)
+    Nitro.precompile_server(app; server_options()...)
+end
+```
+
+It compiles every registered route's handler, with the response formatting Nitro folds into it,
+and the route's own middleware chain, for the request types the server builds. Nothing runs, so
+nothing connects. A middleware or store the routes need is built the way `serve` builds it, with
+the same types: a database-backed session store can take a placeholder in the workload, as long as
+it is the same store type. The routes need not be on the `App` you serve; a route registered with
+the same handler and middleware compiles to the same code.
+
+What it compiles is what inference reaches from the handler. A call the compiler cannot resolve
+inside it, such as a write of an untyped value or a call into a library that dispatches on run-time
+types, still compiles at the first request that reaches it. `precompile_routes` returns `false`
+when a signature no longer applies, so a workload can check it:
+`Nitro.precompile_routes(app) || error("a route no longer precompiles")`.
 
 ### Warming at deploy time
 
@@ -816,8 +839,8 @@ Once warm, throughput was the same on the routes that query the database, and 5â
 others. Every route answered correctly. The first request to a route is a different matter: it costs
 what the app's precompile workload left uncompiled, **in both builds**, because both start from
 the same package image. Warm it as *Warming your own server shape* and *Warming your own routes*
-describe above. [#971](https://github.com/PingoLee/Nitro.jl/issues/971) and
-[#972](https://github.com/PingoLee/Nitro.jl/issues/972) track what a workload cannot reach yet.
+describe above; [`Nitro.precompile_routes`](@ref) (#972) reaches the routes a workload cannot
+request, such as the database ones.
 The full method is on #744.
 
 **What `--trim=no` keeps.** Nothing is trimmed, so the compiler stays in the binary. That is why a

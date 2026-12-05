@@ -1066,6 +1066,80 @@ end
 precompile_server(; kwargs...)::Bool = precompile_server(CONTEXT[]; kwargs...)
 
 """
+    Nitro.precompile_routes(app::App) -> Bool
+    Nitro.precompile_routes() -> Bool
+
+Compile every route registered on `app` for the requests the server builds, without calling any
+of them (#972). For each route it compiles the route's handler with `format_response` folded in
+(what the serializer calls), the handler as written, and the route's own middleware chain, each
+for the two request types the transport serves: one with no body and one with its bytes (#921).
+
+Call it in an application's precompile workload, after the routes are registered, so a route's
+first request does not compile its leaf. It never runs a handler, so it also reaches routes the
+workload cannot request, such as one that needs a database connection:
+
+```julia
+@compile_workload begin
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", routes...)
+    Nitro.precompile_routes(app)
+    Nitro.precompile_server(app; middleware = (workers, ready))
+end
+```
+
+What it compiles is what inference reaches from those signatures. Code behind a dynamic call
+inside a handler (an untyped value, a call through a container of functions) is not, and still
+compiles at the first request that reaches it.
+
+Returns `true` when every signature compiled, and `false`, as `precompile` does, when one no longer
+applies; it never throws. Public, not exported: call it as `Nitro.precompile_routes`. The
+argument-less form uses the global application context.
+"""
+function precompile_routes(app::App)::Bool
+    T = Nitro.Core.Types
+    # The endpoints first, then the loop: `ok` updated inside the walk's closure would be boxed
+    # (`test/closure_boxing_tests.jl`).
+    endpoints = T.RouteEndpoint[]
+    _each_route_leaf(app.service.router.routes) do handler
+        endpoint = handler isa T.DeclaredMethodHandler ? handler.handler : handler
+        endpoint isa T.RouteEndpoint || return nothing         # a `RetiredHeadHandler`: no leaf
+        push!(endpoints, endpoint)
+        formatted = endpoint.formatted
+        formatted === nothing || push!(endpoints, formatted)
+        return nothing
+    end
+    for record in values(T.snapshot(app.service.route_chains))
+        push!(endpoints, record.endpoint)
+    end
+    ok = true
+    for request in (T.EmptyRequest, T.BytesRequest), endpoint in endpoints
+        ok &= _precompile_endpoint(endpoint, request)
+    end
+    return ok
+end
+precompile_routes()::Bool = precompile_routes(CONTEXT[])
+
+# What a `RouteEndpoint` calls: `obj(req)`, which the JIT dispatches on `obj`'s type.
+_precompile_endpoint(e::Nitro.Core.Types.RouteEndpoint, request::Type)::Bool = precompile(e.obj, (request,))
+
+# Every leaf's handler in the route tree below `node`: the node's own leaves, then its exact,
+# pattern, wildcard and `**` children.
+function _each_route_leaf(f::F, node) where {F}
+    for leaf in node.methods
+        f(leaf.handler)
+    end
+    for child in node.exact
+        _each_route_leaf(f, child)
+    end
+    for child in node.conditional
+        _each_route_leaf(f, child)
+    end
+    node.wildcard === nothing || _each_route_leaf(f, node.wildcard)
+    node.doublestar === nothing || _each_route_leaf(f, node.doublestar)
+    return nothing
+end
+
+"""
     worker_startup(app::App; queues=String[], store=nothing, runtime=nothing, kwargs...)
 
 The App-first form: a lifecycle middleware for `serve(app; middleware = [...])` that runs `app`'s

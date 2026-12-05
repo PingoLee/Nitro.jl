@@ -106,3 +106,24 @@ _partB(precompile(Core.kwcall, (NamedTuple{(:defaults,), Tuple{Vector{Pair{Strin
         Nitro.internalrequest(sapp, HTTP.Request("GET", "/session"))
     end
 end
+
+# ── #972: every served route's leaf and route chain, compiled without a call ──────────────────
+#
+# Bench only. The served table (`Routes.urlpatterns`), the database routes included, registered on
+# a throwaway App the way `main` registers it, then `Nitro.precompile_routes`: each route's leaf
+# (`FormattedLeaf`, the handler with `format_response` folded in) and its route chain are compiled
+# for both request types the transport builds, and no handler runs, so nothing connects. The
+# session store has the served type with a placeholder model, as above; the bearer key is random.
+@setup_workload begin
+    @compile_workload begin
+        ext = Base.get_extension(Nitro, :NitroPormGExt)
+        rkey = SecretString(bytes2hex(Nitro.secure_random_bytes(32)))
+        session = SessionMiddleware(store = ext.PormGSessionStore(; model = :workload, db_key = "db"),
+                                    secure = false)
+        bearer = BearerAuth(Auth.jwt_validator(rkey))
+        rapp = App(mod = @__MODULE__)
+        urlpatterns(rapp, "", Routes.urlpatterns(; session, bearer))
+        Nitro.precompile_routes(rapp) ||
+            error("Nitro.precompile_routes: a route's signature no longer applies (#972)")
+    end
+end

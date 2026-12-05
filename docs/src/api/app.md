@@ -26,11 +26,14 @@ Calling `Nitro.precompile_server` from your package's workload, with the keyword
 `serve`, caches that code in the package image. The recipe is in
 [Warming your own server shape](@ref). A workload that also runs requests through
 `internalrequest` builds them with `Nitro.precompile_request`, so they have the type a served
-request has; see [Warming your own routes](@ref).
+request has; see [Warming your own routes](@ref). `Nitro.precompile_routes` compiles every
+registered route's handler without calling it, which reaches the routes a workload cannot request,
+such as one that needs a database.
 
 ```@docs
 Nitro.precompile_server
 Nitro.precompile_request
+Nitro.precompile_routes
 ```
 
 ## Start-up Failures in a Compiled Executable
