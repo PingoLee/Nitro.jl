@@ -28,7 +28,7 @@
 # mount time, by the same refusals — dotfiles, symlink containment, route-pattern names,
 # non-regular files. See docs/design/static-serving-boundary.md.
 
-# `**` matches ONE OR MORE trailing segments: `HTTP.Handlers.match` advances the cursor straight to
+# `**` matches ONE OR MORE trailing segments: the tree's `_match_route` advances the cursor straight to
 # `length(segments) + 1` when it takes the doublestar branch, so it can never match zero. The bare
 # mount route is therefore a SEPARATE registration — without it `GET /static` 404s while
 # `GET /static/index.html` works, which is the #93/#94 bare-route behaviour regressing.
@@ -82,7 +82,7 @@ _is_mount_method(method::AbstractString) = method == GET || method == HEAD
 #
 # The router matched the catch-all, so it never took its own miss path; mark the miss here, or
 # every probe under a root `staticfiles` mount reads as answered to `route_missed` (#401).
-function _mount_miss(router::HTTP.Router, misses::Types.MissResponses, req::HTTP.Request)
+function _mount_miss(router::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request)
     _mark_route_miss!(req)
     allowed = _allowed_methods(router, req.target)
     return isempty(allowed) ? misses.not_found :
@@ -94,7 +94,7 @@ end
 # there while the mount serves `GET`, so neither list alone is what the path answers.
 #
 # A miss for `route_missed`, like the router's own 405 (#401); see `_mount_miss`.
-function _mount_method_not_allowed(router::HTTP.Router, misses::Types.MissResponses,
+function _mount_method_not_allowed(router::Types.NitroRouter, misses::Types.MissResponses,
                                    req::HTTP.Request)
     _mark_route_miss!(req)
     return _method_not_allowed(router, misses, req,

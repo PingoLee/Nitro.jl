@@ -63,7 +63,7 @@ serving_app()::Nullable{App} = Constants.REQUEST_SCOPE[].app
 The pipeline's innermost layer: dispatch `req` to its handler, reusing the lookup `compose`
 already did when there is one (#80).
 
-`compose` (src/routerhof.jl) must call `HTTP.Handlers.gethandler` before it can key the
+`compose` (src/routerhof.jl) must resolve the route (`_gethandler`) before it can key the
 middleware cache, so by the time a request reaches the bottom of the chain the route has already
 been resolved once. This used to call `(r::Router)(req)` regardless, which resolved it a second
 time — two `split`s of the target, two trie walks, two `Params()` dicts per request, for every
@@ -96,7 +96,7 @@ The guard is `(router, method, target)` — every input `gethandler` reads — a
 to know which application it belongs to. `misses` is that application's `not_found` and
 `method_not_allowed` (#625), which a miss on either path below answers with.
 """
-function _dispatch_resolved(r::HTTP.Router, misses::Types.MissResponses, req::HTTP.Request,
+function _dispatch_resolved(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                             fmt::Val = Val(false))
     res = get(req.context, Types.ROUTE_RESOLUTION_KEY, nothing)
     if res isa Types.RouteResolution && res.router === r
@@ -151,7 +151,7 @@ why. The log names both routes by their **patterns** and their **declared** meth
 `req.target`, which can carry a query string (access logging redacts those by default), and not
 a client-chosen method token, which a `"*"` leaf accepts verbatim.
 """
-function _route_rerouted(r::HTTP.Router, misses::Types.MissResponses, req::HTTP.Request,
+function _route_rerouted(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                          res::Types.RouteResolution, fmt::Val = Val(false))
     handler, route, params = RouterHOF._gethandler(r, req)
     (handler === nothing || handler === missing) && return _route_miss(r, misses, req, handler)
@@ -171,25 +171,25 @@ end
 """
     _route_unresolved(r, misses, req) -> response
 
-`(r::Router)(req)` (HTTP.jl `http_handlers.jl`), except that the lookup is
-[`RouterHOF._gethandler`](@ref), which skips upstream's allocations on an exact route (#445), that
+HTTP.jl's `(r::Router)(req)` (`http_handlers.jl`), the terminal Nitro's route tree replaced (#966),
+except that the lookup is [`RouterHOF._gethandler`](@ref), with its exact-route fast path (#445), that
 a miss is answered with the app's `misses` rather than the router's own `_404`/`_405` (#625), and
 for how it answers a method mismatch (#281):
 
 - **A `405` carries `Allow`**, which RFC 9110 §15.5.6 requires. HTTP.jl's `default405` sends a
   bare `Response(405)`. See [`_method_not_allowed`](@ref).
-- **A method mismatch that HTTP.jl reports as a miss is a `405`, not a `404`.** Upstream `match`
-  overwrites its `anymissing` flag on every branch it tries, so a later branch that finds nothing
+- **A method mismatch that the lookup reports as a miss is a `405`, not a `404`.** `_match_route`,
+  as HTTP.jl's `match` did, overwrites its `anymissing` flag on every branch it tries, so a later branch that finds nothing
   hides an earlier one that found the path under another method. With `/users/me` (GET) and
-  `/users/{name}/posts` registered, `POST /users/me` came back `404`. A `nothing` from `gethandler`
+  `/users/{name}/posts` registered, `POST /users/me` came back `404`. A `nothing` from the lookup
   is therefore re-checked against the route tree, and it is a `405` when the path has any method
   there. That costs one walk of the target's branches on each `404`, the same order of work as
   the lookup that produced it.
 
-The matched branch keeps upstream's order (`:route`, `:params` only when non-empty, then the
+The matched branch keeps HTTP.jl's order (`:route`, `:params` only when non-empty, then the
 handler) for the reason `_dispatch_resolved`'s fast branch gives.
 """
-function _route_unresolved(r::HTTP.Router, misses::Types.MissResponses, req::HTTP.Request,
+function _route_unresolved(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                            fmt::Val = Val(false))
     handler, route, params = RouterHOF._gethandler(r, req)
     (handler === nothing || handler === missing) && return _route_miss(r, misses, req, handler)
@@ -203,7 +203,7 @@ end
 #
 # `gethandler` found no leaf: `nothing` is a miss, `missing` a method mismatch. See
 # `_route_unresolved` for why a `nothing` can still be a 405.
-function _route_miss(r::HTTP.Router, misses::Types.MissResponses, req::HTTP.Request,
+function _route_miss(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                      handler::Union{Nothing,Missing})
     _mark_route_miss!(req)   # what `route_missed` reads (#401)
     if handler === nothing
@@ -240,7 +240,7 @@ end
 Call a matched leaf. Every leaf Nitro registers is a `Types.RouteEndpoint` (#718), alone or in a
 `DeclaredMethodHandler`, or a `RetiredHeadHandler`, and each of those is a static call.
 
-A leaf put on the router another way (a direct `HTTP.register!`) is refused with a `500`, never
+A leaf put on the router another way (a direct `Types.register_route!`) is refused with a `500`, never
 called: routes are declared with `path()` (nitro-core §3), and a call to an arbitrary leaf is the
 dynamic call `juliac --trim=safe` rejects. `serve` refuses to start with one on the router; this
 covers `internalrequest` and a leaf added after `serve`.
@@ -273,7 +273,7 @@ A custom one (`App(method_not_allowed = …)`, #625) still decides the response.
 only when it carries no `Allow` of its own, and it is added by building a new response: the
 value is shared by every request it answers (nitro-core §4).
 """
-function _method_not_allowed(r::HTTP.Router, misses::Types.MissResponses, req::HTTP.Request,
+function _method_not_allowed(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                              allowed::Nullable{Vector{String}} = nothing)
     res = misses.method_not_allowed
     HTTP.hasheader(res, "Allow") && return res
@@ -284,67 +284,59 @@ end
 """
     _allowed_methods(r, target) -> Vector{String}
 
-The methods `r` would serve at `target`, sorted. Built from HTTP.jl's route tree in two steps:
+The methods `r` would serve at `target`, sorted. Built from the route tree in two steps:
 
-1. Collect the leaf methods at **every** node `target` reaches: exact, pattern-constrained
-   variable, bare variable and `**`, in the order upstream `match` tries them. The router serves
-   a method if *any* of those nodes has it, because `match` falls through to the next branch when
-   one lacks it.
-2. Keep a candidate only if upstream's own `match` resolves it to a leaf, and that leaf is neither
-   a [`RetiredHeadHandler`](@ref) nor a `"*"` leaf. The list is then exactly what the router
-   would serve, precedence included, rather than a second implementation of it.
+1. Collect the methods at **every** node `target` reaches: exact, pattern-constrained variable,
+   bare variable and `**`, in the order the lookup tries them. Each node keeps the sorted methods
+   of its leaves, `"*"` excepted (`RouteNode.allow`), so this reads them rather than walking the
+   leaves. The router serves a method if *any* of those nodes has it, because the lookup falls
+   through to the next branch when one lacks it.
+2. Keep a candidate only if the lookup itself (`_match_route`) resolves it to a leaf, and that leaf
+   is neither a [`RetiredHeadHandler`](@ref) nor a `"*"` leaf. The list is then exactly what the
+   router would serve, precedence included, rather than a second implementation of it.
 
 `"*"` leaves are skipped in both steps. They take every method, so the router cannot vouch for
 any one of them: the handler decides, and a static mount's catch-all is a `"*"` leaf that answers
 `404` or `405` for what it cannot serve (#284). With a mount at `static` and a `POST` route at
-`/{x}/a.txt`, a `POST /static/a.txt` resolves to the mount, so `POST` is not in the list. Step 2
-drops nothing when `match` itself reported the mismatch: it returns a `"*"` leaf for any method
-that reaches one, so such a target reaches none.
+`/{x}/a.txt`, a `POST /static/a.txt` resolves to the mount, so `POST` is not in the list.
 
-The segments are percent-decoded as upstream `gethandler` decodes them (HTTP 2.14, #868), by
-upstream's own `_decode_segment`: the tree holds literal segments decoded, so a raw walk would
-answer `405` for `/a%2F` beside a route `/a%252F` (stored `a%2F`) that `match` does not serve.
-
-Reads HTTP.jl internals (`Router.routes`, the `Node`/`Leaf`/`Variable` fields, `match`,
-`_route_variable_matches`, `_router_request_path`, `_decode_segment`). Each one is canaried in
-test/http_internals_contract_tests.jl.
+The segments are percent-decoded as the lookup decodes them (#868): the tree holds literal
+segments decoded, so a raw walk would answer `405` for `/a%2F` beside a route `/a%252F` (stored
+`a%2F`) that the lookup does not serve.
 """
-function _allowed_methods(r::HTTP.Router, target::String)::Vector{String}
-    path = HTTP.Handlers._router_request_path(target)
-    raw = split(path, '/'; keepempty = false)
-    segments = occursin('%', path) ? map(HTTP.Handlers._decode_segment, raw) : raw
+function _allowed_methods(r::Types.NitroRouter, target::String)::Vector{String}
+    _, segments = Types._route_segments(target)
     candidates = String[]
     _collect_leaf_methods!(candidates, r.routes, segments, 1)
     allowed = String[]
     for method in candidates
-        leaf = HTTP.Handlers.match(r.routes, method, segments, 1)
-        leaf isa HTTP.Handlers.Leaf && leaf.method != "*" &&
+        leaf = Types._match_route(r.routes, method, segments, 1)
+        leaf isa Types.RouteLeaf && leaf.method != "*" &&
             !(leaf.handler isa RetiredHeadHandler) && push!(allowed, method)
     end
     return sort!(allowed)
 end
 
-function _collect_leaf_methods!(acc::Vector{String}, node::HTTP.Handlers.Node,
-                                segments::Vector{SubString{String}}, i::Int)::Nothing
+function _collect_leaf_methods!(acc::Vector{String}, node::Types.RouteNode,
+                                segments::AbstractVector, i::Int)::Nothing
     if i > length(segments)
-        for leaf in node.methods
-            leaf.method == "*" || leaf.method in acc || push!(acc, leaf.method)
+        for method in node.allow
+            method in acc || push!(acc, method)
         end
         return nothing
     end
     segment = segments[i]
-    for child in node.exact
-        child.segment == segment && _collect_leaf_methods!(acc, child, segments, i + 1)
-    end
+    child = Types._exact_child(node.exact, segment)
+    child === nothing || _collect_leaf_methods!(acc, child, segments, i + 1)
     for child in node.conditional
-        pattern = (child.segment::HTTP.Handlers.Variable).pattern::Regex
-        HTTP.Handlers._route_variable_matches(pattern, segment) &&
+        pattern = (child.segment::Types.RouteVariable).pattern::Regex
+        Types._variable_matches(pattern, segment) &&
             _collect_leaf_methods!(acc, child, segments, i + 1)
     end
     node.wildcard === nothing ||
-        _collect_leaf_methods!(acc, node.wildcard::HTTP.Handlers.Node, segments, i + 1)
+        _collect_leaf_methods!(acc, node.wildcard::Types.RouteNode, segments, i + 1)
     node.doublestar === nothing ||
-        _collect_leaf_methods!(acc, node.doublestar::HTTP.Handlers.Node, segments, length(segments) + 1)
+        _collect_leaf_methods!(acc, node.doublestar::Types.RouteNode, segments, length(segments) + 1)
     return nothing
 end
 
@@ -419,8 +411,8 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
     # outside route middleware and outside the serializer — the same effective position it
     # would hold at `compose`'s slot in this list, with the route chosen only after it has run.
     # Do NOT do both, or every global middleware runs twice.
-    # `HTTP.Router` is a *callable struct*, not a `Function` — `HTTP.Handlers.Router <: Function`
-    # is false. Three of the layers that can end up wrapping it are typed on `Function` and so
+    # A router was a *callable struct*, not a `Function` (HTTP.jl's was; `NitroRouter` is not
+    # callable at all). Three of the layers that can end up wrapping it are typed on `Function` and so
     # reject it outright: `_app_context_seed` below, and `foldlayers`/`buildmiddleware` in
     # src/routerhof.jl. (`DefaultSerializer`, `PrefixStripMiddleware`, `OriginFormMiddleware` and
     # user middleware are untyped and accept it fine.) So start the fold from an adapter rather

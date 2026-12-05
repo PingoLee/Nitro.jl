@@ -306,8 +306,9 @@ slower than a plain `Function` field: 15.9 ns against 12.1 ns per call. A fixed 
 and costs 2.4 ns. The same finding rules FunctionWrappers.jl out for §3.2 and §3.4.
 
 **What landed (#625):**
-- `Service.router` is `NitroRouter`, which is
-  `HTTP.Router{typeof(_nitro_404), typeof(_nitro_405), Nothing}` (`src/types.jl`). `Service`
+- `Service.router` is `NitroRouter`, which was then
+  `HTTP.Router{typeof(_nitro_404), typeof(_nitro_405), Nothing}` (`src/types.jl`); since #966 it is
+  Nitro's own concrete route tree (`src/routetree.jl`). `Service`
   accepts no other router, so HTTP.jl-level router middleware is gone, and with it #282's
   registration refusal.
 - The custom 404/405 are `App(not_found = …, method_not_allowed = …)`. They are fixed
@@ -614,9 +615,10 @@ x86-64), from `main` at `96524d3c` and the change on top of it.
 Each step cleared its own rows and exposed nothing new. Four changes, each an `Any` on the JIT's
 request path too (nitro-core §7):
 
-- **Path parameters.** `_pathparams_uncached` decodes on a concrete `HTTP.Handlers.Params`, the
-  type every writer of `:params` Nitro knows stores; a row in
-  `test/http_internals_contract_tests.jl` pins that. A map of another type, which only application
+- **Path parameters.** `_pathparams_uncached` decodes on a concrete `PathParams`
+  (`Dict{String,String}`), the type every writer of `:params` Nitro knows stores: since #966 the
+  route tree is Nitro's own (`src/routetree.jl`), and `test/route_tree_differential_tests.jl` pins
+  the type. A map of another type, which only application
   code would put there, goes to an out-of-line fallback (`_pathparams_foreign`): decoded as before
   under the JIT, refused in a trimmed image.
 - **The app-context read.** `App.app_context` is declared `Ref{Any}`, an abstract type, so its

@@ -281,7 +281,7 @@ dynamic!("src/types.jl", "_is_nonempty_abstract", T._is_nonempty_abstract, Any)
 
 case!("src/types.jl", "_pathparams_foreign", "a :params map a middleware wrote",
       () -> T._pathparams_foreign(Dict("id" => SENTINEL)),
-      :message, "Nitro: req.context[:params] holds a value that is not HTTP.Handlers.Params",
+      :message, "Nitro: req.context[:params] holds a value that is not a Dict{String,String}",
       Dict("id" => SENTINEL))
 dynamic!("src/types.jl", "_pathparams_foreign", T._pathparams_foreign, Any)
 
@@ -417,7 +417,7 @@ end
 # `@error` records go to a `NullLogger`; the trimmed run's lines are counted by the parent.
 function rerouted_refusal()
     r = T.nitro_router()
-    HTTP.register!(r, "GET", "/site/new", identity)
+    T.register_route!(r, "GET", "/site/new", identity)
     source = T.CopyOnWriteDict{T.RouteMiddleware}()
     T.publish!(source, RH.genkey("GET", "/site/new"), (Function[identity], nothing))
     res = T.RouteResolution(r, "GET", "/site/old", identity, "/site/old", Dict{String,String}(),

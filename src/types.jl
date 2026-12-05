@@ -27,17 +27,10 @@ export Server, Nullable, Context,
 const Nullable{T} = Union{T, Nothing}
 const Server = HTTP.Server
 
-# The one router type an `App` holds (#625; docs/design/juliac-trim.md §3.1). `HTTP.Router{T,S,F}`
-# carries its 404 handler, its 405 handler and HTTP.jl-level middleware in its TYPE, so a field
-# typed `HTTP.Router` was abstract, and so was every pipeline closure that captured it. Nitro lets
-# HTTP.jl call none of the three: the miss answers are `App(not_found = …, method_not_allowed = …)`,
-# read by `_route_miss` and `_method_not_allowed` (src/core/pipeline.jl), and the middleware is
-# Nitro's own chain. So all three are fixed here and the type is concrete. `_nitro_404` and
-# `_nitro_405` answer only a direct `(r::Router)(req)`, which the pipeline never makes.
-_nitro_404(::HTTP.Request) = HTTP.Response(404)
-_nitro_405(::HTTP.Request) = HTTP.Response(405)
-const NitroRouter = HTTP.Router{typeof(_nitro_404), typeof(_nitro_405), Nothing}
-nitro_router()::NitroRouter = HTTP.Router(_nitro_404, _nitro_405, nothing)
+# The one router type an `App` holds: Nitro's own route tree (#966), concrete (#625;
+# docs/design/juliac-trim.md §3.1). The miss answers are `App(not_found = …, method_not_allowed = …)`,
+# read by `_route_miss` and `_method_not_allowed` (src/core/pipeline.jl).
+include("routetree.jl")
 
 # What `App(not_found = …, method_not_allowed = …)` holds. `HTTP.Response{B}` is a `UnionAll` over
 # its body type, so a field typed `HTTP.Response` was abstract, and it admitted a single-use body.
@@ -1619,7 +1612,7 @@ end
 # `haskey` + `getindex` rather than `get(ctx, key, nothing)` so a legitimately-cached value
 # is never confused with a miss.
 #
-# `pathparams` is the one accessor that must NOT cache a `nothing`. `HTTP.getparams` reads
+# `pathparams` is the one accessor that must NOT cache a `nothing`. It reads
 # `req.context[:params]`, a slot the ROUTER fills -- and middleware runs *before* the router.
 # A pre-router read -- a guard doing `getparams(req)["user_id"]`, or anything touching `payload(req)`,
 # which merges path params in -- would otherwise memoize `nothing` for the rest of the request,
@@ -1632,7 +1625,7 @@ end
 # merged map correct. `Core.request_input` carries that rule.
 #
 # Note also that the FIRST non-`nothing` value wins for the rest of the request. Nothing
-# rewrites `req.context[:params]` after the router has set it -- there is one `HTTP.Router`
+# rewrites `req.context[:params]` after the router has set it -- there is one `NitroRouter`
 # per `App` and routers do not nest -- but a future layer that did would not be
 # picked up here.
 #
@@ -1657,16 +1650,16 @@ end
 # conversion and must never unescape again.
 #
 # The two sources arrive in *different* states, which is why only one of them decodes:
-#   - HTTP.jl's router splits `req.target` without unescaping, so path segments are still
-#     encoded and this accessor owes them the single decode. Pinned by
-#     `test/http_internals_contract_tests.jl`.
+#   - The router (`src/routetree.jl`) takes each parameter from the segment as split, without
+#     unescaping, so path parameters are still encoded and this accessor owes them the single
+#     decode. Pinned by `test/route_tree_differential_tests.jl`.
 #   - `HTTP.queryparams` already decodes, so `queryvars` must NOT decode again (#70).
 #
-# `HTTP.getparams` returns `nothing` for a request that never went through the router, and
+# `:params` is absent for a request that never went through the router, and
 # callers (`Core.merge_request_input!`, `payload(req)`) rely on that passthrough — so the `nothing`
 # is preserved rather than normalized to an empty Dict.
 #
-# Inference NARROWS here: `HTTP.getparams` reads a `Dict{Symbol,Any}` metadata table and infers
+# Inference NARROWS here: `:params` is read from a `Dict{Symbol,Any}` metadata table and infers
 # `Any`, while this returns `Union{Nothing,Dict{String,String}}`. `raw_pathparams[name]` in
 # `create_param_parser` therefore infers `String` instead of `Any` — one dynamic dispatch fewer
 # on the request path, not a new instability. Do not "restore" the old shape.
@@ -1692,34 +1685,33 @@ end
 # Most segments carry no escape, and `unescapeuri` returns a value with no `%` unchanged, so for
 # them the decoded map has exactly the router's contents. That map is returned AS the decoded one
 # instead of copied pair by pair -- a second `Dict` per parametrized request, 576 bytes for one
-# parameter (#558). It is the router's own per-request `Params` (`HTTP.Handlers.gethandler`
-# builds a fresh one per call), so `getparams(req)` and `HTTP.getparams(req)` are then the same
-# object; the read-only rule above covers both. Never an empty one: an exact route's params are the
-# shared `RouterHOF.EMPTY_PARAMS`, which the router does not store but which must not reach an app
-# as a mutable handle if it ever were.
+# parameter (#558). It is the router's own per-request `PathParams` (`Types.route_lookup` builds a
+# fresh one per call), so `getparams(req)` and `req.context[:params]` are then the same object; the
+# read-only rule above covers both. Never an empty one: an exact route's params are the shared
+# `Types.EMPTY_PARAMS`, which the router does not store but which must not reach an app as a
+# mutable handle if it ever were.
 #
-# The `isa HTTP.Handlers.Params` test is the boundary where the router's map becomes typed.
-# Upstream reads it out of the `Dict{Symbol,Any}` metadata table, so before it every use of the map
+# The `isa PathParams` test is the boundary where the router's map becomes typed. It is read out
+# of the `Dict{Symbol,Any}` metadata table, so before it every use of the map
 # below was a dynamic call: iterating it, the decode, the UTF-8 check, the store and both error
 # messages, 36 `juliac --trim` errors on every route with a path parameter
-# (docs/design/juliac-trim.md §3.5). Every writer of `:params` Nitro knows stores a `Params`:
-# upstream's router, and Nitro's terminal (`_dispatch_resolved`, `_route_call`), from `gethandler`.
-# `test/http_internals_contract_tests.jl` pins that type. Anything else was put there by
+# (docs/design/juliac-trim.md §3.5). Every writer of `:params` Nitro knows stores a `PathParams`:
+# the router's terminal (`_dispatch_resolved`, `_route_call`), from `_gethandler`. Anything else was put there by
 # application code, and `_pathparams_foreign` decodes it as before.
 function _pathparams_uncached(req::HTTP.Request)
-    raw = HTTP.getparams(req)
+    raw = Base.get(req.context, :params, nothing)
     raw === nothing && return nothing
-    raw isa HTTP.Handlers.Params || return _pathparams_foreign(raw)
+    raw isa PathParams || return _pathparams_foreign(raw)
     !isempty(raw) && _pathparams_verbatim(raw) && return raw
     return _decode_pathparams(raw)
 end
 
-# A `:params` that is not the router's `Params`: a middleware that wrote its own map. It is decoded
+# A `:params` that is not the router's `PathParams`: a middleware that wrote its own map. It is decoded
 # the way it always was, through the same loop, but with a dynamic call that only this request
 # pays. A trimmed image refuses it instead (`_trimmed()` folds this branch away there): that call
 # is the one the boundary above exists to remove.
 @noinline function _pathparams_foreign(@nospecialize(raw))
-    _trimmed() && throw(ArgumentError("Nitro: req.context[:params] holds a value that is not HTTP.Handlers.Params"))
+    _trimmed() && throw(ArgumentError("Nitro: req.context[:params] holds a value that is not a Dict{String,String}"))
     return _decode_pathparams(raw)
 end
 
@@ -2399,8 +2391,8 @@ One request's route lookup, handed from `compose` (src/routerhof.jl) to the inne
 the pipeline (`_dispatch_resolved`, src/core/pipeline.jl) so the route is resolved **once**
 (#80).
 
-`compose` has to resolve the route (`RouterHOF._gethandler`, upstream `HTTP.Handlers.gethandler`
-with an exact-route fast path, #445) before it can build a middleware-cache key, and used to keep
+`compose` has to resolve the route (`RouterHOF._gethandler`, the route tree's lookup with an
+exact-route fast path, #445) before it can build a middleware-cache key, and used to keep
 only `leaf.path` from it — discarding the handler and the `Params()` dict, which
 `(r::Router)(req)` then recomputed at the bottom of the chain. That is two
 `_router_request_path` + `split`, two trie walks and two `Dict{String,String}` per request, on
@@ -2434,7 +2426,7 @@ mechanism — the dispatching router is not the one that stashed — and is deli
 test; the note at that testset says why.)
 
 !!! note "`router` is the concrete `NitroRouter`, so `RouteResolution` needs no type parameter"
-    Until #625 this field was the `UnionAll` `HTTP.Router`. A `struct RouteResolution{R}` was
+    Until #625 this field was the `UnionAll` HTTP.jl router type. A `struct RouteResolution{R}` was
     measured then and rejected: through a built `setupmiddleware` chain both shapes came out at
     exactly 40 allocations and 1936 bytes per served request, because `Service.router` was
     abstract too. Since #625 every `App` holds the one concrete `NitroRouter` (see its
@@ -2488,8 +2480,8 @@ stashes like any other match, see `compose`.) Ran the lookup ⟹ wrote or cleare
 no third outcome, so a stale hand-off is structurally impossible rather than argued away.
 
 It was argued away, once, and the argument was wrong. The claim was that a pass writing no
-stash is unreachable after a match, because `HTTP.register!` replaces a leaf rather than
-removing one. Upstream `insert!` matches an existing leaf with
+stash is unreachable after a match, because registering replaces a leaf rather than
+removing one. The tree's `_insert_route!` matches an existing leaf with
 `eq = (x, y) -> x == "*" || x == y`, so a method-specific registration **replaces a
 wildcard-method one**, removing the route for every other method — and `path(…; method = "*")`
 reaches it from ordinary Nitro code. `_clear_resolution!`'s docstring carries the reproduction.
@@ -2549,8 +2541,7 @@ The auto-`HEAD` passes the request on as-is, still saying `req.method == "HEAD"`
 path drops the body (src/core/transport.jl). An explicit `HEAD` route replaces that leaf with a bare
 one and keys on `HEAD` as it always did.
 
-`HTTP.register!` stores this leaf as-is, because `NitroRouter` carries no HTTP.jl-level
-middleware to wrap it in (#625). A wrapped leaf would hide this type, and with it the method
+`register_route!` stores this leaf as-is: the route tree wraps nothing (#625, #966). A wrapped leaf would hide this type, and with it the method
 `compose` keys on.
 
 Subtypes `Function` so the `RouteResolution` hand-off stores it as-is, without the wrapper

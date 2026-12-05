@@ -1,5 +1,5 @@
 # ── Route registration ──────────────────────────────────────────────────────────
-# Handler introspection and `HTTP.register!` wiring for `path()`/`urlpatterns()`.
+# Handler introspection and route-tree registration (`Types.register_route!`) for `path()`/`urlpatterns()`.
 # Included into `module Core` by src/core.jl — not a submodule; see the hub for why.
 
 function parse_route(::String, route::String)::String
@@ -401,7 +401,7 @@ function register_internal(ctx::App, router::Types.NitroRouter, httpmethod::Stri
 end
 
 # `router` is a `NitroRouter`, which carries no HTTP.jl-level middleware (#625), so
-# `HTTP.register!` stores every leaf as-is and a `DeclaredMethodHandler` stays visible to `compose`.
+# `register_route!` stores every leaf as-is and a `DeclaredMethodHandler` stays visible to `compose`.
 function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String, route::String, func::Function, func_details::NamedTuple)
     method = first(methods(func))
     no_args = method.nargs == 1
@@ -471,7 +471,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     leaf = _is_declared_only(httpmethod) ? DeclaredMethodHandler(httpmethod, handle) : handle
 
     for resolved_httpmethod in resolved_methods
-        HTTP.register!(router, resolved_httpmethod, route, leaf)
+        Types.register_route!(router, resolved_httpmethod, route, leaf)
     end
 
     # Literal `GET` only. `STREAM` and `WEBSOCKET` also resolve to `GET` above, but a handler
@@ -526,7 +526,7 @@ _nitro_leaf(@nospecialize(handler))::Bool =
     _refuse_foreign_leaves(router)
 
 Throw if `router` holds a leaf Nitro did not register (#718), naming its method and path. Run by
-`serve` before it changes anything. Such a leaf comes from a direct `HTTP.register!` on the app's
+`serve` before it changes anything. Such a leaf comes from a direct `Types.register_route!` on the app's
 router, which the routing rules already exclude (nitro-core §3); it would be refused with a `500`
 on every request it matched, so `serve` refuses to start instead.
 """
@@ -535,11 +535,11 @@ function _refuse_foreign_leaves(router::Types.NitroRouter)::Nothing
     leaf === nothing && return nothing
     throw(ArgumentError(
         "The app's router holds `$(leaf.method) $(leaf.path)`, which was not registered through " *
-        "Nitro (a direct `HTTP.register!`?). Declare every route with `path()` and register it " *
+        "Nitro (a direct `register_route!`?). Declare every route with `path()` and register it " *
         "with `urlpatterns()` or `include_routes()`."))
 end
 
-function _first_foreign_leaf(node::HTTP.Handlers.Node)
+function _first_foreign_leaf(node::Types.RouteNode)
     for leaf in node.methods
         _nitro_leaf(leaf.handler) || return leaf
     end
@@ -553,7 +553,7 @@ function _first_foreign_leaf(node::HTTP.Handlers.Node)
     end
     for child in (node.wildcard, node.doublestar)
         child === nothing && continue
-        found = _first_foreign_leaf(child::HTTP.Handlers.Node)
+        found = _first_foreign_leaf(child::Types.RouteNode)
         found === nothing || return found
     end
     return nothing
@@ -562,9 +562,9 @@ end
 """
     _route_shape(route) -> String
 
-The identity HTTP.jl's route tree gives `route`'s leaf. A variable with no pattern is a wildcard
+The identity the route tree gives `route`'s leaf. A variable with no pattern is a wildcard
 node there, the same as `*`, so `/a/{id}` and `/a/{x}` share one leaf. A variable with a pattern
-is keyed on its pattern alone. Mirrors `HTTP.Handlers.register!`'s split and `VARREGEX`.
+is keyed on its pattern alone. Mirrors `Types.register_route!`'s split and `_ROUTE_VARIABLE`.
 """
 function _route_shape(route::String)::String
     shape = map(split(route, '/'; keepempty = false)) do seg
@@ -583,10 +583,10 @@ Register `handler` as `route`'s `HEAD` leaf, resolving who owns it (#277). `clai
 - `:auto` — the [`DeclaredMethodHandler`](@ref) a `GET` route adds, keyed on `GET`. Skipped while
   an explicit `HEAD` owns the shape.
 - `:retired` — a `STREAM`/`WEBSOCKET` route replaced the `GET` leaf. Only an auto `HEAD` is
-  replaced, by a [`RetiredHeadHandler`](@ref) answering `405`, since HTTP.jl has no way to
+  replaced, by a [`RetiredHeadHandler`](@ref) answering `405`, since the tree has no way to
   remove a leaf.
 
-HTTP.jl warns whenever a leaf is replaced. Replacing a leaf this table added itself (`:auto` or
+The tree warns whenever a leaf is replaced. Replacing a leaf this table added itself (`:auto` or
 `:retired`) is expected, so it is silenced; the `GET` replacement that triggers it has already
 warned. Two explicit `HEAD` routes on one shape still warn, as before.
 """
@@ -599,10 +599,10 @@ function _register_head!(ctx::App, router::Types.NitroRouter, route::String, han
         ctx.service.head_routes[shape] = claim
         if owner === :auto || owner === :retired
             Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-                HTTP.register!(router, HEAD, route, handler)
+                Types.register_route!(router, HEAD, route, handler)
             end
         else
-            HTTP.register!(router, HEAD, route, handler)
+            Types.register_route!(router, HEAD, route, handler)
         end
         return nothing
     end

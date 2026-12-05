@@ -111,6 +111,7 @@ const TEST_FILES = [
     "path_prefix_tests.jl",
     "request_target_tests.jl",
     "routing_tests.jl",
+    "route_tree_differential_tests.jl",
     "original_tests.jl",
     "spa_tests.jl",
     "staticfiles_security_tests.jl",

@@ -22,9 +22,9 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-Portions of `src/utilities/multipart.jl` (the multipart/form-data parser) and of
-`test/multipart_parser_tests.jl` are ported from HTTP.jl, which is licensed under the MIT
-"Expat" License:
+Portions of `src/utilities/multipart.jl` (the multipart/form-data parser), of
+`src/routetree.jl` (the route tree's matching rules) and of `test/multipart_parser_tests.jl` are
+ported from HTTP.jl, which is licensed under the MIT "Expat" License:
 
 > Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors.
 >
