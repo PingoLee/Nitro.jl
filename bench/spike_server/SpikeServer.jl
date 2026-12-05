@@ -52,12 +52,12 @@ binds. A request therefore never reaches the spike before the app has started, a
 """
 function capture(port::Integer; app::Nitro.App, timeouts::Bool = true)
     return function (pipeline::P) where {P}
-        errormonitor(Threads.@spawn begin
+        Threads.@spawn guarded("start") do
             while app.service.server[] === nothing
                 sleep(0.001)
             end
             start!(pipeline, Int(port), timeouts)
-        end)
+        end
         return function (stream::HTTP.Stream)
             HTTP.setstatus(stream, 503)
             HTTP.startwrite(stream)
@@ -74,10 +74,20 @@ function start!(pipeline::P, port::Int, timeouts::Bool) where {P}
     push!(LISTENERS, listener)
     # The accept task and every connection task on the `:interactive` pool, as HTTP.jl's
     # `_spawn_interactive` puts them, so the comparison holds the thread layout fixed.
-    task = Threads.@spawn :interactive accept_loop(listener, pipeline, timeouts)
-    errormonitor(task)
+    task = Threads.@spawn :interactive guarded(() -> accept_loop(listener, pipeline, timeouts), "accept")
     @info "spike: listening" port interactive = Threads.nthreads(:interactive) timeouts
     return task
+end
+
+# `errormonitor`'s job, without its printing machinery, which a trimmed image cannot verify (it
+# added 9 rows to the verifier's count of a spike-served app): a task that fails says so in one line.
+function guarded(f, what::String)
+    try
+        f()
+    catch err
+        println(Core.stderr, "spike: the ", what, " task failed: ", nameof(typeof(err)))
+        rethrow()
+    end
 end
 
 function accept_loop(listener::TCP.Listener, pipeline::P, timeouts::Bool) where {P}
