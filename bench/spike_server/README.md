@@ -110,6 +110,12 @@ layout per round, rotating the order, with the server and the client pinned to d
 `run.sh` pins them. Run it behind `bench/socket/quiet.sh`:
 `SECRETS=… AUTH_HEADER=… bench/socket/quiet.sh realapp bench/spike_server/realapp_tp.sh 3 6s`.
 
+`GC_PROBE=1` loads `gc_probe.jl` with `julia -L` before either entry script, so both sides run the
+same probe and neither entry changes. The harness takes the server's GC counters right before and
+right after every measured run (`realapp-tp-<stamp>-gc.tsv`). Each collection's pause, with
+whether it was full, goes to a `.gc.log` beside each server log, bracketed by the run's labels. So
+a tail can be set against the collections that landed in its window.
+
 ## What the request and response types needed (#967, point 2)
 
 Nothing new. The request is the `HTTP.Request` that `_transport_request` builds, unchanged, and the
