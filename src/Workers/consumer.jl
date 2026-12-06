@@ -670,7 +670,8 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
                                                                     _complete_task!(c.runtime, info, result),
                 on_cancel = info -> _gives_back(info) ? _hand_back!(c, info, queue) :
                                                         _cancel_task!(c.runtime, info),
-                # A completing write that threw: the callback returned, so it is recorded FAILED
+                # A completing write that threw: the callback returned, so once `_record_outcome!`
+                # has retried the write (#1015, the in-process path's retry) it is recorded FAILED
                 # once, through the `run_id`-fenced write an in-process run takes (#918, #1007).
                 # Left to the lease instead, an `on_lease_expiry = :requeue` queue would run the
                 # callback again. When that write throws too, the row stays under this process's

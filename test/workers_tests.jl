@@ -6884,17 +6884,25 @@ const OPTIONS = TaskOptions(retry_on_failure = true, max_retries = 2)
 unstored(type) = "The callback returned, but its outcome could not be stored ($type)"
 const SECRET = "password=SENTINEL-918"
 
-# Make `store`'s completing write throw `exc`, `:once` or `:always`, and its failure write throw too
-# when `failure`.
-function faulty!(store; completion::Symbol, failure::Bool = false,
-                 exc = ErrorException("store down: $SECRET"))
-    left = Threads.Atomic{Int}(completion === :once ? 1 : typemax(Int))
+# Make `store`'s completing write throw `exc` -- `:once`, `:always`, or a number of times -- and its
+# failure write throw too when `failure`. With `committed`, the completing write lands first and
+# THEN throws, as a commit whose reply was lost does (#1015). Returns the number of completing
+# writes attempted, a counter.
+function faulty!(store; completion::Union{Symbol, Int}, failure::Bool = false,
+                 exc = ErrorException("store down: $SECRET"), committed::Bool = false)
+    left = Threads.Atomic{Int}(completion === :once ? 1 : completion === :always ? typemax(Int) : completion)
+    writes = Threads.Atomic{Int}(0)
     store.transition_hook[] = function (id, to)
-        to == COMPLETED && Threads.atomic_sub!(left, 1) > 0 && throw(exc)
+        to == COMPLETED && Threads.atomic_add!(writes, 1)
+        to == COMPLETED && !committed && Threads.atomic_sub!(left, 1) > 0 && throw(exc)
         to == FAILED && failure && throw(ErrorException("store still down: $SECRET"))
         return nothing
     end
-    return store
+    store.after_transition_hook[] = !committed ? nothing : function (id, to, won)
+        to == COMPLETED && won && Threads.atomic_sub!(left, 1) > 0 && throw(exc)
+        return nothing
+    end
+    return writes
 end
 
 counted(ran) = _ -> (Threads.atomic_add!(ran, 1); :done)
@@ -6905,30 +6913,31 @@ function submitted(path::Symbol; kw...)
     rt = WorkerRuntime(store; queues = ["q"])
     ran = Threads.Atomic{Int}(0)
     try
-        faulty!(store; kw...)
+        writes = faulty!(store; kw...)
         key = "k-$path"
         id = path === :async ?
             submit_task(key, counted(ran), Owner("u"); runtime = rt, options = OPTIONS) :
             submit_queued_task("q", key, counted(ran), Owner("u"); runtime = rt, options = OPTIONS)
         settled = waitfor(() -> terminal(get_task_info(store, id).status))
         rec = get_task_info(store, id)
-        return (; settled, status = rec.status, error = rec.error, ran = ran[])
+        return (; settled, status = rec.status, error = rec.error, ran = ran[], writes = writes[])
     finally
         reset_runtime!(rt)
     end
 end
 
 # Run the executor directly, so an exception escaping it is visible: the queued executor's call
-# throws, and the async one's task fails. Logs are captured at `Error`.
+# throws, and the async one's task fails. Logs are captured at `Warn`, which holds the retry lines
+# (#1015) as well as the errors.
 function driven(path::Symbol; kw...)
     store = SharedStore()
     rt = WorkerRuntime(store; queues = ["q"])
     owner = Owner("u")
     ran = Threads.Atomic{Int}(0)
-    logger = Test.TestLogger(; min_level = Base.CoreLogging.Error)
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
     key = Nitro.Workers.scoped_task_key("driven-$path", owner)
     try
-        faulty!(store; kw...)
+        writes = faulty!(store; kw...)
         escaped = Base.CoreLogging.with_logger(logger) do
             if path === :queued
                 run = _register_or_watch!(rt, key, owner; queue_name = "q")
@@ -6947,7 +6956,8 @@ function driven(path::Symbol; kw...)
         end
         rec = get_task_info(store, key)
         logs = lock(() -> copy(logger.logs), logger.lock)
-        return (; rt, store, key, escaped, status = rec.status, error = rec.error, ran = ran[], logs)
+        return (; rt, store, key, escaped, status = rec.status, error = rec.error, ran = ran[], logs,
+                writes = writes[])
     catch
         reset_runtime!(rt)
         rethrow()
@@ -6955,14 +6965,103 @@ function driven(path::Symbol; kw...)
 end
 
 messages(logs) = [string(r.message) for r in logs]
+retries(logs) = count(m -> occursin("completing write failed; retrying", m), messages(logs))
+unstored_logged(logs) = count(m -> occursin("could not be stored", m), messages(logs))
 
-@testset "the completing write throws once: run once, FAILED with the type only ($path)" for path in (:async, :queued)
-    r = submitted(path; completion = :once)
+# #1015: the WRITE is retried, never the callback. A store that blinks once records `COMPLETED`.
+@testset "the completing write throws once: retried, COMPLETED, the callback run once ($path)" for path in (:async, :queued)
+    r = driven(path; completion = :once)
+    try
+        @test r.escaped === nothing
+        @test r.ran == 1
+        @test r.status == COMPLETED
+        @test r.writes == 2
+        @test retries(r.logs) == 1
+        @test unstored_logged(r.logs) == 0
+        # The retry line names the attempt and the exception type's name, never its message.
+        line = only(filter(l -> occursin("retrying", string(l.message)), r.logs))
+        @test line.level == Base.CoreLogging.Warn
+        kw = Dict(line.kwargs)
+        @test kw[:attempt] == 1
+        @test kw[:exception_type] === :ErrorException
+        @test !haskey(kw, :exception)
+        @test !any(v -> occursin("SENTINEL", sprint(show, v)), values(kw))
+    finally
+        reset_runtime!(r.rt)
+    end
+end
+
+# Three attempts in all, then `FAILED` as before #1015, through the public path too.
+@testset "the completing write throws three times: FAILED with the type only, the callback run once ($path)" for path in (:async, :queued)
+    r = driven(path; completion = 3)
+    try
+        @test r.escaped === nothing
+        @test r.ran == 1
+        @test r.writes == 3
+        @test r.status == FAILED
+        @test r.error == unstored("ErrorException")
+        @test retries(r.logs) == 2
+        @test unstored_logged(r.logs) == 1
+    finally
+        reset_runtime!(r.rt)
+    end
+    r = submitted(path; completion = :always)
     @test r.settled
     @test r.ran == 1
+    @test r.writes == 3
     @test r.status == FAILED
     @test r.error == unstored("ErrorException")
     @test !occursin("SENTINEL", something(r.error, ""))
+end
+
+# A write that committed and then threw: the retry loses the `run_id`-fenced CAS, which counts as
+# done. The `COMPLETED` record stands and nothing is logged as a failure (#1015).
+@testset "the completing write commits, then throws: the retry loses the CAS, COMPLETED stands ($path)" for path in (:async, :queued)
+    r = driven(path; completion = :once, committed = true)
+    try
+        @test r.escaped === nothing
+        @test r.ran == 1
+        @test r.status == COMPLETED
+        @test r.writes == 2
+        @test retries(r.logs) == 1
+        @test unstored_logged(r.logs) == 0
+        @test !any(l -> l.level >= Base.CoreLogging.Error, r.logs)
+    finally
+        reset_runtime!(r.rt)
+    end
+end
+
+# The wait is cancellation-aware, as `_backoff_wait` is: a cancel during the second wait ends the
+# retries at once, with no third attempt, and the run goes to `on_complete_failed`.
+@testset "a cancel during the wait ends the retries, with no third write ($path)" for path in (:async, :queued)
+    store = SharedStore()
+    rt = WorkerRuntime(store; queues = ["q"])
+    owner = Owner("u")
+    ran = Threads.Atomic{Int}(0)
+    writes = Threads.Atomic{Int}(0)
+    cancelled = Ref{Any}(nothing)
+    try
+        store.transition_hook[] = function (id, to)
+            to == COMPLETED || return nothing
+            n = Threads.atomic_add!(writes, 1) + 1
+            # Inside `_finish_task!`'s lock: cancel from another task, during the 1 s wait.
+            n == 2 && (cancelled[] = Threads.@spawn (sleep(0.2); cancel_task(id, owner; runtime = rt)))
+            throw(ErrorException("store down: $SECRET"))
+        end
+        key = "cancel-$path"
+        id = path === :async ?
+            submit_task(key, counted(ran), owner; runtime = rt, options = OPTIONS) :
+            submit_queued_task("q", key, counted(ran), owner; runtime = rt, options = OPTIONS)
+        @test waitfor(() -> terminal(get_task_info(store, id).status))
+        @test waitfor(() -> cancelled[] !== nothing && istaskdone(cancelled[]))
+        # Past the end of the 1 s wait a third attempt would have been made by now.
+        sleep(1.5)
+        @test writes[] == 2
+        @test ran[] == 1
+        @test get_task_info(store, id).status == CANCELLED
+    finally
+        reset_runtime!(rt)
+    end
 end
 
 @testset "the completing and the failure write both throw: left RUNNING for the sweep ($path)" for path in (:async, :queued)
@@ -6992,6 +7091,9 @@ end
         @test r.ran == 1
         @test r.status == FAILED
         @test r.error == unstored("InterruptException")
+        # Never retried (#1015): one completing write, and no retry line.
+        @test r.writes == 1
+        @test retries(r.logs) == 0
     finally
         reset_runtime!(r.rt)
     end
@@ -8075,29 +8177,55 @@ end
     end
 end
 
-# #1007: a completing write that throws is recorded `FAILED` once, through the same `run_id`-fenced
-# write an in-process run takes (#918), so the callback that returned is never run again. Before,
-# the consumer left such a run to its lease, and `:requeue` then ran the job a second time.
-@testset "a completing write that throws is recorded FAILED once, and :requeue never re-runs it (#1007)" begin
+# #1007: a completing write that keeps throwing is recorded `FAILED` once, through the same
+# `run_id`-fenced write an in-process run takes (#918), so the callback that returned is never run
+# again. Before, the consumer left such a run to its lease, and `:requeue` then ran the job a second
+# time. Since #1015 the write is tried three times first, on this path as in process.
+@testset "a completing write that throws three times is recorded FAILED once, and :requeue never re-runs it (#1007, #1015)" begin
     store = SharedStore()
     heavy = External(on_lease_expiry = :requeue, options = TaskOptions(retry_on_failure = true, max_retries = 2))
     web, c, _ = pair(; store, heavy)
     try
-        # The completing write throws once; the failure write after it lands.
-        left = Threads.Atomic{Int}(1)
+        # The completing write throws on all three attempts; the failure write after it lands.
+        left = Threads.Atomic{Int}(3)
         store.transition_hook[] = (id, to) -> to == COMPLETED && Threads.atomic_sub!(left, 1) > 0 &&
                                               throw(ErrorException("store down"))
         id = submit(web, "cw", "count")
         @test waitfor(() -> status(store, id) == FAILED)
         rec = get_task_info(store, id)
         @test rec.error == "The callback returned, but its outcome could not be stored (ErrorException)"
-        @test left[] < 1
+        @test left[] == 0
         # Past the lease, under `:requeue`: there is nothing left to take back, so nothing re-runs.
         tally = requeue_expired!(store, now(UTC) + Hour(1); policies = Dict("heavy" => LeasePolicy(:requeue)))
         @test tally.requeued == 0
         sleep(0.5)                                  # a re-queued run would have been claimed by now
         @test runs("cw") == 1
         @test status(store, id) == FAILED
+    finally
+        store.transition_hook[] = nothing
+        stop!(web, c)
+    end
+end
+
+# #1015 on the consumer's path: a completing write that throws once is retried, and the run ends
+# `COMPLETED`, with one retry line and the callback run once.
+@testset "a completing write that throws once is retried, and the run ends COMPLETED (#1015)" begin
+    store = SharedStore()
+    logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
+    web, c, _ = Base.CoreLogging.with_logger(logger) do
+        pair(; store, heavy = External(on_lease_expiry = :requeue))
+    end
+    messages() = lock(() -> [string(l.message) for l in logger.logs], logger.lock)
+    try
+        left = Threads.Atomic{Int}(1)
+        store.transition_hook[] = (id, to) -> to == COMPLETED && Threads.atomic_sub!(left, 1) > 0 &&
+                                              throw(ErrorException("store down"))
+        id = submit(web, "cw1", "count")
+        @test waitfor(() -> status(store, id) == COMPLETED)
+        @test left[] < 1
+        @test runs("cw1") == 1
+        @test count(m -> occursin("completing write failed; retrying", m), messages()) == 1
+        @test !any(m -> occursin("could not be stored", m), messages())
     finally
         store.transition_hook[] = nothing
         stop!(web, c)

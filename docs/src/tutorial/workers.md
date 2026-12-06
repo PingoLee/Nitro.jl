@@ -926,10 +926,14 @@ refuses `parent` with an `ArgumentError`, because its runs execute in a consumer
 has no request to poll.
 
 Tasks can also retry on failure by passing `TaskOptions`. `retry_on_failure` retries a callback
-that **threw**, never one that returned. If the callback returned but the store could not record
-its outcome, the task is recorded `FAILED` once, with the message *"The callback returned, but its
-outcome could not be stored (`<ExceptionType>`)"*, and the callback is not run again. A run on an
-`External(…)` queue gets the same record from its consumer.
+that **threw**, never one that returned. If the callback returned but the store refused the write
+that records its outcome, Nitro tries that write again, never the callback: three attempts in all,
+about 0.1 s and then 1 s apart, logging one warning per retried write. A store that blinked (a
+dropped connection, a failover) then records the task `COMPLETED`. If the last attempt fails too,
+or the task is cancelled or the worker drains during a wait, the task is recorded `FAILED` once,
+with the message *"The callback returned, but its outcome could not be stored
+(`<ExceptionType>`)"*, and the callback is not run again. A run on an `External(…)` queue gets the
+same retries and the same record from its consumer.
 
 ```julia
 submit_task(
@@ -1195,7 +1199,7 @@ persistent_store = pormg_nitro_worker(db_key="workers")
 
 Task metadata will now be persisted to that database, while live running threads are managed safely in memory to prevent serialization issues.
 
-A task's return value is stored as JSON, and may nest at most **512** levels, the same limit Nitro puts on request JSON. A callback that returns something deeper does not complete. Its completing write throws an `ArgumentError` before the row changes. That holds however deep the value goes, because the depth is checked on the value before it is serialized. The task is then recorded `FAILED` with *"The callback returned, but its outcome could not be stored (ArgumentError)"*, instead of holding a result nothing could read back. `retry_on_failure` does not run the callback again, because it already returned: return a flatter value. `InMemoryWorkerStore` serializes nothing and has no such limit.
+A task's return value is stored as JSON, and may nest at most **512** levels, the same limit Nitro puts on request JSON. A callback that returns something deeper does not complete. Its completing write throws an `ArgumentError` before the row changes. That holds however deep the value goes, because the depth is checked on the value before it is serialized. The write fails the same way on each of its three attempts, so the task is then recorded `FAILED` with *"The callback returned, but its outcome could not be stored (ArgumentError)"*, about a second later, instead of holding a result nothing could read back. `retry_on_failure` does not run the callback again, because it already returned: return a flatter value. `InMemoryWorkerStore` serializes nothing and has no such limit.
 
 !!! note "Worker runs are detached from the submitter's dynamic scope"
     Nitro spawns every worker task — the async run, each queue's processors, and the

@@ -641,9 +641,14 @@ struct SharedStore <: AbstractWorkerStore
     # Run before every `try_transition!` with the id and the target status: a test sets it to make
     # a run's completing write, or its failure write, throw (#918).
     transition_hook::Base.RefValue{Any}
+    # Run after every `try_transition!` with the id, the target status and whether the write won:
+    # a test sets it to make a write that committed throw anyway, as a store whose commit succeeded
+    # but whose reply was lost does (#1015).
+    after_transition_hook::Base.RefValue{Any}
 end
 SharedStore() = SharedStore(InMemoryWorkerStore(), Ref{Any}(nothing), Ref{Any}(nothing), Ref{Any}(nothing),
-                            Ref{Any}(nothing), Ref{Any}(nothing), Ref{Any}(nothing), Ref{Any}(nothing))
+                            Ref{Any}(nothing), Ref{Any}(nothing), Ref{Any}(nothing), Ref{Any}(nothing),
+                            Ref{Any}(nothing))
 
 # Each forward with the contract's own arity: a varargs forward can be ambiguous with the
 # generated fixed-arity fallbacks on `AbstractWorkerStore`.
@@ -660,7 +665,10 @@ _W.task_locks(s::SharedStore) = _W.task_locks(s.inner)
 function _W.try_transition!(s::SharedStore, id, from, to; kw...)
     hook = s.transition_hook[]
     hook === nothing || Base.invokelatest(hook, id, to)
-    return _W.try_transition!(s.inner, id, from, to; kw...)
+    won = _W.try_transition!(s.inner, id, from, to; kw...)
+    after = s.after_transition_hook[]
+    after === nothing || Base.invokelatest(after, id, to, won)
+    return won
 end
 function _W.count_external_runs(s::SharedStore, statuses; kw...)
     hook = s.count_hook[]
