@@ -25,8 +25,8 @@ The entries that use it:
 
 | Entry | What it serves | Run |
 |---|---|---|
-| `bench/socket/server.jl`, `MODE=spike` / `MODE=spike_notimeouts` | the socket bench's routes (`/plaintext`, …), as `MODE=nitro` / `nitro_notimeouts` | `bench/socket/run.sh "nitro spike"` |
-| `bench/juliac/realapp/main_spike.jl` | the #744 realapp, unchanged | `JIT_ENTRY=main_spike.jl bench/juliac/realapp/measure.sh check jit` |
+| `bench/socket/server.jl`, `MODE=spike` / `MODE=spike_notimeouts` | the socket bench's routes (`/plaintext`, …), as `MODE=nitro` / `nitro_notimeouts` | `bench/socket/run.sh "nitro spike"`; `MODE=spike bench/socket/first_request.sh` |
+| `bench/juliac/realapp/main_spike.jl` | the #744 realapp, unchanged | `JIT_ENTRY=main_spike bench/juliac/realapp/measure.sh check jit` |
 | `bench/juliac/app_spike.jl` | the minimal juliac app | `ENTRY=app_spike bench/juliac/build.sh unsafe-warn` |
 
 ## What it does
@@ -78,6 +78,42 @@ Each of these exists on the HTTP.jl side.
 | The access log | none | off in every bench run on both sides |
 | Error classification: a `408` on a header timeout, `431` vs `400` in every case HTTP.jl distinguishes | most refusals are `400` and close | no |
 
-## Hard parts it already shows (#967, point 4)
+The realapp's throughput harness, `realapp_tp.sh`, runs one fresh process per side and thread
+layout per round, rotating the order, with the server and the client pinned to disjoint cores as
+`run.sh` pins them. Run it behind `bench/socket/quiet.sh`:
+`SECRETS=… AUTH_HEADER=… bench/socket/quiet.sh realapp bench/spike_server/realapp_tp.sh 3 6s`.
 
-See the #1017 comment for what the minimal loop ran into.
+## What the request and response types needed (#967, point 2)
+
+Nothing new. The request is the `HTTP.Request` that `_transport_request` builds, unchanged, and the
+response is read through `Types.with_response`, unchanged. Only two things are tied to
+`HTTP.Stream`:
+
+- the write path: `_write_response_body!` takes a stream, and HTTP.jl's `closewrite` writes the
+  head, so the spike writes both itself;
+- `req.context[:stream]`, which the disconnect probe (#466) reads.
+
+## Hard parts it ran into (#967, point 4)
+
+- **Keep-alive on HTTP/1.0.** The first version wrote `Connection: close` on every HTTP/1.0
+  response. HTTP.jl writes it only when the response closes the connection. A diff of the response
+  heads caught it, and no route's status did.
+- **Deadline order.** Comparing the timeouts' cost (#947) means making HTTP.jl's four deadline
+  calls per request in HTTP.jl's order, because the cost is in each change of deadline.
+- **Where it starts.** `serve` calls the handler before the start-up hooks and before its own
+  listener exists. A server that binds a socket itself has to wait for `app.service.server[]`
+  before it binds. A stage 2 server needs a place of its own in `serve`'s order.
+- **Reporting a dead task under `--trim`.** `errormonitor` costs 9 rows of the trim count
+  (`app_spike` read 15 with it and 6 without), all in its printing. The spike writes one
+  `Core.stderr` line and rethrows instead.
+- **HTTP.jl's field checks are internals.** They are pure and reusable, but `_`-prefixed. A stage 2
+  either copies them under a differential test, as the multipart parser was copied (#965), or keeps
+  HTTP.jl pinned with `~` for them.
+- **Buffers grow with the bytes that arrive**, never with a `Content-Length` the client claims.
+- **The first request under the JIT.** The connection loop and the request task are specialized
+  on the app's pipeline type. HTTP.jl's path is in Nitro's precompile workload and the spike's is
+  not, so the spike's first request compiles them (about 560 ms against 20–55 ms). The trimmed
+  executable, where nothing compiles, answers its first request in 0.39–0.43 ms against
+  0.51–0.55 ms.
+- **Not attempted, and owed by a real implementation:** chunked bodies, `100-continue`, pipelined
+  requests in flight, `408`/`431` classification, the drain and the admission caps.
