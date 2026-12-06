@@ -8,7 +8,10 @@
 #
 # Env: SECRETS / AUTH_HEADER as for bench/juliac/realapp/measure.sh (outside the repository; never
 #      printed), PORT (18745), CONCS ("50 500"), CONFIGS (default "main@8,1 main_spike@8,1 main@8,0
-#      main_spike@8,0"), SERVER_CPUS / CLIENT_CPUS (run.sh's), JULIA (julia +1.13).
+#      main_spike@8,0"), SERVER_CPUS / CLIENT_CPUS (run.sh's), JULIA (julia +1.13),
+#      ROUTE_NAMES (default every route below; e.g. "health by_id bearer"), KEEP_JSON=1 (keep every
+#      measured oha JSON report, which carries p99.9 and the latency histogram, under
+#      bench/results/realapp-tp-<stamp>-raw/, as run.sh's KEEP_JSON does).
 # POST /items is left out: every request adds a row, so later rounds would read a bigger table.
 # Results: bench/results/realapp-tp-<stamp>.tsv (gitignored), one line per run.
 set -uo pipefail
@@ -28,6 +31,8 @@ export PORMG_POSTGRES_DRIVER=Postgres
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT="$ROOT/bench/results"; mkdir -p "$OUT"
 RESULT="$OUT/realapp-tp-$STAMP.tsv"
+RAW="$OUT/realapp-tp-$STAMP-raw"
+[ "${KEEP_JSON:-0}" = 1 ] && mkdir -p "$RAW"
 ITEM='{"name":"widget","category":"tools","quantity":3}'
 AUTH="$(sed 's/^Authorization: //' "$AUTH_HEADER")"
 # name|method|path|body|expected status
@@ -74,9 +79,13 @@ for round in $(seq 1 "$ROUNDS"); do
     echo "round $round: $side @ $threads (pid $spid), rss at rest ${rest} MiB, load $(cut -d' ' -f1-3 /proc/loadavg)"
     for r in "${ROUTES[@]}"; do
       IFS='|' read -r name method path body want <<<"$r"
+      if [ -n "${ROUTE_NAMES:-}" ]; then
+        case " $ROUTE_NAMES " in *" $name "*) ;; *) continue ;; esac
+      fi
       oha_run 2s 50 "$method" "$path" "$body" >/dev/null           # warm
       for c in $CONCS; do
         js=$(oha_run "$DUR" "$c" "$method" "$path" "$body")
+        [ "${KEEP_JSON:-0}" = 1 ] && printf '%s\n' "$js" > "$RAW/r$round-$side-$threads-$name-c$c.json"
         rps=$(jq -r '.summary.requestsPerSec | floor' <<<"$js")
         p50=$(jq -r '(.latencyPercentiles.p50 // 0) * 1000 | . * 100 | floor / 100' <<<"$js")
         p99=$(jq -r '(.latencyPercentiles.p99 // 0) * 1000 | . * 100 | floor / 100' <<<"$js")

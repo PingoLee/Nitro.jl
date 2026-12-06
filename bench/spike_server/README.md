@@ -1,6 +1,6 @@
 # The stage 2 spike: a minimal HTTP/1.1 server on Reseau (#1017)
 
-`SpikeServer.jl` is the measurement #967 asked for before stage 2 of #964: a minimal HTTP/1.1
+`SpikeServer` (`src/SpikeServer.jl`) is the measurement #967 asked for before stage 2 of #964: a minimal HTTP/1.1
 server on Reseau, serving the pipeline Nitro's `serve` builds, measured against HTTP.jl's server on
 the same app. **It is not an implementation and is not meant to merge.** Nothing here is written to
 last, nothing in `src/` changes, and it binds `127.0.0.1` only. It has no hardening of any kind.
@@ -8,26 +8,53 @@ last, nothing in `src/` changes, and it binds `127.0.0.1` only. It has no harden
 ## How it plugs in
 
 `serve(app; handler = h)` calls `h(pipeline)` once with the pipeline it built
-(`_serve_listener`, `src/core/lifecycle.jl`). `SpikeServer.capture(port)` is such an `h`. It starts
+(`_serve_listener`, `src/core/lifecycle.jl`). `SpikeServer.capture(port; app)` is such an `h`. It starts
 the spike's listener on `127.0.0.1:port` with that pipeline, and returns a stream handler for
 HTTP.jl's own listener that answers `503`. Pass `port = 0` to `serve`, so that listener binds an
 ephemeral port nobody uses. Everything `serve` does still happens: the lifecycle, the startup
 hooks, the middleware, the App's configuration.
 
 ```julia
-include("bench/spike_server/SpikeServer.jl")
-serve(app; host = "127.0.0.1", port = 0, async = true, handler = SpikeServer.capture(8080))
+push!(LOAD_PATH, "bench/spike_server")      # its own project, stacked on the active one
+using SpikeServer
+serve(app; host = "127.0.0.1", port = 0, async = true, handler = SpikeServer.capture(8080; app))
 # serve(read_header_timeout = 0, idle_timeout = 0)'s counterpart:
-serve(app; port = 0, handler = SpikeServer.capture(8080; timeouts = false))
+serve(app; port = 0, handler = SpikeServer.capture(8080; app, timeouts = false))
 ```
+
+It is a package so that its connection loop is in a package image, as HTTP.jl's is in Nitro's
+(#827). The entries below load it from its own project stacked on `LOAD_PATH`, so no shared bench
+environment changes; `bench/spike_server/Manifest.toml` is not needed for that and is not tracked.
 
 The entries that use it:
 
 | Entry | What it serves | Run |
 |---|---|---|
 | `bench/socket/server.jl`, `MODE=spike` / `MODE=spike_notimeouts` | the socket bench's routes (`/plaintext`, …), as `MODE=nitro` / `nitro_notimeouts` | `bench/socket/run.sh "nitro spike"`; `MODE=spike bench/socket/first_request.sh` |
-| `bench/juliac/realapp/main_spike.jl` | the #744 realapp, unchanged | `JIT_ENTRY=main_spike bench/juliac/realapp/measure.sh check jit` |
+| `bench/juliac/realapp/main_spike.jl` | the #744 realapp, unchanged, with `RealAppSpike` (below) loaded | `JIT_ENTRY=main_spike bench/juliac/realapp/measure.sh check jit` |
 | `bench/juliac/app_spike.jl` | the minimal juliac app | `ENTRY=app_spike bench/juliac/build.sh unsafe-warn` |
+
+## Precompilation
+
+The spike gets what HTTP.jl's side gets, no more:
+
+| HTTP.jl's side | The spike's side |
+|---|---|
+| Nitro's workload compiles HTTP.jl's listener for a default `serve` (`_precompile_listener`, src/precompile.jl), by signature | `SpikeServer`'s workload serves two requests over loopback, one with a body and one without, through a throwaway `App` at `serve`'s defaults, then closes the listener and waits for every task it started. Each blocking step has a 30 s deadline, as Reseau's own workload has, so a loopback that does not answer fails the precompile instead of hanging it |
+| `Nitro.precompile_server(app; middleware = …)` compiles HTTP.jl's listener for an app's own server type, by signature (#827) | `SpikeServer.precompile_spike(app; middleware = …)` does the same for the spike's start task, accept loop, connection loop and request task, and the response write for every body type |
+| The realapp's workload calls `precompile_server(wapp; middleware = (workers, ready))` | `RealAppSpike` (`bench/juliac/realapp/spike/`), loaded only by `main_spike.jl`, calls `precompile_spike` with the same arguments |
+
+Two things made it possible:
+
+- **The tasks the spike starts run callable structs** (`StartTask`, `AcceptTask`, `ConnTask`,
+  `HandleTask`), not closures, so their types can be named in `precompile`. Nitro names the body
+  its own spawn runs (`_handle_reporting`) for the same reason.
+- **`precompile_spike` builds the pipeline with `_serve_listener_for`**, the function
+  `precompile_server` reads, with a `handler` that records it, so its type is the one `serve` builds.
+
+`precompile_spike` also compiles HTTP.jl's listener for the spike's `Stub` handler, because `serve`
+still opens that listener on an ephemeral port. That is the seam's cost, not the spike's, and a
+stage 2 server would not pay it.
 
 ## What it does
 
@@ -111,9 +138,11 @@ response is read through `Types.with_response`, unchanged. Only two things are t
   HTTP.jl pinned with `~` for them.
 - **Buffers grow with the bytes that arrive**, never with a `Content-Length` the client claims.
 - **The first request under the JIT.** The connection loop and the request task are specialized
-  on the app's pipeline type. HTTP.jl's path is in Nitro's precompile workload and the spike's is
-  not, so the spike's first request compiles them (about 560 ms against 20–55 ms). The trimmed
-  executable, where nothing compiles, answers its first request in 0.39–0.43 ms against
-  0.51–0.55 ms.
+  on the app's pipeline type, so a server outside Nitro's package image compiles them on its first
+  request: about 560 ms in the first run, against 20–55 ms for HTTP.jl. With the workload and
+  `precompile_spike` above, the first request compiles only what HTTP.jl's compiles (the route's
+  own leaf; `--trace-compile` shows the same statements on both sides, route by route). A stage 2
+  server has to be in Nitro's workload, and needs a `precompile_server` counterpart for apps with
+  their own middleware.
 - **Not attempted, and owed by a real implementation:** chunked bodies, `100-continue`, pipelined
   requests in flight, `408`/`431` classification, the drain and the admission caps.
