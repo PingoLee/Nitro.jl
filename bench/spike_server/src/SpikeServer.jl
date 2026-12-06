@@ -61,6 +61,9 @@ capture(port::Integer; app::Nitro.App, timeouts::Bool = true) = Capture(Int(port
 # Every task the spike starts runs a callable struct, not a closure, so that its type can be named
 # in `precompile_spike` (a `@spawn` closure's type has no name to give `precompile`). Nitro names
 # the body its spawn runs for the same reason (`_handle_reporting`, `_precompile_listener`).
+# Each one subtypes `Function`: `juliac --trim` compiles what `Task(f)` will call only when `f` is a
+# `Function`, as a closure is; a plain struct left the spike's tasks out of the image, and the
+# trimmed executable never listened.
 struct Capture
     port::Int
     app::Nitro.App
@@ -90,7 +93,7 @@ function spawn!(f, pool::Symbol)::Task
     return task
 end
 
-struct StartTask{P}
+struct StartTask{P} <: Function
     app::Nitro.App
     pipeline::P
     port::Int
@@ -126,9 +129,13 @@ end
 
 # `errormonitor`'s job, without its printing machinery, which a trimmed image cannot verify (it
 # added 9 rows to the verifier's count of a spike-served app): a task that fails says so in one line.
-failed(what::String, err) = println(Core.stderr, "spike: the ", what, " task failed: ", nameof(typeof(err)))
+# One `String`, written once, and `err` unspecialized: `println` over a `Vararg{Any}`, or a call
+# specialized on a caught exception (`Any`), is a row the verifier cannot resolve
+# when the package comes from its image.
+failed(what::String, @nospecialize(err)) =
+    write(Core.stderr, "spike: the " * what * " task failed: " * String(nameof(typeof(err))) * "\n")
 
-struct AcceptTask{P}
+struct AcceptTask{P} <: Function
     listener::TCP.Listener
     pipeline::P
     timeouts::Bool
@@ -162,7 +169,7 @@ function accept_loop(listener::TCP.Listener, pipeline::P, timeouts::Bool) where 
     end
 end
 
-struct ConnTask{P}
+struct ConnTask{P} <: Function
     conn::TCP.Conn
     pipeline::P
     timeouts::Bool
@@ -393,7 +400,7 @@ function run_request!(st::Conn, req::Q, pipeline::P)::Bool where {Q, P}
     return fetch(task)::Bool
 end
 
-struct HandleTask{Q, P}
+struct HandleTask{Q, P} <: Function
     st::Conn
     req::Q
     pipeline::P
@@ -612,10 +619,15 @@ function _workload()
     return nothing
 end
 
-@setup_workload begin
-    @compile_workload begin
-        # The access log is on at `serve`'s defaults; its two lines are not wanted in the output.
-        Base.CoreLogging.with_logger(_workload, Base.CoreLogging.NullLogger())
+# Only while this package's own image is built (`incremental`). A JuliaC build that finds no
+# usable image loads the package from source in the process that generates its output, and the
+# workload's sockets and tasks segfaulted that build.
+if Base.JLOptions().incremental == 1
+    @setup_workload begin
+        @compile_workload begin
+            # The access log is on at `serve`'s defaults; its two lines are not wanted in the output.
+            Base.CoreLogging.with_logger(_workload, Base.CoreLogging.NullLogger())
+        end
     end
 end
 
