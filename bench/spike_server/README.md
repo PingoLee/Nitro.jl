@@ -144,5 +144,16 @@ response is read through `Types.with_response`, unchanged. Only two things are t
   own leaf; `--trace-compile` shows the same statements on both sides, route by route). A stage 2
   server has to be in Nitro's workload, and needs a `precompile_server` counterpart for apps with
   their own middleware.
+- **A task's body in a trimmed image.** `juliac --trim` compiles what `Task(f)` will call only when
+  `f` is a `Function`. A closure is one; the callable structs the spike first used to make its
+  tasks nameable were not, so the trimmed executable built, reported fewer rows (4), and never
+  listened. They subtype `Function` now. A stage 2 server that names its task bodies for
+  precompilation has the same constraint, and a smoke request against the trimmed executable is
+  what catches it, not the count.
+- **A live workload and JuliaC.** A JuliaC build that finds no usable package image loads the
+  package from source in the process that generates its output, so a workload that opens sockets
+  runs there, and it segfaulted the build. The workload runs only while the package's own image is
+  built (`Base.JLOptions().incremental == 1`). Nitro's workload never binds a socket, for a related
+  reason (src/precompile.jl).
 - **Not attempted, and owed by a real implementation:** chunked bodies, `100-continue`, pipelined
   requests in flight, `408`/`431` classification, the drain and the admission caps.
