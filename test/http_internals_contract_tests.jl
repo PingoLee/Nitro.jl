@@ -440,6 +440,34 @@ end
     @test fieldtype(HTTP.Server, :allow_h2c) === Bool
 end
 
+@testset "direct handler call (src/core/lifecycle.jl `_call_handler` method, #1016)" begin
+    # HTTP.jl 2.16 calls the server's handler through `_call_handler`, which reads `invokelatest`
+    # from a run-time `Bool` field: both branches are compiled, and the `Base.invokelatest` one
+    # returns `Any`, so every call after it in HTTP's connection loop was dynamic, and a
+    # `juliac --trim` build carried 30 unresolved rows for it. Nitro adds a method for its own
+    # handler type that calls the handler directly, and passes `invokelatest = false` so the stored
+    # flag says the same thing. A release that renamed `_call_handler` or changed its arguments
+    # would leave Nitro's method unused, with nothing failing but the trim count; this fails first.
+    @test isdefined(HTTP, :_call_handler)
+    @test hasmethod(HTTP.listen!, Tuple{Function, String, Int}, (:invokelatest,))
+    @test fieldtype(HTTP.Server, :invokelatest) === Bool
+    @test Nitro.Core.preprocesskwargs(pairs((;)))[:invokelatest] === false
+
+    app = Nitro.App()
+    listener, _ = Nitro.Core._default_serve_listener(app)
+    S = HTTP.Server{typeof(listener)}
+    # The stream type every server request is handed as, HTTP/1.1 and HTTP/2 alike
+    # (`Stream{false, Request{EmptyBody}}`, see `_precompile_listener`).
+    X = HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}
+    @test which(HTTP._call_handler, Tuple{S, X}).module === Nitro.Core
+    rt = only(Base.return_types(HTTP._call_handler, Tuple{S, X}))
+    @test rt !== Any
+    @test isconcretetype(rt)
+    @test isempty(dynamic_calls(HTTP._call_handler, (S, X)))
+    # Another handler type keeps HTTP's own method: the method is Nitro's type only, not piracy.
+    @test which(HTTP._call_handler, Tuple{HTTP.Server{typeof(identity)}, Any}).module === HTTP
+end
+
 @testset "streamed FIXED body (src/core/transport.jl `_write_fixed_body!`)" begin
     # #377 wrote a known-length streaming body through three HTTP.jl internals, because HTTP/1.1
     # buffered a FIXED stream response whole until `closewrite`. HTTP.jl 2.9 streams it after an
@@ -715,6 +743,34 @@ end
     @test HTTP.SSEEvent("a\rb").data == "a\rb"
 end
 
+end
+
+@testitem "A served listener stores `invokelatest = false` and answers through Nitro's `_call_handler` (#1016)" tags=[:core, :network] setup=[NitroCommon] begin
+    using Test
+    using HTTP
+    using Nitro
+
+    # The unit testset above pins the method and its inferred type; this one pins that a real
+    # `serve` builds the `Server` the method applies to, with the flag Nitro sets, and that a
+    # request is answered through it.
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/ok", req -> "ok"; method = "GET"))
+    port = get_free_port()
+    srv = serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    try
+        @test srv.invokelatest === false
+        @test srv.handler isa Nitro.Core.NitroStreamHandler
+        X = HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}
+        @test which(HTTP._call_handler, Tuple{typeof(srv), X}).module === Nitro.Core
+        resp = HTTP.get("http://$HOST:$port/ok"; status_exception = false)
+        @test resp.status == 200
+        @test String(resp.body) == "ok"
+    finally
+        terminate(app)
+    end
+    # A caller still cannot pass it (#963): Nitro sets it, and the refusal points at `revise`.
+    @test_throws "revise" serve(app; host = HOST, port = get_free_port(), async = true,
+                                show_banner = false, invokelatest = true)
 end
 
 @testitem "A served request's peer is the real socket peer (#410)" tags=[:core, :network] setup=[NitroCommon] begin

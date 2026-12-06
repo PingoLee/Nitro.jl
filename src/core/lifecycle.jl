@@ -241,6 +241,19 @@ Base.show(io::IO, s::Server{<:NitroStreamHandler}) =
     print(io, "HTTP.Server(", something(s.bound_address, s.address), ")")
 Base.show(io::IO, ::MIME"text/plain", s::Server{<:NitroStreamHandler}) = show(io, s)
 
+# HTTP.jl 2.16 calls the server's handler through `_call_handler`, which reads `invokelatest` from
+# a run-time `Bool` field on the `Server`: `invokelatest ? Base.invokelatest(…) : handler(x)`.
+# HTTP's default is `false` and Nitro passes `false` (`preprocesskwargs`, #1016), but a field read
+# does not fold, so BOTH branches were compiled into the connection loop. The `invokelatest` branch
+# returns `Any`, which made every call after it in `_serve_h1_conn!` and `_handle_h2_stream!`
+# dynamic under the JIT, and gave a `juliac --trim` build 30 rows it cannot verify. This method
+# calls the handler directly for Nitro's own handler type, the same type the `show` above is
+# constrained to, so it is not piracy and no other server changes. A caller cannot ask for
+# `invokelatest` (#963); `serve(revise = …)` reaches the revised world inside the pipeline
+# (`ReviseHandler`). `test/http_internals_contract_tests.jl` pins that this is the method HTTP's
+# loop selects.
+@inline HTTP._call_handler(server::Server{<:NitroStreamHandler}, x) = server.handler(x)
+
 # The stream handler `serve` hands HTTP.jl, built around an assembled pipeline, outermost last:
 # Nitro's `stream_handler` (or a custom `handler`), the per-request spawn, and the
 # `NitroStreamHandler` wrapper that gives it a secret-safe `show`.
@@ -1409,7 +1422,11 @@ function preprocesskwargs(kwargs::Base.Pairs)
     # connection closed. Before 2.9 there was no switch, and Nitro overrode HTTP's private preface
     # probe instead. Written unconditionally: `_validate_allow_h2c` has already refused a caller
     # who asked for anything else.
-    return merge(kw, (allow_h2c = false,))
+    #
+    # `invokelatest = false` (HTTP.jl 2.16), set beside it for the same reason: it is HTTP.jl's
+    # default too, but Nitro states the value its `_call_handler` method relies on (#1016, see
+    # `NitroStreamHandler`). A caller cannot pass it: `_refuse_unforwarded` refuses it (#963).
+    return merge(kw, (allow_h2c = false, invokelatest = false))
 end
 
 # `kw` with `name = default` added, unless the caller passed `name` or `ns_name`. The names travel

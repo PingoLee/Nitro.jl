@@ -149,6 +149,12 @@ trim mistake**, and that includes a `Symbol`. Type the value, then `print` it.
 `cccd14be` with Julia 1.13.2, JuliaC 0.3.12, `--trim=unsafe-warn` and `JULIA_CPU_TARGET=native`
 (§1). The probe answers every request as expected, and the app serves `/plaintext` and `/missing`.
 #867 set both numbers (§3.15). #880, #884, #886 and #889 merged after it without moving either.
+HTTP.jl 2.16.0 took the app to 36 for a week: its `_call_handler` keeps a `Base.invokelatest`
+branch behind a run-time `Bool` on the `Server`, which the verifier does not handle (`trim
+verification not yet implemented for builtin Core.invokelatest`) and which leaves every call after
+it unresolved, whatever the flag's value. Passing `invokelatest = false` alone left 36. Nitro's
+`_call_handler` method for its own handler type brought it back to 6, rebuilt 2026-12-05 with Julia
+1.13.4 and JuliaC 0.3.12, the probe still 15 (#1016).
 A change that moves either total updates this paragraph in the same PR. The weekly `Trim count`
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured

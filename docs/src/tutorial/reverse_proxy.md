@@ -115,7 +115,11 @@ about 10% less, and HTTP.jl alone without Nitro lost the same share. At `--threa
 difference was about 2%. The likely reason, which is inferred and not measured: with an
 interactive thread, every connection is read on that one thread, it is already the limit of such
 a route, and the three deadline changes per request are spent on it. Once a request does real
-work, that share shrinks to nothing measurable, as the database route shows.
+work, that share shrinks to nothing measurable, as the database route shows. Turning off only one
+of the two recovers little on such a route at `--threads=8,1`: with only `idle_timeout` off it
+served 0.93 of the no-timeouts rate, and with only `read_header_timeout` off 0.91, against 0.90 with
+both on, because the cost is per deadline change on that thread, not per timeout
+([#947](https://github.com/PingoLee/Nitro.jl/issues/947#issuecomment-7439328796)).
 
 The defaults stay on, because they are what stops a client that never finishes its request head
 or never closes an idle connection. Setting both to 0 gains nothing measurable on a route that
