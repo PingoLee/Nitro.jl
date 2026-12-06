@@ -11,6 +11,7 @@
 #   bench/socket/first_request.sh /plaintext 5
 #   FILLER_ROUTES=1000 ROUTE_MW=1 bench/socket/first_request.sh /mw 3   # a large mixed table (#718)
 #   BASE_ROOT=/path/to/other/checkout bench/socket/first_request.sh   # measure that checkout
+#   MODE=spike bench/socket/first_request.sh   # another server.jl mode (default nitro), e.g. the #1017 spike
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -32,7 +33,7 @@ for _ in $(seq 1 "$REPEATS"); do
     exit 1
   fi
   t0=$(date +%s.%N)
-  MODE=nitro PORT="$PORT" julia --project="$PROJECT" --threads=8 "${SERVER_SCRIPT:-$HERE/server.jl}" >/dev/null 2>&1 &
+  MODE="${MODE:-nitro}" PORT="$PORT" julia --project="$PROJECT" --threads=8 "${SERVER_SCRIPT:-$HERE/server.jl}" >/dev/null 2>&1 &
   pid=$!
   up=0
   # UP_TIMEOUT_S (default 300): a stale cache recompiles Nitro first, and a large route table
