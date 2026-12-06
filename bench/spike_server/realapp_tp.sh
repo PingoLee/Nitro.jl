@@ -11,7 +11,9 @@
 #      main_spike@8,0"), SERVER_CPUS / CLIENT_CPUS (run.sh's), JULIA (julia +1.13),
 #      ROUTE_NAMES (default every route below; e.g. "health by_id bearer"), KEEP_JSON=1 (keep every
 #      measured oha JSON report, which carries p99.9 and the latency histogram, under
-#      bench/results/realapp-tp-<stamp>-raw/, as run.sh's KEEP_JSON does).
+#      bench/results/realapp-tp-<stamp>-raw/, as run.sh's KEEP_JSON does), RATE (oha's `-q`, requests
+#      per second across all connections, with `--latency-correction`, as run.sh's RATE: p99 at a
+#      rate both sides sustain, without throughput's own queueing; unset, saturation).
 # POST /items is left out: every request adds a row, so later rounds would read a bigger table.
 # Results: bench/results/realapp-tp-<stamp>.tsv (gitignored), one line per run.
 set -uo pipefail
@@ -55,6 +57,7 @@ oha_run() {   # duration conc method path body -> json
   local args=(-z "$1" -c "$2" -m "$3" --no-tui --disable-compression --output-format json)
   [ -n "$5" ] && args+=(-T application/json -d "$5")
   [ "$4" = /me ] && args+=(-H "Authorization: $AUTH")
+  [ -n "${RATE:-}" ] && args+=(-q "$RATE" --latency-correction)
   taskset -c "$CLIENT_CPUS" oha "${args[@]}" "http://127.0.0.1:$PORT$4" 2>/dev/null
 }
 
