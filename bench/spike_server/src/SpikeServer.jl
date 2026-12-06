@@ -13,7 +13,12 @@ the same `EmptyRequest`/`BytesRequest` it receives from HTTP.jl.
 
 Use it through `serve`'s `handler` keyword, which `serve` calls once with the pipeline it built:
 
-    serve(app; port = 0, handler = SpikeServer.capture(8080))
+    serve(app; port = 0, handler = SpikeServer.capture(8080; app))
+
+It is a package (bench/spike_server/Project.toml) so that its connection loop is in a package image,
+as HTTP.jl's is in Nitro's (#827): the workload at the end of this file serves two requests over
+loopback with a throwaway `App`, and `precompile_spike(app; kwargs...)` compiles the loop for an
+app's own pipeline type, as `Nitro.precompile_server` does for HTTP.jl's.
 
 `serve` still does everything it does (the lifecycle, the startup hooks, the middleware), and its
 own HTTP.jl listener binds an ephemeral port nobody uses. See README.md for what it leaves out.
@@ -22,6 +27,7 @@ module SpikeServer
 
 # Through Nitro, so an environment with only Nitro in it (the realapp's) can load this file.
 using Nitro
+using PrecompileTools: @setup_workload, @compile_workload
 const NC = Nitro.Core
 const HTTP = NC.HTTP
 const IPv4 = NC.IPv4
@@ -50,45 +56,95 @@ listener on `127.0.0.1:port` and returns a stream handler for HTTP.jl's own list
 the spike waits for `app`'s server handle, which `serve` sets once its listener is up, and only then
 binds. A request therefore never reaches the spike before the app has started, as on HTTP.jl.
 """
-function capture(port::Integer; app::Nitro.App, timeouts::Bool = true)
-    return function (pipeline::P) where {P}
-        Threads.@spawn guarded("start") do
-            while app.service.server[] === nothing
-                sleep(0.001)
-            end
-            start!(pipeline, Int(port), timeouts)
-        end
-        return function (stream::HTTP.Stream)
-            HTTP.setstatus(stream, 503)
-            HTTP.startwrite(stream)
-            return nothing
-        end
-    end
+capture(port::Integer; app::Nitro.App, timeouts::Bool = true) = Capture(Int(port), app, timeouts)
+
+# Every task the spike starts runs a callable struct, not a closure, so that its type can be named
+# in `precompile_spike` (a `@spawn` closure's type has no name to give `precompile`). Nitro names
+# the body its spawn runs for the same reason (`_handle_reporting`, `_precompile_listener`).
+struct Capture
+    port::Int
+    app::Nitro.App
+    timeouts::Bool
 end
 
-const LISTENERS = TCP.Listener[]
+# What HTTP.jl's own listener calls. Its type does not depend on the pipeline's, so the listener
+# `serve` still opens is one type for every app served by the spike.
+struct Stub <: Function end   # `parallel_stream_handler` takes a `Function`
+function (::Stub)(stream::HTTP.Stream)
+    HTTP.setstatus(stream, 503)
+    HTTP.startwrite(stream)
+    return nothing
+end
 
-function start!(pipeline::P, port::Int, timeouts::Bool) where {P}
+function (c::Capture)(pipeline::P) where {P}
+    spawn!(StartTask{P}(c.app, pipeline, c.port, c.timeouts), :default)
+    return Stub()
+end
+
+# `Threads.@spawn`'s steps, for a callable that is not a closure.
+function spawn!(f, pool::Symbol)::Task
+    task = Task(f)
+    task.sticky = false
+    Threads._spawn_set_thrpool(task, pool)
+    schedule(task)
+    return task
+end
+
+struct StartTask{P}
+    app::Nitro.App
+    pipeline::P
+    port::Int
+    timeouts::Bool
+end
+function (t::StartTask)()
+    try
+        while t.app.service.server[] === nothing
+            sleep(0.001)
+        end
+        start!(t.pipeline, t.port, t.timeouts)
+    catch err
+        failed("start", err)
+        rethrow()
+    end
+    return nothing
+end
+
+"""
+    start!(pipeline, port, timeouts; quiet = false) -> (listener, accept task)
+
+Bind `127.0.0.1:port` (`0` for an ephemeral port, as the workload uses) and start the accept loop.
+"""
+function start!(pipeline::P, port::Int, timeouts::Bool; quiet::Bool = false) where {P}
     # Loopback only, by construction: there is no address argument.
     listener = TCP.listen(TCP.loopback_addr(port); backlog = 128, reuseaddr = true)
-    push!(LISTENERS, listener)
     # The accept task and every connection task on the `:interactive` pool, as HTTP.jl's
     # `_spawn_interactive` puts them, so the comparison holds the thread layout fixed.
-    task = Threads.@spawn :interactive guarded(() -> accept_loop(listener, pipeline, timeouts), "accept")
-    @info "spike: listening" port interactive = Threads.nthreads(:interactive) timeouts
-    return task
+    task = spawn!(AcceptTask{P}(listener, pipeline, timeouts), :interactive)
+    quiet || @info "spike: listening" port interactive = Threads.nthreads(:interactive) timeouts
+    return listener, task
 end
 
 # `errormonitor`'s job, without its printing machinery, which a trimmed image cannot verify (it
 # added 9 rows to the verifier's count of a spike-served app): a task that fails says so in one line.
-function guarded(f, what::String)
+failed(what::String, err) = println(Core.stderr, "spike: the ", what, " task failed: ", nameof(typeof(err)))
+
+struct AcceptTask{P}
+    listener::TCP.Listener
+    pipeline::P
+    timeouts::Bool
+end
+function (t::AcceptTask)()
     try
-        f()
+        accept_loop(t.listener, t.pipeline, t.timeouts)
     catch err
-        println(Core.stderr, "spike: the ", what, " task failed: ", nameof(typeof(err)))
+        failed("accept", err)
         rethrow()
     end
+    return nothing
 end
+
+# Connections being served, so the precompile workload can wait for its own to end.
+const OPEN_CONNS = Threads.Atomic{Int}(0)
 
 function accept_loop(listener::TCP.Listener, pipeline::P, timeouts::Bool) where {P}
     while true
@@ -101,8 +157,23 @@ function accept_loop(listener::TCP.Listener, pipeline::P, timeouts::Bool) where 
             sleep(0.005)
             continue
         end
-        Threads.@spawn :interactive serve_conn(conn, pipeline, timeouts)
+        Threads.atomic_add!(OPEN_CONNS, 1)
+        spawn!(ConnTask{P}(conn, pipeline, timeouts), :interactive)
     end
+end
+
+struct ConnTask{P}
+    conn::TCP.Conn
+    pipeline::P
+    timeouts::Bool
+end
+function (t::ConnTask)()
+    try
+        serve_conn(t.conn, t.pipeline, t.timeouts)
+    finally
+        Threads.atomic_sub!(OPEN_CONNS, 1)
+    end
+    return nothing
 end
 
 mutable struct Conn
@@ -316,11 +387,18 @@ end
 # The pipeline on a request task of its own, as Nitro's `parallel_stream_handler` runs it, and the
 # response written there, as Nitro's `_send_response!` writes it (on the request's task, #453).
 # Returns whether the connection stays open.
-function run_request!(st::Conn, req, pipeline::P)::Bool where {P}
+function run_request!(st::Conn, req::Q, pipeline::P)::Bool where {Q, P}
     NC.setip!(req, st.ip)
-    task = Threads.@spawn handle(st, req, pipeline)
+    task = spawn!(HandleTask{Q, P}(st, req, pipeline), :default)
     return fetch(task)::Bool
 end
+
+struct HandleTask{Q, P}
+    st::Conn
+    req::Q
+    pipeline::P
+end
+(t::HandleTask)()::Bool = handle(t.st, t.req, t.pipeline)
 
 function handle(st::Conn, req, pipeline::P)::Bool where {P}
     result = pipeline(req)
@@ -404,6 +482,141 @@ function write_error!(st::Conn, status::Int)::Nothing
     catch
     end
     return nothing
+end
+
+# ── Precompilation (#1017, follow-up run) ─────────────────────────────────────────────────────
+
+# The pipeline `serve(app; kwargs...)` would hand the spike, built by the same function
+# `Nitro.precompile_server` reads (`_serve_listener_for`), so its type is the one `serve` builds.
+# `handler` is the one keyword it sets: a recorder that keeps the pipeline and returns the `Stub`,
+# as `Capture` does, so the HTTP.jl listener it returns is the type `serve` opens too.
+struct Recorder
+    pipeline::Base.RefValue{Any}
+end
+(r::Recorder)(pipeline) = (r.pipeline[] = pipeline; Stub())
+
+function pipeline_for(app::Nitro.App; kwargs...)
+    rec = Recorder(Ref{Any}(nothing))
+    listener, stub = NC._serve_listener_for(app; kwargs..., handler = rec)
+    return rec.pipeline[], listener, stub
+end
+
+# The body types `Types.with_response` dispatches over, as `_precompile_listener` lists them.
+const BODY_TYPES = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
+                    HTTP.BytesBody{NC.Types.RangeBytes}, NC.Types.StreamedFileBody, HTTP.SSEStream)
+
+"""
+    precompile_spike(app; kwargs...) -> Bool
+
+Compile, without running, what the spike runs for `serve(app; kwargs..., handler = capture(…))`:
+its start task, accept loop, connection loop and request task, specialized on that server's
+pipeline type, and the response write for every body type. `Nitro.precompile_server(app; …)` is
+the HTTP.jl side's counterpart, and this takes the same keywords. Nothing is served, no socket is
+opened and no task is started. Returns `false`, as `precompile` does, when a signature no longer
+applies.
+
+It also compiles HTTP.jl's listener for the `Stub` handler, through Nitro's own
+`_precompile_listener`: `serve` still opens that listener on an ephemeral port nobody uses, so it is
+the cost of how the spike plugs in (the seam), not of the spike, and a stage 2 server would not pay
+it.
+"""
+function precompile_spike(app::Nitro.App; kwargs...)::Bool
+    pipeline, listener, stub = pipeline_for(app; kwargs...)
+    return precompile_spike_types(typeof(pipeline)) & NC._precompile_listener(listener, stub)
+end
+
+function precompile_spike_types(::Type{P})::Bool where {P}
+    ok = precompile(Tuple{StartTask{P}})
+    ok &= precompile(start!, (P, Int, Bool))
+    ok &= precompile(Tuple{AcceptTask{P}})
+    ok &= precompile(accept_loop, (TCP.Listener, P, Bool))
+    ok &= precompile(Tuple{ConnTask{P}})
+    ok &= precompile(serve_conn, (TCP.Conn, P, Bool))
+    for Q in (NC.Types.EmptyRequest, NC.Types.BytesRequest)
+        ok &= precompile(run_request!, (Conn, Q, P))
+        ok &= precompile(Tuple{HandleTask{Q, P}})
+        ok &= precompile(handle, (Conn, Q, P))
+        ok &= precompile(send!, (Nothing, Conn, Q))
+        for B in BODY_TYPES
+            ok &= precompile(send!, (HTTP.Response{B}, Conn, Q))
+        end
+    end
+    return ok
+end
+
+# The workload: two requests over loopback, one with a body and one without, through a throwaway
+# `App` served at `serve`'s defaults (the shape Nitro's own workload warms for HTTP.jl), then the
+# listener closed and every task it started waited for. Each blocking step has a deadline, as
+# Reseau's own workload has (`6_precompile_workload.jl`), so a loopback that does not answer fails
+# the precompile instead of hanging it. Nothing it starts outlives it: the client and the listener
+# are closed in `finally`, the accept task ends when the listener closes, and the connection task
+# when the second request's `Connection: close` is answered (`OPEN_CONNS` back to 0).
+const WORKLOAD_TIMEOUT_NS = Int64(30_000_000_000)
+
+_workload_get(req) = Nitro.Res.send("ok")
+_workload_post(req) = Nitro.Res.send(string(length(req.body)))
+
+function _workload_wait(done, what::String)
+    Base.timedwait(done, WORKLOAD_TIMEOUT_NS / 1e9; pollint = 0.001) === :ok ||
+        error("SpikeServer workload: timed out waiting for ", what)
+    return nothing
+end
+
+# Read one response's head and its `Content-Length` body from `client` into `buf`.
+function _workload_response!(client::TCP.Conn, buf::Vector{UInt8})::String
+    empty!(buf)
+    chunk = Vector{UInt8}(undef, 4096)
+    while true
+        text = String(copy(buf))
+        e = findfirst("\r\n\r\n", text)
+        if e !== nothing
+            m = match(r"\r\nContent-Length: (\d+)\r\n"i, text)
+            m === nothing && error("SpikeServer workload: a response without Content-Length")
+            length(buf) >= last(e) + parse(Int, m.captures[1]) && return text
+        end
+        n = readbytes!(client, chunk, length(chunk); all = false)
+        n == 0 && error("SpikeServer workload: the connection closed early")
+        append!(buf, view(chunk, 1:n))
+    end
+end
+
+function _workload()
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "",
+                      Nitro.path("/w", _workload_get; method = "GET"),
+                      Nitro.path("/w", _workload_post; method = "POST"))
+    precompile_spike(app) || error("SpikeServer.precompile_spike: a signature no longer applies")
+    pipeline, _, _ = pipeline_for(app)
+    listener, task = start!(pipeline, 0, true; quiet = true)
+    try
+        port = Int((TCP.addr(listener)::TCP.SocketAddrV4).port)
+        client = TCP.connect("tcp", string("127.0.0.1:", port); timeout_ns = WORKLOAD_TIMEOUT_NS)
+        try
+            TCP.set_deadline!(client, Int64(time_ns()) + WORKLOAD_TIMEOUT_NS)
+            buf = UInt8[]
+            write(client, "GET /w HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            startswith(_workload_response!(client, buf), "HTTP/1.1 200") ||
+                error("SpikeServer workload: GET was not answered 200")
+            write(client, "POST /w HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n" *
+                          "Connection: close\r\n\r\nhello")
+            startswith(_workload_response!(client, buf), "HTTP/1.1 200") ||
+                error("SpikeServer workload: POST was not answered 200")
+        finally
+            close(client)
+        end
+    finally
+        close(listener)
+        _workload_wait(() -> istaskdone(task), "the accept task")
+        _workload_wait(() -> OPEN_CONNS[] == 0, "the connection task")
+    end
+    return nothing
+end
+
+@setup_workload begin
+    @compile_workload begin
+        # The access log is on at `serve`'s defaults; its two lines are not wanted in the output.
+        Base.CoreLogging.with_logger(_workload, Base.CoreLogging.NullLogger())
+    end
 end
 
 end # module

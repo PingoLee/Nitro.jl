@@ -2,7 +2,9 @@
 # trim verifier's count of a server on each side: `ENTRY=app_spike bench/juliac/build.sh unsafe-warn`
 # against `ENTRY=app`. Only `/plaintext` and `serve`'s defaults, as app.jl with no knobs set.
 using Nitro
-include(joinpath(@__DIR__, "..", "spike_server", "SpikeServer.jl"))
+# The spike's own project, stacked on this one (bench/spike_server/Project.toml, #1017).
+push!(LOAD_PATH, joinpath(@__DIR__, "..", "spike_server"))
+using SpikeServer
 
 const PLAINTEXT = "Hello, World!"
 const app = App()
