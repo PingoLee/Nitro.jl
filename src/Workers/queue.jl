@@ -519,24 +519,56 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
     return task_info
 end
 
+# The waits between the attempts of a completing write that throws (#1015): three attempts in all,
+# about one blink of a store. Not configurable: nobody has asked for a knob.
+const _COMPLETING_WRITE_WAITS = (0.1, 1.0)
+
 # Write the outcome of a callback that RETURNED (#918), under a catch of its own, so a store that
-# throws here can never be read as the callback failing and retried.
+# throws here can never be read as the callback failing and retried. The callback is never run
+# again; only the WRITE is retried (#1015).
 #
 # - `process_exiting()` first, for the reason `_run_attempts!`'s catch gives (#807): no write, no
-#   log, and the record stays `RUNNING` as a crash would leave it.
+#   retry, no log, and the record stays `RUNNING` as a crash would leave it.
 # - The three `is_unrecoverable` exceptions are recorded `FAILED` and never rethrown, on every path,
 #   the consumer's included: #367's terminal arm, which is what reached them when this write sat
-#   inside the attempt's `try`. See that function's site table (src/errors.jl).
-# - Anything else is `on_complete_failed`'s to decide.
+#   inside the attempt's `try`. See that function's site table (src/errors.jl). Never retried.
+# - Anything else is tried again, up to `_COMPLETING_WRITE_WAITS` more times, after a wait that a
+#   cancel or a drain ends early (`_backoff_wait`). The most common cause is a store that blinked (a
+#   dropped connection, a failover), which a second write gets through. A deterministic failure (a
+#   result the store cannot serialize) costs those waits and ends where it ended before the retry:
+#   core cannot tell the two apart without naming the store's types, and a bounded retry need not.
+#   One `Warn` line per retried write, with the attempt and the exception type's NAME, as the stored
+#   message has it (`_unstored_outcome_message`): not `loggable(e)`, whose text is the exception's
+#   message, which a store's error can fill with stored values. The last failure is logged in full
+#   by `on_complete_failed`, as before.
+# - A retry after a write that committed and THEN threw loses `_finish_task!`'s `run_id`-fenced CAS
+#   from `(PENDING, RUNNING)`. Every store answers a lost CAS with `false` (the contract's
+#   `try_transition!`), and `_finish_task!` then returns the stored record without throwing, so the
+#   retry returns the `COMPLETED` record that stands, and nothing is logged as a failure.
+# - What is left after the last attempt, or after a cancel or a drain cut the wait short, is
+#   `on_complete_failed`'s to decide. It runs inside the `catch`, as before: the unstored-outcome
+#   path reads `catch_backtrace()`. That is also why the wait is inside the `catch`.
 function _record_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, result,
                           on_complete::Function, on_complete_failed::Function)
-    try
-        return on_complete(task_info, result)
-    catch error
-        process_exiting() && return task_info
-        unwrapped = _unwrap_exception(error)
-        is_unrecoverable(unwrapped) && return _record_unstored_outcome!(runtime, task_info, unwrapped)
-        return on_complete_failed(task_info, unwrapped)
+    attempt = 1
+    while true
+        try
+            return on_complete(task_info, result)
+        catch error
+            process_exiting() && return task_info
+            unwrapped = _unwrap_exception(error)
+            is_unrecoverable(unwrapped) && return _record_unstored_outcome!(runtime, task_info, unwrapped)
+            if attempt <= length(_COMPLETING_WRITE_WAITS)
+                @warn "Nitro.Workers: a run's completing write failed; retrying it" task_id = task_info.id attempt exception_type = nameof(typeof(unwrapped))
+                _backoff_wait(task_info, _COMPLETING_WRITE_WAITS[attempt])
+                process_exiting() && return task_info
+                if _settled_cause(task_info) === :none
+                    attempt += 1
+                    continue
+                end
+            end
+            return on_complete_failed(task_info, unwrapped)
+        end
     end
 end
 
@@ -547,11 +579,10 @@ end
 _unstored_outcome_message(e) =
     string("The callback returned, but its outcome could not be stored (", nameof(typeof(e)), ")")
 
-# Record `FAILED` once for a callback that returned but whose completing write threw (#918). Never
-# retried: core cannot tell a transient store failure from a deterministic one (a result the store
-# cannot serialize fails the same way every time) without naming the store's types, so it does not
-# guess. The write is `_finish_task!`'s `run_id`-fenced CAS from `(PENDING, RUNNING)`, so when the
-# completing write committed and THEN threw, this one loses and the `COMPLETED` record stands.
+# Record `FAILED` once for a callback that returned but whose completing write threw (#918), after
+# `_record_outcome!` has retried that write (#1015). This write is not retried itself. It is
+# `_finish_task!`'s `run_id`-fenced CAS from `(PENDING, RUNNING)`, so when a completing write
+# committed and THEN threw, this one loses and the `COMPLETED` record stands.
 #
 # When this write throws too, the record is left `RUNNING` and nothing escapes: the run is over,
 # its caller's `finally` deregisters its handle, and `recover_zombie_tasks!` reads exactly that as a
