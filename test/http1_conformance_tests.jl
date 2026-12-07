@@ -72,10 +72,12 @@ converter = read(joinpath(HTTP1_HELPERS, "convert_llhttp.jl"), String)
 # Every listed divergence names a case.
 @test isempty(setdiff(keys(HTTPJL_DIVERGES), vcat(ids, llids)))
 # The cases' bytes are written as escapes, never raw: git's autocrlf (the repository is developed
-# on Windows) would rewrite a raw CR or LF, which are the bytes the corpora exist to test. No helper
-# holds a raw CR, and no string literal in them spans a line.
+# on Windows, and CI's Windows checkout turns LF line endings into CRLF) would rewrite a raw CR or
+# LF, which are the bytes the corpora exist to test. So no helper holds a CR other than one ending
+# a line, and no string literal in them spans a line.
 for f in readdir(HTTP1_HELPERS)
-    @test (f, 0x0d in read(joinpath(HTTP1_HELPERS, f))) == (f, false)
+    text = read(joinpath(HTTP1_HELPERS, f), String)
+    @test (f, occursin(r"\r(?!\n)", text)) == (f, false)
 end
 end
 
