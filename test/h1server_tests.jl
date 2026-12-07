@@ -24,7 +24,7 @@ include(joinpath(H1_HELPERS, "http1", "verdict.jl"))
 include(joinpath(H1_HELPERS, "http1", "corpus_smuggling.jl"))
 include(joinpath(H1_HELPERS, "http1", "httpjl_diverges.jl"))
 
-export NC, HTTP, h1_exchange, h1_statuses, fixture_app, serve_both, stop_both, both, CORPUS_SMUGGLING,
+export NC, HTTP, free_port, h1_exchange, h1_statuses, fixture_app, serve_both, stop_both, both, CORPUS_SMUGGLING,
        HTTPJL_DIVERGES, input_bytes, Refused, H1_LOOP_DIFFERS, FIXTURE_FILE, FIXTURE_BYTES
 
 # A file under the static mount's streaming threshold, so both servers answer it from memory
@@ -58,14 +58,8 @@ function fixture_app(dir::String)
     return app
 end
 
-"""
-    serve_both(app; max_body_bytes, read_header_timeout, idle_timeout) -> (http_port, h1)
-
-Serve `app` with `serve` (HTTP.jl) and with `_listen_h1` (Nitro), at the same limits and
-timeouts, each on its own loopback port.
-"""
-function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real = 5.0,
-                    idle_timeout::Real = 5.0)
+"A loopback port nothing listens on, for `serve`, which takes no port 0."
+function free_port()
     # From the OS's entropy, not the test RNG, which every item starts from one fixed seed (#764):
     # two parallel runs would otherwise try the same ports in the same order.
     port = 0
@@ -77,6 +71,18 @@ function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real =
         catch
         end
     end
+    return port
+end
+
+"""
+    serve_both(app; max_body_bytes, read_header_timeout, idle_timeout) -> (http_port, h1)
+
+Serve `app` with `serve` (HTTP.jl) and with `_listen_h1` (Nitro), at the same limits and
+timeouts, each on its own loopback port.
+"""
+function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real = 5.0,
+                    idle_timeout::Real = 5.0)
+    port = free_port()
     Nitro.Core.serve(app; port, host = "127.0.0.1", async = true, show_banner = false, access_log = nothing,
                      max_body_bytes, read_header_timeout, idle_timeout)
     pipeline = NC._pipeline_for(app; access_log = nothing)
@@ -331,6 +337,28 @@ end
         close(sock)
     finally
         close(s)
+    end
+end
+
+@testset "write_timeout bounds a write the client does not read: HTTP.jl's server, the same test" begin
+    # The test above, against `serve` (HTTP.jl 2.16's loop), to tell a gap in Nitro's loop from one
+    # both loops share: the same 64 MiB body, the same 0.3 s write deadline, idle timeout off, a
+    # client that never reads, and the same wait for HTTP.jl's tracked connections to reach 0.
+    big = repeat("w", 64 * 1024 * 1024)
+    app3 = Nitro.App()
+    Nitro.urlpatterns(app3, "", Nitro.path("/big", req -> big; method = "GET"))
+    port = free_port()
+    Nitro.Core.serve(app3; port, host = "127.0.0.1", async = true, show_banner = false, access_log = nothing,
+                     write_timeout = 0.3, idle_timeout = 0)
+    try
+        server = app3.service.server[].server
+        sock = Sockets.connect(Sockets.localhost, port)
+        write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
+        @test wait_for(() -> !isempty(HTTP._server_conns(server)))
+        @test wait_for(() -> isempty(HTTP._server_conns(server)); limit = 20.0)
+        close(sock)
+    finally
+        Nitro.Core.terminate(app3)
     end
 end
 
