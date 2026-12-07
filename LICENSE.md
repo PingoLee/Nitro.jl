@@ -23,7 +23,8 @@ SOFTWARE.
 
 
 Portions of `src/utilities/multipart.jl` (the multipart/form-data parser), of
-`src/routetree.jl` (the route tree's matching rules), of `test/multipart_parser_tests.jl` and of
+`src/routetree.jl` (the route tree's matching rules), of `src/utilities/http1parser.jl` (the
+HTTP/1.1 request parser's checks), of `test/multipart_parser_tests.jl` and of
 `test/.helpers/http1/verdict.jl` (the header-joining rule the conformance verdict applies) are
 ported from HTTP.jl, which is licensed under the MIT "Expat" License:
 

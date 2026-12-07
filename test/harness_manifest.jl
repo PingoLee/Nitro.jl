@@ -91,6 +91,7 @@ const TEST_FILES = [
     "bodyparser_tests.jl",
     "multipart_parser_tests.jl",
     "http1_conformance_tests.jl",
+    "http1_parser_tests.jl",
     "max_body_bytes_tests.jl",
     "max_fields_tests.jl",
     "ergonomics_tests.jl",
