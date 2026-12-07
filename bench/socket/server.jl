@@ -165,11 +165,20 @@ const MARK_REQ    = VARIANT_SET && MARK_HANDLERS
 const MQ_VALIDATE = VARIANT_SET && MULTIQ_VALIDATE && MULTIQ_FIFO
 
 const MODE       = get(ENV, "MODE", "nitro")
-const NITRO_MODE = MODE in ("nitro", "nitro_log", "nitro_notimeouts")
+# `spike` / `spike_notimeouts` (#1017): the same app and `serve` call as `nitro` /
+# `nitro_notimeouts`, served by the bench/spike_server package on PORT instead of HTTP.jl's server.
+const SPIKE_MODE = MODE in ("spike", "spike_notimeouts")
+const NITRO_MODE = MODE in ("nitro", "nitro_log", "nitro_notimeouts") || SPIKE_MODE
 
 # Only where it is used, so a `bare_*` process has no Nitro in it at all: `rss.sh` reports that
 # mode as the HTTP.jl-only floor (#451), and a loaded-but-idle Nitro would be counted in it.
 NITRO_MODE && @eval using Nitro
+# The spike is a package with its own precompile workload, as HTTP.jl's server path is in Nitro's
+# (#1017): loaded from its own project, stacked on this one, so bench/Project.toml does not change.
+if SPIKE_MODE
+    push!(LOAD_PATH, joinpath(@__DIR__, "..", "spike_server"))
+    @eval using SpikeServer
+end
 # NITRO_WAKE_GUARD=0 (#609): `serve()` holds no wake guard on any version. On a 1.13.x the gate
 # (`_needs_wake_guard`, src/context.jl) covers, `serve()` holds its own never-firing Timer, so
 # without this `wake.sh`'s `<ch>/event/0` config still has a live Timer and passes vacuously.
@@ -750,8 +759,10 @@ function start_nitro()
             probe_done!(rec)
         end
     end)
-    serve(app; host = "127.0.0.1", port = PORT, async = true, show_banner = false,
-          access_log = ACCESS_LOG, (PROBE ? probed : (;))...,
+    # The spike takes PORT; `serve`'s own HTTP.jl listener then binds an ephemeral port nobody uses.
+    spiked = SPIKE_MODE ? (; handler = SpikeServer.capture(PORT; app, timeouts = MODE == "spike")) : (;)
+    serve(app; host = "127.0.0.1", port = SPIKE_MODE ? 0 : PORT, async = true, show_banner = false,
+          access_log = ACCESS_LOG, (PROBE ? probed : (;))..., spiked...,
           (MODE == "nitro_notimeouts" ? (; read_header_timeout = 0, idle_timeout = 0) : (;))...)
     return app
 end
@@ -1040,7 +1051,7 @@ handle = NITRO_MODE ? start_nitro() :
          MODE == "bare_timeouts" ? start_bare(true; timeouts = true) :
          MODE == "bare_nospawn" ? start_bare(false) :
          MODE == "bare_pool"    ? start_bare_pool() :
-         error("unknown MODE=$(MODE): expected nitro, nitro_log, nitro_notimeouts, bare_spawn, bare_marked, bare_marked_listen, bare_scoped, bare_timeouts, bare_nospawn or bare_pool")
+         error("unknown MODE=$(MODE): expected nitro, nitro_log, nitro_notimeouts, spike, spike_notimeouts, bare_spawn, bare_marked, bare_marked_listen, bare_scoped, bare_timeouts, bare_nospawn or bare_pool")
 
 @info "bench: serving" MODE PORT threads = Threads.nthreads() interactive = Threads.nthreads(:interactive) variant = get(ENV, "VARIANT", "") marked = MARK_REQ load_order = LOAD_ORDER
 PROFILE_S > 0 && Threads.@spawn profile_window()

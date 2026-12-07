@@ -5,6 +5,7 @@
 # i.e. exactly what the precompile workload did not cache.
 #
 # Usage: bench/socket/trace_first_request.sh [route]
+#        MODE=spike bench/socket/trace_first_request.sh   # another server.jl mode (default nitro), e.g. #1017
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -18,7 +19,7 @@ if [ -n "$(ss -Hltn "sport = :$PORT")" ]; then     # not `| grep -q`: pipefail +
   exit 1
 fi
 
-MODE=nitro PORT="$PORT" julia --project="$ROOT/bench" --threads=8 --trace-compile="$TRACE" \
+MODE="${MODE:-nitro}" PORT="$PORT" julia --project="$ROOT/bench" --threads=8 --trace-compile="$TRACE" \
   "$HERE/server.jl" >/dev/null 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null' EXIT
