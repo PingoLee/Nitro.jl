@@ -130,6 +130,17 @@ function build_corpus_smuggling()
     bad("reqline/target-no-scheme", "GET example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n", 400, :bad_target, "RFC 9112 §3.2")
     bad("reqline/target-ftp-scheme", "GET ftp://example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n", 400, :bad_target,
         "RFC 9112 §3.2.2 (http and https only)")
+    let s = "GET http://[::1]:8080/x HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n"
+        ok("reqline/absolute-form-ipv6", s, "GET", "http://[::1]:8080/x", "RFC 9112 §3.2.2, RFC 3986 §3.2.2 (IP-literal)";
+           headers = ["Host" => "[::1]:8080"])
+    end
+    bad("reqline/absolute-form-bad-ipv6", "GET http://[::1:]:8080/x HTTP/1.1\r\nHost: example.com\r\n\r\n", 400, :bad_target,
+        "RFC 3986 §3.2.2 (IPv6address)")
+    bad("reqline/absolute-form-ipv6-two-elisions", "GET http://[1::2::3]/x HTTP/1.1\r\nHost: example.com\r\n\r\n", 400, :bad_target,
+        "RFC 3986 §3.2.2 (one \"::\" at most)")
+    bad("reqline/absolute-form-userinfo", "GET http://user:pw@example.com/x HTTP/1.1\r\nHost: example.com\r\n\r\n", 400, :bad_target,
+        "RFC 9110 §4.2.4 (a recipient SHOULD treat userinfo in an http URI as an error)";
+        choice = "refused (HTTP.jl accepts it and drops the userinfo)")
     bad("reqline/empty-line-first", "\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400, :bad_request_line,
         "RFC 9112 §2.2 (SHOULD ignore one empty line)";
         choice = "refused: HTTP.jl does, and no client this server faces sends a leading CRLF")

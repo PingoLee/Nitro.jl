@@ -28,8 +28,8 @@
 #       R3 after a request that closes the connection the rest is never parsed: `Closed(rest)`
 #          (llhttp's code 5, "data after Connection: close", is the same verdict);
 #       R4 an HTTP/1.1 request whose head llhttp completes with no `Host` field gets
-#          `Host: llhttp.test` inserted right after its request line, and llhttp's offsets move
-#          with it. llhttp does not check Host (a server rule, RFC 9112 §3.2, which corpus 1
+#          `Host: llhttp.test` (for an absolute-form target, the target's own authority) inserted
+#          right after its request line, and llhttp's offsets move with it. llhttp does not check Host (a server rule, RFC 9112 §3.2, which corpus 1
 #          covers); without the insertion most vectors would test only the missing-Host 400;
 #   - finally `LLHTTP_OVERRIDES` (llhttp_overrides.jl) replaces the verdict of named cases where the
 #     strict policy refuses what llhttp accepts or the other way round, each with its reason.
@@ -134,8 +134,6 @@ mutable struct Building
 end
 Building() = Building("", "", "", 0, 0, Pair{String,String}[], Pair{String,String}[], UInt8[], UInt8[], false, false, 0, -1, UInt8[])
 
-const INSERTED_HOST = "Host: llhttp.test\r\n"
-
 function parse_log(log::Vector{String})
     evs = Tuple{Int,Int,String}[]
     for l in log
@@ -147,15 +145,19 @@ function parse_log(log::Vector{String})
 end
 
 """
-R4's insertion points: for each request whose head llhttp completes as HTTP/1.1 or later with no
-`Host` field, the offset just past its request line.
+R4's insertions: for each request whose head llhttp completes as HTTP/1.1 or later with no `Host`
+field, the offset just past its request line and the field to insert there: `Host: llhttp.test`,
+or for an absolute-form target, its own authority (userinfo dropped), so the two agree.
 """
 function host_insertions(bytes::Vector{UInt8}, evs)
     points = Int[]
-    start, has_host, v11 = 0, false, false
+    fields = String[]
+    start, has_host, v11, target = 0, false, false, ""
     for (off, len, ev) in evs
         if ev == "message begin"
-            start, has_host, v11 = off, false, false
+            start, has_host, v11, target = off, false, false, ""
+        elseif startswith(ev, "span[url]")
+            target *= String(bytes[off+1:off+len])
         elseif startswith(ev, "span[version]")
             v = String(bytes[off+1:off+len])
             v11 = (parse(Int, v[1:1]), parse(Int, v[3:3])) >= (1, 1)
@@ -165,10 +167,12 @@ function host_insertions(bytes::Vector{UInt8}, evs)
             if v11 && !has_host
                 lf = findnext(==(0x0a), bytes, start + 1)
                 push!(points, lf)   # a 1-based LF index is the 0-based offset just past it
+                m = match(r"^[A-Za-z]+://(?:[^/?#@]*@)?([^/?#]+)", target)
+                push!(fields, "Host: " * (m === nothing ? "llhttp.test" : String(m[1])) * "\r\n")
             end
         end
     end
-    return points
+    return points, fields
 end
 
 """
@@ -180,17 +184,16 @@ function llhttp_verdict(orig::Vector{UInt8}, log::Vector{String})
     any(startswith(l, "/") for l in log) && return (orig, "a log written as a regex", String[])
     evs = parse_log(log)
     rules = String[]
-    points = host_insertions(orig, evs)
+    points, inserts = host_insertions(orig, evs)
     bytes = copy(orig)
-    for p in reverse(points)
-        splice!(bytes, p+1:p, codeunits(INSERTED_HOST))
+    for j in reverse(eachindex(points))
+        splice!(bytes, points[j]+1:points[j], codeunits(inserts[j]))
     end
     isempty(points) || push!(rules, "R4")
-    k = sizeof(INSERTED_HOST)
-    remap(off) = off + k * count(<=(off), points)
+    remap(off) = off + sum((sizeof(inserts[j]) for j in eachindex(points) if points[j] <= off); init = 0)
     msgs = Msg[]
     b = nothing
-    inserted = false
+    inserted = ""
     last_end = 0
     span(off, len) = bytes[off+1:off+len]
     flush_field!(b) = if !isempty(b.field) || !isempty(b.value)
@@ -208,7 +211,8 @@ function llhttp_verdict(orig::Vector{UInt8}, log::Vector{String})
             end
             b = Building()
             lf = findnext(==(0x0a), orig, off0 + 1)
-            inserted = lf !== nothing && lf in points
+            j = lf === nothing ? nothing : findfirst(==(lf), points)
+            inserted = j === nothing ? "" : inserts[j]
         elseif startswith(ev, "span[method]")
             b.method = String(span(off, len))
         elseif startswith(ev, "span[url]")
@@ -245,7 +249,7 @@ function llhttp_verdict(orig::Vector{UInt8}, log::Vector{String})
             framing = b.flags & F_CHUNKED != 0 ? :chunked : b.flags & F_CONTENT_LENGTH != 0 ? :length : :none
             cl = framing === :length ? b.content_length : Int64(-1)
             ka = (b.major, b.minor) >= (1, 1) ? b.flags & F_CONNECTION_CLOSE == 0 : b.flags & F_CONNECTION_KEEP_ALIVE != 0
-            raw = inserted ? vcat(["Host" => "llhttp.test"], b.fields) : b.fields
+            raw = isempty(inserted) ? b.fields : vcat(["Host" => strip(inserted[7:end])], b.fields)
             fields = fold_fields(norm_fields(raw))
             hv = [last(p) for p in fields if first(p) == "host"]
             push!(msgs, Msg(b.method, b.target, b.major, b.minor, fields, length(hv) == 1 ? hv[1] : nothing,
