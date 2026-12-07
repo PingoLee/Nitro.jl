@@ -141,7 +141,9 @@ response is read through `Types.with_response`, unchanged. Only two things are t
   `Core.stderr` line and rethrows instead.
 - **HTTP.jl's field checks are internals.** They are pure and reusable, but `_`-prefixed. A stage 2
   either copies them under a differential test, as the multipart parser was copied (#965), or keeps
-  HTTP.jl pinned with `~` for them.
+  HTTP.jl pinned with `~` for them. #1021 step 1 took the first road: the spike now reads each head
+  with Nitro's own parser (`Util.parse_request_head!`), resuming over its growing buffer, and no
+  longer calls HTTP.jl's checks.
 - **Buffers grow with the bytes that arrive**, never with a `Content-Length` the client claims.
 - **The first request under the JIT.** The connection loop and the request task are specialized
   on the app's pipeline type, so a server outside Nitro's package image compiles them on its first

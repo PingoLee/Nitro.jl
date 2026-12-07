@@ -5,11 +5,12 @@ The stage 2 spike (#1017, #967): a minimal HTTP/1.1 server on Reseau, serving th
 `serve` builds, so it can be measured against HTTP.jl's server on the same app. A measurement, not
 an implementation: nothing here is written to last, and it binds `127.0.0.1` only.
 
-It owns the listener, the connection loop, the read buffer, the head's line scan and the response
-write. It reuses HTTP.jl's pure field checks (request line, header names and values, `Host`,
-`Content-Length`, the field fold), so it checks what HTTP.jl checks and is not faster for checking
-less. The request is built with Nitro's own `_transport_request` (#921), so the pipeline receives
-the same `EmptyRequest`/`BytesRequest` it receives from HTTP.jl.
+It owns the listener, the connection loop, the read buffer and the response write. It reads each
+request head with Nitro's own HTTP/1.1 parser (`Util.parse_request_head!`, #1021 step 1), which
+ports HTTP.jl's checks under the conformance corpora, so it checks at least what HTTP.jl checks and
+is not faster for checking less. (Until #1021 step 1 it called HTTP.jl's pure field checks
+directly.) The request is built with Nitro's own `_transport_request` (#921), so the pipeline
+receives the same `EmptyRequest`/`BytesRequest` it receives from HTTP.jl.
 
 Use it through `serve`'s `handler` keyword, which `serve` calls once with the pipeline it built:
 
@@ -34,6 +35,7 @@ const IPv4 = NC.IPv4
 const IPv6 = NC.IPv6
 const TCP = HTTP.TCP
 const IOPoll = NC.Reseau.IOPoll
+const U = NC.Util
 
 # `serve`'s defaults, so neither side is cheaper for checking less (#1017).
 const MAX_LINE_BYTES = 64 * 1024                # HTTP.jl `_HTTP1_DEFAULT_MAX_LINE_BYTES`
@@ -43,6 +45,7 @@ const READ_HEADER_TIMEOUT_NS = Int64(15_000_000_000)   # Nitro `DEFAULT_READ_HEA
 const IDLE_TIMEOUT_NS = Int64(120_000_000_000)         # Nitro `DEFAULT_IDLE_TIMEOUT_SECONDS`
 const READ_BUFFER_BYTES = 16 * 1024             # HTTP.jl `_ConnReader`'s buffer
 const COALESCE_BYTES = 4096                     # HTTP.jl `_FIXED_BODY_COALESCE_BYTES`
+const LIMITS = U.HTTP1Limits()                  # the parser's limits: HTTP.jl 2.16's defaults
 
 """
     capture(port; app, timeouts = true) -> handler
@@ -190,6 +193,7 @@ mutable struct Conn
     hi::Int
     const out::Vector{UInt8}     # the response head (and a small body), reused per connection
     const ip::Union{IPv4, IPv6}
+    const scanner::U.HTTP1HeadScanner   # the head parser's resume state, reused per request
 end
 
 struct ClientError <: Exception
@@ -203,7 +207,7 @@ end
 function serve_conn(conn::TCP.Conn, pipeline::P, timeouts::Bool) where {P}
     addr = TCP.remote_addr(conn)
     ip = addr === nothing ? IPv4("127.0.0.1") : NC._socketaddr_ip(addr)
-    st = Conn(conn, Vector{UInt8}(undef, READ_BUFFER_BYTES), 1, 0, UInt8[], ip)
+    st = Conn(conn, Vector{UInt8}(undef, READ_BUFFER_BYTES), 1, 0, UInt8[], ip, U.HTTP1HeadScanner())
     try
         while true
             timeouts && TCP.set_read_deadline!(conn, Int64(time_ns()) + READ_HEADER_TIMEOUT_NS)
@@ -264,105 +268,33 @@ function fill!(st::Conn)::Int
     return n
 end
 
-# The index of the `\r\n\r\n` that ends the head, searching `buf[from:hi]`, or 0.
-function head_end(buf::Vector{UInt8}, from::Int, hi::Int)::Int
-    i = from
-    @inbounds while i + 3 <= hi
-        if buf[i] == 0x0d && buf[i+1] == 0x0a && buf[i+2] == 0x0d && buf[i+3] == 0x0a
-            return i
-        end
-        i += 1
-    end
-    return 0
-end
-
-# Read one request: its head, then its body. `nothing` when the peer closed before a new request.
+# Read one request: its head, with Nitro's parser, then its body. `nothing` when the peer closed
+# before a new request. The parser resumes over the growing buffer; its offsets are relative to
+# `lo`, so `fill!` may compact the buffer between calls.
 function read_request(st::Conn)::Union{Nothing, NC.Types.EmptyRequest, NC.Types.BytesRequest}
-    # How far past `lo` the search has already looked; relative, because `fill!` may compact.
-    off = 0
-    local e
+    sc = st.scanner
+    local head::U.HTTP1Head
     while true
-        e = head_end(st.buf, st.lo + off, st.hi)
-        e != 0 && break
-        off = max(0, st.hi - st.lo + 1 - 3)
-        st.hi - st.lo + 1 > MAX_HEADER_BYTES && throw(ClientError(431))
+        r = U.parse_request_head!(sc, st.buf, st.lo, st.hi, LIMITS)
+        if r isa U.HTTP1Head
+            head = r
+            break
+        elseif r isa U.HTTP1Refused
+            throw(ClientError(Int(r.status)))
+        end
         if fill!(st) == 0
             st.hi < st.lo && return nothing
             throw(ClientError(400))
         end
     end
-    head_lo, head_hi = st.lo, e - 1               # the head's lines, without the blank line
-    st.lo = e + 4
-    head_hi - head_lo + 1 + 4 > MAX_HEADER_BYTES && throw(ClientError(431))
-    method, target, major, minor, headers = parse_head(st.buf, head_lo, head_hi)
-    major == 0x01 || throw(ClientError(505))
+    st.lo += head.consumed
     # Chunked request bodies are out of the spike: refused as needing a length.
-    HTTP.hasheader(headers, "Transfer-Encoding") && throw(ClientError(411))
+    head.framing == U.HTTP1_FRAMING_CHUNKED && throw(ClientError(411))
     # `Expect` is out of the spike, `100-continue` included: refused rather than ignored.
-    HTTP.hasheader(headers, "Expect") && throw(ClientError(417))
-    content_length = try
-        HTTP._parse_content_length(headers)
-    catch
-        throw(ClientError(400))
-    end
-    host = try
-        HTTP._validate_request_host!(headers, method, major, minor)
-    catch
-        throw(ClientError(400))
-    end
-    close = HTTP._should_close_connection(headers, major, minor)
-    body = content_length > 0 ? read_body!(st, content_length) : UInt8[]
-    return NC._transport_request(method, target, headers, HTTP.Headers(), body, host, major, minor,
-                                 close, HTTP.RequestContext())
-end
-
-# Parse the request line and the header lines in `buf[lo:hi]` with HTTP.jl's own field checks.
-function parse_head(buf::Vector{UInt8}, lo::Int, hi::Int)
-    # The request line.
-    eol = line_end(buf, lo, hi)
-    eol - lo > MAX_LINE_BYTES && throw(ClientError(400))
-    line = String(buf[lo:eol-1])
-    method, target, major, minor = try
-        HTTP._parse_request_line(line)
-    catch
-        throw(ClientError(400))
-    end
-    headers = HTTP.Headers()
-    i = eol + 2
-    while i <= hi
-        eol = line_end(buf, i, hi)
-        eol - i > MAX_LINE_BYTES && throw(ClientError(400))
-        sep = findnext(==(UInt8(':')), buf, i)
-        (sep === nothing || sep >= eol) && throw(ClientError(400))
-        key = String(buf[i:sep-1])
-        (HTTP._valid_header_field_name(key)) || throw(ClientError(400))
-        vlo, vhi = sep + 1, eol - 1
-        @inbounds while vlo <= vhi && (buf[vlo] == 0x20 || buf[vlo] == 0x09); vlo += 1; end
-        @inbounds while vhi >= vlo && (buf[vhi] == 0x20 || buf[vhi] == 0x09); vhi -= 1; end
-        normalized = HTTP._normalize_header_field_value(String(buf[vlo:vhi]))
-        normalized === nothing && throw(ClientError(400))
-        push!(headers, HTTP.canonical_header_key(key) => normalized)
-        i = eol + 2
-    end
-    HTTP._fold_received_fields!(headers, HTTP._h1_separate_field)
-    return method, target, major, minor, headers
-end
-
-# The index of the `\r` of the CRLF that ends the line starting at `i`; `hi + 1` for the last line.
-# A bare `\n` (or a bare `\r`) in a line is refused, as HTTP.jl's `_readline_crlf` does.
-function line_end(buf::Vector{UInt8}, i::Int, hi::Int)::Int
-    j = i
-    @inbounds while j <= hi
-        b = buf[j]
-        if b == 0x0d
-            (j + 1 <= hi && buf[j+1] == 0x0a) && return j
-            j == hi && return j            # cannot happen: the head ends before `\r\n\r\n`
-            throw(ClientError(400))
-        end
-        b == 0x0a && throw(ClientError(400))
-        j += 1
-    end
-    return hi + 1
+    HTTP.hasheader(head.headers, "Expect") && throw(ClientError(417))
+    body = head.content_length > 0 ? read_body!(st, head.content_length) : UInt8[]
+    return NC._transport_request(head.method, head.target, head.headers, HTTP.Headers(), body, head.host, head.major,
+                                 head.minor, head.close, HTTP.RequestContext())
 end
 
 # A `Content-Length` body. The buffer grows with the bytes received, never with the client's
