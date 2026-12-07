@@ -114,8 +114,11 @@ end
 function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reuseaddr::Bool, backlog::Int) where {P}
     address = occursin(':', host) && !startswith(host, '[') ? string('[', host, "]:", port) : string(host, ':', port)
     listener = _H1_TCP.listen("tcp", address; backlog, reuseaddr)
+    # Narrowed to the concrete address types: `addr` is declared to return the abstract `SocketAddr`,
+    # whose `port` a trimmed image cannot read.
     bound = _H1_TCP.addr(listener)
-    actual = bound === nothing ? port : Int(getfield(bound, :port))
+    actual = bound isa _H1_TCP.SocketAddrV4 ? Int(bound.port) :
+             bound isa _H1_TCP.SocketAddrV6 ? Int(bound.port) : port
     server = H1Server{P}(listener, pipeline, opts, actual, Set{H1Conn}(), ReentrantLock(), Ref{Task}(), false)
     server.accept_task[] = _h1_spawn(H1AcceptTask{P}(server), :interactive)
     return server

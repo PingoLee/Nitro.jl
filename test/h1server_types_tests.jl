@@ -62,5 +62,8 @@ end
 @test isempty(dynamic_calls(NC._h1_accept_loop, (S,)))
 @test isempty(dynamic_calls(NC._h1_reject_oversized!, (C, U.HTTP1Head, O, Bool)))
 @test isempty(kwcalls(NC._h1_conn_loop, (S, C)))
+# The entry a trimmed executable calls (bench/juliac/app_spike.jl): reading the bound port off the
+# abstract `SocketAddr` was a row of the verifier's.
+@test isempty(dynamic_calls(NC._h1_start, (P, String, Int, O, Bool, Int)))
 @test NC._precompile_h1(P)
 end
