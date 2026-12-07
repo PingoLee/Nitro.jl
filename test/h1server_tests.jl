@@ -316,15 +316,18 @@ end
 end
 
 @testset "write_timeout bounds a write the client does not read" begin
-    big = repeat("w", 8 * 1024 * 1024)
+    # Larger than the loopback buffers on every CI OS: Windows took a whole 8 MiB body without the
+    # write ever blocking. The idle and read timeouts are off, so a connection that closes within
+    # the wait was closed by the write deadline and nothing else.
+    big = repeat("w", 64 * 1024 * 1024)
     app2 = Nitro.App()
     Nitro.urlpatterns(app2, "", Nitro.path("/big", req -> big; method = "GET"))
     s = NC._listen_h1(NC._pipeline_for(app2; access_log = nothing), "127.0.0.1", 0;
-                      timeouts = NC.H1Timeouts(write_ns = 300_000_000))
+                      timeouts = NC.H1Timeouts(write_ns = 300_000_000, idle_ns = 0))
     try
         sock = Sockets.connect(Sockets.localhost, s.port)
         write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
-        @test wait_for(() -> NC._h1_open_connections(s) == 0)
+        @test wait_for(() -> NC._h1_open_connections(s) == 0; limit = 20.0)
         close(sock)
     finally
         close(s)
