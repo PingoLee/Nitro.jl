@@ -97,6 +97,11 @@ export serve, terminate,
 # that `using` something to bind to.
 include("core/request.jl")
 include("core/transport.jl")
+# Nitro's own HTTP/1.1 server (#1021 step 2): reachable from tests and bench/ only until step 9.
+include("core/h1conn.jl")
+include("core/h1write.jl")
+include("core/h1server.jl")
+include("core/filebody.jl")
 include("core/framework_middleware.jl")
 include("core/pipeline.jl")
 include("core/lifecycle.jl")

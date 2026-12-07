@@ -1,5 +1,11 @@
 # The stage 2 spike: a minimal HTTP/1.1 server on Reseau (#1017)
 
+> **Unused since #1021 step 2.** The bench entries (`bench/juliac/app_spike.jl`,
+> `bench/juliac/realapp/main_spike.jl`, `bench/socket/server.jl`'s `spike` modes) now run Nitro's own
+> server, `Nitro.Core._listen_h1`, through `bench/h1_server/` (`H1Bench`), under the same names.
+> `SpikeServer` stays as a reference until #1021 step 9 deletes it. `realapp_tp.sh` and
+> `gc_probe.jl` in this directory are still the harness, and now compare HTTP.jl with Nitro's server.
+
 `SpikeServer` (`src/SpikeServer.jl`) is the measurement #967 asked for before stage 2 of #964: a minimal HTTP/1.1
 server on Reseau, serving the pipeline Nitro's `serve` builds, measured against HTTP.jl's server on
 the same app. **It is not an implementation and is not meant to merge.** Nothing here is written to

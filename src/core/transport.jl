@@ -1072,7 +1072,13 @@ function _upgrade_websocket!(f::Function, req::HTTP.Request)
     # FIRST, before the stream is looked up or a slot taken: a request that is not an upgrade — and
     # an in-process `internalrequest`, which has no stream — is answered without touching either.
     HTTP.WebSockets.isupgrade(req) || return _not_an_upgrade(req)
-    stream = req.context[:stream]::HTTP.Stream
+    raw_stream = get(req.context, :stream, nothing)
+    # Nitro's own HTTP/1.1 server (#1021 step 2) has no `HTTP.Stream` to upgrade, nor has an
+    # `internalrequest` that asks for one: 501, until `Nitro.WebSocket` (#1021 step 5). `serve`
+    # always sets `:stream`.
+    raw_stream isa HTTP.Stream || return Handlers._no_raw_stream("WEBSOCKET")
+    # Asserted into a variable of its own, so the closures below capture an `HTTP.Stream`.
+    stream = raw_stream::HTTP.Stream
     # Present only under `max_upgraded_connections`. Past this check, `adm !== nothing` means this
     # socket holds a slot of that budget — assigned once, so the closures below capture it unboxed.
     adm = get(req.context, _ADMISSION_KEY, nothing)::Nullable{_Admission}

@@ -98,11 +98,11 @@ for bytes in cases
 end
 end
 
-@testitem "HTTP/1.1 parser -- limits are settings, with HTTP.jl 2.16's defaults (#1021)" tags=[:core, :security] setup=[NitroCommon, HTTP1ParserFixtures] begin
+@testitem "HTTP/1.1 parser -- limits are settings, with HTTP.jl 2.16's defaults and a header count of 100 (#1021)" tags=[:core, :security] setup=[NitroCommon, HTTP1ParserFixtures] begin
 using Test
 d = U.HTTP1Limits()
 @test (d.max_line_bytes, d.max_header_bytes, d.max_header_count, d.max_chunk_line_bytes, d.max_trailer_bytes) ==
-      (64 * 1024, 1024 * 1024, 0, 64 * 1024, 1024 * 1024)
+      (64 * 1024, 1024 * 1024, 100, 64 * 1024, 1024 * 1024)   # 100 header lines, decided on #1021 (HTTP.jl: no cap)
 @test_throws ArgumentError U.HTTP1Limits(max_line_bytes = 0)
 @test_throws ArgumentError U.HTTP1Limits(max_header_count = -1)
 refusal(b; kw...) = first(parse_whole(b; limits = U.HTTP1Limits(; kw...)))

@@ -12,7 +12,8 @@
 #     414 here, 431 in HTTP.jl), each header line, each chunk-size line and each trailer line (431);
 #   - 1 MiB of header lines, the final empty line included, the request line not
 #     (`_HTTP1_DEFAULT_MAX_HEADER_BYTES`): over it, 431;
-#   - no cap on the header count or on chunk-size digits (only Int64 overflow).
+#   - 100 header lines, `Host` included (431), decided on #1021: HTTP.jl has no cap on the count;
+#   - no cap on chunk-size digits (only Int64 overflow).
 #
 # Needs verdict.jl (`Case`, `req`, `accepted`, `refused`, `incomplete`).
 
@@ -208,6 +209,13 @@ function build_corpus_smuggling()
            headers = fields)
         bad("limits/header-section-over-limit", "GET / HTTP/1.1\r\n" * header_block(HEADER_LIMIT + 1), 431, :headers_too_large,
             "RFC 6585 §5")
+    end
+    # The header count (#1021 step 2): 100 lines, `Host` included, Apache's `LimitRequestFields`.
+    let fields = vcat(["Host" => "example.com"], ["X-N$(lpad(i, 3, '0'))" => "v" for i in 1:99])
+        ok("limits/header-count-at-limit", head("GET / HTTP/1.1", fields), "GET", "/",
+           "RFC 6585 §5 (limit: 100 header lines, decided on #1021)"; headers = fields)
+        bad("limits/header-count-over-limit", head("GET / HTTP/1.1", vcat(fields, ["X-N100" => "v"])), 431,
+            :too_many_headers, "RFC 6585 §5"; choice = "100 lines, decided on #1021 (HTTP.jl has no cap)")
     end
 
     # ── Content-Length ──────────────────────────────────────────────────────────────────────────

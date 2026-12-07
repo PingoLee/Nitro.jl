@@ -321,18 +321,26 @@ _default_serve_listener(ctx::App) =
 # The same calls as `serve`'s `revise = :none` branch and `_serve_pipeline`, so the type is the
 # one `serve` builds; test/precompilation_test.jl asserts it for non-default shapes, as it does
 # `_default_serve_listener`'s for the default one.
-function _serve_listener_for(ctx::App; middleware::Union{Tuple,Vector} = (), handler::H = stream_handler,
-                             serialize = true, catch_errors = true, show_errors::Bool = true,
-                             access_log = true, access_log_query = false, access_log_skip = nothing,
-                             security_headers = nothing, kwargs...) where {H}
+function _serve_listener_for(ctx::App; handler::H = stream_handler, security_headers = nothing,
+                             kwargs...) where {H}
+    pipeline = _pipeline_for(ctx; security_headers, kwargs...)
+    return _serve_listener(pipeline, handler, DEFAULT_MAX_BODY_BYTES, zero(Int64), zero(Int64),
+                           security_headers)
+end
+
+# The pipeline `serve(ctx; kwargs...)` builds, without the listener around it: what
+# `_serve_listener_for` wraps, and what `_listen_h1` serves in the tests and bench/ (#1021 step 2),
+# so Nitro's own server is measured and checked on exactly the pipeline HTTP.jl's is given. The
+# keywords are `_serve_listener_for`'s but `handler`, which wraps the pipeline rather than shaping it.
+function _pipeline_for(ctx::App; middleware::Union{Tuple,Vector} = (), serialize = true, catch_errors = true,
+                       show_errors::Bool = true, access_log = true, access_log_query = false,
+                       access_log_skip = nothing, security_headers = nothing, kwargs...)
     _refuse_unforwarded(pairs(Base.structdiff(values(kwargs), NamedTuple{_SERVE_OWN_KWARGS})))
     security_headers === nothing || security_headers isa SecurityHeaders ||
         throw(ArgumentError("`security_headers` must be a `SecurityHeaders(...)` value or " *
                             "`nothing`, got $(repr(security_headers))"))
-    pipeline = setupmiddleware(ctx; middleware, serialize, catch_errors, show_errors, access_log,
-                               access_log_query, access_log_skip, security_headers)
-    return _serve_listener(pipeline, handler, DEFAULT_MAX_BODY_BYTES, zero(Int64), zero(Int64),
-                           security_headers)
+    return setupmiddleware(ctx; middleware, serialize, catch_errors, show_errors, access_log,
+                           access_log_query, access_log_skip, security_headers)
 end
 
 # The transport layer of one `_serve_listener` result (#450), COMPILED, not run, and `false` when

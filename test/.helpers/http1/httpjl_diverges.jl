@@ -16,6 +16,8 @@ const HTTPJL_DIVERGES = Dict{String,String}(
         "HTTP.jl accepts userinfo in an absolute-form target; a recipient SHOULD treat it as an error (RFC 9110 §4.2.4)",
     "limits/request-line-over-limit" =>
         "HTTP.jl answers 431 for every over-long line; an over-long request line is a 414 (RFC 9110 §15.5.15)",
+    "limits/header-count-over-limit" =>
+        "HTTP.jl has no cap on the header count, so it accepts 101 lines; Nitro caps them at 100 (431), decided on #1021",
     "limits/request-line-over-limit-unterminated" =>
         "HTTP.jl answers 431 for every over-long line; an over-long request line is a 414 (RFC 9110 §15.5.15)",
     "header/bare-cr-in-value" =>

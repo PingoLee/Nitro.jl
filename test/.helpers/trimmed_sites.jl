@@ -115,6 +115,10 @@ const TRIMMED_FAILURE_SITES = Dict{Tuple{Symbol, String, String}, Int}(
     (:_request_failure_line, "src/core/pipeline.jl", "_route_rerouted") => 1,           # a refused reroute
     (:_request_failure_line, "src/core/pipeline.jl", "_refuse_foreign_leaf") => 1,      # a foreign leaf
     (:_trimmed_failure, "src/routeendpoint.jl", "_run_lifecycle") => 1,   # Nitro's hook runner threw (#883)
+    # Nitro's own HTTP/1.1 server (#1021 step 2): a server task failed, a request failed outside the
+    # error boundary (no boundary, or the write).
+    (:_trimmed_failure, "src/core/h1server.jl", "_h1_task_failed") => 1,
+    (:_trimmed_failure, "src/core/h1server.jl", "_h1_report_escaped") => 1,
 )
 
 """
