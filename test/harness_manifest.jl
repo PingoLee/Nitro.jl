@@ -178,7 +178,13 @@ const UNLISTED_OK = String[]
 # the missing capability is a property of the PLATFORM (no symlink privilege, no /proc) that
 # no amount of provisioning can supply. It is not defensible when the missing capability is a
 # package the suite already declares it needs.
-const SKIPS_OK = String[]
+const SKIPS_OK = String[
+    # `@test … broken = …`, not a skip: on Windows a write deadline does not end a write the
+    # client stops reading. A known gap in Reseau's Windows (IOCP) write path, shared by
+    # HTTP.jl's server (#1021 step 2: Nitro's loop at 2 threads, HTTP.jl's at 1 and 2). The
+    # checks still run there, so a Reseau fix shows up as an Unexpected Pass.
+    "h1server_tests.jl",
+]
 
 # The complete tag vocabulary.
 #

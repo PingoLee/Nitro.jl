@@ -333,7 +333,13 @@ end
     try
         sock = Sockets.connect(Sockets.localhost, s.port)
         write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
-        @test wait_for(() -> NC._h1_open_connections(s) == 0; limit = 20.0)
+        # Broken on Windows at 2 threads (#1021 step 2): a write deadline does not end a write
+        # the client stops reading. The same test against HTTP.jl's server, below, is broken on
+        # Windows at 1 and 2 threads, so the gap is in Reseau's Windows (IOCP) write path, which
+        # both loops share, not in this loop (CI on c2b2e4f: this check red only at 2 threads,
+        # HTTP.jl's at both; both green on Linux). An upstream Reseau issue is pending: when it
+        # is fixed, this reports an Unexpected Pass and the marker comes off.
+        @test wait_for(() -> NC._h1_open_connections(s) == 0; limit = 20.0) broken = Sys.iswindows() && Threads.nthreads() > 1
         close(sock)
     finally
         close(s)
@@ -355,7 +361,11 @@ end
         sock = Sockets.connect(Sockets.localhost, port)
         write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
         @test wait_for(() -> !isempty(HTTP._server_conns(server)))
-        @test wait_for(() -> isempty(HTTP._server_conns(server)); limit = 20.0)
+        # Broken on Windows at 1 and 2 threads (#1021 step 2): the write-deadline gap in Reseau's
+        # Windows (IOCP) write path that the test above meets at 2 threads (CI on c2b2e4f). An
+        # upstream Reseau issue is pending: when it is fixed, this reports an Unexpected Pass and
+        # the marker comes off. The test goes at step 9, with HTTP.jl's server.
+        @test wait_for(() -> isempty(HTTP._server_conns(server)); limit = 20.0) broken = Sys.iswindows()
         close(sock)
     finally
         Nitro.Core.terminate(app3)
