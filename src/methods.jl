@@ -248,7 +248,8 @@ is explicit introspection, not accidental disclosure.)
   buffered `Res.file`) goes out as one write on HTTP/1.1, so there it bounds the whole body —
   size it for the largest such response to the slowest client. On Windows `write_timeout` does
   not currently bound a write the client stops reading (a limitation of Reseau's Windows write
-  path, #1021); deploy behind a reverse proxy there, as the deploy checklist says.
+  path, #1021: one large send is accepted whole into the kernel, so the write never waits);
+  deploy behind a reverse proxy there, as the deploy checklist says.
 
   Every timeout is in seconds (any real `>= 0`); `0` or `nothing` disables it. Each also takes a
   `_ns` spelling in integer nanoseconds (`read_header_timeout_ns = …`), and passing one suppresses

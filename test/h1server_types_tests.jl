@@ -39,6 +39,10 @@ for (B, V) in ((String, Base.CodeUnits{UInt8, String}), (Vector{UInt8}, Vector{U
                (HTTP.EmptyBody, Vector{UInt8}), (HTTP.BytesBody{T.RangeBytes}, T.RangeBytes))
     @test (B, dynamic_calls(NC._h1_write_response!, (C, HTTP.Response{B}, V, R))) == (B, String[])
 end
+# A body over the write piece, in rooted pieces (#1021 step 2).
+for V in (Base.CodeUnits{UInt8, String}, Vector{UInt8}, T.RangeBytes)
+    @test (V, dynamic_calls(NC._h1_write_body!, (NC.Reseau.TCP.Conn, V))) == (V, String[])
+end
 # The read side.
 @test isempty(dynamic_calls(NC._h1_fill!, (C, Int)))
 @test isempty(dynamic_calls(NC._h1_read_head!, (C, U.HTTP1Limits)))

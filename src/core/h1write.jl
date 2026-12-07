@@ -212,6 +212,18 @@ function _h1_trim(s::String)::String
 end
 
 # The response's framing, `_server_stream_write_mode`'s four modes.
+# The most one write hands Reseau for a body (#1021 step 2). On Windows Reseau gives a rooted buffer
+# to one overlapped `WSASend`, and Winsock accepts a stream send of any size whole while the socket
+# holds fewer than `SO_SNDBUF` unsent bytes: a 64 MiB body to a client that stopped reading returned
+# in about 30 ms on windows-latest, so the write never waited and `write_timeout` had nothing to
+# end. Go's `FD.Write` does the same. Sent in pieces of at most this, a write to a stalled client
+# waits once the socket buffer is full, and the deadline ends it (`DeadlineExceededError` at the
+# deadline, Reseau's IOCP cancel path, measured on a fork of Reseau). 1 MiB pieces kept loopback
+# throughput at the level of one send there; 64 KiB pieces cost 25–50%. The deadline is still one
+# per response, armed before the head (`_h1_write_deadline!`), so `write_timeout` keeps the meaning
+# `serve` documents: it bounds the whole of an in-memory body.
+const _H1_WRITE_PIECE_BYTES = 1024 * 1024
+
 const _H1_NONE = 0x00       # no body: a HEAD, or a 1xx/204/304 status
 const _H1_FIXED = 0x01      # `Content-Length`
 const _H1_CHUNKED = 0x02
@@ -444,7 +456,7 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
                 append!(out, bytes)
             else
                 write(tcp, out)
-                write(tcp, bytes)
+                _h1_write_body!(tcp, bytes)
                 empty!(out)
             end
             _h1_append!(out, "\r\n")
@@ -458,7 +470,39 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
         write(tcp, out)
     else
         write(tcp, out)
-        write(tcp, bytes)
+        _h1_write_body!(tcp, bytes)
     end
     return !(rq.close || resp_close)
+end
+
+# A body's bytes, in pieces of at most `_H1_WRITE_PIECE_BYTES`, each a rooted write of a slice of
+# the body's own memory (`_write_rooted!`, what Reseau's `write` calls with the whole buffer), so no
+# piece is copied. The root is the object that owns the memory and keeps it alive while Windows'
+# overlapped send holds the pointer.
+function _h1_write_body!(tcp::Reseau.TCP.Conn, bytes::AbstractVector{UInt8})::Nothing
+    if length(bytes) <= _H1_WRITE_PIECE_BYTES
+        write(tcp, bytes)
+    elseif bytes isa Base.CodeUnits{UInt8, String}
+        _h1_write_pieces!(tcp, bytes.s, pointer(bytes.s), length(bytes))
+    elseif bytes isa Vector{UInt8}
+        _h1_write_pieces!(tcp, bytes, pointer(bytes), length(bytes))
+    elseif bytes isa Types.RangeBytes
+        _h1_write_pieces!(tcp, bytes, pointer(bytes), length(bytes))
+    else
+        data = Vector{UInt8}(bytes)
+        _h1_write_pieces!(tcp, data, pointer(data), length(data))
+    end
+    return nothing
+end
+
+function _h1_write_pieces!(tcp::Reseau.TCP.Conn, root, ptr::Ptr{UInt8}, n::Int)::Nothing
+    GC.@preserve root begin
+        off = 0
+        while off < n
+            k = min(n - off, _H1_WRITE_PIECE_BYTES)
+            _H1_TCP._write_rooted!(tcp, ptr + off, k, root)
+            off += k
+        end
+    end
+    return nothing
 end

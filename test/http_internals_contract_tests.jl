@@ -561,6 +561,14 @@ end
     @test hasmethod(HTTP.peeraddr, Tuple{HTTP.Stream})
 end
 
+@testset "H1 body write surface (src/core/h1write.jl `_h1_write_pieces!`, #1021 step 2)" begin
+    # The loop writes a large body in rooted pieces through the function Reseau's own `write(conn,
+    # buf)` calls with the whole buffer; under the `~1.7` pin, a rename fails here, not only on a
+    # body over 1 MiB.
+    R = Nitro.Core.Reseau
+    @test hasmethod(R.TCP._write_rooted!, Tuple{R.TCP.Conn, Ptr{UInt8}, Int, Any})
+end
+
 @testset "disconnect probe surface (src/core/transport.jl `_peer_gone`, #466)" begin
     # `cancel_reason(req)` asks the kernel whether the client left, through Reseau internals that
     # no HTTP.jl release covers: hence the direct `Reseau = "~1.7"` pin. A rename here would not

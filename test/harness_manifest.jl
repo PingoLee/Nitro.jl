@@ -179,10 +179,11 @@ const UNLISTED_OK = String[]
 # no amount of provisioning can supply. It is not defensible when the missing capability is a
 # package the suite already declares it needs.
 const SKIPS_OK = String[
-    # `@test … broken = …`, not a skip: on Windows a write deadline does not end a write the
-    # client stops reading. A known gap in Reseau's Windows (IOCP) write path, shared by
-    # HTTP.jl's server (#1021 step 2: Nitro's loop at 2 threads, HTTP.jl's at 1 and 2). The
-    # checks still run there, so a Reseau fix shows up as an Unexpected Pass.
+    # `@test … broken = Sys.iswindows()`, not a skip, on HTTP.jl's server only: it writes a body
+    # in one call, which on Windows is one `WSASend` that Winsock accepts whole into the kernel,
+    # so the write never waits and `write_timeout` has nothing to end (#1021 step 2). Nitro's loop
+    # sends in pieces and is not marked. The check still runs, so a Reseau change that bounds the
+    # send shows up as an Unexpected Pass; it goes with HTTP.jl's server at step 9.
     "h1server_tests.jl",
 ]
 
