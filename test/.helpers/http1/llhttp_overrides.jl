@@ -48,6 +48,9 @@ merge!(LLHTTP_OVERRIDES, Dict(
     "transfer-encoding/post-with-chunked-as-last-transfer-encoding-multiple-headers" =>
         Override(refuse_after(0, 400, :unspecified),
                  "two Transfer-Encoding lines are refused whatever they hold (corpus case te/gzip-line-then-chunked-line)"),
+    "uri/host-port-and-basic-auth" =>
+        Override(refuse_after(0, 400, :unspecified),
+                 "userinfo in an http target is refused (RFC 9110 §4.2.4: a recipient SHOULD treat it as an error; corpus case reqline/absolute-form-userinfo)"),
     "method//connect-with-body" =>
         Override((o, b) -> begin
                      m = o.msgs[1]

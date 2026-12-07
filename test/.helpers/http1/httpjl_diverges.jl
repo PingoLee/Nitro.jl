@@ -12,6 +12,8 @@ const HTTPJL_DIVERGES = Dict{String,String}(
         "HTTP.jl judges the whole head before the version, so it answers 400 (missing Host); the version is refused at the request line, 505",
     "reqline/utf8-in-target" =>
         "HTTP.jl accepts a raw byte >= 0x80 in an origin-form target; the request-target grammar has no such byte (RFC 9112 §3.2, RFC 3986 §2)",
+    "reqline/absolute-form-userinfo" =>
+        "HTTP.jl accepts userinfo in an absolute-form target; a recipient SHOULD treat it as an error (RFC 9110 §4.2.4)",
     "limits/request-line-over-limit" =>
         "HTTP.jl answers 431 for every over-long line; an over-long request line is a 414 (RFC 9110 §15.5.15)",
     "limits/request-line-over-limit-unterminated" =>
@@ -49,6 +51,8 @@ const HTTPJL_DIVERGES = Dict{String,String}(
         "HTTP.jl accepts an unterminated quoted-string in a chunk extension, then waits for more; llhttp and RFC 9112 §7.1.1 refuse it",
     "transfer-encoding/post-with-chunked-as-last-transfer-encoding" =>
         "HTTP.jl answers 400 for `deflate, chunked`; a correctly framed body in an unimplemented coding is a 501 (RFC 9112 §6.1)",
+    "uri/host-port-and-basic-auth" =>
+        "HTTP.jl accepts userinfo in an absolute-form target; a recipient SHOULD treat it as an error (RFC 9110 §4.2.4)",
     "uri/disallow-utf-8-in-uri-path-in-strict-mode" =>
         "HTTP.jl accepts raw UTF-8 in the target; the request-target grammar has no byte >= 0x80 (RFC 9112 §3.2), as strict llhttp says too",
 )

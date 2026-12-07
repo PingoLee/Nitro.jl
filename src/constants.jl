@@ -158,6 +158,19 @@ const DEFAULT_MAX_FIELDS :: Int64 = 1000
 const MULTIPART_MAX_PART_HEADERS :: Int = 32
 const MULTIPART_MAX_PART_HEADER_BYTES :: Int = 16 * 1024
 
+# The HTTP/1.1 request parser's default limits (#1021 step 1, `Util.HTTP1Limits`), equal to HTTP.jl
+# 2.16's, which its server runs with: 64 KiB per line, CRLF included (`_HTTP1_DEFAULT_MAX_LINE_BYTES`;
+# over it the request line is a 414, any other line a 431), 1 MiB of header lines, the empty line
+# included and the request line not (`_HTTP1_DEFAULT_MAX_HEADER_BYTES`, the `max_header_bytes`
+# server default; 431), and the same two for a chunk-size line and the trailer section. HTTP.jl has
+# no cap on the header count, so `0`, unlimited, is the default here too. Not wired into `serve`
+# yet (#1021 step 2).
+const HTTP1_MAX_LINE_BYTES :: Int = 64 * 1024
+const HTTP1_MAX_HEADER_BYTES :: Int = 1024 * 1024
+const HTTP1_MAX_HEADER_COUNT :: Int = 0
+const HTTP1_MAX_CHUNK_LINE_BYTES :: Int = 64 * 1024
+const HTTP1_MAX_TRAILER_BYTES :: Int = 1024 * 1024
+
 # Size above which a file is STREAMED rather than read into memory, by default: a mounted file
 # (#41) and `Res.file(req, path)` (#588) share it, so the two paths follow one rule.
 #

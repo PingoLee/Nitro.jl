@@ -3,7 +3,7 @@
 # Corpus 2 (#1021 step 0): nodejs/llhttp's request test vectors (MIT, notice in LICENSE.md),
 # test/request/*.md at commit 2c4ac104bc4364883eef38c3ce0141be10409e4d.
 #
-# 120 cases converted (9 with an override). Systematic rules applied (see the converter): R1: 5, R2: 5, R3: 6, R4: 47.
+# 120 cases converted (10 with an override). Systematic rules applied (see the converter): R1: 5, R2: 5, R3: 6, R4: 47.
 # Skipped, by reason:
 #   6  a CONNECT/Upgrade hand-off (llhttp pauses)
 #   1  a lenient-flag variant (request-lenient-all)
@@ -472,20 +472,20 @@ const CORPUS_LLHTTP = Case[
          Outcome(Msg[Msg("GET", "/test.cgi?foo=bar?baz", 0x01, 0x01, Pair{String,String}["host" => "llhttp.test"], "llhttp.test", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 57)], End()),
          "llhttp test/request/uri.md:31"; choice = "rules R4"),
     Case("uri/host-terminated-by-a-query-string",
-         "GET http://hypnotoad.org?hail=all HTTP/1.1\r\nHost: llhttp.test\r\n\r\n\r\n",
-         Outcome(Msg[Msg("GET", "http://hypnotoad.org?hail=all", 0x01, 0x01, Pair{String,String}["host" => "llhttp.test"], "llhttp.test", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 65)], Refused(400, :bad_request_line)),
+         "GET http://hypnotoad.org?hail=all HTTP/1.1\r\nHost: hypnotoad.org\r\n\r\n\r\n",
+         Outcome(Msg[Msg("GET", "http://hypnotoad.org?hail=all", 0x01, 0x01, Pair{String,String}["host" => "hypnotoad.org"], "hypnotoad.org", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 67)], Refused(400, :bad_request_line)),
          "llhttp test/request/uri.md:54"; choice = "rules R4,R2"),
     Case("uri/host-port-terminated-by-a-query-string",
-         "GET http://hypnotoad.org:1234?hail=all HTTP/1.1\r\nHost: llhttp.test\r\n\r\n",
-         Outcome(Msg[Msg("GET", "http://hypnotoad.org:1234?hail=all", 0x01, 0x01, Pair{String,String}["host" => "llhttp.test"], "llhttp.test", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 70)], End()),
+         "GET http://hypnotoad.org:1234?hail=all HTTP/1.1\r\nHost: hypnotoad.org:1234\r\n\r\n",
+         Outcome(Msg[Msg("GET", "http://hypnotoad.org:1234?hail=all", 0x01, 0x01, Pair{String,String}["host" => "hypnotoad.org:1234"], "hypnotoad.org:1234", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 77)], End()),
          "llhttp test/request/uri.md:77"; choice = "rules R4"),
     Case("uri/query-url-with-vertical-bar-character",
          "GET /test.cgi?query=| HTTP/1.1\r\nHost: llhttp.test\r\n\r\n",
          Outcome(Msg[Msg("GET", "/test.cgi?query=|", 0x01, 0x01, Pair{String,String}["host" => "llhttp.test"], "llhttp.test", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 53)], End()),
          "llhttp test/request/uri.md:104"; choice = "rules R4"),
     Case("uri/host-port-terminated-by-a-space",
-         "GET http://hypnotoad.org:1234 HTTP/1.1\r\nHost: llhttp.test\r\n\r\n",
-         Outcome(Msg[Msg("GET", "http://hypnotoad.org:1234", 0x01, 0x01, Pair{String,String}["host" => "llhttp.test"], "llhttp.test", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 61)], End()),
+         "GET http://hypnotoad.org:1234 HTTP/1.1\r\nHost: hypnotoad.org:1234\r\n\r\n",
+         Outcome(Msg[Msg("GET", "http://hypnotoad.org:1234", 0x01, 0x01, Pair{String,String}["host" => "hypnotoad.org:1234"], "hypnotoad.org:1234", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 68)], End()),
          "llhttp test/request/uri.md:127"; choice = "rules R4"),
     Case("uri/disallow-utf-8-in-uri-path-in-strict-mode",
          "GET /δ¶/δt/pope?q=1#narf HTTP/1.1\r\nHost: github.com\r\n\r\n",
@@ -500,9 +500,9 @@ const CORPUS_LLHTTP = Case[
          Outcome(Msg[Msg("CONNECT", "home_0.netscape.com:443", 0x01, 0x00, Pair{String,String}["user-agent" => "Mozilla/1.1N", "proxy-authorization" => "basic aGVsbG86d29ybGQ="], nothing, :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], false, 115)], End()),
          "llhttp test/request/uri.md:190"; choice = ""),
     Case("uri/host-port-and-basic-auth",
-         "GET http://a%12:b!&*\$@hypnotoad.org:1234/toto HTTP/1.1\r\nHost: llhttp.test\r\n\r\n",
-         Outcome(Msg[Msg("GET", "http://a%12:b!&*\$@hypnotoad.org:1234/toto", 0x01, 0x01, Pair{String,String}["host" => "llhttp.test"], "llhttp.test", :none, Int64(-1), Vector{UInt8}(""), Pair{String,String}[], true, 77)], End()),
-         "llhttp test/request/uri.md:224"; choice = "rules R4"),
+         "GET http://a%12:b!&*\$@hypnotoad.org:1234/toto HTTP/1.1\r\nHost: hypnotoad.org:1234\r\n\r\n",
+         Outcome(Msg[], Refused(400, :unspecified)),
+         "llhttp test/request/uri.md:224"; choice = "OVERRIDE: userinfo in an http target is refused (RFC 9110 §4.2.4: a recipient SHOULD treat it as an error; corpus case reqline/absolute-form-userinfo)"),
     Case("uri/space-in-uri",
          "GET /foo bar/ HTTP/1.1\r\n\r\n",
          Outcome(Msg[], Refused(400, :unspecified)),
