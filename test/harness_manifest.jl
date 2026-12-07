@@ -92,6 +92,9 @@ const TEST_FILES = [
     "multipart_parser_tests.jl",
     "http1_conformance_tests.jl",
     "http1_parser_tests.jl",
+    "h1server_tests.jl",
+    "h1server_types_tests.jl",
+    "filebody_tests.jl",
     "max_body_bytes_tests.jl",
     "max_fields_tests.jl",
     "ergonomics_tests.jl",
@@ -175,7 +178,14 @@ const UNLISTED_OK = String[]
 # the missing capability is a property of the PLATFORM (no symlink privilege, no /proc) that
 # no amount of provisioning can supply. It is not defensible when the missing capability is a
 # package the suite already declares it needs.
-const SKIPS_OK = String[]
+const SKIPS_OK = String[
+    # `@test … broken = Sys.iswindows()`, not a skip, on HTTP.jl's server only: it writes a body
+    # in one call, which on Windows is one `WSASend` that Winsock accepts whole into the kernel,
+    # so the write never waits and `write_timeout` has nothing to end (#1021 step 2). Nitro's loop
+    # sends in pieces and is not marked. The check still runs, so a Reseau change that bounds the
+    # send shows up as an Unexpected Pass; it goes with HTTP.jl's server at step 9.
+    "h1server_tests.jl",
+]
 
 # The complete tag vocabulary.
 #

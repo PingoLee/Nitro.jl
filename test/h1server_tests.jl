@@ -1,0 +1,491 @@
+# Nitro's own HTTP/1.1 server (#1021 step 2): the connection loop and the write path, against
+# HTTP.jl's server (`serve`, today's transport) as the oracle, over real sockets.
+#
+# The same `App` is served twice: by `serve` (HTTP.jl 2.16's loop, Nitro's `stream_handler`) and by
+# `_listen_h1` over `_pipeline_for(app; …)`, the pipeline `serve` builds. The same raw bytes go to
+# both, and what comes back is compared byte for byte: status lines, headers in order, bodies, and
+# where each closes. Where the two must differ, the difference is listed with its reason
+# (`H1_LOOP_DIFFERS`, and the corpus verdicts in `HTTPJL_DIVERGES`, where Nitro's parser is the
+# stricter by decision on #1021).
+#
+# Nothing is excluded from the comparison for being volatile: HTTP.jl's server writes no `Date` and
+# no `Server` header, and neither does Nitro's, so the bytes are deterministic on both sides.
+
+@testsetup module H1Fixtures
+using Nitro
+using Nitro: HTTP
+using Test
+using Sockets
+using Random
+const NC = Nitro.Core
+const H1_HELPERS = joinpath(pkgdir(Nitro), "test", ".helpers")
+include(joinpath(H1_HELPERS, "h1", "raw_client.jl"))
+include(joinpath(H1_HELPERS, "http1", "verdict.jl"))
+include(joinpath(H1_HELPERS, "http1", "corpus_smuggling.jl"))
+include(joinpath(H1_HELPERS, "http1", "httpjl_diverges.jl"))
+
+export NC, HTTP, free_port, h1_exchange, h1_statuses, fixture_app, serve_both, stop_both, both, CORPUS_SMUGGLING,
+       HTTPJL_DIVERGES, input_bytes, Refused, H1_LOOP_DIFFERS, FIXTURE_FILE, FIXTURE_BYTES
+
+# A file under the static mount's streaming threshold, so both servers answer it from memory
+# (`BytesBody`, a `RangeBytes` view for a range). A streamed file is #1021 step 4's.
+const FIXTURE_BYTES = Vector{UInt8}(codeunits(join(("line $i of the fixture file" for i in 1:40), '\n')))
+const FIXTURE_FILE = "fixture.txt"
+
+"An `App` with one route per response shape the differential covers."
+function fixture_app(dir::String)
+    write(joinpath(dir, FIXTURE_FILE), FIXTURE_BYTES)
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "",
+        Nitro.path("/json", req -> Nitro.Res.json(Dict("a" => 1, "b" => [1, 2, 3])); method = "GET"),
+        Nitro.path("/text", req -> "plain text"; method = "GET"),
+        Nitro.path("/echo", req -> Nitro.text(req); method = "POST"),
+        Nitro.path("/form", req -> Nitro.Res.json(Nitro.formdata(req)); method = "POST"),
+        Nitro.path("/multipart", req -> Nitro.Res.json(sort!(collect(keys(Nitro.multipart(req))))); method = "POST"),
+        Nitro.path("/nocontent", req -> Nitro.Res.status(204); method = "GET"),
+        Nitro.path("/big", req -> Nitro.Res.send(repeat("x", 10_000)); method = "GET"),
+        Nitro.path("/empty", req -> Nitro.Res.status(200); method = "GET"),
+        Nitro.path("/stream", req -> nothing; method = "STREAM"),
+        Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"),
+        # A response that closes the connection itself, with its own lowercase `connection` header:
+        # the framing headers are written in HTTP.jl's spelling and order.
+        Nitro.path("/closing", req -> (r = HTTP.Response(200, ["connection" => "keep-alive", "X-A" => "1"], "closing");
+                                       r.close = true; r); method = "GET"),
+        # An HTTP/1.0 response to an HTTP/1.1 request (H1_LOOP_DIFFERS).
+        Nitro.path("/http10resp", req -> (r = HTTP.Response(200, "ten"); r.proto_minor = 0x00; r); method = "GET"),
+    )
+    Nitro.staticfiles(app, dir, "static")
+    return app
+end
+
+"A loopback port nothing listens on, for `serve`, which takes no port 0."
+function free_port()
+    # From the OS's entropy, not the test RNG, which every item starts from one fixed seed (#764):
+    # two parallel runs would otherwise try the same ports in the same order.
+    port = 0
+    for _ in 1:20
+        port = rand(Random.RandomDevice(), 20000:60000)
+        try
+            close(Sockets.listen(Sockets.localhost, port))
+            break
+        catch
+        end
+    end
+    return port
+end
+
+"""
+    serve_both(app; max_body_bytes, read_header_timeout, idle_timeout) -> (http_port, h1)
+
+Serve `app` with `serve` (HTTP.jl) and with `_listen_h1` (Nitro), at the same limits and
+timeouts, each on its own loopback port.
+"""
+function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real = 5.0,
+                    idle_timeout::Real = 5.0)
+    port = free_port()
+    Nitro.Core.serve(app; port, host = "127.0.0.1", async = true, show_banner = false, access_log = nothing,
+                     max_body_bytes, read_header_timeout, idle_timeout)
+    pipeline = NC._pipeline_for(app; access_log = nothing)
+    h1 = NC._listen_h1(pipeline, "127.0.0.1", 0;
+                       timeouts = NC.H1Timeouts(read_header_ns = round(Int64, read_header_timeout * 1e9),
+                                                idle_ns = round(Int64, idle_timeout * 1e9)),
+                       max_body_bytes)
+    return port, h1
+end
+
+function stop_both(app, h1)
+    close(h1)
+    Nitro.Core.terminate(app)
+    return nothing
+end
+
+"The same exchange with both servers: `(HTTP.jl's transcript, Nitro's)`."
+both(port::Int, h1, parts; kw...) = (h1_exchange(port, parts; kw...), h1_exchange(h1.port, parts; kw...))
+
+"""
+Where Nitro's loop answers differently from HTTP.jl's on purpose: case or exchange id => why.
+"""
+const H1_LOOP_DIFFERS = Dict{String,String}(
+    "HTTP/1.0 response, pipelined" =>
+        "a response the handler made HTTP/1.0 without keep-alive: HTTP.jl writes `Connection: close` on a copy " *
+        "of its headers and keeps the connection open, so the next request is answered after a response that " *
+        "said close; Nitro closes, as the header says (RFC 9112 §9.6)",
+    "expect/100-continue-http10" =>
+        "HTTP.jl sends `HTTP/1.0 100 Continue` to an HTTP/1.0 client; a server MUST NOT send a 100 to one " *
+        "(RFC 9110 §10.1.1), and Nitro's parser reports `expect_continue` only for HTTP/1.1 (#1021 step 1)",
+)
+end # module H1Fixtures
+
+@testitem "HTTP/1.1 server: the same bytes as HTTP.jl's server on typical requests (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+dir = mktempdir()
+app = fixture_app(dir)
+port, h1 = serve_both(app)
+try
+    H = "Host: localhost\r\n"
+    form = "a=1&b=two"
+    boundary = "XyZ"
+    mp = "--$boundary\r\nContent-Disposition: form-data; name=\"f1\"\r\n\r\nv1\r\n" *
+         "--$boundary\r\nContent-Disposition: form-data; name=\"f2\"; filename=\"a.txt\"\r\n" *
+         "Content-Type: text/plain\r\n\r\nfile body\r\n--$boundary--\r\n"
+    exchanges = [
+        "json, keep-alive then close"  => ["GET /json HTTP/1.1\r\n$(H)\r\n", "GET /json HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "pipelined pair"               => ["GET /json HTTP/1.1\r\n$(H)\r\nGET /text HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "keep-alive, half-closed"      => ["GET /text HTTP/1.1\r\n$(H)\r\n"],
+        "echo"                         => ["POST /echo HTTP/1.1\r\n$(H)Content-Length: 5\r\nConnection: close\r\n\r\nhello"],
+        "form"                         => ["POST /form HTTP/1.1\r\n$(H)Content-Type: application/x-www-form-urlencoded\r\nContent-Length: $(sizeof(form))\r\nConnection: close\r\n\r\n$form"],
+        "multipart"                    => ["POST /multipart HTTP/1.1\r\n$(H)Content-Type: multipart/form-data; boundary=$boundary\r\nContent-Length: $(sizeof(mp))\r\nConnection: close\r\n\r\n$mp"],
+        "static file"                  => ["GET /static/$FIXTURE_FILE HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "static range"                 => ["GET /static/$FIXTURE_FILE HTTP/1.1\r\n$(H)Range: bytes=5-20\r\nConnection: close\r\n\r\n"],
+        "static suffix range"          => ["GET /static/$FIXTURE_FILE HTTP/1.1\r\n$(H)Range: bytes=-7\r\nConnection: close\r\n\r\n"],
+        "static unsatisfiable range"   => ["GET /static/$FIXTURE_FILE HTTP/1.1\r\n$(H)Range: bytes=99999-\r\nConnection: close\r\n\r\n"],
+        "static HEAD"                  => ["HEAD /static/$FIXTURE_FILE HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "404"                          => ["GET /nope HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "405"                          => ["DELETE /json HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "413 declared"                 => ["POST /echo HTTP/1.1\r\n$(H)Content-Length: 5000\r\n\r\n", repeat("y", 5000)],
+        "413 chunked"                  => ["POST /echo HTTP/1.1\r\n$(H)Transfer-Encoding: chunked\r\n\r\n", "1388\r\n" * repeat("y", 5000) * "\r\n0\r\n\r\n"],
+        "HEAD json"                    => ["HEAD /json HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "HEAD empty"                   => ["HEAD /empty HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "204"                          => ["GET /nocontent HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "big body"                     => ["GET /big HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "HTTP/1.0, closes"             => ["GET /json HTTP/1.0\r\n\r\n"],
+        "HTTP/1.0 keep-alive"          => ["GET /json HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /text HTTP/1.0\r\n\r\n"],
+        "HTTP/1.0 static file"         => ["GET /static/$FIXTURE_FILE HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"],
+        "chunked echo"                 => ["POST /echo HTTP/1.1\r\n$(H)Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"],
+        "100-continue"                 => ["POST /echo HTTP/1.1\r\n$(H)Content-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", "hello"],
+        "100-continue over the cap"    => ["POST /echo HTTP/1.1\r\n$(H)Content-Length: 99999\r\nExpect: 100-continue\r\n\r\n"],
+        "bad request line"             => ["GET\r\n\r\n"],
+        "417"                          => ["GET /json HTTP/1.1\r\n$(H)Expect: nonsense\r\n\r\n"],
+        "partial head, then EOF"       => ["GET /json HTTP/1.1\r\nHost: loc"],
+        "nothing sent"                 => String[],
+        "closing response"             => ["GET /closing HTTP/1.1\r\n$(H)\r\n"],
+        "closing response to HEAD"     => ["HEAD /closing HTTP/1.1\r\n$(H)\r\n"],
+        "HTTP/1.0 response, pipelined" => ["GET /http10resp HTTP/1.1\r\n$(H)\r\nGET /json HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+    ]
+    for (name, parts) in exchanges
+        a, b = both(port, h1, parts; gap = 0.05)
+        if haskey(H1_LOOP_DIFFERS, name)
+            @test (name, :still_differs, a != b) == (name, :still_differs, true)
+        else
+            @test (name, b) == (name, a)
+        end
+    end
+finally
+    stop_both(app, h1)
+end
+end
+
+@testitem "HTTP/1.1 server: bodies over the 1 MiB write piece, byte for byte with HTTP.jl (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+# A body over `_H1_WRITE_PIECE_BYTES` goes out in pieces (src/core/h1write.jl): each body type the
+# write takes (a `String`, a `Vector{UInt8}`, a buffered file's `Vector` and its `RangeBytes`
+# view), framed by length and chunked. A period of 251 bytes, which no piece size divides, so a
+# piece sent twice, skipped or misplaced changes the bytes.
+n = 2 * NC._H1_WRITE_PIECE_BYTES + 12_345
+pattern = UInt8[UInt8(i % 251) for i in 0:(n - 1)]
+dir = mktempdir()
+write(joinpath(dir, "large.bin"), pattern)
+app = Nitro.App()
+big_string = String(copy(pattern))
+Nitro.urlpatterns(app, "",
+    Nitro.path("/string", req -> HTTP.Response(200, big_string); method = "GET"),
+    Nitro.path("/vector", req -> HTTP.Response(200, copy(pattern)); method = "GET"),
+    Nitro.path("/chunked", req -> HTTP.Response(200, ["Transfer-Encoding" => "chunked"], big_string); method = "GET"),
+)
+Nitro.staticfiles(app, dir, "static")
+port, h1 = serve_both(app)
+try
+    H = "Host: localhost\r\nConnection: close\r\n"
+    for (name, request) in [
+            "String body"         => "GET /string HTTP/1.1\r\n$(H)\r\n",
+            "Vector body"         => "GET /vector HTTP/1.1\r\n$(H)\r\n",
+            "chunked String body" => "GET /chunked HTTP/1.1\r\n$(H)\r\n",
+            "buffered file"       => "GET /static/large.bin HTTP/1.1\r\n$(H)\r\n",
+            "range of it"         => "GET /static/large.bin HTTP/1.1\r\n$(H)Range: bytes=100-$(n - 50)\r\n\r\n",
+        ]
+        a, b = both(port, h1, [request])
+        @test (name, sizeof(b) > n - 200) == (name, true)
+        @test (name, b == a) == (name, true)
+    end
+finally
+    stop_both(app, h1)
+end
+end
+
+@testitem "HTTP/1.1 server: corpus 1 sent as raw bytes, against HTTP.jl and the corpus verdict (#1021 step 2)" tags=[:core, :network, :security] setup=[NitroCommon, H1Fixtures] begin
+using Test
+dir = mktempdir()
+app = fixture_app(dir)
+port, h1 = serve_both(app; read_header_timeout = 2.0, idle_timeout = 2.0)
+try
+    for c in CORPUS_SMUGGLING
+        bytes = input_bytes(c)
+        a, b = both(port, h1, [bytes])
+        if haskey(HTTPJL_DIVERGES, c.id)
+            # Nitro's parser is the stricter where HTTP.jl diverges: the last answer is the corpus's
+            # refusal status, whatever HTTP.jl answered.
+            tail = c.expected.tail
+            if tail isa Refused
+                st = h1_statuses(b)
+                @test (c.id, isempty(st) ? 0 : last(st)) == (c.id, tail.status)
+            end
+        elseif haskey(H1_LOOP_DIFFERS, c.id)
+            @test (c.id, :still_differs, a != b) == (c.id, :still_differs, true)
+        else
+            @test (c.id, b) == (c.id, a)
+        end
+    end
+finally
+    stop_both(app, h1)
+end
+end
+
+@testitem "HTTP/1.1 server: 100-continue, chunked trailers, the header cap, STREAM/WEBSOCKET 501 (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+using Sockets
+const SHARED = HTTP.Response(200, ["Content-Type" => "text/plain"], "shared")   # nitro-core §4
+app = Nitro.App()
+Nitro.urlpatterns(app, "",
+    Nitro.path("/echo", req -> Nitro.text(req); method = "POST"),
+    Nitro.path("/trailers", req -> Nitro.Res.json(Dict(k => v for (k, v) in req.trailers)); method = "POST"),
+    Nitro.path("/shared", req -> SHARED; method = "GET"),
+    Nitro.path("/stream", stream -> nothing; method = "STREAM"),
+    Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"),
+)
+h1 = NC._listen_h1(NC._pipeline_for(app; access_log = nothing), "127.0.0.1", 0; max_body_bytes = 1024)
+try
+    H = "Host: localhost\r\n"
+    @testset "100 Continue is sent before the body is read, and only when asked for" begin
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            write(sock, "POST /echo HTTP/1.1\r\n$(H)Content-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+            interim = String(read(sock, sizeof("HTTP/1.1 100 Continue\r\n\r\n")))
+            @test interim == "HTTP/1.1 100 Continue\r\n\r\n"
+            write(sock, "hello")
+            @test startswith(String(readavailable(sock)), "HTTP/1.1 200 OK")
+        finally
+            close(sock)
+        end
+        reply = h1_exchange(h1.port, ["POST /echo HTTP/1.1\r\n$(H)Content-Length: 5\r\nConnection: close\r\n\r\nhello"])
+        @test !occursin("100 Continue", reply) && endswith(reply, "\r\n\r\nhello")
+        # Over the cap: refused before any read, and no 100, so the client never sends the body.
+        reply = h1_exchange(h1.port, ["POST /echo HTTP/1.1\r\n$(H)Content-Length: 4096\r\nExpect: 100-continue\r\n\r\n"])
+        @test h1_statuses(reply) == [413]
+    end
+    @testset "a chunked body's trailers reach the request" begin
+        reply = h1_exchange(h1.port, ["POST /trailers HTTP/1.1\r\n$(H)Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n" *
+                                      "3\r\nabc\r\n0\r\nX-Checksum: 42\r\n\r\n"])
+        @test h1_statuses(reply) == [200]
+        @test endswith(reply, "{\"X-Checksum\":\"42\"}")
+    end
+    @testset "100 header lines are accepted, 101 refused with 431" begin
+        hdrs(n) = join(("X-H$i: v\r\n" for i in 1:n))
+        # `Host` and `Connection` count: 98 + 2 lines, then 99 + 2.
+        @test h1_statuses(h1_exchange(h1.port, ["GET /shared HTTP/1.1\r\n$(H)$(hdrs(98))Connection: close\r\n\r\n"])) == [200]
+        @test h1_statuses(h1_exchange(h1.port, ["GET /shared HTTP/1.1\r\n$(H)$(hdrs(99))Connection: close\r\n\r\n"])) == [431]
+    end
+    @testset "a shared response is sent again, whole (nitro-core §4)" begin
+        reply = h1_exchange(h1.port, ["GET /shared HTTP/1.1\r\n$(H)\r\nGET /shared HTTP/1.1\r\n$(H)\r\nGET /shared HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])
+        @test h1_statuses(reply) == [200, 200, 200]
+        @test count("shared", reply) == 3
+        @test SHARED.body == "shared" && !SHARED.close
+    end
+    @testset "STREAM and WEBSOCKET routes answer 501 here (#1021 steps 5 and 6)" begin
+        @test h1_statuses(h1_exchange(h1.port, ["GET /stream HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])) == [501]
+        upgrade = "GET /ws HTTP/1.1\r\n$(H)Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" *
+                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        @test h1_statuses(h1_exchange(h1.port, [upgrade])) == [501]
+    end
+finally
+    close(h1)
+end
+end
+
+@testitem "HTTP/1.1 server: timeouts, a client that leaves mid-body, close() (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+using Sockets
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/echo", req -> Nitro.text(req); method = "POST"),
+                           Nitro.path("/ok", req -> "ok"; method = "GET"))
+pipeline = NC._pipeline_for(app; access_log = nothing)
+H = "Host: localhost\r\n"
+wait_for(f; limit = 10.0) = timedwait(f, limit; pollint = 0.01) === :ok
+h1 = NC._listen_h1(pipeline, "127.0.0.1", 0;
+                   timeouts = NC.H1Timeouts(read_header_ns = 300_000_000, idle_ns = 300_000_000))
+try
+    @testset "a head that never ends is answered 408 at the head deadline" begin
+        t0 = time()
+        reply = h1_exchange(h1.port, ["GET /ok HTTP/1.1\r\n$(H)"]; halfclose = false)
+        @test h1_statuses(reply) == [408]
+        @test occursin("Connection: close", reply)
+        @test time() - t0 < 5
+    end
+    @testset "a fresh connection that sends nothing is answered 408" begin
+        @test h1_statuses(h1_exchange(h1.port, String[]; halfclose = false)) == [408]
+    end
+    @testset "an idle keep-alive connection is closed at the idle deadline, without a word" begin
+        t0 = time()
+        reply = h1_exchange(h1.port, ["GET /ok HTTP/1.1\r\n$(H)\r\n"]; halfclose = false)
+        @test h1_statuses(reply) == [200]
+        @test endswith(reply, "ok")
+        @test time() - t0 < 5
+    end
+    @testset "the head deadline does not bound the body (read_timeout off)" begin
+        head = "POST /echo HTTP/1.1\r\n$(H)Content-Length: 5\r\nConnection: close\r\n\r\n"
+        reply = h1_exchange(h1.port, [head, "hello"]; gap = 0.6, halfclose = false)
+        @test h1_statuses(reply) == [200] && endswith(reply, "hello")
+    end
+    @testset "a client that leaves mid-body costs nothing lasting" begin
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        write(sock, "POST /echo HTTP/1.1\r\n$(H)Content-Length: 1000\r\n\r\n" * repeat("z", 10))
+        sleep(0.1)
+        close(sock)
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        @test h1_statuses(h1_exchange(h1.port, ["GET /ok HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])) == [200]
+    end
+finally
+    close(h1)
+end
+
+@testset "read_timeout bounds the body: 408" begin
+    s = NC._listen_h1(pipeline, "127.0.0.1", 0; timeouts = NC.H1Timeouts(read_ns = 300_000_000))
+    try
+        head = "POST /echo HTTP/1.1\r\n$(H)Content-Length: 5\r\n\r\n"
+        reply = h1_exchange(s.port, [head, "he"]; halfclose = false)
+        @test h1_statuses(reply) == [408]
+    finally
+        close(s)
+    end
+end
+
+@testset "write_timeout bounds a write the client does not read" begin
+    # A 64 MiB body to a client that never reads, a 0.3 s write deadline, the idle and read timeouts
+    # off. The loop writes a body in pieces of at most `_H1_WRITE_PIECE_BYTES`: on Windows one large
+    # send is accepted whole into the kernel and returns at once, so the write never waited and the
+    # deadline had nothing to end, while the connection went on to wait for a next request for ever.
+    big = repeat("w", 64 * 1024 * 1024)
+    app2 = Nitro.App()
+    Nitro.urlpatterns(app2, "", Nitro.path("/big", req -> big; method = "GET"))
+    s = NC._listen_h1(NC._pipeline_for(app2; access_log = nothing), "127.0.0.1", 0;
+                      timeouts = NC.H1Timeouts(write_ns = 300_000_000, idle_ns = 0))
+    try
+        sock = Sockets.connect(Sockets.localhost, s.port)
+        t0 = time()
+        write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
+        # Registered first, or the wait below proves nothing: it polls once at once, and a count of 0
+        # read before the connection task has registered passes it. That is how the earlier form of
+        # this test passed on windows-latest at 1 thread in 0.1 s, under the 0.3 s deadline, while
+        # the same connection at 2 threads stayed open for the whole 20 s (CI on c2b2e4f).
+        @test wait_for(() -> NC._h1_open_connections(s) == 1)
+        closed = wait_for(() -> NC._h1_open_connections(s) == 0; limit = 20.0)
+        elapsed = time() - t0
+        @test closed
+        # Not before the deadline: it is armed after the head is read, so the close comes at least
+        # `write_timeout` after the request was sent.
+        @test elapsed >= 0.3
+        if closed
+            # Closed by the write deadline, mid-body: the client gets less than the response. With
+            # the idle and read timeouts off, and the client still connected, nothing else ends a
+            # connection in the middle of a response. (Read only once the server has closed, so
+            # this ends at its EOF; a reset is an end too.)
+            received = 0
+            try
+                while !eof(sock)
+                    received += length(readavailable(sock))
+                end
+            catch err
+                err isa Base.IOError || rethrow()
+            end
+            @test received < sizeof(big)
+        end
+        close(sock)
+    finally
+        close(s)
+    end
+end
+
+@testset "write_timeout bounds a write the client does not read: HTTP.jl's server, the same test" begin
+    # The test above, against `serve` (HTTP.jl 2.16's loop): the same 64 MiB body, the same 0.3 s
+    # write deadline, idle timeout off, a client that never reads, and the same wait for HTTP.jl's
+    # tracked connections to reach 0.
+    big = repeat("w", 64 * 1024 * 1024)
+    app3 = Nitro.App()
+    Nitro.urlpatterns(app3, "", Nitro.path("/big", req -> big; method = "GET"))
+    port = free_port()
+    Nitro.Core.serve(app3; port, host = "127.0.0.1", async = true, show_banner = false, access_log = nothing,
+                     write_timeout = 0.3, idle_timeout = 0)
+    try
+        server = app3.service.server[].server
+        sock = Sockets.connect(Sockets.localhost, port)
+        write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
+        @test wait_for(() -> !isempty(HTTP._server_conns(server)))
+        # Broken on Windows (#1021 step 2): HTTP.jl writes the body in one call, which Reseau gives
+        # to one `WSASend`, and Winsock accepts a stream send of any size whole while the socket
+        # holds fewer than `SO_SNDBUF` unsent bytes. The write returns at once, so the deadline has
+        # nothing to end, and the connection then waits for a next request. Not a deadline bug: a
+        # send that does wait is ended at the deadline. Nitro's loop sends in pieces (the test
+        # above). This goes with HTTP.jl's server at step 9, or with a Reseau change that bounds
+        # the send, which then reports an Unexpected Pass here and the marker comes off.
+        @test wait_for(() -> isempty(HTTP._server_conns(server)); limit = 20.0) broken = Sys.iswindows()
+        close(sock)
+    finally
+        Nitro.Core.terminate(app3)
+    end
+end
+
+@testset "close() stops accepting and closes idle connections" begin
+    s = NC._listen_h1(pipeline, "127.0.0.1", 0)
+    sock = Sockets.connect(Sockets.localhost, s.port)
+    write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\n")
+    first = String(readavailable(sock))
+    @test startswith(first, "HTTP/1.1 200")
+    @test wait_for(() -> NC._h1_open_connections(s) == 1)
+    close(s)
+    @test !isopen(s)
+    @test wait_for(() -> NC._h1_open_connections(s) == 0)
+    @test eof(sock)
+    close(sock)
+    @test wait_for(() -> istaskdone(s.accept_task[]))
+    @test_throws Base.IOError Sockets.connect(Sockets.localhost, s.port)
+end
+end
+
+@testitem "HTTP/1.1 server: a pipeline that throws is answered 500 and logged once (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/boom", req -> error("boom"); method = "GET"))
+logger = Test.TestLogger(min_level = Base.CoreLogging.Error)
+# The server is started INSIDE the logger: a task inherits its logger when it is created, and the
+# request task descends from the accept task `_listen_h1` starts.
+reply = Base.CoreLogging.with_logger(logger) do
+    h1 = NC._listen_h1(NC._pipeline_for(app; access_log = nothing, catch_errors = false), "127.0.0.1", 0)
+    try
+        h1_exchange(h1.port, ["GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"])
+    finally
+        close(h1)
+    end
+end
+@test h1_statuses(reply) == [500]
+@test occursin("Connection: close", reply)
+records = lock(() -> copy(logger.logs), logger.lock)
+failed = filter(r -> r.message == "Request failed outside the error handler", records)
+@test length(failed) == 1
+# The record carries `loggable(err)`, never the live exception (#613).
+@test only(failed).kwargs[:exception][1] isa Nitro.Core.Errors.LoggedException
+end
+
+@testitem "STREAM and WEBSOCKET routes answer 501 to an internalrequest, which has no raw connection (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: HTTP
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/stream", stream -> nothing; method = "STREAM"),
+                           Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"))
+r = Nitro.internalrequest(app, HTTP.Request("GET", "/stream"))
+@test r.status == 501
+upgrade = ["Upgrade" => "websocket", "Connection" => "Upgrade", "Sec-WebSocket-Version" => "13",
+           "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ=="]
+@test Nitro.internalrequest(app, HTTP.Request("GET", "/ws", upgrade)).status == 501
+# Not an upgrade: the documented 426/400, as before (#384).
+@test Nitro.internalrequest(app, HTTP.Request("GET", "/ws")).status == 426
+end

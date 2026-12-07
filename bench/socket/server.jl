@@ -166,18 +166,19 @@ const MQ_VALIDATE = VARIANT_SET && MULTIQ_VALIDATE && MULTIQ_FIFO
 
 const MODE       = get(ENV, "MODE", "nitro")
 # `spike` / `spike_notimeouts` (#1017): the same app and `serve` call as `nitro` /
-# `nitro_notimeouts`, served by the bench/spike_server package on PORT instead of HTTP.jl's server.
+# `nitro_notimeouts`, served on PORT by Nitro's own HTTP/1.1 server (bench/h1_server, #1021 step 2;
+# the bench/spike_server package until then) instead of HTTP.jl's server. The modes keep the name.
 const SPIKE_MODE = MODE in ("spike", "spike_notimeouts")
 const NITRO_MODE = MODE in ("nitro", "nitro_log", "nitro_notimeouts") || SPIKE_MODE
 
 # Only where it is used, so a `bare_*` process has no Nitro in it at all: `rss.sh` reports that
 # mode as the HTTP.jl-only floor (#451), and a loaded-but-idle Nitro would be counted in it.
 NITRO_MODE && @eval using Nitro
-# The spike is a package with its own precompile workload, as HTTP.jl's server path is in Nitro's
+# H1Bench is a package with its own precompile workload, as HTTP.jl's server path is in Nitro's
 # (#1017): loaded from its own project, stacked on this one, so bench/Project.toml does not change.
 if SPIKE_MODE
-    push!(LOAD_PATH, joinpath(@__DIR__, "..", "spike_server"))
-    @eval using SpikeServer
+    push!(LOAD_PATH, joinpath(@__DIR__, "..", "h1_server"))
+    @eval using H1Bench
 end
 # NITRO_WAKE_GUARD=0 (#609): `serve()` holds no wake guard on any version. On a 1.13.x the gate
 # (`_needs_wake_guard`, src/context.jl) covers, `serve()` holds its own never-firing Timer, so
@@ -759,8 +760,8 @@ function start_nitro()
             probe_done!(rec)
         end
     end)
-    # The spike takes PORT; `serve`'s own HTTP.jl listener then binds an ephemeral port nobody uses.
-    spiked = SPIKE_MODE ? (; handler = SpikeServer.capture(PORT; app, timeouts = MODE == "spike")) : (;)
+    # Nitro's server takes PORT; `serve`'s own HTTP.jl listener then binds an ephemeral port nobody uses.
+    spiked = SPIKE_MODE ? (; handler = H1Bench.capture(PORT; app, timeouts = MODE == "spike")) : (;)
     serve(app; host = "127.0.0.1", port = SPIKE_MODE ? 0 : PORT, async = true, show_banner = false,
           access_log = ACCESS_LOG, (PROBE ? probed : (;))..., spiked...,
           (MODE == "nitro_notimeouts" ? (; read_header_timeout = 0, idle_timeout = 0) : (;))...)

@@ -162,12 +162,13 @@ const MULTIPART_MAX_PART_HEADER_BYTES :: Int = 16 * 1024
 # 2.16's, which its server runs with: 64 KiB per line, CRLF included (`_HTTP1_DEFAULT_MAX_LINE_BYTES`;
 # over it the request line is a 414, any other line a 431), 1 MiB of header lines, the empty line
 # included and the request line not (`_HTTP1_DEFAULT_MAX_HEADER_BYTES`, the `max_header_bytes`
-# server default; 431), and the same two for a chunk-size line and the trailer section. HTTP.jl has
-# no cap on the header count, so `0`, unlimited, is the default here too. Not wired into `serve`
-# yet (#1021 step 2).
+# server default; 431), and the same two for a chunk-size line and the trailer section. The header
+# count is capped at 100 lines (trailer lines counted apart), Apache's `LimitRequestFields`, decided
+# on #1021: HTTP.jl has no cap, so a header flood cost whatever fits in 1 MiB per request. `0` means
+# unlimited. Reached from `_listen_h1` (src/core/h1server.jl), not from `serve` until #1021 step 9.
 const HTTP1_MAX_LINE_BYTES :: Int = 64 * 1024
 const HTTP1_MAX_HEADER_BYTES :: Int = 1024 * 1024
-const HTTP1_MAX_HEADER_COUNT :: Int = 0
+const HTTP1_MAX_HEADER_COUNT :: Int = 100
 const HTTP1_MAX_CHUNK_LINE_BYTES :: Int = 64 * 1024
 const HTTP1_MAX_TRAILER_BYTES :: Int = 1024 * 1024
 

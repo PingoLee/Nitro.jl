@@ -6,12 +6,12 @@ version = "0.1.0"
 Nitro = "e5efdb2c-68ee-4494-894d-55bb80f0a340"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 RealApp = "e7b82709-445d-4e50-b044-f4f4fc9d4af8"
-SpikeServer = "bb5285da-fd94-4924-8924-086fb63e5848"
+H1Bench = "39bcdb4e-4f57-4af3-ae7c-92021d752b09"
 
 [sources]
 Nitro = {path = "../../../.."}
 RealApp = {path = ".."}
-SpikeServer = {path = "../../../spike_server"}
+H1Bench = {path = "../../../h1_server"}
 
 [compat]
 PrecompileTools = "1"

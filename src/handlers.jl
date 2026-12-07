@@ -114,6 +114,14 @@ function select_handler(::Type{T}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has
     end
 end
 
+# The `501` a `STREAM` or `WEBSOCKET` route answers when its request has no `HTTP.Stream`: on Nitro's
+# own server (#1021 step 2, until steps 5 and 6), and for an `internalrequest`, which has none either
+# and answered a `KeyError`'s 500 before. Built fresh: it goes through the middleware chain like any
+# response, and nothing may share it.
+_no_raw_stream(kind::String)::HTTP.Response =
+    HTTP.Response(501, ["Content-Type" => "text/plain; charset=utf-8"],
+                  "$(kind) routes need a raw connection, which this request does not have")
+
 """
     select_handler(::Type{HTTP.Stream})
 
@@ -122,7 +130,12 @@ Returns a handler for `HTTP.Stream` types
 function select_handler(::Type{HTTP.Stream}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false)
     invoker = get_invoker_strategy(has_ctx_kwarg, has_req_kwarg, has_path_params, no_args)
     function (req::HTTP.Request, func::Function; parameters::Nullable{Tuple}=nothing)
-        invoker(func, req.context[:stream], req, parameters)
+        stream = get(req.context, :stream, nothing)
+        # Nitro's own HTTP/1.1 server (#1021 step 2) has no `HTTP.Stream` to give a `STREAM`
+        # handler, nor has an `internalrequest`: 501, until #1021 step 6 replaces `STREAM` with
+        # `Res.stream`. `serve` always sets `:stream`, so it never takes this branch.
+        stream isa HTTP.Stream || return _no_raw_stream("STREAM")
+        invoker(func, stream, req, parameters)
     end
 end
 

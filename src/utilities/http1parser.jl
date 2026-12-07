@@ -1,6 +1,6 @@
 # Included into `Util`: Nitro's HTTP/1.1 request parser (#1021 step 1, stage 2 of #964). Pure
-# functions over bytes: no IO, no socket, no task. It is not wired into `serve` yet; #1021 step 2's
-# connection loop is its first caller, and until then it is reached from the tests and `bench/`.
+# functions over bytes: no IO, no socket, no task. Its caller is Nitro's own connection loop
+# (src/core/h1conn.jl, #1021 step 2), which `serve` does not run until #1021 step 9.
 #
 # Two pieces, both incremental, because the connection loop feeds a buffer that grows as bytes
 # arrive:

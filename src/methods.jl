@@ -246,7 +246,10 @@ is explicit introspection, not accidental disclosure.)
   so it bounds each chunk: a long download is cut only when the client takes longer than
   `write_timeout` to accept one of them. For `Res.sse` it bounds each event. An in-memory body with a length (`Res.json`, `Res.send`, a
   buffered `Res.file`) goes out as one write on HTTP/1.1, so there it bounds the whole body —
-  size it for the largest such response to the slowest client.
+  size it for the largest such response to the slowest client. On Windows `write_timeout` does
+  not currently bound a write the client stops reading (a limitation of Reseau's Windows write
+  path, #1021: one large send is accepted whole into the kernel, so the write never waits);
+  deploy behind a reverse proxy there, as the deploy checklist says.
 
   Every timeout is in seconds (any real `>= 0`); `0` or `nothing` disables it. Each also takes a
   `_ns` spelling in integer nanoseconds (`read_header_timeout_ns = …`), and passing one suppresses

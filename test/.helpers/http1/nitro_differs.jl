@@ -82,4 +82,8 @@ const NITRO_DIFFERS = Tuple{String,Function,String,Vector{String}}[
      (b, n, h) -> _nitro_refused(n, h, :bad_target) && occursin(r"^[^ ]+ [A-Za-z]+://[^/?# ]*@", String(_request_line(_refused_rest(b, n)))),
      "Nitro right: RFC 9110 §4.2.4, a recipient SHOULD treat userinfo in an http URI as an error",
      ["reqline/absolute-form-userinfo", "uri/host-port-and-basic-auth"]),
+    ("more than 100 header lines, refused (431) where HTTP.jl has no cap on the count",
+     (b, n, h) -> _nitro_refused(n, h, :too_many_headers),
+     "Nitro right by decision on #1021: a cap bounds what a header flood costs per request (Apache's `LimitRequestFields` is 100)",
+     ["limits/header-count-over-limit"]),
 ]
