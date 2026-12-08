@@ -17,9 +17,20 @@ Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
 P = typeof(NC._pipeline_for(app))
 @test (NC.H1Server{P}, filter(!typed, collect(fieldtypes(NC.H1Server{P})))) == (NC.H1Server{P}, [])
 @test all(T -> T <: Function, (NC.H1AcceptTask{P}, NC.H1ConnTask{P}, NC.H1RequestTask{P, NC.Types.EmptyRequest}))
+@test (NC.H1RequestTask{P, NC.Types.EmptyRequest},
+       filter(!typed, collect(fieldtypes(NC.H1RequestTask{P, NC.Types.EmptyRequest})))) ==
+      (NC.H1RequestTask{P, NC.Types.EmptyRequest}, [])
+# #1021 step 3: the request's cancellation token holds what the disconnect probe asks, a small union
+# of concrete types (the stream under `serve`, the socket under Nitro's loop), and the server
+# handle holds either server behind its one concrete type.
+@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC.Reseau.TCP.Conn}
+@test (NC._H1Lifecycle, filter(!typed, collect(fieldtypes(NC._H1Lifecycle)))) == (NC._H1Lifecycle, [])
+@test isconcretetype(NC.AppContext.ServerHandle)
+@test fieldtype(NC.AppContext.ServerHandle, :server) == Union{NC.HTTP.Server, NC.Types.AbstractH1Server}
+@test NC.H1Server{P} <: NC.Types.AbstractH1Server
 end
 
-@testitem "HTTP/1.1 server: the read and write paths make no dynamic call (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
+@testitem "HTTP/1.1 server: the read and write paths make no dynamic call (#1021 steps 2 and 3)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
 using Nitro: HTTP
@@ -57,9 +68,36 @@ app = Nitro.App()
 Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
 P = typeof(NC._pipeline_for(app))
 S = NC.H1Server{P}
+# `dynamic_calls` of a signature no method takes is empty, so each pin below first asserts that the
+# method exists: a signature that drifts fails instead of passing vacuously.
+compiled(f, types) = length(code_typed(f, types)) == 1
+# With the admission (#298, #376) and the handler's deadline (#661) carried in `_H1Lifecycle`
+# (#1021 step 3).
+L = NC._H1Lifecycle
 for Q in (T.EmptyRequest, T.BytesRequest)
-    @test (Q, dynamic_calls(NC._h1_handle, (P, C, Q, R, O))) == (Q, String[])
-    @test (Q, dynamic_calls(NC._h1_run_request!, (S, C, Q, R))) == (Q, String[])
+    @test compiled(NC._h1_handle, (P, C, Q, R, O, L))
+    @test (Q, dynamic_calls(NC._h1_handle, (P, C, Q, R, O, L))) == (Q, String[])
+    @test compiled(NC._h1_run_request!, (S, C, Q, R, L))
+    @test (Q, dynamic_calls(NC._h1_run_request!, (S, C, Q, R, L))) == (Q, String[])
+end
+for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
+          T.StreamedFileBody, HTTP.SSEStream)
+    @test (B, dynamic_calls(NC._h1_send_admitted!, (HTTP.Response{B}, C, R, O, NC._Admission))) == (B, String[])
+end
+# The request's admission, body and hand-off, and the two refusals before the middleware chain.
+@test compiled(NC._h1_request!, (S, C, U.HTTP1Head))
+@test isempty(dynamic_calls(NC._h1_request!, (S, C, U.HTTP1Head)))
+@test isempty(kwcalls(NC._h1_request!, (S, C, U.HTTP1Head)))
+@test compiled(NC._h1_reject_over_capacity!, (C, U.HTTP1Head, O))
+@test isempty(dynamic_calls(NC._h1_reject_over_capacity!, (C, U.HTTP1Head, O)))
+# The disconnect probe on the loop's socket, through the token a handler polls (row 9).
+@test isempty(dynamic_calls(NC._request_reason, (NC.CancelToken,)))
+@test isempty(dynamic_calls(NC._peer_gone, (NC.Reseau.TCP.Conn,)))
+@test isempty(dynamic_calls(NC._peer_gone, (C,)))
+# The shutdown path the handle calls (`_shutdown_server`, through the shims in a trimmed build).
+for f in (NC.AppContext._graceful_close, NC.AppContext._force_close, isopen, wait, NC._h1_close_idle!)
+    @test compiled(f, (S,))
+    @test (f, dynamic_calls(f, (S,))) == (f, String[])
 end
 @test isempty(dynamic_calls(NC._h1_conn_loop, (S, C)))
 @test isempty(dynamic_calls(NC._h1_serve_conn, (S, NC.Reseau.TCP.Conn)))

@@ -459,9 +459,26 @@ _serve_cookies(current::CookieConfig, secret_key, httponly, secure, samesite)::C
                  isnothing(secure) ? current.secure : secure,
                  isnothing(samesite) ? current.samesite : samesite)
 
+# Which server takes the listener's slot in `serve`'s start-up order (#1021 step 3): HTTP.jl's
+# (`HTTP.listen!`, what `serve` runs), or Nitro's own HTTP/1.1 loop (`_listen_h1`), which only
+# `_serve_h1` selects, from tests and bench/, until #1021 step 9 switches `serve` over. A positional
+# tag, never a keyword: no `serve` call can reach the second (#967).
+struct _HTTPListen end
+struct _H1Listen end
+
 # Documented on the public `Nitro.serve` (src/methods.jl), which is the binding users call and
 # the one `docs/` renders. A docstring here is a second copy Documenter counts as missing (#186).
-function serve(ctx::App;
+serve(ctx::App; kwargs...)::Union{Server, Nothing} = _serve_with(_HTTPListen(), ctx; kwargs...)
+
+# `serve` with Nitro's own HTTP/1.1 server in the listener's slot (#1021 step 3): the same
+# validation, phase claim, start-up hooks, banner, `terminate` and drain. Internal and unexported;
+# tests and bench/ only, through `Nitro._serve_h1(app; …)`. Returns the `H1Server` (`async = true`).
+_serve_h1(ctx::App; kwargs...)::Union{Types.AbstractH1Server, Nothing} =
+    _serve_with(_H1Listen(), ctx; kwargs...)
+
+# `serve`'s body, for either listener (`_HTTPListen`, `_H1Listen`). Everything but the listener's
+# start (`_listener_start`) is shared, so the two servers run one lifecycle.
+function _serve_with(listen::L, ctx::App;
     middleware::Union{Tuple,Vector}=(),
     # `::H`, a type parameter: `serve` only compares and passes `handler`, never calls it, so a
     # plain keyword is compiled for `Function` and the call into `_serve_pipeline` is dynamic (#572).
@@ -495,7 +512,7 @@ function serve(ctx::App;
     # generation of the run THIS call claimed, or `0` if it claimed none, so their cleanup stops
     # exactly that run. Named here so it never reaches `HTTP.listen!` through `kwargs`.
     _won_run::Nullable{Base.RefValue{UInt64}}=nothing,
-    kwargs...)::Union{Server, Nothing} where {H}
+    kwargs...)::Union{Server, Types.AbstractH1Server, Nothing} where {H, L}
 
     # FIRST, before any validation or context mutation, so a rejected call leaves the context
     # byte-for-byte untouched. `startserver` assigns `ctx.service.server[]` unconditionally, so
@@ -509,6 +526,10 @@ function serve(ctx::App;
     # still to come, so they released what the new run had just started using. This is the
     # read-only half; the claim itself is the compare-and-swap below, after validation.
     AppContext._idle(ctx.service) && !isopen(ctx.service) || throw(_not_idle_error(ctx))
+
+    # Nitro's own loop IS the stream handler: there is no custom one to put in front of it.
+    listen isa _H1Listen && handler !== stream_handler && throw(ArgumentError(
+        "`_serve_h1` serves through Nitro's own HTTP/1.1 loop and takes no custom `handler`"))
 
     # Before any mutation (#963): `kwargs` holds only what `serve` does not name, and of that only
     # the allowlist reaches `HTTP.listen!`. A keyword off it used to ride through to `listen!`, so
@@ -722,14 +743,14 @@ function serve(ctx::App;
         # `Types._trimmed()` first: Revise was refused above in a trimmed image, so the branch below is
         # dead there.
         if Types._trimmed() || revise == :none
-            return _serve_pipeline(ctx, setupmiddleware(ctx; middleware, pipeline_kwargs...),
+            return _serve_pipeline(listen, ctx, setupmiddleware(ctx; middleware, pipeline_kwargs...),
                                    handler, body_limit, request_limit, upgraded_limit, security_headers,
                                    handler_timeout_ns, revise, host, port, show_banner, async, kwargs,
                                    claim)
         end
         # Prepended without `insert!`, so the `Tuple` form works too. Dev-only, and dynamic on
         # purpose: `ReviseHandler` reaches the revised world through `invokelatest`.
-        return _serve_pipeline(ctx, setupmiddleware(ctx; middleware = (ReviseHandler(), middleware...),
+        return _serve_pipeline(listen, ctx, setupmiddleware(ctx; middleware = (ReviseHandler(), middleware...),
                                                     pipeline_kwargs...),
                                handler, body_limit, request_limit, upgraded_limit, security_headers,
                                handler_timeout_ns, revise, host, port, show_banner, async, kwargs,
@@ -747,19 +768,17 @@ end
 # `P` and `H` are type parameters, not `::Function`, because Julia does not specialize a method
 # on a `Function` argument it only passes on and never calls: this one would be compiled for
 # `::Function` alone, and the call into `_serve_listener` would be dynamic again.
-function _serve_pipeline(ctx::App, configured_middelware::P, handler::H, body_limit::Int64,
+function _serve_pipeline(listen::L, ctx::App, configured_middelware::P, handler::H, body_limit::Int64,
                          request_limit::Int64, upgraded_limit::Int64, security_headers,
                          handler_timeout_ns::Int64, revise::Symbol, host, port, show_banner, async,
-                         kwargs, claim::StartClaim) where {P<:Function, H}
-    # Once-assigned, because the `start` closure below captures it: a name reassigned before
-    # capture is boxed (#364).
-    #
+                         kwargs, claim::StartClaim) where {L, P<:Function, H}
     # The run's shutdown signal goes to the listener as well as to the pipeline (#661): with a
-    # `handler_timeout`, `stream_handler` creates the request's cancellation state before the
-    # pipeline binds `REQUEST_SCOPE`, and must capture the signal `setupmiddleware` captured.
-    listener = first(_serve_listener(configured_middelware, handler, body_limit, request_limit,
-                                     upgraded_limit, security_headers, handler_timeout_ns,
-                                     ctx.service.shutting_down[]))
+    # `handler_timeout`, `stream_handler` (or Nitro's own loop) creates the request's cancellation
+    # state before the pipeline binds `REQUEST_SCOPE`, and must capture the signal `setupmiddleware`
+    # captured.
+    start = _listener_start(listen, configured_middelware, handler, body_limit, request_limit,
+                            upgraded_limit, security_headers, handler_timeout_ns,
+                            ctx.service.shutting_down[], host, port)
 
     if !Types._trimmed() && revise == :eager
         # Never overwrite a live watcher: its handle is the only way to stop it (#427). `close`
@@ -779,8 +798,62 @@ function _serve_pipeline(ctx::App, configured_middelware::P, handler::H, body_li
     # with it (#427), and `_abandon_start!`/`_unwind_start!` now close it before they hand the
     # App back to `IDLE`. Closing it here, after that, could close the watcher a racing `serve` had
     # just started. A run that served is stopped by `terminate`, whose `close` closes it.
-    return startserver(ctx; host, port, show_banner, async, kwargs, claim, start=(kwargs) ->
-        HTTP.listen!(listener, host, port; kwargs...))
+    return startserver(ctx; host, port, show_banner, async, kwargs, claim, start)
+end
+
+# The listener's start, the one step of `serve` the two servers do not share (#1021 step 3): a
+# closure `startserver` calls with `preprocesskwargs`' `NamedTuple`, once the start-up hooks have
+# run. Built here, before them, as the listener always was, so a type error in the chain shows
+# before any hook. `listener` is once-assigned, because the closure captures it: a name reassigned
+# before capture is boxed (#364).
+function _listener_start(::_HTTPListen, pipeline::P, handler::H, body_limit::Int64, request_limit::Int64,
+                         upgraded_limit::Int64, security_headers, handler_timeout_ns::Int64,
+                         shutting_down::Constants.ShutdownSignal, host, port) where {P<:Function, H}
+    listener = first(_serve_listener(pipeline, handler, body_limit, request_limit, upgraded_limit,
+                                     security_headers, handler_timeout_ns, shutting_down))
+    return (kwargs) -> HTTP.listen!(listener, host, port; kwargs...)
+end
+
+# Nitro's own loop takes what `stream_handler` takes, from the same validated values, and the
+# keywords `serve` forwards to `HTTP.listen!` as its own (`_h1_timeouts`, `reuseaddr`), with
+# HTTP.jl's backlog. `allow_h2c = false` and `invokelatest = false`, which `preprocesskwargs` sets
+# for HTTP.jl, have nothing to say to it: it parses HTTP/1.1 only and calls the pipeline directly.
+function _listener_start(::_H1Listen, pipeline::P, ::H, body_limit::Int64, request_limit::Int64,
+                         upgraded_limit::Int64, security_headers, handler_timeout_ns::Int64,
+                         shutting_down::Constants.ShutdownSignal, host, port) where {P<:Function, H}
+    rejection_headers = security_headers === nothing ? Pair{String,String}[] : security_headers.headers
+    return (kwargs) -> _listen_h1(pipeline, host, port; timeouts = _h1_timeouts(kwargs),
+                                  reuseaddr = kwargs.reuseaddr, max_body_bytes = body_limit,
+                                  max_concurrent_requests = request_limit,
+                                  max_upgraded_connections = upgraded_limit, rejection_headers,
+                                  handler_timeout_ns, shutting_down)
+end
+
+# `preprocesskwargs`' timeouts as `H1Timeouts`: each in seconds (`X`) or nanoseconds (`X_ns`), with
+# `serve`'s defaults already merged in (15 s head, 120 s idle), `0` or `nothing` for none. Converted
+# as HTTP.jl converts them (`_timeout_ns_from_seconds`: `round(Int128, s * 1e9)`), after
+# `_validate_server_timeouts` refused anything HTTP.jl would. On the key NAMES, which are part of
+# the type, so every branch folds.
+function _h1_timeouts(kw::NamedTuple)::H1Timeouts
+    return H1Timeouts(_h1_timeout_ns(kw, Val(:read_header_timeout), Val(:read_header_timeout_ns)),
+                      _h1_timeout_ns(kw, Val(:read_timeout), Val(:read_timeout_ns)),
+                      _h1_timeout_ns(kw, Val(:idle_timeout), Val(:idle_timeout_ns)),
+                      _h1_timeout_ns(kw, Val(:write_timeout), Val(:write_timeout_ns)))
+end
+
+@inline function _h1_timeout_ns(kw::NamedTuple{names}, ::Val{name}, ::Val{ns_name})::Int64 where {names, name, ns_name}
+    if name in names
+        seconds = getfield(kw, name)
+        seconds === nothing || return _h1_seconds_ns(seconds)
+    end
+    ns_name in names && return Int64(getfield(kw, ns_name))
+    return zero(Int64)
+end
+
+function _h1_seconds_ns(seconds::Real)::Int64
+    s = Float64(seconds)
+    s == 0 && return zero(Int64)
+    return Int64(round(Int128, s * 1.0e9))
 end
 
 # The `revise=:eager` watcher (#372). It used to be a bare `@async` loop, and each part of the
@@ -1227,9 +1300,9 @@ end
 # something threw before the run reached `SERVING`. The listener has been accepting since the
 # bind, so a request may be in flight; it is cut, not drained, as a start that never began serving
 # owes nobody a graceful stop. The handle is cleared only if it is still this listener's.
-function _drop_listener!(ctx::App, server::Server)
+function _drop_listener!(ctx::App, server::Union{Server, Types.AbstractH1Server})
     try
-        HTTP.forceclose(server)
+        AppContext._force_close(server)
     catch e
         # Never rethrown: the caller unwinds the hooks next, and whatever it carries is what
         # `serve` reports. Shutdown code never throws (concurrency §4); a second interrupt is
@@ -1245,7 +1318,7 @@ function _drop_listener!(ctx::App, server::Server)
 end
 
 function startserver(ctx::App; host, port, show_banner=false, async=false, kwargs,
-                     claim::StartClaim, start)::Union{Server, Nothing}
+                     claim::StartClaim, start)::Union{Server, Types.AbstractH1Server, Nothing}
     # Cancelled by `terminate` before a single hook ran (#834): nothing to unwind but the claim.
     if _start_cancelled(ctx, claim)
         _abandon_start!(ctx, claim)

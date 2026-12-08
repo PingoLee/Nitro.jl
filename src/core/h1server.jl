@@ -14,19 +14,24 @@
 # task per request on `:default`, unconditionally, which runs the pipeline and writes the response
 # (#453).
 #
-# What this handle does NOT do yet, and #1021 step 3 adds: the `max_concurrent_requests` and
-# `max_upgraded_connections` caps, `handler_timeout`, the shutdown signal and the disconnect probe
-# behind `cancel_reason(req)` (row 9, onto `H1Conn`), the graceful drain and `terminate`, and the
-# listener's slot in `serve`'s start-up order with `app.service.server[]` holding this handle.
-# `close` here stops accepting and closes idle connections; an active one finishes its response.
+# Admission and lifecycle are `serve`'s (#1021 step 3): the `max_concurrent_requests` and
+# `max_upgraded_connections` caps with their refusals and hand-backs, `handler_timeout`, the run's
+# shutdown signal, the disconnect probe behind `cancel_reason(req)` (row 9, on the connection's
+# socket), and the bounded drain `terminate` runs (`_shutdown_server`, through `_graceful_close` and
+# `_force_close` below, ported from HTTP.jl 2.16's `close` and `forceclose`). The server takes the
+# listener's slot in `serve`'s start-up order through `_serve_h1` (src/methods.jl), with
+# `app.service.server[]` holding it, so the start-up hooks, the banner, `terminate` and the drain are
+# the ones `serve` runs. Still only from tests and bench/.
 
 """
     H1Server{P}
 
-A running `_listen_h1` server, serving pipeline type `P`. `close` stops it accepting and closes
-its idle connections; `port` is the port it bound.
+A running `_listen_h1` server, serving pipeline type `P`. `close` drains it, as `HTTP.close` drains
+HTTP.jl's server: it stops accepting, closes its idle connections and waits for the active ones to
+finish. `port` is the port it bound. `in_flight` and `upgraded` are the two admission counts
+(`stream_handler`'s, #298 and #376).
 """
-mutable struct H1Server{P}
+mutable struct H1Server{P} <: Types.AbstractH1Server
     const listener::Reseau.TCP.Listener
     const pipeline::P
     const opts::H1Options
@@ -34,11 +39,27 @@ mutable struct H1Server{P}
     const conns::Set{H1Conn}
     const lock::ReentrantLock
     const accept_task::Base.RefValue{Task}
+    const in_flight::Threads.Atomic{Int64}
+    const upgraded::Threads.Atomic{Int64}
     @atomic closing::Bool
 end
 
+# The port and the state only: the pipeline captures the app's secrets (the rule `App`'s and the
+# `HTTP.Server`'s `show` follow).
 Base.show(io::IO, s::H1Server) = print(io, "H1Server(port = ", s.port, ", closing = ", (@atomic s.closing), ")")
-Base.isopen(s::H1Server) = !(@atomic s.closing)
+Base.show(io::IO, ::MIME"text/plain", s::H1Server) = show(io, s)
+
+# HTTP.jl's `isopen(::Server)`: false from the moment a shutdown begins.
+Base.isopen(s::H1Server)::Bool = !(@atomic s.closing)
+
+# HTTP.jl's `wait(::Server)`: until the accept loop ends, rethrowing its failure (a
+# `TaskFailedException`, which `_shutdown_server` treats as expected).
+Base.wait(s::H1Server)::Nothing = (wait(s.accept_task[]); nothing)
+
+# The disconnect probe (#466, row 9) on Nitro's own connection: the same `MSG_PEEK` on Reseau's
+# socket that `serve`'s probe reaches through `HTTP.Stream`. The request's token holds the socket
+# itself (`CancelToken.peer`), so this is for a caller that holds the connection.
+_peer_gone(c::H1Conn)::Bool = _peer_gone(c.tcp)
 
 # `Threads.@spawn`'s steps, for a callable that is not a closure.
 function _h1_spawn(f::Function, pool::Symbol)::Task
@@ -83,30 +104,51 @@ struct H1ConnTask{P} <: Function
 end
 (t::H1ConnTask)() = (_h1_serve_conn(t.server, t.tcp); nothing)
 
+# A request's admission (`nothing` with no cap) and its armed deadline (`nothing` without
+# `handler_timeout`), carried together: one concrete type, so the request's own type is the only
+# union the hand-off splits on (two of them would make eight specializations, past what the compiler
+# splits, and the call dynamic).
+struct _H1Lifecycle
+    adm::Nullable{_Admission}
+    deadline::Nullable{CancelToken}
+end
+
 struct H1RequestTask{P, Q} <: Function
     server::H1Server{P}
     conn::H1Conn
     req::Q
     rq::_H1Request
+    life::_H1Lifecycle
 end
-(t::H1RequestTask)()::Bool = _h1_handle(t.server.pipeline, t.conn, t.req, t.rq, t.server.opts)
+(t::H1RequestTask)()::Bool = _h1_handle(t.server.pipeline, t.conn, t.req, t.rq, t.server.opts, t.life)
 
 """
     _listen_h1(pipeline, host, port; timeouts, limits, max_body_bytes, rejection_headers,
-               reuseaddr, backlog) -> H1Server
+               max_concurrent_requests, max_upgraded_connections, handler_timeout_ns,
+               shutting_down, reuseaddr, backlog) -> H1Server
 
 Bind `host:port` (`0` for an ephemeral port) and serve `pipeline` on it. Internal: tests and bench/
-only (see the top of this file). The keywords and their defaults are `serve`'s: `H1Timeouts()`,
-the parser's `HTTP1Limits()`, `DEFAULT_MAX_BODY_BYTES` (`0` for no cap), no rejection headers,
-`reuseaddr` off on Windows.
+only (see the top of this file); `_serve_h1` (src/methods.jl) is the form that runs `serve`'s
+lifecycle around it. The keywords and their defaults are `serve`'s: `H1Timeouts()`, the parser's
+`HTTP1Limits()`, `DEFAULT_MAX_BODY_BYTES` (`0` for no cap), no rejection headers, no request cap,
+no WebSocket budget, no handler deadline (`0` each), a shutdown signal that never fires,
+`reuseaddr` off on Windows, HTTP.jl's backlog of 128.
 """
 function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     timeouts::H1Timeouts = H1Timeouts(), limits::HTTP1Limits = HTTP1Limits(),
                     max_body_bytes::Integer = DEFAULT_MAX_BODY_BYTES,
                     rejection_headers::Vector{Pair{String,String}} = Pair{String,String}[],
+                    max_concurrent_requests::Integer = 0, max_upgraded_connections::Integer = 0,
+                    handler_timeout_ns::Integer = 0,
+                    shutting_down::Constants.ShutdownSignal = Constants.NEVER_SHUTTING_DOWN,
                     reuseaddr::Bool = !Sys.iswindows(), backlog::Integer = 128) where {P}
     max_body_bytes >= 0 || throw(ArgumentError("max_body_bytes must be >= 0 (0 = no cap)"))
-    opts = H1Options(timeouts, limits, Int64(max_body_bytes), rejection_headers)
+    (max_concurrent_requests >= 0 && max_upgraded_connections >= 0 && handler_timeout_ns >= 0) ||
+        throw(ArgumentError("max_concurrent_requests, max_upgraded_connections and " *
+                            "handler_timeout_ns must be >= 0 (0 = off)"))
+    opts = H1Options(timeouts, limits, Int64(max_body_bytes), rejection_headers,
+                     Int64(max_concurrent_requests), Int64(max_upgraded_connections),
+                     Int64(handler_timeout_ns), shutting_down)
     return _h1_start(pipeline, String(host), Int(port), opts, reuseaddr, Int(backlog))
 end
 
@@ -119,29 +161,78 @@ function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reusea
     bound = _H1_TCP.addr(listener)
     actual = bound isa _H1_TCP.SocketAddrV4 ? Int(bound.port) :
              bound isa _H1_TCP.SocketAddrV6 ? Int(bound.port) : port
-    server = H1Server{P}(listener, pipeline, opts, actual, Set{H1Conn}(), ReentrantLock(), Ref{Task}(), false)
+    server = H1Server{P}(listener, pipeline, opts, actual, Set{H1Conn}(), ReentrantLock(), Ref{Task}(),
+                         Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0), false)
     server.accept_task[] = _h1_spawn(H1AcceptTask{P}(server), :interactive)
     return server
 end
 
-"""
-    close(server::H1Server)
+# ── Shutdown: HTTP.jl 2.16's `close` and `forceclose` (http_server.jl, MIT) ─────────────────────
+#
+# `_shutdown_server` (src/context.jl) bounds these two exactly as it bounds HTTP.jl's, so the order,
+# the timeouts and the log records of a `terminate` are the same for both servers.
 
-Stop accepting, and close the connections waiting for their next request. A connection in the
-middle of a request finishes its response, then closes. No drain and no deadline on the in-flight
-requests: that is `terminate`'s, in #1021 step 3.
-"""
-function Base.close(s::H1Server)::Nothing
-    (@atomicswap s.closing = true) && return nothing
+function _h1_close_listener!(s::H1Server)::Nothing
     try
         close(s.listener)
     catch err
         err isa InterruptException && rethrow()
     end
+    return nothing
+end
+
+# HTTP.jl `_close_idle_conns!`: close the connections between requests, and those that have sent no
+# complete head for more than 5 s since the accept (`NEW`); leave the active ones to finish. `true`
+# once no connection is left. A closed connection leaves the set when its own task ends, which the
+# close makes happen (its read fails), so the drain polls.
+function _h1_close_idle!(s::H1Server)::Bool
+    now_s = floor(Int64, time())
+    lock(s.lock)
+    try
+        isempty(s.conns) && return true
+        for c in s.conns
+            state = @atomic c.state
+            if state == _H1_IDLE || (state == _H1_NEW && c.accepted_s < now_s - _H1_NEW_GRACE_S)
+                try
+                    close(c.tcp)
+                catch err
+                    err isa InterruptException && rethrow()
+                end
+            end
+        end
+        return isempty(s.conns)
+    finally
+        unlock(s.lock)
+    end
+end
+
+# The graceful half (HTTP.jl `close(::Server)`): stop accepting (the listener first, so the port is
+# free at once), wait for the accept loop to end, then close idle connections until none is left,
+# polling from 1 ms, doubling up to 0.5 s. An active connection finishes its response and then
+# closes, since its loop reads `closing` before the next request; a request arriving on it is never
+# read. `_shutdown_server` bounds the wait.
+function AppContext._graceful_close(s::H1Server)::Nothing
+    @atomic s.closing = true
+    _h1_close_listener!(s)
+    wait(s)
+    poll_s = 0.001
+    while true
+        _h1_close_idle!(s) && break
+        sleep(poll_s)
+        poll_s < 0.5 && (poll_s = min(poll_s * 2, 0.5))
+    end
+    return nothing
+end
+
+# The forced half (HTTP.jl `forceclose`): stop accepting and close every connection, requests in
+# progress included. A handler blocked on its own socket unwinds; one blocked elsewhere runs on, and
+# `_shutdown_server` does not wait for it.
+function AppContext._force_close(s::H1Server)::Nothing
+    @atomic s.closing = true
+    _h1_close_listener!(s)
     lock(s.lock)
     try
         for c in s.conns
-            (@atomic c.idle) || continue
             try
                 close(c.tcp)
             catch err
@@ -151,8 +242,18 @@ function Base.close(s::H1Server)::Nothing
     finally
         unlock(s.lock)
     end
+    wait(s)
     return nothing
 end
+
+"""
+    close(server::H1Server)
+
+Drain the server, as `HTTP.close` drains HTTP.jl's: stop accepting, close the connections waiting
+for their next request, and wait for the active ones to finish their response. Unbounded in time;
+`terminate` runs it under `shutdown_timeout` (`_shutdown_server`), and force-closes what is left.
+"""
+Base.close(s::H1Server)::Nothing = AppContext._graceful_close(s)
 
 # The connections being served, for a caller (a test, a workload) waiting for them to end.
 function _h1_open_connections(s::H1Server)::Int
@@ -238,13 +339,10 @@ HTTP.jl 2.16's `_serve_h1_conn!`, over Nitro's parser and write path:
 
 1. the head deadline, then the head (`parse_request_head!`); a refusal answers its status and
    closes, a passed deadline answers `408`, a stream that ends inside the head `400`;
-2. the body deadline, then the body, whole, under `max_body_bytes` (`413`), chunked included, with
-   `100 Continue` when asked for;
-3. the request (`_transport_request`, with the peer IP) on a task of its own, which runs the
-   pipeline and writes the response;
-4. the deadlines cleared; the connection closes if the request or the response says so, or the
+2. the request (`_h1_request!`): admission, the body, the request on a task of its own;
+3. the deadlines cleared; the connection closes if the request or the response says so, or the
    server is closing;
-5. the idle deadline, and the next request: bytes already buffered (a pipelined request) are the
+4. the idle deadline, and the next request: bytes already buffered (a pipelined request) are the
    next request's, read without waiting.
 """
 function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
@@ -261,38 +359,18 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             _h1_write_error!(c, 408)
             return nothing
         end
-        @atomic c.idle = false
+        @atomic c.state = _H1_ACTIVE
         if head isa _H1Abort
             _h1_write_error!(c, head.status)
             return nothing
         end
-        _h1_body_deadline!(c, t)
-        body = try
-            _h1_read_body!(c, head, opts)
-        catch err
-            _h1_timed_out(err) || rethrow()
-            _h1_write_error!(c, 408)
-            return nothing
-        end
-        if body isa _H1Abort
-            if body.status == 413
-                _h1_reject_oversized!(c, head, opts, body.drain)
-            else
-                _h1_write_error!(c, body.status)
-            end
-            return nothing
-        end
-        trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : HTTP.Headers()
-        req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
-                                 head.major, head.minor, head.close, HTTP.RequestContext())
-        setip!(req, c.ip)
-        c.requests += 1
-        keep = _h1_run_request!(s, c, req, _H1Request(head))
+        keep = _h1_request!(s, c, head)
         _h1_clear_deadlines!(c, t)
         keep || return nothing
-        # Idle FIRST, then the closing check: `close` sets `closing` and then reads `idle`, so one of
-        # the two always sees the other (both seq_cst), and no connection going idle is missed.
-        @atomic c.idle = true
+        # Idle FIRST, then the closing check: the drain sets `closing` and then reads the state, so
+        # one of the two always sees the other (both seq_cst), and no connection going idle is
+        # missed. (The drain also polls, so a miss would cost one poll, not the connection.)
+        @atomic c.state = _H1_IDLE
         (@atomic s.closing) && return nothing
         _h1_shrink!(c)
         _h1_idle_deadline!(c, t)
@@ -308,47 +386,164 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
     end
 end
 
+"""
+    _h1_request!(server, conn, head) -> Bool
+
+One accepted head, as `stream_handler` serves it once HTTP.jl has parsed one:
+
+1. the handler's clock starts (`handler_timeout`, #661), before the body read, as `stream_handler`'s
+   does, so a trickled body cannot push the deadline out;
+2. the request slot (`max_concurrent_requests`, #298), taken BEFORE the body is read, which is what
+   bounds the bodies held at once; over the cap the request is answered `503` and the connection
+   closes;
+3. the body deadline, then the body, whole, under `max_body_bytes` (`413`, the slot given back
+   first, #894), chunked included, with `100 Continue` when asked for;
+4. the request (`_transport_request`, with the peer IP and the socket for the disconnect probe),
+   its admission under `max_upgraded_connections` (`_ADMISSION_KEY`, #376) and its eager token
+   under `handler_timeout`, then the request on a task of its own, which runs the pipeline and
+   writes the response;
+5. the slot given back once the response is written (exactly once: `_release_request_slot!`).
+
+Returns whether the connection stays open. With every cap off (`serve`'s default) step 1 and 2 are
+one branch each on an `Int64`, and nothing is allocated for them.
+"""
+function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P}
+    opts = s.opts
+    started_ns = opts.handler_timeout_ns > 0 ? time_ns() : zero(UInt64)
+    # Allocated BEFORE the slot is taken, so nothing stands between the acquire and the `try`.
+    adm = _h1_capped(opts) ? _Admission(false, s.in_flight, s.upgraded, opts.max_upgraded_connections, false) :
+                             nothing
+    if opts.max_concurrent_requests > 0
+        if !_try_acquire_slot!(s.in_flight, opts.max_concurrent_requests)
+            _h1_reject_over_capacity!(c, head, opts)
+            return false
+        end
+        @atomic (adm::_Admission).held = true
+    end
+    try
+        _h1_body_deadline!(c, opts.timeouts)
+        # Every refusal below gives the slot back BEFORE it writes: the answer and the drain after it
+        # (up to `_H1_DRAIN_NS`) hold no body, and under `serve` the slot is already free when
+        # HTTP.jl writes its 400 or 408 (`stream_handler`'s `finally` runs first), as it is before a
+        # 413's swallow (#894).
+        body = try
+            _h1_read_body!(c, head, opts)
+        catch err
+            _h1_timed_out(err) || rethrow()
+            adm === nothing || _release_request_slot!(adm)
+            _h1_write_error!(c, 408)
+            return false
+        end
+        if body isa _H1Abort
+            adm === nothing || _release_request_slot!(adm)
+            if body.status == 413
+                _h1_reject_oversized!(c, head, opts, body.drain)
+            else
+                _h1_write_error!(c, body.status)
+            end
+            return false
+        end
+        trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : HTTP.Headers()
+        req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
+                                 head.major, head.minor, head.close, HTTP.RequestContext())
+        setip!(req, c.ip)
+        # The socket for a lazily created cancellation token's disconnect probe (`_cancel_state`).
+        req.context[_H1_CONN_KEY] = c.tcp
+        # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
+        if opts.max_upgraded_connections > 0
+            a = adm::_Admission
+            a.body_buffered = !(req.body isa HTTP.EmptyBody)
+            req.context[_ADMISSION_KEY] = a
+        end
+        deadline = opts.handler_timeout_ns > 0 ?
+            _arm_deadline!(req, c.tcp, opts.shutting_down, started_ns + UInt64(opts.handler_timeout_ns)) :
+            nothing
+        c.requests += 1
+        return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline))
+    finally
+        adm === nothing || _release_request_slot!(adm)
+    end
+end
+
 # The request on a task of its own (`:default`), as `parallel_stream_handler` runs it, and the
 # connection waits for it: requests on one connection are answered in order.
-function _h1_run_request!(s::H1Server{P}, c::H1Conn, req::Q, rq::_H1Request)::Bool where {P, Q}
-    task = _h1_spawn(H1RequestTask{P, Q}(s, c, req, rq), :default)
+function _h1_run_request!(s::H1Server{P}, c::H1Conn, req::Q, rq::_H1Request, life::_H1Lifecycle)::Bool where {P, Q}
+    task = _h1_spawn(H1RequestTask{P, Q}(s, c, req, rq, life), :default)
     return fetch(task)::Bool
 end
 
 """
-    _h1_handle(pipeline, conn, req, rq, opts) -> Bool
+    _h1_handle(pipeline, conn, req, rq, opts, life) -> Bool
 
 The request's task: the pipeline, then the write, on this task (#453). A pipeline that throws
 (no error boundary: `serve(catch_errors = false)`) is logged as `stream_handler`'s
 `_report_escaped!` logs it and answered `500` (`400` for an `HTTP.ParseError`, the status
 HTTP.jl derives for it), and the connection closes. A write that fails because the peer left
 ends the connection quietly.
+
+Under `handler_timeout` the deadline is disarmed when the pipeline returns, and a late return is
+still answered with what it produced (#661), as `stream_handler` does. Under a request cap, a
+streaming body with no declared length hands its slot back before its write
+(`_releases_slot_early`, #298).
 """
-function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Options)::Bool where {P, Q}
+function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Options,
+                    life::_H1Lifecycle)::Bool where {P, Q}
+    adm = life.adm
+    deadline = life.deadline
     try
         result = try
             pipeline(req)
         catch err
             err isa InterruptException && rethrow()
             _h1_report_escaped(err)
+            # The slot first, as under `serve`, where it is free before HTTP.jl writes the 500.
+            adm === nothing || _release_request_slot!(adm)
             _h1_write_error!(c, err isa HTTP.ParseError ? 400 : 500)
             return false
         end
+        # The handler is done (#661): no `:timeout` after this point.
+        deadline === nothing || _deadline_returned!(deadline, req)
         return try
-            result isa HTTP.Response ? Types.with_response(_h1_send!, result, c, rq, opts) :
-                                       _h1_send!(nothing, c, rq, opts)
+            if !(result isa HTTP.Response)
+                _h1_send!(nothing, c, rq, opts)
+            elseif adm === nothing
+                Types.with_response(_h1_send!, result, c, rq, opts)
+            else
+                Types.with_response(_h1_send_admitted!, result, c, rq, opts, adm)
+            end
         catch err
             err isa InterruptException && rethrow()
             (_h1_peer_gone(err) || _h1_timed_out(err)) || _h1_report_escaped(err)
             false
         end
     finally
+        # A pipeline that threw skipped `_deadline_returned!`; disarm here too, so a token a task
+        # still holds never reads `:timeout` afterwards. Idempotent, and only with a deadline.
+        deadline === nothing || _disarm_deadline!(deadline)
         # A `cancel_token(req)` a task still holds reads `:completed` from now on, on every path,
         # as an `internalrequest`'s does (#662): this request has no `HTTP.Stream` whose
-        # `write_closed` would say so. The deadline and disconnect causes are #1021 step 3's.
+        # `write_closed` would say so.
+        # One made after it, by a task that asks only then, is born ended: the socket the probe
+        # would ask is the connection's, which carries the next request now, and under `serve` such
+        # a token reads its stream's `write_closed`. Nothing is allocated for it here.
         state = Base.get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
-        state isa CancelToken && _mark_ended!(state)
+        if state isa CancelToken
+            _mark_ended!(state)
+        else
+            req.context[_H1_CONN_KEY] = _REQUEST_ENDED
+        end
     end
+end
+
+# The write under a request cap: a streaming body with no declared length gives its slot back
+# before a write that can last as long as the client stays connected (#298, `_send_response!`'s
+# rule, and only for a response that carries a body). Nitro's loop answers those bodies `500` until
+# #1021 step 4 writes them, so this is the hook that step keeps.
+function _h1_send_admitted!(produced::HTTP.Response, c::H1Conn, rq::_H1Request, opts::H1Options,
+                            adm::_Admission)::Bool
+    !rq.is_head && _h1_body_allowed(produced.status) && _releases_slot_early(produced) &&
+        _release_request_slot!(adm)
+    return _h1_send!(produced, c, rq, opts)
 end
 
 # `_report_escaped!`'s record, for a failure that left the pipeline or the write: once, as
@@ -369,7 +564,8 @@ const _H1_BODY_TYPES = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Ve
     _precompile_h1(::Type{P}) -> Bool
 
 Compile, without running, what `_listen_h1` runs for pipeline type `P`: the accept, connection and
-request tasks, the connection loop, and the write for every body type. `false`, as `precompile`
+request tasks, the connection loop, the request's admission, the write for every body type, and
+the drain. `false`, as `precompile`
 returns, when a signature no longer applies. Called from bench/ in #1021 step 2; step 7 puts it in
 Nitro's workload and behind `precompile_server`.
 """
@@ -380,14 +576,19 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(_h1_serve_conn, (H1Server{P}, Reseau.TCP.Conn))
     ok &= precompile(_h1_conn_loop, (H1Server{P}, H1Conn))
     ok &= precompile(_h1_start, (P, String, Int, H1Options, Bool, Int))
+    ok &= precompile(_h1_request!, (H1Server{P}, H1Conn, HTTP1Head))
     for Q in (Types.EmptyRequest, Types.BytesRequest)
-        ok &= precompile(_h1_run_request!, (H1Server{P}, H1Conn, Q, _H1Request))
+        ok &= precompile(_h1_run_request!, (H1Server{P}, H1Conn, Q, _H1Request, _H1Lifecycle))
         ok &= precompile(Tuple{H1RequestTask{P, Q}})
-        ok &= precompile(_h1_handle, (P, H1Conn, Q, _H1Request, H1Options))
+        ok &= precompile(_h1_handle, (P, H1Conn, Q, _H1Request, H1Options, _H1Lifecycle))
     end
     ok &= precompile(_h1_send!, (Nothing, H1Conn, _H1Request, H1Options))
     for B in _H1_BODY_TYPES
         ok &= precompile(_h1_send!, (HTTP.Response{B}, H1Conn, _H1Request, H1Options))
+        ok &= precompile(_h1_send_admitted!, (HTTP.Response{B}, H1Conn, _H1Request, H1Options, _Admission))
     end
+    # The drain `terminate` runs, through the handle (`_shutdown_server`).
+    ok &= precompile(AppContext._graceful_close, (H1Server{P},))
+    ok &= precompile(AppContext._force_close, (H1Server{P},))
     return ok
 end

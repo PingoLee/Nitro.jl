@@ -6178,9 +6178,7 @@ end
 
 running(probe) = (@atomic probe.ended) === :running
 
-rt = WorkerRuntime(InMemoryWorkerStore())
-linked, unlinked = LinkProbe(), LinkProbe()
-ids = Channel{Tuple{String, String}}(1)
+# `rt`, the probes and the channels are made per server run, below.
 function handler(req)
     a = submit_task("linked", info -> burn!(linked, info), Owner("u"); runtime = rt,
                     parent = cancel_token(req))
@@ -6191,19 +6189,31 @@ function handler(req)
 end
 
 # Submits a linked run and answers at once: the request completes, and the run must keep going.
-outlives = LinkProbe()
-outlives_id = Channel{String}(1)
 function submit_and_return(req)
     put!(outlives_id, submit_task("outlives", info -> burn!(outlives, info), Owner("u");
                                   runtime = rt, parent = cancel_token(req)))
     return Res.send("accepted")
 end
 
+# Against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own HTTP/1.1 loop,
+# whose token's disconnect probe asks the connection's socket. Fresh probes and runtime per run.
+@testset "$kind" for kind in SERVER_KINDS
+global rt = WorkerRuntime(InMemoryWorkerStore())
+global linked, unlinked = LinkProbe(), LinkProbe()
+global ids = Channel{Tuple{String, String}}(1)
+global outlives = LinkProbe()
+global outlives_id = Channel{String}(1)
 app = App()
 urlpatterns(app, "", path("/report", handler), path("/accept", submit_and_return))
 port = get_free_port()
+# A client of its own, kept open until the run is decided: the process-wide default one pools at
+# most 64 idle connections in all (HTTP.jl's `max_idle_total`), and once the suite has filled it, it
+# closes each connection right after the response. A token polled between that close and the
+# server's `write_closed` then probes a gone peer and reads `:client_disconnected`, not
+# `:completed`, for a reason that is the test client's (the #453 item has the same note).
+client = HTTP.Client()
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
     sock = Sockets.connect(HOST, port)
     write(sock, "GET /report HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -6238,7 +6248,7 @@ try
     @test u !== nothing && cancel_reason(u) === :user
 
     # A request that COMPLETES cancels nothing: the run outlives the response.
-    @test HTTP.get("http://$HOST:$port/accept"; status_exception = false).status == 200
+    @test HTTP.get("http://$HOST:$port/accept"; client, status_exception = false, retry = false).status == 200
     @test timedwait(() -> isready(outlives_id), 10.0) === :ok
     oid = take!(outlives_id)
     @test timedwait(() -> (@atomic outlives.count) > 0, 30.0) === :ok
@@ -6256,7 +6266,9 @@ try
 finally
     timedwait(() -> !running(linked) && !running(unlinked) && !running(outlives), 20.0)
     terminate(app)
+    close(client)
     reset_runtime!(rt)
+end
 end
 
 end
@@ -6303,12 +6315,10 @@ end
 running(probe) = (@atomic probe.ended) === :running
 terminal(rt, id) = get_task_info(rt.store, id).status in (COMPLETED, CANCELLED, FAILED)
 
-rt = WorkerRuntime(InMemoryWorkerStore(); queues = ["q"])
+# `rt`, the probes and the channels are made per server run, below.
 owner = Owner("u")
 
 # 1. Linked and running when the client leaves. The handler parks without polling `req`.
-probe = LinkProbe()
-running_id = Channel{String}(1)
 function report(req)
     put!(running_id, submit_queued_task("q", "running", info -> burn!(probe, info), owner;
                                         runtime = rt, parent = cancel_token(req)))
@@ -6317,8 +6327,6 @@ function report(req)
 end
 
 # 2. Linked and still buffered when the client leaves. The handler parks until the item is decided.
-left_ran = Threads.Atomic{Int}(0)
-left = Channel{Tuple{String, Nitro.CancelToken}}(1)
 function wait_in_line(req)
     token = cancel_token(req)
     id = submit_queued_task("q", "left", _ -> (Threads.atomic_add!(left_ran, 1); :ran), owner;
@@ -6329,8 +6337,6 @@ function wait_in_line(req)
 end
 
 # 3. Linked and still buffered when its request completes.
-completed_ran = Threads.Atomic{Int}(0)
-completed = Channel{Tuple{String, Nitro.CancelToken}}(1)
 function accept(req)
     token = cancel_token(req)
     put!(completed, (submit_queued_task("q", "completed", _ -> (Threads.atomic_add!(completed_ran, 1); :ran),
@@ -6345,12 +6351,27 @@ function block!(tag, gate)
     @test timedwait(() -> entered[], 30.0) === :ok
 end
 
+# Against both servers (#1021 step 3), with fresh probes, channels and runtime per run.
+@testset "$kind" for kind in SERVER_KINDS
+global rt = WorkerRuntime(InMemoryWorkerStore(); queues = ["q"])
+global probe = LinkProbe()
+global running_id = Channel{String}(1)
+global left_ran = Threads.Atomic{Int}(0)
+global left = Channel{Tuple{String, Nitro.CancelToken}}(1)
+global completed_ran = Threads.Atomic{Int}(0)
+global completed = Channel{Tuple{String, Nitro.CancelToken}}(1)
 gates = (Base.Event(), Base.Event())
 app = App()
 urlpatterns(app, "", path("/report", report), path("/wait", wait_in_line), path("/accept", accept))
 port = get_free_port()
+# A client of its own, kept open until the run is decided: the process-wide default one pools at
+# most 64 idle connections in all (HTTP.jl's `max_idle_total`), and once the suite has filled it, it
+# closes each connection right after the response. A token polled between that close and the
+# server's `write_closed` then probes a gone peer and reads `:client_disconnected`, not
+# `:completed`, for a reason that is the test client's (the #453 item has the same note).
+client = HTTP.Client()
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
     # -- 1. running
@@ -6394,7 +6415,7 @@ try
 
     # -- 3. buffered, the request completes
     block!("blocker-2", gates[2])
-    @test HTTP.get("http://$HOST:$port/accept"; status_exception = false).status == 200
+    @test HTTP.get("http://$HOST:$port/accept"; client, status_exception = false, retry = false).status == 200
     @test timedwait(() -> isready(completed), 10.0) === :ok
     c, c_token = take!(completed)
     @test timedwait(() -> cancel_reason(c_token) === :completed, 10.0) === :ok
@@ -6410,7 +6431,9 @@ finally
     foreach(notify, gates)
     timedwait(() -> !running(probe), 20.0)
     terminate(app)
+    close(client)
     reset_runtime!(rt)
+end
 end
 
 end

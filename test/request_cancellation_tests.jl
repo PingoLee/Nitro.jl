@@ -168,8 +168,13 @@ function send_get(target; at = port)
     return sock
 end
 
+# The same body against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own
+# HTTP/1.1 loop in its slot, whose probe asks the connection's socket rather than an `HTTP.Stream`.
+@testset "$kind" for kind in SERVER_KINDS
+global port = get_free_port()
+serve_kind = serve_fn(kind)
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+    serve_kind(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
           shutdown_timeout = 30)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
@@ -244,7 +249,7 @@ try
     # of the two halves.
     @testset "a serve during a drain is refused; the next run starts clean (#812)" begin
         port2 = get_free_port()
-        serve(app; host = HOST, port = port2, async = true, show_banner = false,
+        serve_kind(app; host = HOST, port = port2, async = true, show_banner = false,
               access_log = nothing, shutdown_timeout = 30)
         @test timedwait(() -> isopen(app.service), 10.0) === :ok
         sock = send_get("/stubborn"; at = port2)
@@ -255,7 +260,7 @@ try
             reason, _ = take_within(reported, 10.0, NO_REPORT)
             @test reason === :shutdown                       # the draining run's handler
             @test timedwait(() -> !isopen(app.service), 10.0) === :ok
-            @test_throws ArgumentError serve(app; host = HOST, port = get_free_port(),
+            @test_throws ArgumentError serve_kind(app; host = HOST, port = get_free_port(),
                                              async = true, show_banner = false,
                                              access_log = nothing)
             @test !istaskdone(stopping)                      # still inside the drain
@@ -265,7 +270,7 @@ try
             close(sock)
         end
         port3 = get_free_port()
-        serve(app; host = HOST, port = port3, async = true, show_banner = false,
+        serve_kind(app; host = HOST, port = port3, async = true, show_banner = false,
               access_log = nothing)
         @test timedwait(() -> isopen(app.service), 10.0) === :ok
         asked[] = nothing
@@ -274,6 +279,7 @@ try
     end
 finally
     terminate(app)
+end
 end
 end
 
@@ -522,12 +528,13 @@ function send_get(target, port)
     return sock
 end
 
-@testset "without handler_timeout nothing is written to the request" begin
+# Against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own HTTP/1.1 loop.
+@testset "without handler_timeout nothing is written to the request ($kind)" for kind in SERVER_KINDS
     app = App()
     urlpatterns(app, "", routes...)
     port = get_free_port()
     try
-        serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
         @test timedwait(() -> isopen(app.service), 10.0) === :ok
         @test HTTP.get("http://$HOST:$port/peek"; status_exception = false).status == 200
         @test take_within(armed, 10.0) == (false, zero(UInt64))
@@ -546,7 +553,8 @@ end
 end
 
 # A WebSocket's handler runs for the socket's life, and HTTP.jl closes the stream's write side
-# before calling it. It must still see `:shutdown`, never the deadline, and its token must not read
+# before calling it. On `serve` only: Nitro's own loop answers a WEBSOCKET route 501 until #1021
+# step 5 ports `Nitro.WebSocket`. It must still see `:shutdown`, never the deadline, and its token must not read
 # `:completed` while it runs.
 ws_started = Channel{Nothing}(Inf)
 ws_mid = Channel{Tuple{Symbol, Symbol}}(Inf)
@@ -618,11 +626,13 @@ end
     end
 end
 
+# The deadline against both servers (#1021 step 3).
+@testset "with handler_timeout ($kind)" for kind in SERVER_KINDS
 app = App()
 urlpatterns(app, "", routes...)
 port = get_free_port()
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
           handler_timeout = TIMEOUT_S, shutdown_timeout = 30)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
@@ -706,6 +716,7 @@ finally
     terminate(app)
 end
 end
+end
 
 @testitem "Request cancellation: the token and a linked run show no secret (#662)" tags=[:core, :network] setup=[NitroCommon] begin
 using Test
@@ -738,11 +749,17 @@ function show_probe(req)
     return Res.send("ok")
 end
 
+# Against both servers (#1021 step 3). Fresh channels per run: the `finally` below may leave a
+# `release` the previous run's task never took.
+@testset "$kind" for kind in SERVER_KINDS
+global release = Channel{Nothing}(1)
+global infos = Channel{TaskInfo}(1)
+global seen = Channel{Tuple{Nitro.CancelToken, TaskInfo}}(1)
 app = App()
 urlpatterns(app, "", path("/show", show_probe))
 port = get_free_port()
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
     resp = HTTP.get("http://$HOST:$port/show?api_key=$QUERY",
                     ["Cookie" => "sid=$COOKIE", "Authorization" => "Bearer $BEARER"];
@@ -753,8 +770,10 @@ try
     @test token isa Nitro.CancelToken
     @test (@atomic info.parent) === token          # the run is still running, still linked
 
-    # The control: without the methods, the request is one walk away.
-    @test leaks(sprint(Base.show_default, token))
+    # The control: without the methods, the request is one walk away under `serve`, whose token
+    # holds the `HTTP.Stream`. Nitro's own loop's token holds the connection's socket and never the
+    # request (#1021 step 3), so there is nothing to walk to: the one intended difference here.
+    @test leaks(sprint(Base.show_default, token)) == (kind === :serve)
 
     for s in renders(token)
         @test !leaks(s)
@@ -775,6 +794,7 @@ try
 finally
     isready(release) || put!(release, nothing)
     terminate(app)
-    reset_runtime!(rt)
 end
+end
+reset_runtime!(rt)
 end

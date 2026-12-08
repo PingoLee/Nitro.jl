@@ -50,7 +50,11 @@ builds still infers only from the `Tuple`. `Val(:ready_only)` still builds `work
 The worker hook then never runs, so nothing is submitted to a queue in that form; no route
 submits one anyway.
 """
-function main(; middleware_form::Val = Val(:vector), kwargs...)
+#
+# `serve_fn` is the `serve` it calls: `Nitro.serve` (HTTP.jl's server), or `Nitro._serve_h1`, which
+# `main_spike.jl` passes to serve the same app on Nitro's own HTTP/1.1 server through the same
+# lifecycle (#1021 step 3). A type parameter, so the call stays static either way.
+function main(; middleware_form::Val = Val(:vector), serve_fn::F = serve, kwargs...) where {F}
     # PormG reads db/connection.yml, from any working directory, in the environment
     # `PORMG_ENV` names, else `NITRO_ENV` (or `GENIE_ENV`), else "dev"
     ROOT[] = get(ENV, "REALAPP_ROOT", pkgdir(@__MODULE__))
@@ -63,8 +67,8 @@ function main(; middleware_form::Val = Val(:vector), kwargs...)
     urlpatterns(app, "", Routes.urlpatterns(; session, bearer))
     middleware = middleware_form isa Val{:tuple} ? (workers, ready) :
                  middleware_form isa Val{:ready_only} ? (ready,) : [workers, ready]
-    serve(app; port = parse(Int, get(ENV, "PORT", "8000")), middleware,
-          secret_key = SecretString(ENV["API_SECRET_KEY"]), kwargs...)
+    serve_fn(app; port = parse(Int, get(ENV, "PORT", "8000")), middleware,
+             secret_key = SecretString(ENV["API_SECRET_KEY"]), kwargs...)
 end
 
 end # module

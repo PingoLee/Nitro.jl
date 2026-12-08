@@ -1107,11 +1107,13 @@ _ensure_down(ctx) = Base.isopen(ctx.service) &&
     Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         try Nitro.Core.terminate(ctx) catch end
     end
-_serve(ctx, mw; port = get_free_port()) =
-    Nitro.Core.serve(ctx; middleware = mw, host = HOST, port = port, async = true,
-                     show_banner = false, show_errors = false, access_log = nothing)
+_serve(ctx, mw; port = get_free_port(), kind = :serve) =
+    core_serve_fn(kind)(ctx; middleware = mw, host = HOST, port = port, async = true,
+                        show_banner = false, show_errors = false, access_log = nothing)
 
-@testset "after every on_shutdown, in the same LIFO order, with the listener closed" begin
+# The first two against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own
+# HTTP/1.1 loop in its slot, which `terminate` drains through the same `_shutdown_server`.
+@testset "after every on_shutdown, in the same LIFO order, with the listener closed ($kind)" for kind in SERVER_KINDS
     order = String[]
     open_at = Dict{String,Bool}()
     ctx = App()
@@ -1125,7 +1127,7 @@ _serve(ctx, mw; port = get_free_port()) =
         path("/o", (req::HTTP.Request) -> Res.send("ok"), middleware = [route_lf])
     ])
     try
-        _serve(ctx, [serve_lf])
+        _serve(ctx, [serve_lf]; kind)
         @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
         Nitro.Core.terminate(ctx)
     finally
@@ -1137,7 +1139,7 @@ _serve(ctx, mw; port = get_free_port()) =
     @test !open_at["stopped:serve"] && !open_at["stopped:route"]  # after it
 end
 
-@testset "a request in flight at terminate finishes before on_stopped runs" begin
+@testset "a request in flight at terminate finishes before on_stopped runs ($kind)" for kind in SERVER_KINDS
     # The property #161 exists for. `on_shutdown` RELEASES the handler, so "down" before
     # "handler-done" is causal, not timed; what is asserted is that the drain waited for the
     # handler and `on_stopped` came after it.
@@ -1155,7 +1157,7 @@ end
     ])
     port = get_free_port()
     try
-        _serve(ctx, [lm]; port)
+        _serve(ctx, [lm]; port, kind)
         @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
         client = Threads.@spawn HTTP.get("http://$HOST:$port/slow"; retry = false, readtimeout = 30)
         @test timedwait(() -> entered.set, 10.0) === :ok

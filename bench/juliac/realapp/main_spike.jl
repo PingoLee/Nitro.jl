@@ -1,9 +1,9 @@
-# The #744 realapp served by Nitro's own HTTP/1.1 server (#1021 step 2, through bench/h1_server/;
-# until then the #1017 spike): the same app and the same `RealApp.main` as main.jl, with
-# `serve(handler = H1Bench.capture(PORT; app))`. Nitro's server takes PORT, and `serve`'s own
-# HTTP.jl listener binds an ephemeral port nobody uses. The realapp's code does not change. Measure
-# it with `JIT_ENTRY=main_spike bench/juliac/realapp/measure.sh …`; the name is the spike's, kept so
-# the scripts that run it do not change.
+# The #744 realapp served by Nitro's own HTTP/1.1 server (#1021 steps 2 and 3; until then the #1017
+# spike): the same app and the same `RealApp.main` as main.jl, with `serve_fn = Nitro._serve_h1`,
+# which puts Nitro's server in the listener's slot of `serve`'s start-up order, on PORT (#1021 step
+# 3; step 2 ran it beside an unused HTTP.jl listener). Measure it with
+# `JIT_ENTRY=main_spike bench/juliac/realapp/measure.sh …`; the name is the spike's, kept so the
+# scripts that run it do not change.
 #
 # H1Bench and RealAppSpike are packages, loaded from their own projects stacked on this one, so
 # the realapp's Project.toml does not change and main.jl loads neither. RealAppSpike's workload
@@ -12,12 +12,9 @@
 # H1Bench before RealAppSpike: a dependency is looked up only in the projects up to the one that
 # names it.
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "..", "h1_server"), joinpath(@__DIR__, "spike"))
-using RealApp, H1Bench, RealAppSpike
+using Nitro, RealApp, H1Bench, RealAppSpike
 
 function (@main)(args::Vector{String})::Cint
-    port = parse(Int, get(ENV, "PORT", "8000"))
-    ENV["PORT"] = "0"
-    RealApp.main(; host = "127.0.0.1", async = false,
-                 handler = H1Bench.capture(port; app = RealApp.app))
+    RealApp.main(; host = "127.0.0.1", async = false, serve_fn = Nitro._serve_h1)
     return Cint(0)
 end

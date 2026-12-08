@@ -165,9 +165,10 @@ const MARK_REQ    = VARIANT_SET && MARK_HANDLERS
 const MQ_VALIDATE = VARIANT_SET && MULTIQ_VALIDATE && MULTIQ_FIFO
 
 const MODE       = get(ENV, "MODE", "nitro")
-# `spike` / `spike_notimeouts` (#1017): the same app and `serve` call as `nitro` /
-# `nitro_notimeouts`, served on PORT by Nitro's own HTTP/1.1 server (bench/h1_server, #1021 step 2;
-# the bench/spike_server package until then) instead of HTTP.jl's server. The modes keep the name.
+# `spike` / `spike_notimeouts` (#1017): the same app and `serve` keywords as `nitro` /
+# `nitro_notimeouts`, served on PORT by Nitro's own HTTP/1.1 server in the listener's slot of
+# `serve`'s start-up order (`Nitro._serve_h1`, #1021 step 3; beside an unused HTTP.jl listener in
+# step 2, the bench/spike_server package before) instead of HTTP.jl's server. The modes keep the name.
 const SPIKE_MODE = MODE in ("spike", "spike_notimeouts")
 const NITRO_MODE = MODE in ("nitro", "nitro_log", "nitro_notimeouts") || SPIKE_MODE
 
@@ -760,11 +761,12 @@ function start_nitro()
             probe_done!(rec)
         end
     end)
-    # Nitro's server takes PORT; `serve`'s own HTTP.jl listener then binds an ephemeral port nobody uses.
-    spiked = SPIKE_MODE ? (; handler = H1Bench.capture(PORT; app, timeouts = MODE == "spike")) : (;)
-    serve(app; host = "127.0.0.1", port = SPIKE_MODE ? 0 : PORT, async = true, show_banner = false,
-          access_log = ACCESS_LOG, (PROBE ? probed : (;))..., spiked...,
-          (MODE == "nitro_notimeouts" ? (; read_header_timeout = 0, idle_timeout = 0) : (;))...)
+    # The spike modes: Nitro's own server in the listener's slot, through `serve`'s lifecycle.
+    # (PROBE wraps HTTP.jl's `stream_handler`, so it is the `nitro` modes' alone.)
+    serve_fn = SPIKE_MODE ? Nitro._serve_h1 : serve
+    serve_fn(app; host = "127.0.0.1", port = PORT, async = true, show_banner = false,
+             access_log = ACCESS_LOG, (PROBE && !SPIKE_MODE ? probed : (;))...,
+             (MODE in ("nitro_notimeouts", "spike_notimeouts") ? (; read_header_timeout = 0, idle_timeout = 0) : (;))...)
     return app
 end
 

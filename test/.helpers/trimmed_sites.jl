@@ -62,7 +62,8 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
         "the banner's output stream, which only a running executable can tell apart"),
     ("src/core/lifecycle.jl", "_stdout_color") => (:exempt,
         "the banner's colour, which only a running executable can tell apart"),
-    ("src/core/lifecycle.jl", "serve") => (:exempt,
+    # `serve`'s body, which both listeners share since #1021 step 3.
+    ("src/core/lifecycle.jl", "_serve_with") => (:exempt,
         "Revise refused in a trimmed image: REVISE=refused in test/juliac_internals_contract_tests.jl"),
     ("src/core/lifecycle.jl", "_serve_pipeline") => (:exempt,
         "the eager Revise watcher, which the refusal in serve folds away"),
@@ -83,7 +84,7 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
 # How many `_trimmed()` calls each listed function holds, where that is not one. A second site in a
 # listed function is a new branch too, and its count is what makes the guard see it.
 const TRIMMED_SITE_COUNTS = Dict{Tuple{String, String}, Int}(
-    ("src/core/lifecycle.jl", "serve") => 2,    # the Revise refusal, then the branch it folds away
+    ("src/core/lifecycle.jl", "_serve_with") => 2,    # the Revise refusal, then the branch it folds away
 )
 
 # Where a trimmed build writes its own line because it drops the log record (#846): each call to

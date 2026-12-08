@@ -1023,6 +1023,26 @@ function serve(app::App; async::Bool = false, secret_key = nothing, kwargs...)
     end
 end
 
+# `serve(app; …)` with Nitro's own HTTP/1.1 server in the listener's slot (#1021 step 3): the same
+# keywords, lifecycle, `terminate` and drain. Internal and unexported, for tests and bench/ only:
+# no application selects the new server until #1021 step 9 switches `serve` itself (#967). The same
+# wrapper as `serve(app; …)` above, kept a copy of its own rather than a shared helper: `serve`'s
+# compiled shape (which callers' static-call pins and a trimmed app read) does not move for a server
+# no app runs yet. Step 9 makes `serve` this, and this goes.
+function _serve_h1(app::App; async::Bool = false, secret_key = nothing, kwargs...)
+    _warn_shadowed_cookie_key(app, secret_key)
+    won = Ref(zero(UInt64))
+    try
+        try
+            return Nitro.Core._serve_h1(app; async, secret_key, _won_run = won, kwargs...)
+        finally
+            async || _blocking_serve_cleanup!(app, won)
+        end
+    catch e
+        _rethrow_value_free(e)
+    end
+end
+
 """
     Nitro.precompile_server(app::App; kwargs...) -> Bool
     Nitro.precompile_server(; kwargs...) -> Bool

@@ -65,18 +65,46 @@ end
 _h1_any_timeout(t::H1Timeouts)::Bool = t.read_header_ns > 0 || t.read_ns > 0 || t.idle_ns > 0 || t.write_ns > 0
 
 """
-    H1Options(timeouts, limits, max_body_bytes, rejection_headers)
+    H1Options(timeouts, limits, max_body_bytes, rejection_headers,
+              max_concurrent_requests = 0, max_upgraded_connections = 0, handler_timeout_ns = 0,
+              shutting_down = NEVER_SHUTTING_DOWN)
 
 What one `_listen_h1` server applies to every connection: the timeouts, the parser's limits, the
 body cap (`0` = none, as `serve(max_body_bytes = nothing)`), and the headers a refusal written
 before the middleware chain carries (`SecurityHeaders`' vector, as `stream_handler` takes it).
+
+Then what `stream_handler` takes for admission and lifecycle (#1021 step 3), with its meanings and
+its `0` = off: the request cap (#298) and the WebSocket budget (#376), the handler's deadline in
+nanoseconds (#661), and the run's shutdown signal, which a request's eager cancellation token
+captures (`serve` passes `app.service.shutting_down[]`).
 """
 struct H1Options
     timeouts::H1Timeouts
     limits::HTTP1Limits
     max_body_bytes::Int64
     rejection_headers::Vector{Pair{String,String}}
+    max_concurrent_requests::Int64
+    max_upgraded_connections::Int64
+    handler_timeout_ns::Int64
+    shutting_down::Constants.ShutdownSignal
 end
+
+H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
+          rejection_headers::Vector{Pair{String,String}}) =
+    H1Options(timeouts, limits, max_body_bytes, rejection_headers, zero(Int64), zero(Int64), zero(Int64),
+              Constants.NEVER_SHUTTING_DOWN)
+
+# Whether either cap is on, so a request needs an `_Admission` (`stream_handler`'s `capped`).
+_h1_capped(o::H1Options)::Bool = o.max_concurrent_requests > 0 || o.max_upgraded_connections > 0
+
+# A connection's state, read by the drain (`_graceful_close`), HTTP.jl 2.16's `_ConnState`:
+# `NEW` from the accept until its first head is read, `ACTIVE` from a head until the response is
+# written, `IDLE` between requests. The drain closes an `IDLE` connection at once and a `NEW` one
+# once it is older than 5 s (`_H1_NEW_GRACE_S`), and waits for an `ACTIVE` one.
+const _H1_NEW = 0x00
+const _H1_ACTIVE = 0x01
+const _H1_IDLE = 0x02
+const _H1_NEW_GRACE_S = 5
 
 """
     H1Conn
@@ -89,8 +117,9 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
 - `scanner` is the head parser's resume state; it resets itself when it returns a head.
 - `decoder` is the chunked decoder, replaced after each chunked body, since its trailers are handed
   to the request.
-- `idle` is whether the connection is between requests, read by `close(::H1Server)`, which closes
-  idle connections and leaves active ones to finish their response.
+- `state` is `_H1_NEW`, `_H1_ACTIVE` or `_H1_IDLE`, read by the drain (`_graceful_close`), which
+  closes idle connections and leaves active ones to finish their response; `accepted_s` is when it
+  was accepted (`time()`, whole seconds), for the drain's grace to a `NEW` one.
 - `requests` counts the requests served on it.
 """
 mutable struct H1Conn
@@ -102,7 +131,8 @@ mutable struct H1Conn
     const ip::Union{IPv4, IPv6}
     const scanner::HTTP1HeadScanner
     decoder::HTTP1ChunkedDecoder
-    @atomic idle::Bool
+    @atomic state::UInt8
+    const accepted_s::Int64
     requests::Int
 end
 
@@ -111,7 +141,7 @@ function H1Conn(tcp::Reseau.TCP.Conn)
     # Fail closed, as `_peer_ip` does (#404): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
-                  HTTP1ChunkedDecoder(), true, 0)
+                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0)
 end
 
 # ── Deadlines, in HTTP.jl 2.16's order ──────────────────────────────────────────────────────────
@@ -386,18 +416,47 @@ end
 # The 413 for a body past `max_body_bytes`, as `stream_handler` answers it today
 # (`_reject_oversized_body!`, `_send_rejection!`): the same log records, the same body and headers,
 # and the same bounded swallow first when the client is already sending, then the close. HTTP.jl
-# then half-closes and drains, since the body was left unread.
+# then half-closes and drains, since the body was left unread. The caller has already given back
+# the request's `max_concurrent_requests` slot (#894).
 function _h1_reject_oversized!(c::H1Conn, head::HTTP1Head, opts::H1Options, drain::Bool)::Nothing
     limit = opts.max_body_bytes
     @warn("Refusing request bodies over max_body_bytes with 413 (detail at debug level)",
           limit = limit, maxlog = 1)
     @debug("Request body exceeds max_body_bytes; refused with 413",
            method = head.method, declared_content_length = head.content_length, limit = limit)
+    _h1_send_rejection!(c, head, opts,
+                        HTTP.Response(413, copy(opts.rejection_headers),
+                                      "Request body exceeds the configured limit of $(limit) bytes"),
+                        drain)
+    return nothing
+end
+
+# The 503 for a request that arrived with `max_concurrent_requests` already in flight (#298), as
+# `_reject_over_capacity!` answers it: refused BEFORE the body is read, with `Retry-After: 1` and
+# the rejection headers, the same log records (one first-sighting warning, the detail at debug),
+# and the same `100-continue` rule for the swallow: a client still waiting for permission to send
+# is not invited to.
+function _h1_reject_over_capacity!(c::H1Conn, head::HTTP1Head, opts::H1Options)::Nothing
+    limit = opts.max_concurrent_requests
+    @warn("Refusing requests over max_concurrent_requests with 503 (detail at debug level)",
+          limit = limit, maxlog = 1)
+    @debug("Request refused: max_concurrent_requests already in flight; answered 503",
+           method = head.method, limit = limit)
+    # `vcat` builds a fresh vector, so the shared `rejection_headers` (#402) is never written through.
+    resp = HTTP.Response(503, vcat(Pair{String,String}["Retry-After" => "1"], opts.rejection_headers),
+                         "Server is at its limit of $(limit) concurrent requests; retry shortly")
+    _h1_send_rejection!(c, head, opts, resp, !head.expect_continue)
+    return nothing
+end
+
+# The shared tail of the two refusals that answer before the middleware chain (`_send_rejection!`):
+# the bounded swallow first when `drain` and the declared length is within its budget (#894), then
+# the response with `Connection: close`, then the half-close and HTTP.jl's drain.
+function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::HTTP.Response{String},
+                             drain::Bool)::Nothing
     if drain && _swallow_declared(head.content_length)
         _h1_swallow!(c, _MAX_SWALLOW_BYTES)
     end
-    resp = HTTP.Response(413, copy(opts.rejection_headers),
-                         "Request body exceeds the configured limit of $(limit) bytes")
     resp.close = true
     try
         _h1_write_deadline!(c, opts.timeouts)
