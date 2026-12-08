@@ -119,7 +119,8 @@ const TRIMMED_FAILURE_SITES = Dict{Tuple{Symbol, String, String}, Int}(
     # Nitro's own HTTP/1.1 server (#1021 step 2): a server task failed, a request failed outside the
     # error boundary (no boundary, or the write).
     (:_trimmed_failure, "src/core/h1server.jl", "_h1_task_failed") => 1,
-    (:_trimmed_failure, "src/core/h1server.jl", "_h1_report_escaped") => 1,
+    # Two methods since #1021 step 4: the second carries `head_sent`, for a streamed body that failed.
+    (:_trimmed_failure, "src/core/h1server.jl", "_h1_report_escaped") => 2,
 )
 
 """
