@@ -1,17 +1,15 @@
 """
     H1Bench
 
-Bench only (#1021 step 2): plugs Nitro's own HTTP/1.1 server (`Nitro.Core._listen_h1`, the
-connection loop in src/core/h1server.jl) into an app served by `serve`, so the harness the spike
-built (bench/spike_server/, #1017) compares HTTP.jl's server with Nitro's on the same app:
+Bench only (#1021 steps 2 and 3): serves an app on Nitro's own HTTP/1.1 server (the connection loop
+in src/core/h1server.jl), so the harness the spike built (bench/spike_server/, #1017) compares
+HTTP.jl's server with Nitro's on the same app.
 
-    serve(app; port = 0, handler = H1Bench.capture(8080; app))
-
-`serve` calls the handler once with the pipeline it built, and still runs everything it runs: the
-lifecycle, the start-up hooks, the middleware, and its own HTTP.jl listener on an ephemeral port
-nobody uses. `capture` waits for that listener (`app.service.server[]`, as the spike did, #835) and
-then starts Nitro's server on `127.0.0.1:port` with `serve`'s defaults. That seam goes in #1021
-step 3, when Nitro's server takes the listener's own slot in `serve`'s start-up order.
+Since #1021 step 3 Nitro's server takes the listener's own slot in `serve`'s start-up order through
+the internal `Nitro._serve_h1(app; …)`: the same keywords, lifecycle, start-up hooks, `terminate`
+and drain as `serve`, with `app.service.server[]` holding the server. Step 2's seam (a
+`serve(handler = capture(…))` whose start task waited on `serve`'s own HTTP.jl listener) is gone, and
+so is that unused listener. The bench entries call `_serve_h1` directly, or through `serve_h1` below.
 
 It replaces `SpikeServer` in the bench entries (`bench/juliac/app_spike.jl`,
 `bench/juliac/realapp/main_spike.jl`, `bench/socket/server.jl`'s `spike` modes); the entries and
@@ -19,127 +17,42 @@ modes keep their names, so the scripts that run them do not change. `SpikeServer
 unused, as a reference until #1021 step 9 deletes it.
 
 It is a package so the loop is compiled in a package image, as the spike's was (#827): the workload
-serves two requests over loopback, and `precompile_h1(app; kwargs...)` compiles the loop for an
-app's own pipeline type through `Nitro.Core._precompile_h1`, which #1021 step 7 moves into Nitro's
-own workload behind `precompile_server`.
+serves two requests over loopback through `_serve_h1`, and `precompile_h1(app; kwargs...)` compiles
+the loop for an app's own pipeline type through `Nitro.Core._precompile_h1`, which #1021 step 7
+moves into Nitro's own workload behind `precompile_server`.
 """
 module H1Bench
 
 using Nitro
 using PrecompileTools: @setup_workload, @compile_workload
 const NC = Nitro.Core
-const HTTP = NC.HTTP
 const TCP = NC.Reseau.TCP
 
 """
-    capture(port; app, timeouts = true) -> handler
+    serve_h1(app; port, timeouts = true, kwargs...)
 
-A `serve(handler = …)` value: called once by `serve` with its pipeline, it starts Nitro's server on
-`127.0.0.1:port` once `serve`'s own listener is up, and returns a stream handler for that listener
-that answers `503`. `timeouts = false` starts it with no deadline, as
-`serve(read_header_timeout = 0, idle_timeout = 0)` does on HTTP.jl.
+`Nitro._serve_h1(app; host = "127.0.0.1", port, kwargs...)`. `timeouts = false` starts it with no
+deadline, as `serve(read_header_timeout = 0, idle_timeout = 0)` does on HTTP.jl (the
+`spike_notimeouts` mode).
 """
-capture(port::Integer; app::Nitro.App, timeouts::Bool = true) = Capture(Int(port), app, timeouts)
-
-struct Capture
-    port::Int
-    app::Nitro.App
-    timeouts::Bool
-end
-
-# What HTTP.jl's own listener calls; its type does not depend on the pipeline's.
-struct Stub <: Function end
-function (::Stub)(stream::HTTP.Stream)
-    HTTP.setstatus(stream, 503)
-    HTTP.startwrite(stream)
-    return nothing
-end
-
-function (c::Capture)(pipeline::P) where {P}
-    spawn!(StartTask{P}(c.app, pipeline, c.port, c.timeouts), :default)
-    return Stub()
-end
-
-function spawn!(f::Function, pool::Symbol)::Task
-    task = Task(f)
-    task.sticky = false
-    Threads._spawn_set_thrpool(task, pool)
-    schedule(task)
-    return task
-end
-
-# `serve`'s defaults (`DEFAULT_MAX_BODY_BYTES`, the parser's limits, the head and idle timeouts),
-# or no timeout at all.
-options(timeouts::Bool)::NC.H1Options =
-    NC.H1Options(timeouts ? NC.H1Timeouts() : NC.H1Timeouts(read_header_ns = 0, idle_ns = 0), NC.Util.HTTP1Limits(),
-                 Int64(NC.DEFAULT_MAX_BODY_BYTES), Pair{String,String}[])
-
-struct StartTask{P} <: Function
-    app::Nitro.App
-    pipeline::P
-    port::Int
-    timeouts::Bool
-end
-function (t::StartTask)()
-    try
-        while t.app.service.server[] === nothing
-            sleep(0.001)
-        end
-        start!(t.pipeline, t.port, t.timeouts)
-    catch err
-        write(Core.stderr, "h1bench: the start task failed: " * String(nameof(typeof(err))) * "\n")
-        rethrow()
-    end
-    return nothing
-end
-
-"Start Nitro's server for `pipeline` on `127.0.0.1:port` (`0` for an ephemeral port)."
-function start!(pipeline::P, port::Int, timeouts::Bool; quiet::Bool = false) where {P}
-    server = NC._h1_start(pipeline, "127.0.0.1", port, options(timeouts), true, 128)
-    quiet || @info "h1bench: listening" port = server.port interactive = Threads.nthreads(:interactive) timeouts
-    return server
-end
+serve_h1(app::Nitro.App; port::Integer, timeouts::Bool = true, kwargs...) =
+    Nitro._serve_h1(app; host = "127.0.0.1", port = Int(port),
+                    (timeouts ? (;) : (; read_header_timeout = 0, idle_timeout = 0))..., kwargs...)
 
 # ── Precompilation ───────────────────────────────────────────────────────────────────────────
-
-# The pipeline `serve(app; kwargs...)` builds, as `Nitro.precompile_server` reads it, and the HTTP.jl
-# listener `serve` still opens around the `Stub`.
-struct Recorder
-    pipeline::Base.RefValue{Any}
-end
-(r::Recorder)(pipeline) = (r.pipeline[] = pipeline; Stub())
-
-function pipeline_for(app::Nitro.App; kwargs...)
-    rec = Recorder(Ref{Any}(nothing))
-    listener, stub = NC._serve_listener_for(app; kwargs..., handler = rec)
-    return rec.pipeline[], listener, stub
-end
 
 """
     precompile_h1(app; kwargs...) -> Bool
 
-Compile, without running, what Nitro's server runs for `serve(app; kwargs..., handler =
-capture(…))`, plus HTTP.jl's listener for the `Stub` (the seam's cost, not the server's).
+Compile, without running, what Nitro's server runs for `_serve_h1(app; kwargs...)`: the loop for
+the pipeline `serve` builds from these keywords (`_pipeline_for`).
 """
-function precompile_h1(app::Nitro.App; kwargs...)::Bool
-    pipeline, listener, stub = pipeline_for(app; kwargs...)
-    P = typeof(pipeline)
-    ok = NC._precompile_h1(P)
-    ok &= precompile(Tuple{StartTask{P}})
-    ok &= precompile(start!, (P, Int, Bool))
-    return ok & NC._precompile_listener(listener, stub)
-end
+precompile_h1(app::Nitro.App; kwargs...)::Bool = NC._precompile_h1(typeof(NC._pipeline_for(app; kwargs...)))
 
 const WORKLOAD_TIMEOUT_NS = Int64(30_000_000_000)
 
 _workload_get(req) = Nitro.Res.send("ok")
 _workload_post(req) = Nitro.Res.send(string(length(req.body)))
-
-function _workload_wait(done, what::String)
-    Base.timedwait(done, WORKLOAD_TIMEOUT_NS / 1e9; pollint = 0.001) === :ok ||
-        error("H1Bench workload: timed out waiting for ", what)
-    return nothing
-end
 
 function _workload_response!(client::TCP.Conn, buf::Vector{UInt8})::String
     empty!(buf)
@@ -163,9 +76,8 @@ function _workload()
     Nitro.urlpatterns(app, "",
                       Nitro.path("/w", _workload_get; method = "GET"),
                       Nitro.path("/w", _workload_post; method = "POST"))
-    precompile_h1(app) || error("H1Bench.precompile_h1: a signature no longer applies")
-    pipeline, _, _ = pipeline_for(app)
-    server = start!(pipeline, 0, true; quiet = true)
+    precompile_h1(app; access_log = false) || error("H1Bench.precompile_h1: a signature no longer applies")
+    server = serve_h1(app; port = 0, async = true, show_banner = false, access_log = false)
     try
         client = TCP.connect("tcp", string("127.0.0.1:", server.port); timeout_ns = WORKLOAD_TIMEOUT_NS)
         try
@@ -182,9 +94,8 @@ function _workload()
             close(client)
         end
     finally
-        close(server)
-        _workload_wait(() -> istaskdone(server.accept_task[]), "the accept task")
-        _workload_wait(() -> NC._h1_open_connections(server) == 0, "the connection task")
+        # The drain `terminate` runs, bounded by `shutdown_timeout`.
+        Nitro.terminate(app)
     end
     return nothing
 end
@@ -199,4 +110,4 @@ if Base.JLOptions().incremental == 1
     end
 end
 
-end # module
+end # module H1Bench
