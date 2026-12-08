@@ -217,10 +217,14 @@ end
 _h1_timed_out(@nospecialize(err))::Bool = err isa Reseau.IOPoll.DeadlineExceededError
 
 # The peer went away, or the connection was closed underneath (`close(::H1Server)`): the connection
-# ends, and nothing is logged. HTTP.jl's `_classify_server_conn_error` closes on the same set.
+# ends, and nothing is logged. HTTP.jl's `_classify_server_conn_error` closes on the same set; a
+# socket's errno (ECONNRESET, EPIPE, …) reaches here as a `SystemError`. This named
+# `Reseau.SocketOps.SocketError` too, which Reseau does not define, so every error none of the other
+# four types matched (a passed write deadline, above all) threw `UndefVarError` from inside the
+# caller's `catch` (#1021 step 4 found it).
 function _h1_peer_gone(@nospecialize(err))::Bool
     return err isa Reseau.IOPoll.NetClosingError || err isa EOFError || err isa Base.IOError ||
-           err isa SystemError || err isa Reseau.SocketOps.SocketError
+           err isa SystemError
 end
 
 # ── Reading ─────────────────────────────────────────────────────────────────────────────────────

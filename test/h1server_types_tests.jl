@@ -61,6 +61,13 @@ end
 @test isempty(dynamic_calls(NC._h1_read_length_body!, (C, Int64)))
 @test isempty(dynamic_calls(NC._h1_read_chunked_body!, (C, O)))
 @test isempty(dynamic_calls(NC._h1_write_error!, (C, Int16)))
+# Classifying a connection's failure never throws (#1021 step 4): `_h1_peer_gone` named a type
+# Reseau does not define, so an error the first four types did not match (a passed write deadline)
+# threw `UndefVarError` from the caller's `catch`.
+@test NC._h1_peer_gone(ErrorException("not a socket's")) === false
+@test NC._h1_peer_gone(SystemError("write", Libc.EPIPE)) === true
+@test NC._h1_peer_gone(EOFError()) === true
+@test NC._h1_timed_out(ErrorException("not a deadline")) === false
 # The lingering close every closing path runs (#1027), behind the method check below.
 @test length(code_typed(NC._h1_close_lingering!, (C,))) == 1
 @test isempty(dynamic_calls(NC._h1_close_lingering!, (C,)))
