@@ -184,8 +184,17 @@ const SKIPS_OK = String[
     # in one call, which on Windows is one `WSASend` that Winsock accepts whole into the kernel,
     # so the write never waits and `write_timeout` has nothing to end (#1021 step 2). Nitro's loop
     # sends in pieces and is not marked. The check still runs, so a Reseau change that bounds the
-    # send shows up as an Unexpected Pass; it goes with HTTP.jl's server at step 9.
+    # send shows up as an Unexpected Pass; it goes with HTTP.jl's server at step 9. The same marker
+    # holds the lingering-close item's HTTP.jl half (#1027): after a `Connection: close` response
+    # HTTP.jl closes with the next request unread in the kernel, which Winsock resets, dropping the
+    # response; Nitro's loop lingers and is asserted on every OS.
     "h1server_tests.jl",
+    # `@test … broken = Sys.iswindows()`, not a skip, on HTTP.jl's server only (#1027): the mid-drain
+    # item. HTTP.jl closes a kept-alive connection during the drain with the next request still
+    # unread, and Winsock resets it and drops the response still queued, so the client reads no
+    # bytes. Nitro's loop closes with a lingering close and is asserted on every OS. Goes with
+    # HTTP.jl's server at #1021 step 9; an Unexpected Pass means HTTP.jl started draining there.
+    "server_drain_tests.jl",
 ]
 
 # The complete tag vocabulary.

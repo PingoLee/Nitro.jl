@@ -172,6 +172,23 @@ const HTTP1_MAX_HEADER_COUNT :: Int = 100
 const HTTP1_MAX_CHUNK_LINE_BYTES :: Int = 64 * 1024
 const HTTP1_MAX_TRAILER_BYTES :: Int = 1024 * 1024
 
+# The lingering close of Nitro's HTTP/1.1 loop (#1027, `_h1_close_lingering!` in
+# src/core/h1conn.jl): before the loop closes a connection whose client may still be sending, it
+# half-closes (FIN after the response), then reads and discards what arrives until the client's own
+# EOF, at most `H1_LINGER_BYTES` and for at most `H1_LINGER_NS`, whichever comes first, and only then
+# closes. A socket closed with unread input makes the kernel answer with a reset (RFC 1122
+# §4.2.2.13), and a reset can make the client drop a response it had received but not yet read: on
+# Windows it does so at once (RFC 9112 §9.6). Go's `net/http` (`closeWriteAndWait`) and nginx
+# (`lingering_close`) close the same way.
+#
+# Both bounds keep a client that never stops sending from holding the connection. The values are
+# the ones the loop's refusals already drained with (HTTP.jl 2.16's `_drain_before_close!`: 500 ms,
+# Go's `rstAvoidanceDelay` too, and 1 MiB), so no closing path that lingered before changes its
+# bound. Not `serve` keywords: nobody has asked for one. `serve(shutdown_timeout = …)`'s force-close
+# still ends a linger in progress.
+const H1_LINGER_NS :: Int64 = 500_000_000
+const H1_LINGER_BYTES :: Int = 1024 * 1024
+
 # Size above which a file is STREAMED rather than read into memory, by default: a mounted file
 # (#41) and `Res.file(req, path)` (#588) share it, so the two paths follow one rule.
 #

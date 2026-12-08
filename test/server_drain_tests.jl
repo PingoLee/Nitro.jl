@@ -234,16 +234,24 @@ end
         @test ok_hits[] == 0
         @test !occursin("\r\n\r\nok", reply)
         @test count("HTTP/1.1 ", reply) <= 1
-        # The held response reaches the client except on Windows. Both servers close the connection
-        # with the next request still unread in its receive buffer; Winsock then resets it at once
-        # and drops what was still queued to send, so the client reads a reset and no bytes. HTTP.jl
-        # does the same, so this is the platform's, not a difference between the two servers.
-        if Sys.iswindows()
-            @test startswith(reply, "HTTP/1.1 200") || reply == "(read failed)"
+        # The held response reaches the client in full, then a clean close. Nitro's loop closes with
+        # a lingering close (#1027): it half-closes, then reads and discards the unread next request
+        # until the client's EOF or its bounds, so the kernel has nothing unread to reset the
+        # connection over, on every OS.
+        #
+        # HTTP.jl's server closes with the next request still unread in its receive buffer (its
+        # `_server_shutting_down` return does not drain). Winsock then resets the connection at once
+        # and drops what was still queued to send, so on Windows the client reads a reset and no
+        # bytes. On Linux the reset still comes, after the client has read the response, so the
+        # reply ends in "(read failed)"; there HTTP.jl's half passes on the response alone. Marked
+        # `broken` on Windows until #1021 step 9 removes HTTP.jl's server: an Unexpected Pass would
+        # mean HTTP.jl changed.
+        held = startswith(reply, "HTTP/1.1 200") && count("HTTP/1.1 ", reply) == 1 && occursin("held", reply)
+        if kind === :h1
+            @test held
+            @test endswith(reply, "held")                 # a clean close, no reset after it
         else
-            @test startswith(reply, "HTTP/1.1 200")
-            @test count("HTTP/1.1 ", reply) == 1
-            @test occursin("held", reply)
+            @test held broken = Sys.iswindows()
         end
     finally
         notify(release)

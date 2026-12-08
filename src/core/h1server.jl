@@ -185,6 +185,11 @@ end
 # complete head for more than 5 s since the accept (`NEW`); leave the active ones to finish. `true`
 # once no connection is left. A closed connection leaves the set when its own task ends, which the
 # close makes happen (its read fails), so the drain polls.
+#
+# Each close is claimed first, by a compare-and-swap to `_H1_CLOSED` (#1027): a connection that has
+# just answered and is going idle as the drain starts is claimed back by its own loop, which then
+# closes it with a lingering close (`_h1_conn_loop`), so exactly one of the two closes it. What the
+# drain closes was idle with nothing buffered, so a plain close loses nothing.
 function _h1_close_idle!(s::H1Server)::Bool
     now_s = floor(Int64, time())
     lock(s.lock)
@@ -192,7 +197,8 @@ function _h1_close_idle!(s::H1Server)::Bool
         isempty(s.conns) && return true
         for c in s.conns
             state = @atomic c.state
-            if state == _H1_IDLE || (state == _H1_NEW && c.accepted_s < now_s - _H1_NEW_GRACE_S)
+            closable = state == _H1_IDLE || (state == _H1_NEW && c.accepted_s < now_s - _H1_NEW_GRACE_S)
+            if closable && (@atomicreplace c.state state => _H1_CLOSED).success
                 try
                     close(c.tcp)
                 catch err
@@ -341,16 +347,21 @@ HTTP.jl 2.16's `_serve_h1_conn!`, over Nitro's parser and write path:
    closes, a passed deadline answers `408`, a stream that ends inside the head `400`;
 2. the request (`_h1_request!`): admission, the body, the request on a task of its own;
 3. the deadlines cleared; the connection closes if the request or the response says so, or the
-   server is closing;
+   server is closing, with a lingering close (#1027): the client may have sent more already;
 4. the idle deadline, and the next request: bytes already buffered (a pipelined request) are the
-   next request's, read without waiting.
+   next request's, read without waiting, and the connection never goes `IDLE` in between.
 """
 function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
     opts = s.opts
     t = opts.timeouts
     cap = _h1_head_capacity(opts.limits)
     while true
-        (@atomic s.closing) && return nothing
+        if @atomic s.closing
+            # Input already read and not served (a request that arrived as the drain began) is
+            # never served; the response before it is not lost to a reset (#1027).
+            c.lo <= c.hi && _h1_close_lingering!(c)
+            return nothing
+        end
         _h1_header_deadline!(c, t)
         head = try
             _h1_read_head!(c, opts.limits)
@@ -359,19 +370,33 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             _h1_write_error!(c, 408)
             return nothing
         end
-        @atomic c.state = _H1_ACTIVE
+        # The drain closed this connection as idle while its head arrived: the socket is gone.
+        (@atomicswap c.state = _H1_ACTIVE) == _H1_CLOSED && return nothing
         if head isa _H1Abort
             _h1_write_error!(c, head.status)
             return nothing
         end
         keep = _h1_request!(s, c, head)
         _h1_clear_deadlines!(c, t)
-        keep || return nothing
+        # A close the client did not ask to wait for (`Connection: close`, HTTP/1.0, a response that
+        # closes): it may have pipelined more. A refusal has lingered already, and a peer that left
+        # skips it (`quiet_close`).
+        keep || (_h1_close_lingering!(c); return nothing)
+        # The drain began while this request was served: close, still `ACTIVE`, so the drain waits
+        # for the lingering close instead of closing the socket under it.
+        (@atomic s.closing) && (_h1_close_lingering!(c); return nothing)
+        # A pipelined request already buffered is in progress: straight to its head, never `IDLE`
+        # (the drain closes an `IDLE` connection at once, which would reset it).
+        c.lo <= c.hi && continue
         # Idle FIRST, then the closing check: the drain sets `closing` and then reads the state, so
         # one of the two always sees the other (both seq_cst), and no connection going idle is
-        # missed. (The drain also polls, so a miss would cost one poll, not the connection.)
+        # missed. If the drain began in between, claim the connection back: if the claim fails the
+        # drain is closing it, idle with nothing buffered; if it succeeds, the lingering close.
         @atomic c.state = _H1_IDLE
-        (@atomic s.closing) && return nothing
+        if @atomic s.closing
+            (@atomicreplace c.state _H1_IDLE => _H1_ACTIVE).success && _h1_close_lingering!(c)
+            return nothing
+        end
         _h1_shrink!(c)
         _h1_idle_deadline!(c, t)
         if c.lo > c.hi
@@ -422,10 +447,10 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
     end
     try
         _h1_body_deadline!(c, opts.timeouts)
-        # Every refusal below gives the slot back BEFORE it writes: the answer and the drain after it
-        # (up to `_H1_DRAIN_NS`) hold no body, and under `serve` the slot is already free when
-        # HTTP.jl writes its 400 or 408 (`stream_handler`'s `finally` runs first), as it is before a
-        # 413's swallow (#894).
+        # Every refusal below gives the slot back BEFORE it writes: the answer and the lingering close
+        # after it (up to `Constants.H1_LINGER_NS`, #1027) hold no body, and under `serve` the slot
+        # is already free when HTTP.jl writes its 400 or 408 (`stream_handler`'s `finally` runs
+        # first), as it is before a 413's swallow (#894).
         body = try
             _h1_read_body!(c, head, opts)
         catch err
@@ -513,7 +538,10 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
             end
         catch err
             err isa InterruptException && rethrow()
-            (_h1_peer_gone(err) || _h1_timed_out(err)) || _h1_report_escaped(err)
+            gone = _h1_peer_gone(err)
+            # A peer that left sends nothing more: the close needs no lingering (#1027).
+            gone && (c.quiet_close = true)
+            (gone || _h1_timed_out(err)) || _h1_report_escaped(err)
             false
         end
     finally
@@ -587,7 +615,10 @@ function _precompile_h1(::Type{P})::Bool where {P}
         ok &= precompile(_h1_send!, (HTTP.Response{B}, H1Conn, _H1Request, H1Options))
         ok &= precompile(_h1_send_admitted!, (HTTP.Response{B}, H1Conn, _H1Request, H1Options, _Admission))
     end
-    # The drain `terminate` runs, through the handle (`_shutdown_server`).
+    # The lingering close (#1027), and the drain `terminate` runs, through the handle
+    # (`_shutdown_server`).
+    ok &= precompile(_h1_close_lingering!, (H1Conn,))
+    ok &= precompile(_h1_close_idle!, (H1Server{P},))
     ok &= precompile(AppContext._graceful_close, (H1Server{P},))
     ok &= precompile(AppContext._force_close, (H1Server{P},))
     return ok

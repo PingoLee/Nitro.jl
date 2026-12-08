@@ -61,6 +61,10 @@ end
 @test isempty(dynamic_calls(NC._h1_read_length_body!, (C, Int64)))
 @test isempty(dynamic_calls(NC._h1_read_chunked_body!, (C, O)))
 @test isempty(dynamic_calls(NC._h1_write_error!, (C, Int16)))
+# The lingering close every closing path runs (#1027), behind the method check below.
+@test length(code_typed(NC._h1_close_lingering!, (C,))) == 1
+@test isempty(dynamic_calls(NC._h1_close_lingering!, (C,)))
+@test isempty(kwcalls(NC._h1_close_lingering!, (C,)))
 # The request task, the connection loop, the connection task and the accept loop, on an app's
 # pipeline type. A caught exception is logged through a `@nospecialize` function of its own
 # (`_h1_report_escaped`, `_h1_task_failed`, `_h1_accept_failed`), so none of these dispatches on it.

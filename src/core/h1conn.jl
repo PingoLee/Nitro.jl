@@ -10,7 +10,11 @@
 # What the connection does between and around requests follows HTTP.jl 2.16's `_serve_h1_conn!`
 # (src/http_server.jl, MIT, notice in LICENSE.md), since `serve` runs on that loop today and the
 # differential test (test/h1server_tests.jl) holds this one to it: the four deadlines in its order,
-# the error statuses it answers before closing, its drain before a close, its `100 Continue`.
+# the error statuses it answers before closing, its drain before a close, its `100 Continue`. One
+# departure (#1027): the loop closes with a lingering close (`_h1_close_lingering!`) on EVERY path
+# where the client may still be sending, a pipelined request after `Connection: close` and the
+# drain's close included, where HTTP.jl drains only after an error and so loses the response to a
+# reset on those two (Windows).
 
 using .Util: HTTP1Head, HTTP1HeadScanner, HTTP1Refused, HTTP1Limits, HTTP1ChunkedDecoder,
     HTTP1_FRAMING_NONE, HTTP1_FRAMING_LENGTH, HTTP1_FRAMING_CHUNKED, parse_request_head!, decode_chunked!,
@@ -23,12 +27,8 @@ const _H1_TCP = Reseau.TCP
 const _H1_READ_BUFFER_BYTES = 16 * 1024
 # HTTP.jl `_FIXED_BODY_COALESCE_BYTES`: a fixed body up to this size goes out in the head's write.
 const _H1_COALESCE_BYTES = 4096
-# HTTP.jl `_drain_before_close!`: before a close the peer may not expect, read and discard what it
-# still sends, for at most 500 ms and 1 MiB, so the kernel does not reset the connection and lose
-# the response the peer has received but not read (RFC 9112 §9.6).
-const _H1_DRAIN_NS = Int64(500_000_000)
-const _H1_DRAIN_BYTES = 1024 * 1024
-const _H1_DRAIN_READ_BYTES = 16 * 1024
+# The lingering close's bounds are `Constants.H1_LINGER_NS` and `Constants.H1_LINGER_BYTES` (#1027,
+# `_h1_close_lingering!` below).
 
 """
     H1Timeouts(; read_header_ns, read_ns, idle_ns, write_ns)
@@ -99,12 +99,26 @@ _h1_capped(o::H1Options)::Bool = o.max_concurrent_requests > 0 || o.max_upgraded
 
 # A connection's state, read by the drain (`_graceful_close`), HTTP.jl 2.16's `_ConnState`:
 # `NEW` from the accept until its first head is read, `ACTIVE` from a head until the response is
-# written, `IDLE` between requests. The drain closes an `IDLE` connection at once and a `NEW` one
-# once it is older than 5 s (`_H1_NEW_GRACE_S`), and waits for an `ACTIVE` one.
+# written (and through a lingering close after it, #1027), `IDLE` between requests with nothing
+# buffered. The drain closes an `IDLE` connection at once and a `NEW` one once it is older than 5 s
+# (`_H1_NEW_GRACE_S`), and waits for an `ACTIVE` one. It claims the one it closes by a
+# compare-and-swap to `CLOSED`, and the loop claims an `IDLE` one back to `ACTIVE` the same way, so
+# exactly one of the two decides how a connection going idle during the drain is closed (#1027).
 const _H1_NEW = 0x00
 const _H1_ACTIVE = 0x01
 const _H1_IDLE = 0x02
+const _H1_CLOSED = 0x03
 const _H1_NEW_GRACE_S = 5
+
+# How a lingering close ended (`H1Conn.linger_end`, #1027): not run; skipped, since the peer had
+# already ended its side; the peer's EOF; the byte cap; the time cap; the socket failed or was closed
+# underneath (a reset, or `_force_close`).
+const _H1_LINGER_NONE = 0x00
+const _H1_LINGER_SKIPPED = 0x01
+const _H1_LINGER_EOF = 0x02
+const _H1_LINGER_BYTES = 0x03
+const _H1_LINGER_TIME = 0x04
+const _H1_LINGER_ERROR = 0x05
 
 """
     H1Conn
@@ -117,10 +131,15 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
 - `scanner` is the head parser's resume state; it resets itself when it returns a head.
 - `decoder` is the chunked decoder, replaced after each chunked body, since its trailers are handed
   to the request.
-- `state` is `_H1_NEW`, `_H1_ACTIVE` or `_H1_IDLE`, read by the drain (`_graceful_close`), which
-  closes idle connections and leaves active ones to finish their response; `accepted_s` is when it
-  was accepted (`time()`, whole seconds), for the drain's grace to a `NEW` one.
+- `state` is `_H1_NEW`, `_H1_ACTIVE`, `_H1_IDLE` or `_H1_CLOSED`, read by the drain
+  (`_graceful_close`), which closes idle connections and leaves active ones to finish their
+  response; `accepted_s` is when it was accepted (`time()`, whole seconds), for the drain's grace to
+  a `NEW` one.
 - `requests` counts the requests served on it.
+- `quiet_close` says the connection closes without lingering (#1027): the peer's EOF was read, a
+  write found the peer gone, or the lingering close already ran. `linger_end` (`_H1_LINGER_*`) and
+  `lingered` (the bytes discarded) record how the lingering close ended. The connection's own task
+  writes all three, before the task ends.
 """
 mutable struct H1Conn
     const tcp::Reseau.TCP.Conn
@@ -134,6 +153,9 @@ mutable struct H1Conn
     @atomic state::UInt8
     const accepted_s::Int64
     requests::Int
+    quiet_close::Bool
+    linger_end::UInt8
+    lingered::Int
 end
 
 function H1Conn(tcp::Reseau.TCP.Conn)
@@ -141,7 +163,7 @@ function H1Conn(tcp::Reseau.TCP.Conn)
     # Fail closed, as `_peer_ip` does (#404): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
-                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0)
+                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0)
 end
 
 # ── Deadlines, in HTTP.jl 2.16's order ──────────────────────────────────────────────────────────
@@ -225,6 +247,8 @@ function _h1_fill!(c::H1Conn, cap::Int)::Int
         resize!(buf, min(2 * length(buf), cap))
     end
     n = readbytes!(c.tcp, view(buf, c.hi+1:length(buf)), length(buf) - c.hi; all = false)
+    # The peer ended its side: nothing more will arrive, so a close needs no lingering (#1027).
+    n == 0 && (c.quiet_close = true)
     c.hi += n
     return n
 end
@@ -333,7 +357,7 @@ function _h1_read_length_body!(c::H1Conn, declared::Int64)::Union{Vector{UInt8},
             resize!(body, Int(min(declared, Int64(2 * length(body)))))
         end
         k = readbytes!(c.tcp, view(body, got+1:length(body)), length(body) - got; all = false)
-        k == 0 && return _H1_TRUNCATED
+        k == 0 && (c.quiet_close = true; return _H1_TRUNCATED)
         got += k
     end
     length(body) == got || resize!(body, got)
@@ -368,8 +392,8 @@ end
 
 # ── Refusals before the middleware chain ────────────────────────────────────────────────────────
 
-# HTTP.jl `_try_write_server_error!`: the status with `Connection: close` and an empty body, the
-# write side closed, then the drain. Its head is `Response(status; close = true, content_length =
+# HTTP.jl `_try_write_server_error!`: the status with `Connection: close` and an empty body, then
+# the lingering close (#1027), which is HTTP.jl's half-close and drain there. Its head is `Response(status; close = true, content_length =
 # 0)`'s, byte for byte: the status line, `Connection: close`, `Content-Length: 0`.
 function _h1_write_error!(c::H1Conn, status::Integer)::Nothing
     try
@@ -384,39 +408,69 @@ function _h1_write_error!(c::H1Conn, status::Integer)::Nothing
     catch err
         err isa InterruptException && rethrow()
     end
-    _h1_close_write_and_drain!(c)
+    _h1_close_lingering!(c)
     return nothing
 end
 
-# Half-close, then read and discard what the peer still sends, bounded in time and bytes.
-function _h1_close_write_and_drain!(c::H1Conn)::Nothing
+"""
+    _h1_close_lingering!(c::H1Conn)
+
+The lingering close (#1027), before the caller closes the socket on a path where the client may
+still be sending: a pipelined request after `Connection: close`, a refusal, the drain's close of a
+connection that has just answered. Closing a socket that still holds unread input makes the kernel
+reset the connection, and a reset can make the client drop the response it had received but not yet
+read (Windows does so at once). So:
+
+1. half-close (`closewrite`): the client sees the end of the response;
+2. discard what is already buffered, then read and discard until the client's EOF, at most
+   `Constants.H1_LINGER_BYTES` and for at most `Constants.H1_LINGER_NS`, whichever comes first;
+3. return, and the caller closes: with nothing unread left, the kernel sends no reset.
+
+Go's `closeWriteAndWait` and nginx's `lingering_close`; HTTP.jl 2.16's `_drain_before_close!`, which
+it runs after an error only. Skipped when the peer already ended its side or the linger already ran
+(`quiet_close`). Every failure ends it quietly except an interrupt: a socket the drain's
+`_force_close` closes underneath ends it at once. The read buffer is the scratch space, so nothing is
+allocated.
+"""
+function _h1_close_lingering!(c::H1Conn)::Nothing
+    if c.quiet_close
+        c.linger_end == _H1_LINGER_NONE && (c.linger_end = _H1_LINGER_SKIPPED)
+        return nothing
+    end
+    c.quiet_close = true
+    ended = _H1_LINGER_ERROR
+    drained = 0
     try
         closewrite(c.tcp)
-    catch err
-        err isa InterruptException && rethrow()
-    end
-    try
-        _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(_H1_DRAIN_NS))
-        drained = 0
+        _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(Constants.H1_LINGER_NS))
         # What the buffer already holds counts, and is discarded without a read.
-        drained += max(0, c.hi - c.lo + 1)
-        c.lo = c.hi + 1
-        scratch = Vector{UInt8}(undef, _H1_DRAIN_READ_BYTES)
-        while drained < _H1_DRAIN_BYTES
-            n = readbytes!(c.tcp, scratch, length(scratch); all = false)
-            n == 0 && break
+        drained = max(0, c.hi - c.lo + 1)
+        c.lo = 1
+        c.hi = 0
+        buf = c.buf
+        ended = _H1_LINGER_BYTES
+        while drained < Constants.H1_LINGER_BYTES
+            n = readbytes!(c.tcp, buf, length(buf); all = false)
+            if n == 0
+                ended = _H1_LINGER_EOF
+                break
+            end
             drained += n
         end
     catch err
         err isa InterruptException && rethrow()
+        ended = _h1_timed_out(err) ? _H1_LINGER_TIME : _H1_LINGER_ERROR
     end
+    c.lingered = drained
+    c.linger_end = ended
     return nothing
 end
 
 # The 413 for a body past `max_body_bytes`, as `stream_handler` answers it today
 # (`_reject_oversized_body!`, `_send_rejection!`): the same log records, the same body and headers,
 # and the same bounded swallow first when the client is already sending, then the close. HTTP.jl
-# then half-closes and drains, since the body was left unread. The caller has already given back
+# then half-closes and drains, since the body was left unread; here that is the lingering close
+# (#1027). The caller has already given back
 # the request's `max_concurrent_requests` slot (#894).
 function _h1_reject_oversized!(c::H1Conn, head::HTTP1Head, opts::H1Options, drain::Bool)::Nothing
     limit = opts.max_body_bytes
@@ -451,7 +505,7 @@ end
 
 # The shared tail of the two refusals that answer before the middleware chain (`_send_rejection!`):
 # the bounded swallow first when `drain` and the declared length is within its budget (#894), then
-# the response with `Connection: close`, then the half-close and HTTP.jl's drain.
+# the response with `Connection: close`, then the lingering close (#1027).
 function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::HTTP.Response{String},
                              drain::Bool)::Nothing
     if drain && _swallow_declared(head.content_length)
@@ -464,7 +518,7 @@ function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::
     catch err
         err isa InterruptException && rethrow()
     end
-    _h1_close_write_and_drain!(c)
+    _h1_close_lingering!(c)
     return nothing
 end
 
