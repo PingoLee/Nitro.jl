@@ -41,6 +41,16 @@ _serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host=HOST, async=true,
                                             show_banner=false, show_errors=false,
                                             access_log=nothing, kw...)
 
+# The same, with `kind`'s server in the listener's slot (#1021 step 3): `:serve` is HTTP.jl's,
+# `:h1` Nitro's own HTTP/1.1 loop (`_serve_h1`). The testsets that take it run once per server
+# from one body; the rest test what only HTTP.jl's server has (its fields, its contract rows) or what
+# Nitro's loop has not yet (a `STREAM` route is #1021 step 6, SSE step 4, WebSockets step 5).
+_serve_k(kind, ctx, port; kw...) = core_serve_fn(kind)(ctx; port, host=HOST, async=true,
+                                                       show_banner=false, show_errors=false,
+                                                       access_log=nothing, kw...)
+# The forced close, for either server: `HTTP.forceclose`, or the loop's own.
+_force(srv) = Nitro.Core.AppContext._force_close(srv)
+
 @testset "terminate() is bounded even with a connection pinned ACTIVE" begin
     entered, release = Base.Event(), Base.Event()
     ctx  = _pinning_context(entered, release)
@@ -112,13 +122,13 @@ end
     end
 end
 
-@testset "a clean server drains gracefully instead of being forced" begin
+@testset "a clean server drains gracefully instead of being forced ($kind)" for kind in SERVER_KINDS
     ctx  = Nitro.Core.App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
         path("/ok", (req) -> Res.send("ok"), method="GET"),
     ])
     port = get_free_port()
-    srv  = _serve(ctx, port)
+    srv  = _serve_k(kind, ctx, port)
     try
         @test HTTP.get("http://$HOST:$port/ok"; retry=false).status == 200
         # Nothing is pinned, so this must return `true` (drained on its own) and emit no
@@ -128,17 +138,17 @@ end
         drained = @test_logs min_level=Base.CoreLogging.Warn Nitro.Core.AppContext._shutdown_server(srv; timeout = 5.0)
         @test drained === true
     finally
-        isnothing(srv) || HTTP.forceclose(srv)
+        isnothing(srv) || _force(srv)
         ctx.service.server[] = nothing
     end
 end
 
-@testset "serve() refuses to start over a live server" begin
+@testset "serve() refuses to start over a live server ($kind)" for kind in SERVER_KINDS
     ctx  = Nitro.Core.App()
     port = get_free_port()
-    srv  = _serve(ctx, port)
+    srv  = _serve_k(kind, ctx, port)
     try
-        @test_throws ArgumentError _serve(ctx, get_free_port())
+        @test_throws ArgumentError _serve_k(kind, ctx, get_free_port())
         @test ctx.service.server[].server === srv        # the live handle was NOT overwritten
         @test isopen(ctx.service)
         # Proves the guard sits *before* serve()'s context mutations. This is the assertion
@@ -149,7 +159,7 @@ end
     end
 
     @test isnothing(ctx.service.server[])          # close(::Service) released the handle
-    srv2 = _serve(ctx, get_free_port())            # a terminated context accepts a fresh serve
+    srv2 = _serve_k(kind, ctx, get_free_port())            # a terminated context accepts a fresh serve
     try
         @test srv2 !== srv
     finally
@@ -215,7 +225,7 @@ end
     end
 end
 
-@testset "concurrent terminate() calls run each teardown hook once, and all wait for it (#812, #834)" begin
+@testset "concurrent terminate() calls run each teardown hook once, and all wait for it (#812, #834) ($kind)" for kind in SERVER_KINDS
     # The first `terminate` is held INSIDE its `on_shutdown`, where the listener is still open, so
     # the others run while it is mid-teardown. Under a guard on `isopen` they all got in and ran
     # every hook again (#812). The phase claim keeps them out of the teardown, and they wait for
@@ -230,7 +240,7 @@ end
     lifecycle = Nitro.LifecycleMiddleware(middleware = identity,
         on_shutdown = () -> (Threads.atomic_add!(shutdowns, 1); notify(in_shutdown); wait(hold)),
         on_stopped  = () -> Threads.atomic_add!(stoppeds, 1))
-    srv = _serve(ctx, get_free_port(); middleware = [lifecycle])
+    srv = _serve_k(kind, ctx, get_free_port(); middleware = [lifecycle])
     first_stop = nothing
     try
         first_stop = Threads.@spawn Nitro.Core.terminate(ctx; timeout = 1.0)
@@ -250,11 +260,11 @@ end
     finally
         notify(hold)
         isnothing(first_stop) || wait(first_stop)
-        isnothing(srv) || HTTP.forceclose(srv)
+        isnothing(srv) || _force(srv)
     end
 end
 
-@testset "a serve() that fails to bind unwinds its hooks and leaves the App idle (#812, #799)" begin
+@testset "a serve() that fails to bind unwinds its hooks and leaves the App idle (#812, #799) ($kind)" for kind in SERVER_KINDS
     # The startup hooks run before the listener opens (#799), so by the time the bind fails each
     # has started, and each must get its `on_shutdown` and `on_stopped`. The App is then idle,
     # its serve-owned lifecycle unregistered, and a retry starts the list exactly once.
@@ -268,7 +278,7 @@ end
     port = Int(Sockets.getsockname(held)[2])
     try
         # `reuseaddr = false`, so the held port refuses the bind on every platform.
-        @test_throws Exception _serve(ctx, port; middleware = [lifecycle], reuseaddr = false)
+        @test_throws Exception _serve_k(kind, ctx, port; middleware = [lifecycle], reuseaddr = false)
     finally
         close(held)
     end
@@ -277,7 +287,7 @@ end
     @test !isopen(ctx.service)
     @test isempty(ctx.service.serve_lifecycle)
     @test ctx.service.external_url[] === nothing
-    srv = _serve(ctx, get_free_port(); middleware = [lifecycle])
+    srv = _serve_k(kind, ctx, get_free_port(); middleware = [lifecycle])
     try
         @test started[] == 2
     finally
@@ -286,7 +296,7 @@ end
     @test (shut[], stopped_[]) == (2, 2)
 end
 
-@testset "the port stays closed until every startup hook has returned (#799)" begin
+@testset "the port stays closed until every startup hook has returned (#799) ($kind)" for kind in SERVER_KINDS
     # A hook that blocks keeps the listener from opening: a connection is refused, the App is not
     # serving yet, and a second `serve` is refused as still starting. Once the hook returns, the
     # same port answers.
@@ -299,14 +309,14 @@ end
         on_startup = () -> (notify(entered); wait(release)))
     port = get_free_port()
     # `async = true` still returns only once the listener is up, so the call runs on a task.
-    starting = Threads.@spawn _serve(ctx, port; middleware = [hook])
+    starting = Threads.@spawn _serve_k(kind, ctx, port; middleware = [hook])
     try
         wait(entered)
         @test !isopen(ctx.service)
         @test isnothing(ctx.service.server[])
         @test_throws Base.IOError Sockets.connect(Sockets.localhost, port)
         refusal = try
-            _serve(ctx, get_free_port())
+            _serve_k(kind, ctx, get_free_port())
             nothing
         catch e
             e
@@ -326,7 +336,7 @@ end
     end
 end
 
-@testset "terminate() while serve() is starting cancels the start and waits for it (#834)" begin
+@testset "terminate() while serve() is starting cancels the start and waits for it (#834) ($kind)" for kind in SERVER_KINDS
     # This used to be a no-op (#799 pinned it): the start then finished, opened the port and
     # served indefinitely, while the caller had a normal return. Now the start is cancelled, every
     # hook that ran gets its teardown, the port never opens, and `terminate` returns only once
@@ -342,7 +352,7 @@ end
         on_shutdown = () -> Threads.atomic_add!(shut, 1),
         on_stopped  = () -> Threads.atomic_add!(stopped_, 1))
     port = get_free_port()
-    starting = Threads.@spawn _serve(ctx, port; middleware = [hook])
+    starting = Threads.@spawn _serve_k(kind, ctx, port; middleware = [hook])
     stopper = nothing
     try
         wait(entered)
@@ -354,7 +364,7 @@ end
         @test (shut[], stopped_[]) == (0, 0)
         # A `serve` is refused while the cancelled start unwinds, worded as a stop.
         refusal = try
-            _serve(ctx, get_free_port())
+            _serve_k(kind, ctx, get_free_port())
             nothing
         catch e
             e
@@ -375,7 +385,7 @@ end
         @test_throws Base.IOError Sockets.connect(Sockets.localhost, port)
 
         # Idle means servable: the same App comes up, and starts the list exactly once more.
-        srv = _serve(ctx, port; middleware = [hook])
+        srv = _serve_k(kind, ctx, port; middleware = [hook])
         @test started[] == 2
         @test HTTP.get("http://$HOST:$port/ok"; retry = false).status == 200
     finally
@@ -387,7 +397,7 @@ end
     @test (shut[], stopped_[]) == (2, 2)
 end
 
-@testset "a blocking serve() cancelled while starting returns nothing (#834)" begin
+@testset "a blocking serve() cancelled while starting returns nothing (#834) ($kind)" for kind in SERVER_KINDS
     # Through the public blocking wrapper, which also cleans up after its own run (#834 item 3):
     # its cleanup must find the cancelled run already over and stop nothing else.
     AC = Nitro.Core.AppContext
@@ -421,7 +431,7 @@ end
     end
 end
 
-@testset "a cancel that lands after the bind closes the listener and unwinds (#834)" begin
+@testset "a cancel that lands after the bind closes the listener and unwinds (#834) ($kind)" for kind in SERVER_KINDS
     # The window between the post-hooks check and the hand-over to `SERVING`. A plain `serve`
     # cannot reach it on demand, so this drives `startserver` through its `start` seam, with a
     # `start` that cancels the run and only then opens the listener, as a `terminate` landing
@@ -472,7 +482,7 @@ end
     @test_throws Base.IOError Sockets.connect(Sockets.localhost, port)
 end
 
-@testset "a start cancelled before its hooks run starts none of them (#834)" begin
+@testset "a start cancelled before its hooks run starts none of them (#834) ($kind)" for kind in SERVER_KINDS
     # A `terminate` landing between `serve`'s claim and `startserver` (while the pipeline is
     # built): the start sees the cancel on entry, starts no hook, and hands the App back to `IDLE`.
     AC = Nitro.Core.AppContext
@@ -508,7 +518,7 @@ end
     @test !claim.owns
 end
 
-@testset "terminate() from inside a lifecycle hook never waits for its own run (#834)" begin
+@testset "terminate() from inside a lifecycle hook never waits for its own run (#834) ($kind)" for kind in SERVER_KINDS
     # A `terminate` now waits for a start or a stop in progress, and from inside a hook the run it
     # would wait for is the one running that hook. Startup: the call cancels the start and returns
     # at once, and the start unwinds. Shutdown: the call finds the run stopping and returns.
@@ -517,7 +527,7 @@ end
     aborting = Nitro.LifecycleMiddleware(middleware = identity,
         on_startup = () -> (Nitro.Core.terminate(ctx); Threads.atomic_add!(calls, 1)))
     port = get_free_port()
-    attempt = Threads.@spawn _serve(ctx, port; middleware = [aborting])
+    attempt = Threads.@spawn _serve_k(kind, ctx, port; middleware = [aborting])
     @test timedwait(() -> istaskdone(attempt), 20.0; pollint = 0.05) === :ok
     @test !istaskfailed(attempt)
     @test fetch(attempt) === nothing
@@ -529,7 +539,7 @@ end
     reentered = Threads.Atomic{Int}(0)
     reentrant = Nitro.LifecycleMiddleware(middleware = identity,
         on_shutdown = () -> (Nitro.Core.terminate(ctx2); Threads.atomic_add!(reentered, 1)))
-    srv2 = _serve(ctx2, get_free_port(); middleware = [reentrant])
+    srv2 = _serve_k(kind, ctx2, get_free_port(); middleware = [reentrant])
     try
         stopping = Threads.@spawn Nitro.Core.terminate(ctx2; timeout = 1.0)
         @test timedwait(() -> istaskdone(stopping), 20.0; pollint = 0.05) === :ok
@@ -537,11 +547,11 @@ end
         @test reentered[] == 1
         @test Nitro.Core.AppContext._idle(ctx2.service)
     finally
-        isopen(ctx2.service) && HTTP.forceclose(srv2)
+        isopen(ctx2.service) && _force(srv2)
     end
 end
 
-@testset "a run's own cleanup never stops a later run (#834)" begin
+@testset "a run's own cleanup never stops a later run (#834) ($kind)" for kind in SERVER_KINDS
     # `_terminate_run` is what the blocking wrappers and `startserver`'s blocking `finally` call:
     # it stops only the generation it was given. A stale one, from a run that is over, must leave
     # the App's current run serving.
@@ -549,11 +559,11 @@ end
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
         path("/ok", (req) -> Res.send("ok"), method = "GET"),
     ])
-    _serve(ctx, get_free_port())
+    _serve_k(kind, ctx, get_free_port())
     old_gen = Nitro.Core.AppContext._gen(ctx.service.phase[])
     Nitro.Core.terminate(ctx)
     port = get_free_port()
-    _serve(ctx, port)
+    _serve_k(kind, ctx, port)
     try
         @test Nitro.Core.AppContext._gen(ctx.service.phase[]) == old_gen + 1
         @test Nitro.Core._terminate_run(ctx, old_gen) === nothing
@@ -614,19 +624,19 @@ end
     end
 end
 
-@testset "an invalid shutdown_timeout is rejected at serve(), not at terminate()" begin
+@testset "an invalid shutdown_timeout is rejected at serve(), not at terminate() ($kind)" for kind in SERVER_KINDS
     # Validating only inside `_shutdown_server` would be far too late: the stored value is read
     # on every `terminate()`, so a bad one made `terminate()` throw *before* clearing the
     # handle — a running server that the normal API could never stop again.
     ctx = Nitro.Core.App()
     for bad in (-5, -0.001, NaN)
-        @test_throws ArgumentError _serve(ctx, get_free_port(); shutdown_timeout = bad)
+        @test_throws ArgumentError _serve_k(kind, ctx, get_free_port(); shutdown_timeout = bad)
         @test !isopen(ctx.service)              # nothing was started
         @test isnothing(ctx.service.server[])
     end
 
     # And a good one still round-trips onto the service.
-    srv = _serve(ctx, get_free_port(); shutdown_timeout = 2.5)
+    srv = _serve_k(kind, ctx, get_free_port(); shutdown_timeout = 2.5)
     try
         @test ctx.service.shutdown_timeout[] === 2.5
     finally
@@ -883,7 +893,7 @@ end
     @test !haskey(ns, :idle_timeout)
 end
 
-@testset "an invalid server timeout is rejected at serve(), before any mutation" begin
+@testset "an invalid server timeout is rejected at serve(), before any mutation ($kind)" for kind in SERVER_KINDS
     ctx = Nitro.Core.App()
     # Every call below is one HTTP.jl's `listen!` would refuse — after `serve` had mutated the App.
     for kw in ((; read_header_timeout = -1), (; read_header_timeout = NaN),
@@ -900,7 +910,7 @@ end
                (; readtimeout = 5, read_timeout = 5),
                (; readtimeout = 5, read_timeout_ns = 10^9))
         err = try
-            _serve(ctx, get_free_port(); kw...)
+            _serve_k(kind, ctx, get_free_port(); kw...)
             nothing
         catch e
             e
@@ -916,7 +926,7 @@ end
     for kw in ((; read_header_timeout = nothing, read_header_timeout_ns = 10^9),
                (; idle_timeout = 5, idle_timeout_ns = 0))
         ok = Nitro.Core.App()
-        _serve(ok, get_free_port(); kw...)
+        _serve_k(kind, ok, get_free_port(); kw...)
         try
             @test isopen(ok.service)
         finally
@@ -955,14 +965,14 @@ function _echo_context()
     return ctx
 end
 
-@testset "read_header_timeout bounds the head (Slowloris)" begin
+@testset "read_header_timeout bounds the head (Slowloris) ($kind)" for kind in SERVER_KINDS
     # A behavior pin, not a regression test: an explicit value was forwarded to HTTP.jl before
     # #316 too. It pins that the head bound still holds now that the deadline is released after
     # the head (HTTP.jl 2.9, JuliaWeb/HTTP.jl#1382; Nitro's own clear before that), which must never happen before
     # a head has been parsed.
     ctx = _echo_context()
     port = get_free_port()
-    _serve(ctx, port; read_header_timeout = 0.5)
+    _serve_k(kind, ctx, port; read_header_timeout = 0.5)
     try
         t0 = time()
         reply = raw_exchange(port, ["GET /echo HTTP/1.1\r\nHost: $HOST\r\n"])   # never finished
@@ -973,14 +983,14 @@ end
     end
 end
 
-@testset "on a fresh connection the header deadline runs from accept (#531)" begin
+@testset "on a fresh connection the header deadline runs from accept (#531) ($kind)" for kind in SERVER_KINDS
     # What `DEFAULT_READ_HEADER_TIMEOUT_SECONDS` documents: there is no idle wait before a
     # connection's first request, so a socket opened and left silent (a browser preconnect) is
     # answered 408 and closed at the header deadline, not held for `idle_timeout`. The idle limit
     # is set far above the header one so the two cannot be confused.
     ctx = _echo_context()
     port = get_free_port()
-    _serve(ctx, port; read_header_timeout = 2.0, idle_timeout = 60.0)
+    _serve_k(kind, ctx, port; read_header_timeout = 2.0, idle_timeout = 60.0)
     try
         t0 = time()
         reply = raw_exchange(port, String[])   # connect, send nothing
@@ -991,7 +1001,7 @@ end
     end
 end
 
-@testset "read_header_timeout does not bound the body (Go semantics)" begin
+@testset "read_header_timeout does not bound the body (Go semantics) ($kind)" for kind in SERVER_KINDS
     # The regression this cluster exists for. Through 2.8, HTTP.jl left the header deadline armed
     # through the body read when `read_timeout` was unset (JuliaWeb/HTTP.jl#1381), so a body that
     # finished after the header timeout was cut mid-read -- and surfaced as a 500, see the next
@@ -1002,7 +1012,7 @@ end
     # (`_set_read_deadline_for_body!`) must all land inside it, and 0.5 s races a loaded runner.
     ctx = _echo_context()
     port = get_free_port()
-    _serve(ctx, port; read_header_timeout = 2)
+    _serve_k(kind, ctx, port; read_header_timeout = 2)
     try
         head = "POST /echo HTTP/1.1\r\nHost: $HOST\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
         reply = raw_exchange(port, [head, "hello"]; gap = 4)
@@ -1013,12 +1023,12 @@ end
     end
 end
 
-@testset "an explicit read_timeout still bounds the body, and answers 408 rather than 500" begin
+@testset "an explicit read_timeout still bounds the body, and answers 408 rather than 500 ($kind)" for kind in SERVER_KINDS
     # `parallel_stream_handler` used to rethrow HTTP's `DeadlineExceededError` wrapped in a
     # `TaskFailedException`, which HTTP's stream path cannot classify, so it answered 500.
     ctx = _echo_context()
     port = get_free_port()
-    _serve(ctx, port; read_header_timeout = 0.5, read_timeout = 0.5)
+    _serve_k(kind, ctx, port; read_header_timeout = 0.5, read_timeout = 0.5)
     try
         # The head alone: the body never comes. Sending it late would write into a socket the
         # server has already closed, and on Windows the RST that draws discards the unread 408
@@ -1031,12 +1041,12 @@ end
     end
 end
 
-@testset "a malformed chunked body is answered 400, not 500" begin
+@testset "a malformed chunked body is answered 400, not 500 ($kind)" for kind in SERVER_KINDS
     # The same unwrapping, for a different HTTP.jl error: its chunk parser raises an error HTTP.jl
     # maps to 400, which the `TaskFailedException` wrapper used to turn into a 500.
     ctx = _echo_context()
     port = get_free_port()
-    _serve(ctx, port)
+    _serve_k(kind, ctx, port)
     try
         req = "POST /echo HTTP/1.1\r\nHost: $HOST\r\nTransfer-Encoding: chunked\r\n" *
               "Connection: close\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"
@@ -1158,11 +1168,11 @@ end
 
 _get(port, target) = raw_exchange(port, ["GET $target HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n\r\n"])
 
-@testset "over max_concurrent_requests: 503 + Retry-After, and the slot frees when the request ends" begin
+@testset "over max_concurrent_requests: 503 + Retry-After, and the slot frees when the request ends ($kind)" for kind in SERVER_KINDS
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     ctx = _capacity_context(entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1)
     parked = nothing
     try
         parked = @async _get(port, "/park")
@@ -1188,11 +1198,11 @@ _get(port, target) = raw_exchange(port, ["GET $target HTTP/1.1\r\nHost: $HOST\r\
     end
 end
 
-@testset "a request that fails still gives its slot back" begin
+@testset "a request that fails still gives its slot back ($kind)" for kind in SERVER_KINDS
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     ctx = _capacity_context(entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1)
     try
         # A handler error, caught and answered by the middleware chain.
         @test startswith(_get(port, "/boom"), "HTTP/1.1 500")
@@ -1215,7 +1225,7 @@ end
     end
 end
 
-@testset "a refused 413 gives its slot back before the swallow (#894)" begin
+@testset "a refused 413 gives its slot back before the swallow (#894) ($kind)" for kind in SERVER_KINDS
     # A body over `max_body_bytes` is refused, and then up to 2 MiB of it is read and discarded for
     # up to 5 s BEFORE the 413 is written, so a client that writes before it reads gets the status
     # rather than a reset. That swallow keeps nothing, so it needs no slot. Unpatched, the refused
@@ -1228,7 +1238,7 @@ end
     # record `_reject_oversized_body!` writes is the synchronization point: `stream_handler` gives
     # the slot back before calling it, and the swallow runs after it. Read under the logger's lock.
     logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
-    Base.CoreLogging.with_logger(() -> _serve(ctx, port; max_concurrent_requests = 1,
+    Base.CoreLogging.with_logger(() -> _serve_k(kind, ctx, port; max_concurrent_requests = 1,
                                               max_body_bytes = 1024), logger)
     refused(r) = r.level == Base.CoreLogging.Debug &&
                  r.message == "Request body exceeds max_body_bytes; refused with 413"
@@ -1277,11 +1287,11 @@ end
 # #402. The 413 and 503 are built in `stream_handler`, before the middleware pipeline exists for
 # the request, so `SecurityHeaders` as ordinary middleware can never reach them. Under
 # `serve(security_headers = …)` they carry the same frozen pairs as every pipeline response.
-@testset "serve(security_headers=…) reaches the transport's 413 and 503" begin
+@testset "serve(security_headers=…) reaches the transport's 413 and 503 ($kind)" for kind in SERVER_KINDS
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     ctx = _capacity_context(entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1, max_body_bytes = 1024,
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_body_bytes = 1024,
            security_headers = Nitro.SecurityHeaders(csp = "default-src 'none'"))
     parked = nothing
     try
@@ -1309,11 +1319,11 @@ end
     end
 end
 
-@testset "without security_headers the transport refusals stay bare" begin
+@testset "without security_headers the transport refusals stay bare ($kind)" for kind in SERVER_KINDS
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     ctx = _capacity_context(entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_body_bytes = 1024)
+    _serve_k(kind, ctx, port; max_body_bytes = 1024)
     try
         big = "POST /echo HTTP/1.1\r\nHost: $HOST\r\nContent-Length: 4096\r\n" *
               "Expect: 100-continue\r\nConnection: close\r\n\r\n"
@@ -1333,7 +1343,7 @@ end
     @test !isopen(ctx.service)
 end
 
-@testset "a buffered response holds its slot until it is on the wire" begin
+@testset "a buffered response holds its slot until it is on the wire ($kind)" for kind in SERVER_KINDS
     # Review finding on #298. On HTTP/1.1 HTTP.jl buffers a fixed-length response whole and sends
     # it at `closewrite`, which its loop ran AFTER `stream_handler` returned and the slot was
     # released — so a client that stopped reading held the whole response, and the request body
@@ -1342,7 +1352,7 @@ end
     big_entered = Threads.Atomic{Bool}(false)
     ctx = _capacity_context(entered, release; big_entered)
     port = get_free_port()
-    srv = _serve(ctx, port; max_concurrent_requests = 1)
+    srv = _serve_k(kind, ctx, port; max_concurrent_requests = 1)
     sock = nothing
     try
         sock = Sockets.connect(Sockets.localhost, port)
@@ -1358,7 +1368,8 @@ end
         # Checked rather than assumed, because it is the platform's call, not Nitro's: Linux and
         # macOS loopback sockets buffer a few MiB, but the first Windows CI run of this test
         # served `/ok` while the write should have been blocked.
-        stalled = timedwait(() -> isempty(HTTP._server_conns(srv)), 2.0; pollint = 0.05) !== :ok
+        # (`open_connections` reads either server's table: HTTP.jl's `_server_conns`, or the loop's.)
+        stalled = timedwait(() -> open_connections(ctx) == 0, 2.0; pollint = 0.05) !== :ok
         # Where the premise is known to hold, require it — this path must not go untested there.
         Sys.iswindows() || @test stalled
         # The assertion that discriminates, wherever the write is really in flight: unpatched,
@@ -1375,7 +1386,7 @@ end
     end
 end
 
-@testset "a refusal does not wait forever for a body that never comes" begin
+@testset "a refusal does not wait forever for a body that never comes ($kind)" for kind in SERVER_KINDS
     # Review finding on #298. The swallow before a 413 or 503 was bounded in bytes but not in
     # time, and no deadline is armed after the head (#316). A client declaring a body and never
     # sending it held the refusal open — for the 413, inside a slot. Unpatched, neither refusal
@@ -1383,7 +1394,7 @@ end
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     ctx = _capacity_context(entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1)
     parked = nothing
     try
         # The 413: a declared length over `max_body_bytes`, no `Expect`, and no body.
@@ -1772,7 +1783,7 @@ function _second_request_late_body(port; gap)
     end
 end
 
-@testset "a keep-alive request's body is not cut by the idle deadline" begin
+@testset "a keep-alive request's body is not cut by the idle deadline ($kind)" for kind in SERVER_KINDS
     # Review finding on #316. After each response HTTP.jl arms the IDLE deadline, and through 2.8,
     # with `read_header_timeout = 0`, nothing replaced it before the next request's body was read:
     # every request after the first on a connection had its body cut `idle_timeout` after the
@@ -1788,7 +1799,7 @@ end
                (; read_header_timeout = window, idle_timeout = window))
         ctx = _echo_context()
         port = get_free_port()
-        _serve(ctx, port; kw...)
+        _serve_k(kind, ctx, port; kw...)
         try
             reply = _second_request_late_body(port; gap = 2window)
             @test startswith(reply, "HTTP/1.1 200")
@@ -1799,7 +1810,7 @@ end
     end
 end
 
-@testset "the keep-alive wait is idle_timeout's, not read_header_timeout's (HTTP.jl 2.9)" begin
+@testset "the keep-alive wait is idle_timeout's, not read_header_timeout's (HTTP.jl 2.9) ($kind)" for kind in SERVER_KINDS
     # Through HTTP.jl 2.8 the header deadline was armed before the wait for the next request, so
     # `read_header_timeout` was the keep-alive idle limit and answered an idle connection with an
     # unsolicited 408 (JuliaWeb/HTTP.jl#1381). Since 2.9 (JuliaWeb/HTTP.jl#1382) the wait is
@@ -1830,7 +1841,7 @@ end
 
     ctx = _echo_context()
     port = get_free_port()
-    _serve(ctx, port; read_header_timeout = header, idle_timeout = idle)
+    _serve_k(kind, ctx, port; read_header_timeout = header, idle_timeout = idle)
     try
         sock = Sockets.connect(Sockets.localhost, port)
         try
@@ -2144,13 +2155,15 @@ end
     @test isnothing(service.wake_guard[])
 end
 
-@testset "serve() holds it while serving and terminate() releases it" begin
+# Against both servers (#1021 step 3): the guard is held by `startserver`, whichever listener takes
+# the slot.
+@testset "serve() holds it while serving and terminate() releases it ($kind)" for kind in SERVER_KINDS
     ctx = Nitro.Core.App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
         Nitro.path("/ok", req -> "ok"; method = "GET"),
     ])
-    serve_once() = Nitro.Core.serve(ctx; port = get_free_port(), host = HOST, async = true,
-                                    show_banner = false, access_log = nothing)
+    serve_once() = core_serve_fn(kind)(ctx; port = get_free_port(), host = HOST, async = true,
+                                       show_banner = false, access_log = nothing)
     # Forced on, so this exercises `startserver`'s call on any Julia, a fixed 1.13.x included.
     _WAKE_GUARD_FORCED[] = true
     try

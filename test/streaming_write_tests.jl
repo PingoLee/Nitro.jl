@@ -581,15 +581,21 @@ Nitro.Core.serve(ctx; host = HOST, port = port, async = true, show_banner = fals
                  show_errors = false, access_log = nothing, max_body_bytes = nothing,
                  handler = recording)
 @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
+# A client of its own: reuse is decided by the CLIENT's pool, and the process-wide default one keeps
+# at most 64 idle connections in all (HTTP.jl's `max_idle_total`), for 90 s each, counting those to
+# servers earlier items already stopped. Once the suite has filled it, the default client closes
+# every connection after its response instead of pooling it, and the one-connection claim below
+# reads six for a reason that is not the server's.
+client = HTTP.Client()
 try
     # Keep-alive reuse is part of the claim: closing writes early must not cost the connection.
     responses = [
-        HTTP.get("http://$HOST:$port/text"; status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/json"; status_exception = false, retry = false),
-        HTTP.head("http://$HOST:$port/text"; status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/missing"; status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/boom"; status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/text"; status_exception = false, retry = false),
+        HTTP.get("http://$HOST:$port/text"; client, status_exception = false, retry = false),
+        HTTP.get("http://$HOST:$port/json"; client, status_exception = false, retry = false),
+        HTTP.head("http://$HOST:$port/text"; client, status_exception = false, retry = false),
+        HTTP.get("http://$HOST:$port/missing"; client, status_exception = false, retry = false),
+        HTTP.get("http://$HOST:$port/boom"; client, status_exception = false, retry = false),
+        HTTP.get("http://$HOST:$port/text"; client, status_exception = false, retry = false),
     ]
     @test [r.status for r in responses] == [200, 200, 200, 404, 500, 200]
     @test String(responses[1].body) == "hello"
@@ -614,6 +620,7 @@ try
     @test length(unique(lock(() -> copy(connections), seen_lock))) == 1
     @test !any(r -> HTTP.hasheader(r, "Connection", "close"), responses)
 finally
+    close(client)
     terminate(ctx)
 end
 

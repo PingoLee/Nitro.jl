@@ -2430,7 +2430,8 @@ for types in ((CookieConfig, Nothing, Nothing, Nothing, Nothing),        # serve
 end
 # ...and `serve` builds its config there, not through a keyword call of its own. Read in its
 # keyword body, where its code is; its other keyword calls are not this pin's business.
-body, body_types = keyword_body(Nitro.Core.serve, (App,))
+# `serve`'s body is `_serve_with` (#1021 step 3); `Core.serve` only forwards its keywords there.
+body, body_types = keyword_body(Nitro.Core._serve_with, (Nitro.Core._HTTPListen, App))
 @test calls_to(body, body_types, S)
 @test isempty(kwcalls(body, body_types; optimize = false, to = CookieConfig))
 @test !isempty(kwcalls(body, body_types; optimize = false))   # the reader does see its others

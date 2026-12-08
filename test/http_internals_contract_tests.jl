@@ -575,9 +575,18 @@ end
     # fail loudly at every request, only when a handler polls, so each link is pinned by name.
     # test/request_cancellation_tests.jl is the behavioral net (FIN, RST, still connected).
     R = Nitro.Core.Reseau
+    # `serve`'s half: the probe reaches Reseau's socket through HTTP.jl's stream. It goes with
+    # HTTP.jl's server at #1021 step 9.
     @test HTTP.TCP === R.TCP                      # the Reseau HTTP's conns come from is the one pinned
     @test fieldtype(HTTP.Stream, :write_closed) === Bool
     @test R.TCP.Conn <: fieldtype(HTTP._ServerConn, :conn)
+    # Nitro's own HTTP/1.1 loop's half (#1021 step 3): the connection holds Reseau's socket itself,
+    # and hands it to the request's token, so the probe reaches it with no HTTP.jl in between. The
+    # Reseau links below are the same for both.
+    @test fieldtype(Nitro.Core.H1Conn, :tcp) === R.TCP.Conn
+    @test R.TCP.Conn <: fieldtype(Nitro.Core.CancelToken, :peer)
+    @test hasmethod(Nitro.Core._peer_gone, Tuple{R.TCP.Conn})
+    @test hasmethod(Nitro.Core._peer_gone, Tuple{Nitro.Core.H1Conn})
     fd = fieldtype(R.TCP.Conn, :fd)
     @test fieldtype(fd, :pfd) === R.IOPoll.FD
     @test hasmethod(R.IOPoll._with_fd_ref, Tuple{Function, R.IOPoll.FD})

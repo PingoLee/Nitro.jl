@@ -16,6 +16,7 @@ import Nitro: GET, POST, PUT, DELETE, PATCH, STREAM, WEBSOCKET
 export HOST
 export values_present, value_absent, value_count, has_property
 export get_free_port
+export SERVER_KINDS, serve_fn, core_serve_fn, open_connections
 export jwtkey
 export raw_exchange, read_failed, abort_with_reset!
 export allocs, Allocs
@@ -115,6 +116,43 @@ function get_free_port()
         end
         error("get_free_port: no unclaimed ephemeral port after 50 attempts")
     end
+end
+
+# ── The two servers (#1021 step 3) ───────────────────────────────────
+
+"""
+    SERVER_KINDS
+
+The servers a behavior pinned on `serve` runs against, from one test body (#1021 step 3):
+`:serve`, HTTP.jl's listener, which `serve` runs; and `:h1`, Nitro's own HTTP/1.1 loop in the
+listener's slot (`Nitro._serve_h1`), which only tests and bench/ select until #1021 step 9. Both go
+through the same lifecycle, so both stop with `terminate(app)`.
+"""
+const SERVER_KINDS = (:serve, :h1)
+
+"""
+    serve_fn(kind) -> Function
+    core_serve_fn(kind) -> Function
+
+The `serve` to call for `kind`, with `serve`'s keywords: `Nitro.serve` or `Nitro._serve_h1`, and
+their `Nitro.Core` forms (`Core.serve`, `Core._serve_h1`), which skip the public wrapper as the
+tests that called `Nitro.Core.serve` did.
+"""
+serve_fn(kind::Symbol) = kind === :h1 ? Nitro._serve_h1 : (kind === :serve ? Nitro.serve : error("kind $kind"))
+core_serve_fn(kind::Symbol) =
+    kind === :h1 ? Nitro.Core._serve_h1 : (kind === :serve ? Nitro.Core.serve : error("kind $kind"))
+
+"""
+    open_connections(app) -> Int
+
+The connections `app`'s running server tracks: HTTP.jl's (`HTTP._server_conns`, an internal) or
+Nitro's own loop's (`_h1_open_connections`). `0` when nothing serves.
+"""
+function open_connections(app)::Int
+    handle = app.service.server[]
+    handle === nothing && return 0
+    srv = handle.server
+    return srv isa HTTP.Server ? length(HTTP._server_conns(srv)) : Nitro.Core._h1_open_connections(srv)
 end
 
 # ── Raw-socket exchanges (#490) ──────────────────────────────────────

@@ -24,7 +24,7 @@ include(joinpath(H1_HELPERS, "http1", "verdict.jl"))
 include(joinpath(H1_HELPERS, "http1", "corpus_smuggling.jl"))
 include(joinpath(H1_HELPERS, "http1", "httpjl_diverges.jl"))
 
-export NC, HTTP, free_port, h1_exchange, h1_statuses, fixture_app, serve_both, stop_both, both, CORPUS_SMUGGLING,
+export NC, HTTP, free_port, h1_exchange, h1_statuses, fixture_app, serve_both, stop_both, stop_h1, both, CORPUS_SMUGGLING,
        HTTPJL_DIVERGES, input_bytes, Refused, H1_LOOP_DIFFERS, FIXTURE_FILE, FIXTURE_BYTES
 
 # A file under the static mount's streaming threshold, so both servers answer it from memory
@@ -93,8 +93,12 @@ function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real =
     return port, h1
 end
 
+# A test's cleanup: the drain, bounded (#1021 step 3). `close` waits for every active connection with
+# no limit, so a regression that left one stuck would hang the item until the watchdog, not fail it.
+stop_h1(h1) = (NC.AppContext._shutdown_server(h1; timeout = 10.0); nothing)
+
 function stop_both(app, h1)
-    close(h1)
+    stop_h1(h1)
     Nitro.Core.terminate(app)
     return nothing
 end
@@ -297,7 +301,7 @@ try
         @test h1_statuses(h1_exchange(h1.port, [upgrade])) == [501]
     end
 finally
-    close(h1)
+    stop_h1(h1)
 end
 end
 
@@ -344,7 +348,7 @@ try
         @test h1_statuses(h1_exchange(h1.port, ["GET /ok HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])) == [200]
     end
 finally
-    close(h1)
+    stop_h1(h1)
 end
 
 @testset "read_timeout bounds the body: 408" begin
@@ -354,7 +358,7 @@ end
         reply = h1_exchange(s.port, [head, "he"]; halfclose = false)
         @test h1_statuses(reply) == [408]
     finally
-        close(s)
+        stop_h1(s)
     end
 end
 
@@ -400,7 +404,7 @@ end
         end
         close(sock)
     finally
-        close(s)
+        stop_h1(s)
     end
 end
 
@@ -462,7 +466,7 @@ reply = Base.CoreLogging.with_logger(logger) do
     try
         h1_exchange(h1.port, ["GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"])
     finally
-        close(h1)
+        stop_h1(h1)
     end
 end
 @test h1_statuses(reply) == [500]

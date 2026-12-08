@@ -6178,9 +6178,7 @@ end
 
 running(probe) = (@atomic probe.ended) === :running
 
-rt = WorkerRuntime(InMemoryWorkerStore())
-linked, unlinked = LinkProbe(), LinkProbe()
-ids = Channel{Tuple{String, String}}(1)
+# `rt`, the probes and the channels are made per server run, below.
 function handler(req)
     a = submit_task("linked", info -> burn!(linked, info), Owner("u"); runtime = rt,
                     parent = cancel_token(req))
@@ -6191,19 +6189,25 @@ function handler(req)
 end
 
 # Submits a linked run and answers at once: the request completes, and the run must keep going.
-outlives = LinkProbe()
-outlives_id = Channel{String}(1)
 function submit_and_return(req)
     put!(outlives_id, submit_task("outlives", info -> burn!(outlives, info), Owner("u");
                                   runtime = rt, parent = cancel_token(req)))
     return Res.send("accepted")
 end
 
+# Against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own HTTP/1.1 loop,
+# whose token's disconnect probe asks the connection's socket. Fresh probes and runtime per run.
+@testset "$kind" for kind in SERVER_KINDS
+global rt = WorkerRuntime(InMemoryWorkerStore())
+global linked, unlinked = LinkProbe(), LinkProbe()
+global ids = Channel{Tuple{String, String}}(1)
+global outlives = LinkProbe()
+global outlives_id = Channel{String}(1)
 app = App()
 urlpatterns(app, "", path("/report", handler), path("/accept", submit_and_return))
 port = get_free_port()
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
     sock = Sockets.connect(HOST, port)
     write(sock, "GET /report HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -6258,6 +6262,7 @@ finally
     terminate(app)
     reset_runtime!(rt)
 end
+end
 
 end
 
@@ -6303,12 +6308,10 @@ end
 running(probe) = (@atomic probe.ended) === :running
 terminal(rt, id) = get_task_info(rt.store, id).status in (COMPLETED, CANCELLED, FAILED)
 
-rt = WorkerRuntime(InMemoryWorkerStore(); queues = ["q"])
+# `rt`, the probes and the channels are made per server run, below.
 owner = Owner("u")
 
 # 1. Linked and running when the client leaves. The handler parks without polling `req`.
-probe = LinkProbe()
-running_id = Channel{String}(1)
 function report(req)
     put!(running_id, submit_queued_task("q", "running", info -> burn!(probe, info), owner;
                                         runtime = rt, parent = cancel_token(req)))
@@ -6317,8 +6320,6 @@ function report(req)
 end
 
 # 2. Linked and still buffered when the client leaves. The handler parks until the item is decided.
-left_ran = Threads.Atomic{Int}(0)
-left = Channel{Tuple{String, Nitro.CancelToken}}(1)
 function wait_in_line(req)
     token = cancel_token(req)
     id = submit_queued_task("q", "left", _ -> (Threads.atomic_add!(left_ran, 1); :ran), owner;
@@ -6329,8 +6330,6 @@ function wait_in_line(req)
 end
 
 # 3. Linked and still buffered when its request completes.
-completed_ran = Threads.Atomic{Int}(0)
-completed = Channel{Tuple{String, Nitro.CancelToken}}(1)
 function accept(req)
     token = cancel_token(req)
     put!(completed, (submit_queued_task("q", "completed", _ -> (Threads.atomic_add!(completed_ran, 1); :ran),
@@ -6345,12 +6344,21 @@ function block!(tag, gate)
     @test timedwait(() -> entered[], 30.0) === :ok
 end
 
+# Against both servers (#1021 step 3), with fresh probes, channels and runtime per run.
+@testset "$kind" for kind in SERVER_KINDS
+global rt = WorkerRuntime(InMemoryWorkerStore(); queues = ["q"])
+global probe = LinkProbe()
+global running_id = Channel{String}(1)
+global left_ran = Threads.Atomic{Int}(0)
+global left = Channel{Tuple{String, Nitro.CancelToken}}(1)
+global completed_ran = Threads.Atomic{Int}(0)
+global completed = Channel{Tuple{String, Nitro.CancelToken}}(1)
 gates = (Base.Event(), Base.Event())
 app = App()
 urlpatterns(app, "", path("/report", report), path("/wait", wait_in_line), path("/accept", accept))
 port = get_free_port()
 try
-    serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
     # -- 1. running
@@ -6411,6 +6419,7 @@ finally
     timedwait(() -> !running(probe), 20.0)
     terminate(app)
     reset_runtime!(rt)
+end
 end
 
 end
