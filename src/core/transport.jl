@@ -1406,9 +1406,12 @@ end
 # middleware runs so `cancel_reason(req)` and `cancel_token(req)` find the deadline. Nothing else
 # is written to the request, and no timer or task is started: a check compares the clock with
 # `deadline_ns` (`_request_reason`).
-function _arm_deadline!(req::HTTP.Request, stream::HTTP.Stream, shutting_down::Constants.ShutdownSignal,
-                        deadline_ns::UInt64)::CancelToken
-    state = CancelToken(shutting_down, stream, deadline_ns)
+#
+# `peer` is what the disconnect probe asks: the request's `HTTP.Stream` under `serve`, the
+# connection's socket under Nitro's own HTTP/1.1 loop (#1021 step 3).
+function _arm_deadline!(req::HTTP.Request, peer::Union{HTTP.Stream, Reseau.TCP.Conn},
+                        shutting_down::Constants.ShutdownSignal, deadline_ns::UInt64)::CancelToken
+    state = CancelToken(shutting_down, peer, deadline_ns)
     req.context[REQUEST_CANCEL_STATE_KEY] = state
     return state
 end

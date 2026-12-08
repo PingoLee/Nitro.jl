@@ -739,7 +739,9 @@ end
     # `precompile_server` accepts what `serve` owns and refuses the rest through
     # `_SERVE_OWN_KWARGS`, a hand-kept copy of `serve`'s keywords. A keyword added to `serve` and
     # not to the copy would make `precompile_server` refuse a valid `serve` call; this fails first.
-    m = only(methods(Nitro.Core.serve, (Nitro.Core.App,)))
+    # `serve`'s body, `_serve_with`, which both listeners share (#1021 step 3); `serve` itself only
+    # forwards its keywords there.
+    m = only(methods(Nitro.Core._serve_with, (Any, Nitro.Core.App)))
     declared = Set(filter(k -> !endswith(String(k), "..."), Base.kwarg_decl(m)))
     pipeline = (:middleware, :handler, :serialize, :catch_errors, :show_errors, :access_log,
                 :access_log_query, :access_log_skip, :security_headers, :revise, :_won_run)

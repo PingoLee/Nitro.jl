@@ -4,6 +4,7 @@ import Base.Threads: ReentrantLock
 using HTTP
 using HTTP: Server
 using ..Types
+using ..Types: AbstractH1Server
 # Unexported from `Types` on purpose: `CopyOnWriteDict` is internal plumbing for `compose`,
 # so it is named explicitly here rather than widened onto `Core`'s reexport surface.
 using ..Types: CopyOnWriteDict, RouteMiddleware, RouteChainRecord, NamedRoute, NitroRouter, nitro_router,
@@ -100,12 +101,19 @@ struct ServerCallFailure
     err :: Any
 end
 
+# The servers a handle holds: HTTP.jl's (`serve`), or Nitro's own HTTP/1.1 server (`H1Server{P}`,
+# src/core/h1server.jl), which tests and bench/ start through the same lifecycle until #1021 step 9
+# switches `serve` over. Each one's type depends on the pipeline's, so both are abstract here.
+const _AnyServer = Union{Server, AbstractH1Server}
+
 """
-    ServerHandle(server::HTTP.Server)
+    ServerHandle(server::Union{HTTP.Server, H1Server})
 
 The running server, behind one concrete type, for `Service.server` (docs/design/juliac-trim.md
 §3.3). The server's own type depends on the pipeline's, so a field holding it is abstract, and
-`juliac --trim=safe` rejects each call made through it: `isopen`, `wait` and the shutdown.
+`juliac --trim=safe` rejects each call made through it: `isopen`, `wait` and the shutdown. That
+holds for both servers it can hold (HTTP.jl's, and Nitro's own `H1Server`, #1021), and both get
+the same shims.
 
 **Under the JIT the handle holds only the server**, and each call is the direct call the bare
 field made before. **In a trimmed build** (`Types._trimmed()`) the constructor, which
@@ -114,27 +122,27 @@ to each shim below, specialized on that type, and the calls become a `ccall`. Th
 made at run time and never stored in an image. Pinned by test/juliac_internals_contract_tests.jl.
 """
 struct ServerHandle
-    server   :: Server
+    server   :: _AnyServer
     isopen_c :: Ptr{Cvoid}    # `C_NULL` under the JIT, as are the other two
     wait_c   :: Ptr{Cvoid}
     close_c  :: Ptr{Cvoid}
 end
 
 # The shims a trimmed build calls. None of them throws: see `ServerCallFailure`.
-function _handing_back(f::F, server::Server)::Any where {F}
+function _handing_back(f::F, server::_AnyServer)::Any where {F}
     try
         return f(server)
     catch err
         return ServerCallFailure(err)
     end
 end
-_isopen_shim(server::S) where {S<:Server} = _handing_back(isopen, server)
-_wait_shim(server::S) where {S<:Server} = _handing_back(wait, server)
-_close_shim(server::S, timeout::Float64) where {S<:Server} =
+_isopen_shim(server::S) where {S<:_AnyServer} = _handing_back(isopen, server)
+_wait_shim(server::S) where {S<:_AnyServer} = _handing_back(wait, server)
+_close_shim(server::S, timeout::Float64) where {S<:_AnyServer} =
     _handing_back(s -> _shutdown_server(s; timeout), server)
 
 # After the shims: `@cfunction` resolves their names when this method is defined.
-function ServerHandle(server::S) where {S<:Server}
+function ServerHandle(server::S) where {S<:_AnyServer}
     Types._trimmed() || return ServerHandle(server, C_NULL, C_NULL, C_NULL)
     return ServerHandle(server,
                         @cfunction(_isopen_shim, Any, (Ref{S},)),
@@ -444,10 +452,20 @@ function Base.wait(service::Service)
     return !isnothing(handle) && wait(handle)
 end
 
-"""
-    _shutdown_server(server::Server; timeout::Real) -> Bool
+# The two closes `_shutdown_server` is written against, one method per server. HTTP.jl's: `close`
+# (stop accepting, then drain: in-flight work finishes and idle connections close) and
+# `forceclose`. Nitro's own `H1Server` adds its methods in src/core/h1server.jl, ported from
+# those two, so one shutdown body, with one order, one set of timeouts and one set of log records,
+# serves both servers (#1021 step 3).
+_graceful_close(server::Server)::Nothing = (close(server); nothing)
+_force_close(server::Server)::Nothing = (HTTP.forceclose(server); nothing)
 
-Bounded graceful shutdown of an `HTTP.Server`, modeled on Go's `http.Server.Shutdown(ctx)`:
+"""
+    _shutdown_server(server; timeout::Real) -> Bool
+
+Bounded graceful shutdown of an `HTTP.Server`, or of Nitro's own `H1Server` (#1021, through the
+same body: `_graceful_close` and `_force_close` are its only per-server calls), modeled on Go's
+`http.Server.Shutdown(ctx)`:
 stop accepting, let in-flight work finish for at most `timeout` seconds, then cut whatever
 is left. Returns `true` when the graceful drain finished on its own, `false` when it had to
 be forced.
@@ -475,10 +493,11 @@ neither the listening socket, which is released before this function returns, no
 handle, which the caller releases. Waiting on it instead would add the whole grace period
 again to every forced shutdown and still not collect it.
 """
-function _shutdown_server(server::Server; timeout::Real)::Bool
+function _shutdown_server(server::_AnyServer; timeout::Real)::Bool
     timeout >= 0 || throw(ArgumentError("`timeout` must be >= 0 seconds, got $timeout"))
 
-    # `HTTP.close` and `HTTP.forceclose` both call `wait(server)`, which rethrows a serve task
+    # `HTTP.close` and `HTTP.forceclose` both call `wait(server)` (and so do `H1Server`'s), which
+    # rethrows a serve task
     # that already died (an accept-loop error is rethrown, not swallowed). Tolerate exactly
     # that — a shutdown must still be able to finish over a server that is already broken, and
     # letting it escape would stop the caller clearing its own handle.
@@ -501,7 +520,7 @@ function _shutdown_server(server::Server; timeout::Real)::Bool
     # Documented opt-out of the graceful phase.
     if iszero(timeout)
         try
-            HTTP.forceclose(server)
+            _force_close(server)
         catch err
             _expected(err) || rethrow()
             _report(err, "force-close")
@@ -511,7 +530,7 @@ function _shutdown_server(server::Server; timeout::Real)::Bool
 
     drain = Threads.@spawn begin
         try
-            close(server)
+            _graceful_close(server)
         catch err
             # Rethrowing here would *hide* the error: nothing ever fetches this task, so a
             # failed task is silent. Log instead, at a level that matches the cause.
@@ -534,7 +553,7 @@ function _shutdown_server(server::Server; timeout::Real)::Bool
                         "the remaining connections")  # a trimmed build drops the record (#846)
 
     try
-        HTTP.forceclose(server)
+        _force_close(server)
     catch err
         _expected(err) || rethrow()
         _report(err, "force-close")

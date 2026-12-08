@@ -27,6 +27,13 @@ export Server, Nullable, Context,
 const Nullable{T} = Union{T, Nothing}
 const Server = HTTP.Server
 
+# The supertype of Nitro's own HTTP/1.1 server, `H1Server{P}` (src/core/h1server.jl, #1021). Here,
+# not beside the server, because `AppContext` (src/context.jl) is included before `src/core/` and
+# its `ServerHandle` must name both servers: `Union{Server, AbstractH1Server}`. Internal, not
+# exported; the one subtype is `H1Server`, and the handle's calls on it go through the trimmed
+# build's shims as `HTTP.Server`'s do (docs/design/juliac-trim.md §3.3).
+abstract type AbstractH1Server end
+
 # The one router type an `App` holds: Nitro's own route tree (#966), concrete (#625;
 # docs/design/juliac-trim.md §3.1). The miss answers are `App(not_found = …, method_not_allowed = …)`,
 # read by `_route_miss` and `_method_not_allowed` (src/core/pipeline.jl).
