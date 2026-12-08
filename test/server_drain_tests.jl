@@ -23,13 +23,14 @@ const DRAIN_WARNING = "did not drain within"
     hold_app(entered, release) -> App
 
 `/hold` notifies `entered`, then holds its request until `release` is notified, and answers
-`held`; `/ok` answers `ok`. A request on `/hold` keeps its connection `ACTIVE` on either server.
+`held`; `/ok` counts itself in `ok_hits` and answers `ok`. A request on `/hold` keeps its connection
+`ACTIVE` on either server.
 """
-function hold_app(entered::Base.Event, release::Base.Event)
+function hold_app(entered::Base.Event, release::Base.Event; ok_hits::Threads.Atomic{Int} = Threads.Atomic{Int}(0))
     app = Nitro.App()
     Nitro.urlpatterns(app, "",
         Nitro.path("/hold", req -> (notify(entered); wait(release); Nitro.Res.send("held")); method = "GET"),
-        Nitro.path("/ok", req -> Nitro.Res.send("ok"); method = "GET"))
+        Nitro.path("/ok", req -> (Threads.atomic_add!(ok_hits, 1); Nitro.Res.send("ok")); method = "GET"))
     return app
 end
 
@@ -207,7 +208,8 @@ end
 
 @testset "a request that arrives mid-drain is answered as serve answers it ($kind)" for kind in SERVER_KINDS
     entered, release = Base.Event(), Base.Event()
-    app = hold_app(entered, release)
+    ok_hits = Threads.Atomic{Int}(0)
+    app = hold_app(entered, release; ok_hits)
     port = get_free_port()
     sock = nothing
     stopping = nothing
@@ -226,12 +228,23 @@ end
         write(sock, "GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
         notify(release)
         reply = reader_result(reader)
-        @test startswith(reply, "HTTP/1.1 200")
-        @test count("HTTP/1.1 ", reply) == 1
-        @test occursin("held", reply)
-        @test !occursin("\r\n\r\nok", reply)
         @test timedwait(() -> istaskdone(stopping), 10.0; pollint = 0.02) === :ok
         @test !warned(logger.logs)
+        # The next request is never served, on either server, on every OS.
+        @test ok_hits[] == 0
+        @test !occursin("\r\n\r\nok", reply)
+        @test count("HTTP/1.1 ", reply) <= 1
+        # The held response reaches the client except on Windows. Both servers close the connection
+        # with the next request still unread in its receive buffer; Winsock then resets it at once
+        # and drops what was still queued to send, so the client reads a reset and no bytes. HTTP.jl
+        # does the same, so this is the platform's, not a difference between the two servers.
+        if Sys.iswindows()
+            @test startswith(reply, "HTTP/1.1 200") || reply == "(read failed)"
+        else
+            @test startswith(reply, "HTTP/1.1 200")
+            @test count("HTTP/1.1 ", reply) == 1
+            @test occursin("held", reply)
+        end
     finally
         notify(release)
         stopping === nothing || wait(stopping)

@@ -6206,6 +6206,12 @@ global outlives_id = Channel{String}(1)
 app = App()
 urlpatterns(app, "", path("/report", handler), path("/accept", submit_and_return))
 port = get_free_port()
+# A client of its own, kept open until the run is decided: the process-wide default one pools at
+# most 64 idle connections in all (HTTP.jl's `max_idle_total`), and once the suite has filled it, it
+# closes each connection right after the response. A token polled between that close and the
+# server's `write_closed` then probes a gone peer and reads `:client_disconnected`, not
+# `:completed`, for a reason that is the test client's (the #453 item has the same note).
+client = HTTP.Client()
 try
     serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
@@ -6242,7 +6248,7 @@ try
     @test u !== nothing && cancel_reason(u) === :user
 
     # A request that COMPLETES cancels nothing: the run outlives the response.
-    @test HTTP.get("http://$HOST:$port/accept"; status_exception = false).status == 200
+    @test HTTP.get("http://$HOST:$port/accept"; client, status_exception = false, retry = false).status == 200
     @test timedwait(() -> isready(outlives_id), 10.0) === :ok
     oid = take!(outlives_id)
     @test timedwait(() -> (@atomic outlives.count) > 0, 30.0) === :ok
@@ -6260,6 +6266,7 @@ try
 finally
     timedwait(() -> !running(linked) && !running(unlinked) && !running(outlives), 20.0)
     terminate(app)
+    close(client)
     reset_runtime!(rt)
 end
 end
@@ -6357,6 +6364,12 @@ gates = (Base.Event(), Base.Event())
 app = App()
 urlpatterns(app, "", path("/report", report), path("/wait", wait_in_line), path("/accept", accept))
 port = get_free_port()
+# A client of its own, kept open until the run is decided: the process-wide default one pools at
+# most 64 idle connections in all (HTTP.jl's `max_idle_total`), and once the suite has filled it, it
+# closes each connection right after the response. A token polled between that close and the
+# server's `write_closed` then probes a gone peer and reads `:client_disconnected`, not
+# `:completed`, for a reason that is the test client's (the #453 item has the same note).
+client = HTTP.Client()
 try
     serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
@@ -6402,7 +6415,7 @@ try
 
     # -- 3. buffered, the request completes
     block!("blocker-2", gates[2])
-    @test HTTP.get("http://$HOST:$port/accept"; status_exception = false).status == 200
+    @test HTTP.get("http://$HOST:$port/accept"; client, status_exception = false, retry = false).status == 200
     @test timedwait(() -> isready(completed), 10.0) === :ok
     c, c_token = take!(completed)
     @test timedwait(() -> cancel_reason(c_token) === :completed, 10.0) === :ok
@@ -6418,6 +6431,7 @@ finally
     foreach(notify, gates)
     timedwait(() -> !running(probe), 20.0)
     terminate(app)
+    close(client)
     reset_runtime!(rt)
 end
 end
