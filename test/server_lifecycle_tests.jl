@@ -44,7 +44,8 @@ _serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host=HOST, async=true,
 # The same, with `kind`'s server in the listener's slot (#1021 step 3): `:serve` is HTTP.jl's,
 # `:h1` Nitro's own HTTP/1.1 loop (`_serve_h1`). The testsets that take it run once per server
 # from one body; the rest test what only HTTP.jl's server has (its fields, its contract rows) or what
-# Nitro's loop has not yet (a `STREAM` route is #1021 step 6, SSE step 4, WebSockets step 5).
+# Nitro's loop has not yet (a `STREAM` route is #1021 step 6, WebSockets step 5; SSE and streamed
+# files are written by the loop since step 4).
 _serve_k(kind, ctx, port; kw...) = core_serve_fn(kind)(ctx; port, host=HOST, async=true,
                                                        show_banner=false, show_errors=false,
                                                        access_log=nothing, kw...)
@@ -1419,11 +1420,13 @@ end
     end
 end
 
-@testset "a live SSE stream does not hold a max_concurrent_requests slot" begin
+# On both servers since #1021 step 4, which made the loop's early hand-back (`_h1_send_admitted!`)
+# reachable.
+@testset "a live SSE stream does not hold a max_concurrent_requests slot ($kind)" for kind in SERVER_KINDS
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     ctx = _capacity_context(entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1)
     sock = nothing
     try
         sock = Sockets.connect(Sockets.localhost, port)

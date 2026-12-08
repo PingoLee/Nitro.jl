@@ -236,8 +236,10 @@ function one_shot(port, target)
 end
 
 # Uncapped, and under `max_concurrent_requests`: the capped path calls `closewrite` itself while
-# the slot is held (#298), so both have to agree on a streamed body's last write.
-for cap in (nothing, 4)
+# the slot is held (#298), so both have to agree on a streamed body's last write. On both servers
+# (#1021 step 4): `serve`, and Nitro's own loop (`_h1_send_streamed!`), which must put the same
+# bytes on the wire at the same moments, and log the same records.
+for kind in SERVER_KINDS, cap in (nothing, 4)
     release = Base.Event()
     ctx = streaming_app(release)
     port = get_free_port()
@@ -245,12 +247,12 @@ for cap in (nothing, 4)
     # logs can be asserted -- and does not clutter the suite's output.
     logger = Test.TestLogger(min_level = Base.CoreLogging.Warn)
     Base.CoreLogging.with_logger(logger) do
-        Nitro.Core.serve(ctx; host = HOST, port = port, async = true, show_banner = false,
-                         show_errors = false, access_log = nothing, max_concurrent_requests = cap)
+        core_serve_fn(kind)(ctx; host = HOST, port = port, async = true, show_banner = false,
+                            show_errors = false, access_log = nothing, max_concurrent_requests = cap)
     end
     @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
     try
-        @testset "cap=$cap: the head and first chunk arrive while the body is still being read" begin
+        @testset "$kind cap=$cap: the head and first chunk arrive while the body is still being read" begin
             # The core pin. Against the buffered writer NOTHING reaches the client until the body
             # is exhausted, so waiting for the first chunk before `release` times out. The window
             # is generous because this is the first request to a fresh server, and pays the
@@ -276,7 +278,7 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a streamed Res.file is byte-exact and the connection stays reusable" begin
+        @testset "$kind cap=$cap: a streamed Res.file is byte-exact and the connection stays reusable" begin
             # Four responses on ONE keep-alive connection. Any bookkeeping the live writer left
             # wrong -- a second head, an unflushed buffer, a miscounted length -- desynchronises
             # the framing of the next response on the same socket.
@@ -314,7 +316,7 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a body that fails after its head closes the connection, with no second status" begin
+        @testset "$kind cap=$cap: a body that fails after its head closes the connection, with no second status" begin
             # Once the head is on the wire the status cannot change, so a failing producer
             # truncates the body and closes the connection -- Go's `net/http` semantics. What must
             # never happen is a `500` appended after the partial body.
@@ -337,7 +339,7 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a body that does not match its Content-Length ends the connection" begin
+        @testset "$kind cap=$cap: a body that does not match its Content-Length ends the connection" begin
             # The length is enforced on the live path too. A short body must not leave the
             # connection reusable -- the client would wait forever for the missing bytes -- and a
             # long one must not put the surplus on the wire, where it would be read as the start
@@ -367,7 +369,7 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a body known to be wrong before its head gets a clean 500" begin
+        @testset "$kind cap=$cap: a body known to be wrong before its head gets a clean 500" begin
             # Refused before a byte is sent, so the status can still say so: a source that fails on
             # its first read, a first chunk already past the length, a body with none of the bytes
             # it declared. A 500, not HTTP's 400 for a `ProtocolError` -- the wrong length is the
@@ -385,7 +387,7 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a chunked response that also names a Content-Length is sent whole (#529)" begin
+        @testset "$kind cap=$cap: a chunked response that also names a Content-Length is sent whole (#529)" begin
             # The FIXED writer is chosen by the framing HTTP picked, not by the header: holding a
             # CHUNKED body to `content_length` (unset, -1) refused it on its first chunk.
             lock(() -> empty!(logger.logs), logger.lock)
@@ -410,7 +412,7 @@ for cap in (nothing, 4)
             @test isempty(warnings(logger))
         end
 
-        @testset "cap=$cap: a small body that fails after its first chunk still gets a clean 500 (#529)" begin
+        @testset "$kind cap=$cap: a small body that fails after its first chunk still gets a clean 500 (#529)" begin
             # HTTP.jl holds a FIXED body of 4 KiB or less to send it with its head in one write, so
             # when one turns out short or its producer throws, nothing is on the wire yet: HTTP's
             # loop answers 500 and drops what it held (JuliaWeb/HTTP.jl#1303). Before #529 Nitro's
@@ -437,7 +439,7 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a failed body's warning never carries the value it threw over (#648)" begin
+        @testset "$kind cap=$cap: a failed body's warning never carries the value it threw over (#648)" begin
             # A sink that `show`s the record printed a `MethodError`'s arguments: here the
             # application's own value, as a handler's would be (#613). The warning carries the
             # console's text instead, which names the argument's type only.
@@ -460,7 +462,7 @@ for cap in (nothing, 4)
             @test !any(r -> occursin(QUERY_SENTINEL, rendered(r)), records(logger))
         end
 
-        @testset "cap=$cap: a failure no write path reports is logged once, by Nitro (HTTP 2.11)" begin
+        @testset "$kind cap=$cap: a failure no write path reports is logged once, by Nitro (HTTP 2.11)" begin
             # A chunked body that throws after its head: nothing in the write path logs it, so it
             # leaves the request's task unreported. `_report_escaped!` logs it as a
             # `LoggedException`, without the target, and marks it so HTTP does not log it again.
@@ -624,4 +626,236 @@ finally
     terminate(ctx)
 end
 
+end
+
+@testitem "write_timeout bounds each chunk of a streamed file and each SSE read, and the drain cuts a live stream, on both servers (#1021 step 4)" tags=[:core, :network, :slow] setup=[NitroCommon] begin
+using Test
+using HTTP
+using Sockets
+using Random
+using Nitro
+
+# `serve`'s docstring: for a streamed body `write_timeout` bounds each 64 KiB chunk, for `Res.sse`
+# each event (each drained read), where an in-memory body has one deadline per response. Nitro's
+# loop arms it before every socket write of a streamed body (`_h1_send_streamed!`), as HTTP.jl
+# re-arms it per write. Every wait waits for the state to be REACHED before it waits for it to end
+# (the #1024 lesson: a count read before the connection registered passed for the wrong reason).
+wait_for(f; limit = 10.0) = timedwait(f, Float64(limit); pollint = 0.01) === :ok
+dir = mktempdir()
+# Over the default threshold, so `Res.file` streams it.
+huge = joinpath(dir, "huge.bin")
+open(huge, "w") do io
+    chunk = rand(Random.RandomDevice(), UInt8, 1024 * 1024)
+    for _ in 1:64
+        write(io, chunk)
+    end
+end
+medium = joinpath(dir, "medium.bin")
+medium_bytes = rand(Random.RandomDevice(), UInt8, 24 * 1024 * 1024)
+write(medium, medium_bytes)
+producer_stopped = Threads.Atomic{Int}(0)
+const BIG_EVENT = repeat("x", 60_000)
+function flood(req)
+    return Res.sse() do events
+        try
+            while isopen(events)
+                write(events, SSEEvent(BIG_EVENT))
+            end
+        finally
+            Threads.atomic_add!(producer_stopped, 1)
+        end
+    end
+end
+function paced(req)
+    return Res.sse() do events
+        for i in 1:15
+            write(events, SSEEvent("tick-$i"))
+            sleep(0.1)
+        end
+    end
+end
+function make_app()
+    app = App()
+    urlpatterns(app, "",
+        path("/huge", req -> Res.file(req, huge; stream = true); method = "GET"),
+        path("/medium", req -> Res.file(req, medium; stream = true); method = "GET"),
+        path("/flood", flood; method = "GET"),
+        path("/paced", paced; method = "GET"))
+    return app
+end
+H = "Host: localhost\r\n"
+
+@testset "write_timeout per chunk and per event ($kind)" for kind in SERVER_KINDS
+    app = make_app()
+    port = get_free_port()
+    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                   write_timeout = 0.5, idle_timeout = 0)
+    try
+        @testset "a client that stops reading a streamed file is cut at the deadline" begin
+            sock = Sockets.connect(HOST, port)
+            try
+                write(sock, "GET /huge HTTP/1.1\r\n$(H)\r\n")        # and never read
+                @test wait_for(() -> open_connections(app) == 1)     # reached
+                t0 = time()
+                @test wait_for(() -> open_connections(app) == 0; limit = 20.0)
+                @test time() - t0 < 15.0
+            finally
+                close(sock)
+            end
+        end
+
+        @testset "a steady slow reader of a streamed file gets all of it: the deadline is per chunk" begin
+            # `curl --limit-rate 4M`: a client that reads steadily with a small buffer, so each
+            # 64 KiB write waits a fraction of a second while the 24 MiB download takes about 5 s,
+            # past a 2 s deadline and past what the socket buffers hold. A deadline per response
+            # would cut it at 2 s (curl exits 18, a partial file); per chunk, it arrives whole. A
+            # server of its own at 2 s: curl's rate limiter pauses longer than the 0.5 s above, and
+            # both servers then cut it. Julia's own `TCPSocket` cannot show this either: libuv reads
+            # megabytes ahead, then pauses its reads for seconds.
+            curl = Sys.which("curl")
+            @test curl !== nothing
+            app2 = make_app()
+            port2 = get_free_port()
+            serve_fn(kind)(app2; host = HOST, port = port2, async = true, show_banner = false,
+                           access_log = nothing, write_timeout = 2, idle_timeout = 0)
+            try
+                if curl !== nothing
+                    out = joinpath(dir, "medium-$(kind).out")
+                    t0 = time()
+                    p = run(ignorestatus(`$curl -s --limit-rate 4M -o $out http://$(HOST):$(port2)/medium`))
+                    elapsed = time() - t0
+                    @test p.exitcode == 0
+                    @test elapsed > 2.5                               # past the deadline
+                    @test filesize(out) == length(medium_bytes)
+                    @test read(out) == medium_bytes
+                end
+            finally
+                terminate(app2)
+            end
+        end
+
+        @testset "a client that stops reading an SSE stream is cut, and the producer stops" begin
+            producer_stopped[] = 0
+            sock = Sockets.connect(HOST, port)
+            try
+                write(sock, "GET /flood HTTP/1.1\r\n$(H)\r\n")       # and never read
+                @test wait_for(() -> open_connections(app) == 1)
+                @test wait_for(() -> open_connections(app) == 0; limit = 20.0)
+                @test wait_for(() -> producer_stopped[] == 1; limit = 20.0)
+            finally
+                close(sock)
+            end
+        end
+
+        @testset "an SSE stream longer than the deadline is not cut: the deadline is per read" begin
+            sock = Sockets.connect(HOST, port)
+            try
+                write(sock, "GET /paced HTTP/1.1\r\n$(H)Connection: close\r\n\r\n")
+                t0 = time()
+                reply = String(read(sock))                            # to the server's close
+                @test time() - t0 > 1.0                               # 15 events, 0.1 s apart
+                @test count("data: tick-", reply) == 15
+                @test endswith(reply, "0\r\n\r\n")                    # the last chunk: ended, not cut
+            finally
+                close(sock)
+            end
+        end
+    finally
+        terminate(app)
+    end
+end
+
+@testset "the drain with a live SSE stream ($kind)" for kind in SERVER_KINDS
+    pausing_stopped = Threads.Atomic{Int}(0)
+    sleeping_stopped = Threads.Atomic{Int}(0)
+    function pausing(req)
+        return Res.sse() do events
+            try
+                write(events, SSEEvent("hello"))
+                while Res.pause(events, 30)
+                    write(events, SSEEvent("ping"))
+                end
+            finally
+                Threads.atomic_add!(pausing_stopped, 1)
+            end
+        end
+    end
+    function sleeping(req)
+        return Res.sse() do events
+            try
+                while isopen(events)
+                    write(events, SSEEvent("tick"))
+                    sleep(0.05)
+                end
+            finally
+                Threads.atomic_add!(sleeping_stopped, 1)
+            end
+        end
+    end
+    function stream_one(port, route)
+        sock = Sockets.connect(HOST, port)
+        write(sock, "GET $route HTTP/1.1\r\n$(H)\r\n")
+        seen = IOBuffer()
+        reader = @async try
+            while true
+                c = readavailable(sock)
+                isempty(c) && break
+                write(seen, c)
+            end
+        catch
+        end
+        return sock, seen, reader
+    end
+    terminate_logged(app; kw...) = begin
+        logger = Test.TestLogger(min_level = Base.CoreLogging.Warn)
+        task = Threads.@spawn Base.CoreLogging.with_logger(() -> terminate(app; kw...), logger)
+        task, logger
+    end
+    warned(logger) = lock(() -> any(r -> occursin("did not drain", string(r.message)), logger.logs), logger.lock)
+
+    @testset "a producer on Res.pause ends at once, and the drain is graceful" begin
+        app = App()
+        urlpatterns(app, "", path("/p", pausing; method = "GET"))
+        port = get_free_port()
+        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                       shutdown_timeout = 10)
+        sock, seen, reader = stream_one(port, "/p")
+        try
+            @test wait_for(() -> occursin("data: hello", String(copy(seen.data[1:seen.size]))))   # live
+            t0 = time()
+            stopping, logger = terminate_logged(app)
+            @test wait_for(() -> istaskdone(stopping); limit = 15.0)
+            @test time() - t0 < 5.0
+            @test !warned(logger)
+            @test wait_for(() -> pausing_stopped[] == 1)
+            @test wait_for(() -> istaskdone(reader))
+            @test endswith(String(copy(seen.data[1:seen.size])), "0\r\n\r\n")   # ended, not cut
+        finally
+            close(sock)
+            terminate(app)
+        end
+    end
+
+    @testset "a producer on sleep is cut at shutdown_timeout, and stops" begin
+        app = App()
+        urlpatterns(app, "", path("/s", sleeping; method = "GET"))
+        port = get_free_port()
+        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                       shutdown_timeout = 1)
+        sock, seen, reader = stream_one(port, "/s")
+        try
+            @test wait_for(() -> occursin("data: tick", String(copy(seen.data[1:seen.size]))))
+            t0 = time()
+            stopping, logger = terminate_logged(app)
+            @test wait_for(() -> istaskdone(stopping); limit = 15.0)
+            @test 0.9 <= time() - t0 < 6.0                        # the timeout, then the force
+            @test warned(logger)
+            @test wait_for(() -> sleeping_stopped[] == 1; limit = 10.0)
+            @test wait_for(() -> istaskdone(reader))
+        finally
+            close(sock)
+            terminate(app)
+        end
+    end
+end
 end
