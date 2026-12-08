@@ -563,10 +563,10 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
     end
 end
 
-# The write under a request cap: a streaming body with no declared length gives its slot back
-# before a write that can last as long as the client stays connected (#298, `_send_response!`'s
-# rule, and only for a response that carries a body). Nitro's loop answers those bodies `500` until
-# #1021 step 4 writes them, so this is the hook that step keeps.
+# The write under a request cap: a streaming body with no declared length (an `SSEStream`) gives its
+# slot back before a write that can last as long as the client stays connected (#298,
+# `_send_response!`'s rule, and only for a response that carries a body). A streamed file declares
+# its length and keeps its slot until its last chunk is written, as under `serve` (#1021 step 4).
 function _h1_send_admitted!(produced::HTTP.Response, c::H1Conn, rq::_H1Request, opts::H1Options,
                             adm::_Admission)::Bool
     !rq.is_head && _h1_body_allowed(produced.status) && _releases_slot_early(produced) &&
@@ -580,6 +580,15 @@ end
 # not specialized on the caught value, so the request task's own code stays free of dynamic calls.
 @noinline function _h1_report_escaped(@nospecialize(err))::Nothing
     @error("Request failed outside the error handler", exception = (loggable(err), catch_backtrace()))
+    Types._trimmed_failure("a request", err)
+    return nothing
+end
+
+# The same record with whether the response's head was already on the wire, as `_report_escaped!`
+# writes it: a streamed body that failed (`_h1_send_streamed!`, #1021 step 4).
+@noinline function _h1_report_escaped(@nospecialize(err), head_sent::Bool)::Nothing
+    @error("Request failed outside the error handler", exception = (loggable(err), catch_backtrace()),
+           head_sent = head_sent)
     Types._trimmed_failure("a request", err)
     return nothing
 end

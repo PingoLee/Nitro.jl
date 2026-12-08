@@ -238,8 +238,10 @@ Write `produced` (the pipeline's value at a concrete body type, through `Types.w
 `nothing` when it returned no response, answered `200` as `stream_handler` answers it) to the
 connection, on the request's task. Returns whether the connection stays open.
 
-`StreamedFileBody` and `HTTP.SSEStream` are #1021 step 4's: this loop answers them `500` and closes,
-as the spike did, and so it answers any body type outside `with_response`'s list.
+An in-memory body (`String`, `Vector{UInt8}`, `EmptyBody`, `BytesBody`) is written from its bytes,
+under one write deadline. Any other `HTTP.AbstractBody` is streamed (#1021 step 4): a streamed file
+(`StreamedFileBody`), an `SSEStream`, and under the JIT a body outside `with_response`'s list, which
+it reaches through its one dynamic call, as `serve` does (`_h1_send_streamed!`).
 """
 function _h1_send!(produced::Union{Nothing, HTTP.Response}, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool
     try
@@ -253,9 +255,11 @@ function _h1_send!(produced::Union{Nothing, HTTP.Response}, conn::H1Conn, rq::_H
             return _h1_send_bytes!(conn, resp, _H1_NO_BYTES, rq, opts)
         elseif body isa HTTP.BytesBody
             return _h1_send_bytes!(conn, resp, body.data, rq, opts)
+        elseif body isa HTTP.AbstractBody
+            return _h1_send_streamed!(conn, resp, body, rq, opts)
         end
-        # A streamed file or an SSE stream: written over this connection in #1021 step 4.
-        @error "Nitro: this connection loop does not write this response body yet (#1021 step 4)" body_type = string(nameof(typeof(body)))
+        # Not a body HTTP.jl's `Response` can carry: `serve` cannot write it either.
+        @error "Nitro: this connection loop cannot write this response body" body_type = string(nameof(typeof(body)))
         _h1_write_error!(conn, 500)
         return false
     finally
@@ -274,25 +278,40 @@ function _h1_send_bytes!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractVecto
     return keep
 end
 
-"""
-    _h1_write_response!(conn, resp, bytes, rq) -> Bool
+# The framing `_h1_build_head!` chose for a response: its mode (`_H1_NONE`, `_H1_FIXED`,
+# `_H1_CHUNKED`, `_H1_IDENTITY`, or `_H1_REFUSED` when the response could not be sent and `500` was
+# answered in its place), whether the connection closes after it, the length a FIXED body must have,
+# and a chunked body's trailer lines.
+struct _H1Framing
+    mode::UInt8
+    close::Bool
+    content_length::Int64
+    trailers::Vector{UInt8}
+end
+const _H1_REFUSED = 0xff
+const _H1_REFUSED_FRAMING = _H1Framing(_H1_REFUSED, true, Int64(-1), UInt8[])
 
-Build `resp`'s head into `conn.out` and write it with `bytes`, HTTP.jl's framing for that response
-and request. A response HTTP.jl would refuse to send (a status outside 100–999, a control byte in
-the reason or a header, an invalid header name, a body whose length is not its `Content-Length`)
-is answered `500` and closes the connection, as it does. Returns whether the connection stays open.
 """
-function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractVector{UInt8}, rq::_H1Request)::Bool
+    _h1_build_head!(conn, resp, rq, nbytes) -> _H1Framing
+
+Build `resp`'s head into `conn.out`, HTTP.jl's framing for that response and request, ending with
+the empty line, and return the framing. `nbytes` is the length of an in-memory body, or `-1` for a
+streamed one, whose length is checked as it is written (`_h1_stream_fixed!`). A response HTTP.jl
+would refuse to send (a status outside 100–999, a control byte in the reason or a header, an
+invalid header name, an in-memory body whose length is not its `Content-Length`) is answered `500`
+and closes the connection, as it does: `_H1_REFUSED_FRAMING`.
+"""
+function _h1_build_head!(conn::H1Conn, resp::HTTP.Response, rq::_H1Request, nbytes::Int)::_H1Framing
     status = resp.status
     headers = resp.headers
     if !(100 <= status <= 999)
         _h1_write_error!(conn, 500)
-        return false
+        return _H1_REFUSED_FRAMING
     end
     reason = isempty(resp.reason) ? _h1_status_text(status) : resp.reason
     if _h1_has_ctl(reason)
         _h1_write_error!(conn, 500)
-        return false
+        return _H1_REFUSED_FRAMING
     end
     status_allows = _h1_body_allowed(status)
     # A `HEAD` gets the `Content-Length` its `GET` would (`_with_head_content_length`), and HTTP.jl
@@ -321,19 +340,19 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
         content_length = _h1_response_content_length(headers)
         if content_length < 0
             _h1_write_error!(conn, 500)
-            return false
+            return _H1_REFUSED_FRAMING
         end
     end
     # A FIXED body must be exactly its length: HTTP.jl fails `closewrite` otherwise, and its error
     # path answers 500, since the head was held with the body and not sent.
     if !_h1_declared_trailers_ok(headers)
         _h1_write_error!(conn, 500)
-        return false
+        return _H1_REFUSED_FRAMING
     end
-    if mode == _H1_FIXED && length(bytes) != content_length
-        @error "Nitro: response body length does not match its Content-Length" status content_length body_bytes = length(bytes)
+    if mode == _H1_FIXED && nbytes >= 0 && nbytes != content_length
+        @error "Nitro: response body length does not match its Content-Length" status content_length body_bytes = nbytes
         _h1_write_error!(conn, 500)
-        return false
+        return _H1_REFUSED_FRAMING
     end
     # `_should_close_connection` on the response's own headers and version, after the mode, which
     # closes an HTTP/1.0 response sent without a length.
@@ -386,13 +405,13 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
         end
         if !_h1_valid_name(k)
             _h1_write_error!(conn, 500)
-            return false
+            return _H1_REFUSED_FRAMING
         end
         _h1_append!(out, k)
         _h1_append!(out, ": ")
         if !_h1_append_value!(out, v)
             _h1_write_error!(conn, 500)
-            return false
+            return _H1_REFUSED_FRAMING
         end
         _h1_append!(out, "\r\n")
     end
@@ -419,13 +438,13 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
         for (k, v) in resp.trailers
             if !_h1_valid_trailer_name(k)
                 _h1_write_error!(conn, 500)
-                return false
+                return _H1_REFUSED_FRAMING
             end
             _h1_append!(trailer_bytes, k)
             _h1_append!(trailer_bytes, ": ")
             if !_h1_append_value!(trailer_bytes, v)
                 _h1_write_error!(conn, 500)
-                return false
+                return _H1_REFUSED_FRAMING
             end
             _h1_append!(trailer_bytes, "\r\n")
         end
@@ -443,7 +462,21 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
         end
     end
     _h1_append!(out, "\r\n")
+    return _H1Framing(mode, resp_close, content_length, trailer_bytes)
+end
 
+"""
+    _h1_write_response!(conn, resp, bytes, rq) -> Bool
+
+Write `resp` with the in-memory body `bytes`: the head (`_h1_build_head!`), then the body in its
+framing, a small one coalesced with the head. Returns whether the connection stays open; a response
+that could not be sent was answered `500`, and closes it.
+"""
+function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractVector{UInt8}, rq::_H1Request)::Bool
+    framing = _h1_build_head!(conn, resp, rq, length(bytes))
+    mode = framing.mode
+    mode == _H1_REFUSED && return false
+    out = conn.out
     tcp = conn.tcp
     n = length(bytes)
     if mode == _H1_NONE
@@ -462,7 +495,7 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
             _h1_append!(out, "\r\n")
         end
         _h1_append!(out, "0\r\n")
-        append!(out, trailer_bytes)
+        append!(out, framing.trailers)
         _h1_append!(out, "\r\n")
         write(tcp, out)
     elseif n <= _H1_COALESCE_BYTES
@@ -472,7 +505,7 @@ function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractV
         write(tcp, out)
         _h1_write_body!(tcp, bytes)
     end
-    return !(rq.close || resp_close)
+    return !(rq.close || framing.close)
 end
 
 # A body's bytes, in pieces of at most `_H1_WRITE_PIECE_BYTES`, each a rooted write of a slice of
@@ -505,4 +538,182 @@ function _h1_write_pieces!(tcp::Reseau.TCP.Conn, root, ptr::Ptr{UInt8}, n::Int):
         end
     end
     return nothing
+end
+
+# ── Streamed bodies (#1021 step 4) ──────────────────────────────────────────────────────────────
+#
+# `serve`'s `_write_response_body!` and `_write_fixed_body!` (src/core/transport.jl), over the
+# loop's connection, with HTTP.jl 2.16's framing for them (`_server_startwrite!`,
+# `_write_buffered_fixed_head!`, src/http_server_streams.jl, MIT, notice in LICENSE.md):
+#
+# - the first chunk is read before anything is written, so a body that fails at once is answered
+#   with a clean `500`, and the head's timing is where serve's first `write` puts it: an SSE head
+#   reaches the wire with the first event (its first read blocks until one arrives);
+# - a body with a declared length is FIXED, held to it, with HTTP.jl's 4 KiB hold: the head goes
+#   with the first 4 KiB of body, or alone once the body passes 4 KiB, then each chunk;
+# - any other is CHUNKED (one frame per read: an SSE stream's frame holds whatever events were
+#   buffered, up to 64 KiB) or, for HTTP/1.0, IDENTITY with a close;
+# - a HEAD or a 1xx/204/304 status gets the head only, and the body is never read (#160, #671): an
+#   SSE stream would be drained for ever. `_h1_send!`'s `finally` releases it, which ends a producer.
+#
+# `write_timeout` is armed before EVERY socket write here, so it bounds each 64 KiB chunk of a file
+# and each drained SSE read, as `serve` documents (HTTP.jl's `_write_server_stream_bytes!` re-arms it
+# per write). An in-memory body keeps its one deadline per response (`_h1_send_bytes!`, #1024).
+# A chunk is at most `_STREAM_CHUNK_BYTES` (64 KiB), below the 1 MiB write piece, so each is one
+# write that waits once the socket buffer is full, on Windows too.
+
+"""
+    _h1_send_streamed!(conn, resp, body, rq, opts) -> Bool
+
+Write `resp`, whose body is streamed, as `serve`'s `_send_response!` writes it (see above). Returns
+whether the connection stays open. A failure before the head is on the wire is answered `500`, and a
+failure after it closes the connection with no second status, which is how the client learns the
+body is truncated. Each failure is logged once, as `serve` logs it: a FIXED body's by
+`_streamed_body_failed`, any other body's as `_report_escaped!`'s record with `head_sent`, and a peer
+that left or a passed write deadline not at all.
+"""
+function _h1_send_streamed!(conn::H1Conn, resp::HTTP.Response, body::B, rq::_H1Request,
+                            opts::H1Options)::Bool where {B<:HTTP.AbstractBody}
+    t = opts.timeouts
+    if rq.is_head || !_h1_body_allowed(resp.status)
+        _h1_write_deadline!(conn, t)
+        return _h1_write_response!(conn, resp, _H1_NO_BYTES, rq)
+    end
+    buffer = Vector{UInt8}(undef, _STREAM_CHUNK_BYTES)
+    head_sent = false
+    writing = false
+    try
+        n = HTTP.body_read!(body, buffer)::Int
+        framing = _h1_build_head!(conn, resp, rq, -1)
+        mode = framing.mode
+        mode == _H1_REFUSED && return false
+        mode == _H1_FIXED && return _h1_stream_fixed!(conn, body, buffer, n, framing, rq, t)
+        tcp = conn.tcp
+        out = conn.out
+        if mode == _H1_IDENTITY
+            writing = true
+            _h1_write_deadline!(conn, t)
+            write(tcp, out)
+            writing = false
+            head_sent = true
+            while n > 0
+                writing = true
+                _h1_write_deadline!(conn, t)
+                write(tcp, n == length(buffer) ? buffer : view(buffer, 1:n))
+                writing = false
+                n = HTTP.body_read!(body, buffer)::Int
+            end
+            return false
+        end
+        # CHUNKED: one frame per read. The head goes with the first frame when it is small, as the
+        # in-memory chunked body does; the bytes on the wire are serve's either way.
+        if n > _H1_COALESCE_BYTES
+            writing = true
+            _h1_write_deadline!(conn, t)
+            write(tcp, out)
+            writing = false
+            head_sent = true
+            empty!(out)
+        end
+        while n > 0
+            _h1_append!(out, string(n; base = 16))
+            _h1_append!(out, "\r\n")
+            append!(out, view(buffer, 1:n))
+            _h1_append!(out, "\r\n")
+            writing = true
+            _h1_write_deadline!(conn, t)
+            write(tcp, out)
+            writing = false
+            head_sent = true
+            empty!(out)
+            n = HTTP.body_read!(body, buffer)::Int
+        end
+        _h1_append!(out, "0\r\n")
+        append!(out, framing.trailers)
+        _h1_append!(out, "\r\n")
+        writing = true
+        _h1_write_deadline!(conn, t)
+        write(tcp, out)
+        writing = false
+        return !(rq.close || framing.close)
+    catch err
+        err isa InterruptException && rethrow()
+        if writing
+            # The socket failed: a peer that left sends nothing more, and neither it nor a passed
+            # write deadline is logged, as under `serve`.
+            gone = _h1_peer_gone(err)
+            gone && (conn.quiet_close = true)
+            (gone || _h1_timed_out(err)) || _h1_report_escaped(err, head_sent)
+        else
+            # The body failed. Nothing on the wire yet: the clean `500` serve answers. Logged once,
+            # as `serve`'s `_report_escaped!` logs it, with whether the head was sent.
+            head_sent || _h1_write_error!(conn, 500)
+            _h1_report_escaped(err, head_sent)
+        end
+        return false
+    end
+end
+
+"""
+    _h1_stream_fixed!(conn, body, buffer, n, framing, rq, t) -> Bool
+
+A streamed body with a declared length, `serve`'s `_write_fixed_body!` over the loop's connection:
+`buffer[1:n]` is the first chunk, already read, and the head is in `conn.out`. Each chunk is checked
+against the length BEFORE it is written, a short body is refused at its end, and a mismatch already
+certain from the first read is refused before anything is written. HTTP.jl's 4 KiB hold: while the
+body written so far is 4 KiB or less it is held after the head, so a small body goes out with its
+head in one write, and a failure inside the first 4 KiB is still answered `500`; past 4 KiB the head
+and what was held go out, then each chunk as it is read. Every failure is logged by
+`_streamed_body_failed` (as serve logs it) and closes the connection.
+"""
+function _h1_stream_fixed!(conn::H1Conn, body::B, buffer::Vector{UInt8}, n::Int, framing::_H1Framing,
+                           rq::_H1Request, t::H1Timeouts)::Bool where {B<:HTTP.AbstractBody}
+    declared = framing.content_length
+    tcp = conn.tcp
+    out = conn.out
+    written = Int64(0)
+    held = true
+    writing = false
+    try
+        (n > declared || (n == 0 && declared > 0)) &&
+            error("streamed response body does not match its Content-Length")
+        while n > 0
+            written + n > declared && error("streamed response body exceeded its Content-Length")
+            if held && written + n <= _H1_COALESCE_BYTES
+                append!(out, view(buffer, 1:n))
+            else
+                if held
+                    writing = true
+                    _h1_write_deadline!(conn, t)
+                    write(tcp, out)
+                    writing = false
+                    held = false
+                end
+                writing = true
+                _h1_write_deadline!(conn, t)
+                write(tcp, n == length(buffer) ? buffer : view(buffer, 1:n))
+                writing = false
+            end
+            written += n
+            n = HTTP.body_read!(body, buffer)::Int
+        end
+        written == declared || error("streamed response body ended short of its Content-Length")
+        if held
+            writing = true
+            _h1_write_deadline!(conn, t)
+            write(tcp, out)
+            writing = false
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        _streamed_body_failed(err, writing, written, declared, !held)
+        if writing
+            _h1_peer_gone(err) && (conn.quiet_close = true)
+        elseif held
+            # The head was held, not sent: the clean `500` HTTP.jl's loop answers.
+            _h1_write_error!(conn, 500)
+        end
+        return false
+    end
+    return !(rq.close || framing.close)
 end

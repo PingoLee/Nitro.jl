@@ -312,8 +312,10 @@ function _serve_mounted(req::HTTP.Request, mf::MountedFile, policy::MountPolicy,
     if mf.stream
         # Peak memory is one chunk buffer, not the file. The body is a cursor over an open handle
         # and is therefore single-use — which is why a streamed file is never cached, and why
-        # `adopt_stream_io!` must hand the handle over (or close it when a 304/416 carries no body
-        # at all, or the descriptor leaks on exactly the cheapest request).
+        # `adopt_file_body` must hand the handle over to Nitro's `SeekableFileBody` (or close it
+        # when a 304/412/416 carries no body at all, or the descriptor leaks on exactly the
+        # cheapest request). `servecontent` answers the preconditions and the range; only its
+        # private body is replaced (#1021 step 4).
         #
         # Validators are computed PER REQUEST here: the file is re-opened each time, so a
         # mount-time tag would describe a representation this response is not sending.
@@ -323,8 +325,7 @@ function _serve_mounted(req::HTTP.Request, mf::MountedFile, policy::MountPolicy,
             resp = HTTP.servecontent(req, io; modtime = modtime,
                                      content_type = mf.content_type, etag = tag,
                                      headers = extra)
-            Res.adopt_stream_io!(resp, io)
-            return Res.apply_headers!(resp, headers)
+            return Res.apply_headers!(Res.adopt_file_body(resp, io), headers)
         catch
             close(io)
             rethrow()
