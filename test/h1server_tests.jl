@@ -591,12 +591,17 @@ end
                         # The response in full, then a clean close, on every OS.
                         @test whole
                         @test how === :eof
-                    else
+                    elseif !Sys.iswindows()
                         # HTTP.jl returns from this path without draining, so it closes with the
-                        # next request unread in the kernel, which resets the connection: on Linux
-                        # after the client has read the response (10 of 10 runs read a reset there,
-                        # #1027), on Windows at once, dropping it. `broken` there until #1021 step 9.
-                        @test whole broken = Sys.iswindows()
+                        # next request unread in the kernel, which resets the connection. On Linux
+                        # the client has read the response by then (10 of 10 runs read a reset
+                        # after it, #1027).
+                        @test whole
+                    else
+                        # On Windows the same reset races the client's read and drops what is still
+                        # queued: CI on PR #1028 saw both outcomes, by thread count. Either the whole
+                        # response or a failed read, never another answer, until #1021 step 9.
+                        @test whole || (how === :reset && !occursin("HTTP/1.", reply))
                     end
                 end
             finally

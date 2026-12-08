@@ -240,18 +240,19 @@ end
         # connection over, on every OS.
         #
         # HTTP.jl's server closes with the next request still unread in its receive buffer (its
-        # `_server_shutting_down` return does not drain). Winsock then resets the connection at once
-        # and drops what was still queued to send, so on Windows the client reads a reset and no
-        # bytes. On Linux the reset still comes, after the client has read the response, so the
-        # reply ends in "(read failed)"; there HTTP.jl's half passes on the response alone. Marked
-        # `broken` on Windows until #1021 step 9 removes HTTP.jl's server: an Unexpected Pass would
-        # mean HTTP.jl changed.
+        # `_server_shutting_down` return does not drain), so the kernel resets the connection. On
+        # Linux the client has read the response by then, and the reply ends in "(read failed)".
+        # On Windows it is a race between the client's read and Winsock's reset, which drops what
+        # is still queued: CI on PR #1028 saw the response lost at 1 thread and delivered at 2
+        # (`broken = Sys.iswindows()` was an Unexpected Pass there). So on Windows HTTP.jl's half
+        # accepts either outcome, the response or a failed read, never another answer, as step 3's
+        # item did, until #1021 step 9 removes HTTP.jl's server.
         held = startswith(reply, "HTTP/1.1 200") && count("HTTP/1.1 ", reply) == 1 && occursin("held", reply)
-        if kind === :h1
+        if kind === :h1 || !Sys.iswindows()
             @test held
-            @test endswith(reply, "held")                 # a clean close, no reset after it
+            kind === :h1 && @test endswith(reply, "held")   # a clean close, no reset after it
         else
-            @test held broken = Sys.iswindows()
+            @test held || reply == "(read failed)"
         end
     finally
         notify(release)
