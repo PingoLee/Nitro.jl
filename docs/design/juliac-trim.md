@@ -451,6 +451,19 @@ and the bounded shutdown. `startserver`, where the server's type `S` is concrete
 - `serve(async = true)` still returns the `HTTP.Server`; `terminate`, `isopen`/`wait(::Service)`,
   the double-`serve` guard and the compare-and-clear in `close` (now on handles) are unchanged.
 
+**Two servers, one handle (#1021 step 3).** Nitro's own HTTP/1.1 server, `H1Server{P}`, takes the
+listener's slot through the same `startserver` when the internal `_serve_h1` starts it (tests and
+bench/ only until step 9). Its type depends on the pipeline's too, so the handle's field is
+`server :: Union{HTTP.Server, AbstractH1Server}`, both members abstract, and the constructor and the
+three shims take `S <: Union{HTTP.Server, AbstractH1Server}`: each server gets its own static
+`@cfunction`s, made where `S` is concrete, as before. `AbstractH1Server` lives in `src/types.jl`
+because `AppContext` is included before `src/core/`. The bounded shutdown is one body for both
+(`_shutdown_server`), written against `_graceful_close` and `_force_close`, whose `H1Server`
+methods are ported from HTTP.jl 2.16's `close` and `forceclose`, so the order, the timeouts and the
+log records of a `terminate` do not depend on the server. `test/juliac_internals_contract_tests.jl`
+runs the trimmed branches against both. A non-parametric `H1Server`, which would make its calls
+static and need no shims, was left for later: it would rewrite step 2's tasks.
+
 A scratch program first checked the mechanism under `juliac --trim=safe` on 1.13.2: 0 errors, and
 the executable ran a `sleep` inside the foreign frame and handed an exception back.
 `test/juliac_internals_contract_tests.jl` runs the trimmed branches in a child process, with

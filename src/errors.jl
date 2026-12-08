@@ -721,6 +721,12 @@ Group 1 also holds `_bound_swallow!` in `src/core/transport.jl` (it wraps a Rese
 setter, #298) and `_gc_target_bytes` in
 `src/core/lifecycle.jl` (a `ccall`, #299).
 
+The drain of Nitro's own HTTP/1.1 loop (`_h1_close_listener!`, `_h1_close_idle!` and
+`AppContext._force_close` in `src/core/h1server.jl`, #1021 step 3) is shutdown code too: each catch
+wraps one socket `close`, rethrows only the interrupt, and swallows the rest, as HTTP.jl's own
+`close`/`forceclose` do there (`@try_ignore`). A socket that will not close costs nothing the drain
+can act on, and must not stop it closing the others.
+
 `src/middleware/extract_ip.jl` uses the predicate despite belonging to group 1, for consistency
 within a file this change already touched.
 
