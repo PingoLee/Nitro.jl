@@ -4,17 +4,18 @@ Most endpoints compute a body and return it. Some cannot: a long import wants to
 while it runs, an LLM proxy wants to forward tokens as they arrive, a dashboard wants to be told
 when something changed instead of asking every two seconds.
 
-Nitro has two shapes for that, and they are not equivalent.
+Nitro has two builders for that, and both return an ordinary `HTTP.Response`, so the middleware
+chain applies to them exactly as it does to JSON.
 
-| | [`Res.sse`](@ref) | `method = "STREAM"` |
+| | [`Res.sse`](@ref) | [`Res.stream`](@ref) |
 |---|---|---|
-| What the handler returns | an ordinary `HTTP.Response` | nothing — it writes the socket itself |
-| Middleware | **applies normally** | runs, and guards can refuse the request, but **what it adds to the response is silently discarded** |
-| Protocol | Server-Sent Events (`text/event-stream`) | anything you write |
-| Framing | chunked, one chunk per event | yours |
+| What the producer writes | `SSEEvent`s | bytes (or strings) |
+| Protocol | Server-Sent Events (`text/event-stream`) | anything; `application/octet-stream` unless you set a type |
+| Framing | chunked, one chunk per read of the buffered events | chunked, one chunk per read of the buffered bytes |
+| Middleware | **applies normally** | **applies normally** |
 
-**Reach for `Res.sse` unless you need to control the response head yourself.** The middleware row
-is the reason, and it is covered below.
+**Reach for `Res.sse` when the client is a browser's `EventSource`**, and for `Res.stream` for any
+other byte stream: an export written row by row, a log tail, a custom framing.
 
 ## Server-Sent Events with `Res.sse`
 
@@ -181,47 +182,39 @@ A producer still parked in `sleep` when the process *exits* is woken by the exit
 finalizes every `Timer`, and the `sleep` then throws `EOFError`. Nitro treats that as the end of the stream,
 not as a failed producer: it closes the stream and logs nothing. See [`terminate`](@ref).
 
-## Why not a `STREAM` route?
+## A byte stream with `Res.stream`
 
-A `method = "STREAM"` handler receives the raw `HTTP.Stream` and writes the response itself:
+[`Res.stream`](@ref) is `Res.sse` without the event framing: the producer gets a body to write
+bytes to, on a task of its own, and the response ends when the producer returns.
 
 ```julia
-function raw(stream::HTTP.Stream)
-    HTTP.setheader(stream, "Content-Type" => "text/plain")
-    startwrite(stream)
-    write(stream, "chunk")
-    closewrite(stream)
+function export_rows(req)
+    return Res.stream(; headers = ["Content-Type" => "text/csv"]) do body
+        write(body, "id,name\n")
+        for row in rows()
+            isopen(body) || break                    # the client left
+            write(body, string(row.id, ',', row.name, '\n'))
+        end
+    end
 end
 
-path("/raw", raw, method = "STREAM")
+path("/export.csv", export_rows; method = "GET")
 ```
 
-Writing on the stream marks the response as started, and Nitro's stream handler then **skips
-serializing the response the middleware chain returned**. Everything that chain would have added is
-dropped: `Cors` headers, [`SecurityHeaders`](@ref), a session `Set-Cookie`, anything your own
-middleware appends. Nothing errors — the headers are simply not there.
+It is a real response, so `Cors`, [`SecurityHeaders`](@ref), a session `Set-Cookie` and your own
+middleware all apply to it, and a middleware that logs the status sees the status the client got.
+The rest works as it does for `Res.sse`: `serve(write_timeout = …)` bounds each socket write, a
+client that leaves closes the body (`isopen(body)` turns `false` and the next `write` throws
+`IOError`, which ends the producer quietly), [`Res.pause`](@ref) waits between writes and wakes at
+once on `terminate`, and a live stream is cut at `shutdown_timeout`. A `HEAD` request sends the
+head only.
 
-The chain still *runs* before the handler, though. Global, router and route middleware all apply to
-`STREAM` and `WEBSOCKET` routes, as they do to `method = "*"` ones. A guard that refuses the request
-returns its own response before the handler starts, and that response is written normally:
+`Res.stream` replaced `method = "STREAM"` routes, whose handlers wrote on HTTP.jl's raw
+`HTTP.Stream`: writing there skipped the response the middleware chain returned, so every header
+the chain adds was silently dropped. Registering a `STREAM` route now throws an `ArgumentError` that
+names `Res.stream`; see the upgrading guide.
 
-```julia
-path("/raw", raw, method = "STREAM",
-     middleware = [GuardMiddleware(login_required(), role_required("admin"))])
-```
-
-What such a middleware gets back from the handler is **not** what the client received. The handler
-usually returns `nothing`, and the default serializer turns that into a placeholder `200` response
-with a `null` JSON body (under `serve(serialize = false)` the middleware gets the `nothing` itself,
-and may pass it on: what a handler that started its response returns is not an error).
-A middleware that logs the status, audits the body or computes an ETag from it is reading that
-placeholder, not the bytes the handler wrote to the socket.
-
-So a `STREAM` route owns its entire response head, including every security header it needs. Use it
-when that is what you want (a custom protocol, a non-SSE byte stream). For SSE, `Res.sse` returns a
-real response and the chain applies exactly as it does to JSON.
-
-WebSockets are the other raw shape — `path("/ws", handler, method = "WEBSOCKET")`, where the handler
+WebSockets are the raw shape — `path("/ws", handler, method = "WEBSOCKET")`, where the handler
 takes a `WebSocket`. SSE is one-directional and rides plain HTTP; prefer it when the client only
 needs to *listen*. A request to a WebSocket route that does not ask to upgrade — a browser tab, a
 proxy that dropped `Upgrade`/`Connection` — is answered `426 Upgrade Required` with

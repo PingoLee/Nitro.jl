@@ -353,7 +353,7 @@ The rules:
 - **The `GET` route's middleware and guards apply to its `HEAD`.** A route behind
   `GuardMiddleware(login_required())` refuses an anonymous `HEAD` exactly as it refuses the `GET`.
   An explicit `HEAD` route uses only its own `middleware=`.
-- **Only `method="GET"` gets it.** `"STREAM"` and `"WEBSOCKET"` routes do not, and other
+- **Only `method="GET"` gets it.** `"WEBSOCKET"` routes do not, and other
   methods on a `GET` route are still refused with `405`, whose `Allow` lists `GET, HEAD` (see
   below).
 - **`internalrequest` does not drop the body.** The body is removed by the server's write path,

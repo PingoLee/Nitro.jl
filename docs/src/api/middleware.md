@@ -17,8 +17,8 @@ matched route's pattern, never the value. Inside the chain nothing is checked, s
 `serve(serialize = false)` route and global middleware still receive a handler's raw value and
 may turn it into a response. Nitro's own layers that add headers to the response (`Cors`,
 `SessionMiddleware`, `CSRFMiddleware`, `RateLimiter`, `SecurityHeaders`) pass such a value through
-untouched. The one exception is a `STREAM` or `WEBSOCKET` handler under
-`serialize = false` that has already written its response on the stream: whatever it returns
+untouched. The one exception is a `WEBSOCKET` handler under
+`serialize = false`, which has already taken the connection: whatever it returns
 (usually `nothing`) is not an error.
 
 **A middleware that throws** is handled the same way as a handler that throws, as long as
