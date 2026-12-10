@@ -46,7 +46,6 @@ function fixture_app(dir::String)
         Nitro.path("/nocontent", req -> Nitro.Res.status(204); method = "GET"),
         Nitro.path("/big", req -> Nitro.Res.send(repeat("x", 10_000)); method = "GET"),
         Nitro.path("/empty", req -> Nitro.Res.status(200); method = "GET"),
-        Nitro.path("/stream", req -> nothing; method = "STREAM"),
         Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"),
         # A response that closes the connection itself, with its own lowercase `connection` header:
         # the framing headers are written in HTTP.jl's spelling and order.
@@ -245,7 +244,7 @@ finally
 end
 end
 
-@testitem "HTTP/1.1 server: 100-continue, chunked trailers, the header cap, STREAM/WEBSOCKET 501 (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+@testitem "HTTP/1.1 server: 100-continue, chunked trailers, the header cap, WEBSOCKET 501 (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
 using Test
 using Sockets
 const SHARED = HTTP.Response(200, ["Content-Type" => "text/plain"], "shared")   # nitro-core §4
@@ -254,7 +253,6 @@ Nitro.urlpatterns(app, "",
     Nitro.path("/echo", req -> Nitro.text(req); method = "POST"),
     Nitro.path("/trailers", req -> Nitro.Res.json(Dict(k => v for (k, v) in req.trailers)); method = "POST"),
     Nitro.path("/shared", req -> SHARED; method = "GET"),
-    Nitro.path("/stream", stream -> nothing; method = "STREAM"),
     Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"),
 )
 h1 = NC._listen_h1(NC._pipeline_for(app; access_log = nothing), "127.0.0.1", 0; max_body_bytes = 1024)
@@ -295,8 +293,7 @@ try
         @test count("shared", reply) == 3
         @test SHARED.body == "shared" && !SHARED.close
     end
-    @testset "STREAM and WEBSOCKET routes answer 501 here (#1021 steps 5 and 6)" begin
-        @test h1_statuses(h1_exchange(h1.port, ["GET /stream HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])) == [501]
+    @testset "WEBSOCKET routes answer 501 here (#1021 step 5)" begin
         upgrade = "GET /ws HTTP/1.1\r\n$(H)Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" *
                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
         @test h1_statuses(h1_exchange(h1.port, [upgrade])) == [501]
@@ -479,15 +476,12 @@ failed = filter(r -> r.message == "Request failed outside the error handler", re
 @test only(failed).kwargs[:exception][1] isa Nitro.Core.Errors.LoggedException
 end
 
-@testitem "STREAM and WEBSOCKET routes answer 501 to an internalrequest, which has no raw connection (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
+@testitem "WEBSOCKET routes answer 501 to an internalrequest, which has no raw connection (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
 using Nitro: HTTP
 app = Nitro.App()
-Nitro.urlpatterns(app, "", Nitro.path("/stream", stream -> nothing; method = "STREAM"),
-                           Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"))
-r = Nitro.internalrequest(app, HTTP.Request("GET", "/stream"))
-@test r.status == 501
+Nitro.urlpatterns(app, "", Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"))
 upgrade = ["Upgrade" => "websocket", "Connection" => "Upgrade", "Sec-WebSocket-Version" => "13",
            "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ=="]
 @test Nitro.internalrequest(app, HTTP.Request("GET", "/ws", upgrade)).status == 501

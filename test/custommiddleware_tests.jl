@@ -1130,7 +1130,7 @@ end
 end
 end
 
-@testitem "Route middleware — '*', STREAM and WEBSOCKET routes run their guards (#282)" tags=[:core, :middleware] setup=[NitroCommon] begin
+@testitem "Route middleware — '*' and WEBSOCKET routes run their guards (#282)" tags=[:core, :middleware] setup=[NitroCommon] begin
 using Test
 using HTTP
 using Nitro
@@ -1145,9 +1145,9 @@ import Nitro: App, path, text
 # never matched and a guard on such a route was skipped without an error. The leaf now carries its
 # declared method (`DeclaredMethodHandler`) and `compose` keys on that.
 #
-# In-process throughout. `deny` never calls the handler, so the STREAM and WEBSOCKET handlers
-# are never reached and need no stream. The wire half, where a passing middleware wraps a live
-# STREAM handler, is in test/streaming_tests.jl.
+# In-process throughout. `deny` never calls the handler, so the WEBSOCKET handlers are never
+# reached and need no stream. (`STREAM` routes, which shared this bug, were removed in #1021 step 6:
+# `Res.stream` is a response, so its route is an ordinary `GET`.)
 
 status(ctx, method, target) = internalrequest(ctx, HTTP.Request(method, target)).status
 leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
@@ -1167,17 +1167,12 @@ ok(req::HTTP.Request) = Res.send("ran")
     @test leaf(ctx, "POST", "/w").method == "*"
 end
 
-@testset "a guard on a STREAM route runs for GET and POST, on a WEBSOCKET route for GET" begin
+@testset "a guard on a WEBSOCKET route runs for GET" begin
     ctx = App()
     urlpatterns(ctx, "",
-        path("/sse", (s::HTTP.Stream) -> nothing; method = "STREAM", middleware = [deny]),
         path("/ws", (ws::HTTP.WebSockets.WebSocket) -> nothing; method = "WEBSOCKET", middleware = [deny]),
     )
-    @test status(ctx, "GET", "/sse") == 403
-    @test status(ctx, "POST", "/sse") == 403
     @test status(ctx, "GET", "/ws") == 403
-    @test leaf(ctx, "GET", "/sse").method == "STREAM"
-    @test leaf(ctx, "POST", "/sse").method == "STREAM"
     @test leaf(ctx, "GET", "/ws").method == "WEBSOCKET"
 end
 
@@ -1195,16 +1190,13 @@ end
     @test HTTP.header(resp, "X-Tag") == "route"      # the route middleware ran around it
 end
 
-@testset "router-level middleware gates the same three methods" begin
+@testset "router-level middleware gates the same two methods" begin
     ctx = App()
     guarded = router(ctx, "/r"; middleware = [deny])
     Nitro.Core.register(ctx, "*", guarded("/w"), ok)
-    Nitro.Core.register(ctx, "STREAM", guarded("/sse"), (s::HTTP.Stream) -> nothing)
     Nitro.Core.register(ctx, "WEBSOCKET", guarded("/ws"), (ws::HTTP.WebSockets.WebSocket) -> nothing)
     @test status(ctx, "GET", "/r/w") == 403
     @test status(ctx, "PUT", "/r/w") == 403
-    @test status(ctx, "GET", "/r/sse") == 403
-    @test status(ctx, "POST", "/r/sse") == 403
     @test status(ctx, "GET", "/r/ws") == 403
 end
 
@@ -1242,13 +1234,12 @@ end
     @test HTTP.header(internalrequest(ctx, HTTP.Request("POST", "/w")), "X-Tag") == "two"
 end
 
-@testset "a guarded \"*\", STREAM or WEBSOCKET route registers with its leaf visible (#625)" begin
+@testset "a guarded \"*\" or WEBSOCKET route registers with its leaf visible (#625)" begin
     # #282 refused these routes on a router built with HTTP.jl-level middleware, which wrapped the
     # leaf and hid the declared method its guards are keyed on. A `Service` holds only the
     # `NitroRouter` now, which carries none (Service(router = …) is refused, test/routing_tests.jl),
     # so every such route registers and its leaf is the `DeclaredMethodHandler` itself.
     for (method, handler, probe) in (("*", ok, "POST"),
-                                     ("STREAM", (s::HTTP.Stream) -> nothing, "GET"),
                                      ("WEBSOCKET", (ws::HTTP.WebSockets.WebSocket) -> nothing, "GET"))
         ctx = App()
         urlpatterns(ctx, "", path("/g", handler; method = method, middleware = [deny]))

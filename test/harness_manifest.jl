@@ -427,7 +427,6 @@ const GLOBAL_API_BASELINE = Dict{String, Int}(
     "session_tests.jl"                     => 13,
     "spa_tests.jl"                         => 7,
     "staticfiles_security_tests.jl"        => 43,
-    "streaming_tests.jl"                   => 2,
     "websocket_tests.jl"                   => 2,
 )
 

@@ -24,15 +24,15 @@ so this is exactly the shape that made the pre-#73 `terminate()` spin forever.
 function _pinning_context(entered::Base.Event, release::Base.Event)
     ctx = Nitro.Core.App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/hang", function(stream::HTTP.Stream)
-            HTTP.setheader(stream, "Content-Type" => "text/plain")
-            startwrite(stream)
-            write(stream, "open")
-            notify(entered)
-            wait(release)
-            closewrite(stream)
-            return nothing
-        end, method="STREAM"),
+        # A `Res.stream` whose producer parks after its first chunk (a `STREAM` handler parked in the
+        # raw stream until #1021 step 6): the response is being written, so the connection is busy.
+        path("/hang", function(req)
+            return Res.stream(; headers = ["Content-Type" => "text/plain"]) do body
+                write(body, "open")
+                notify(entered)
+                wait(release)
+            end
+        end, method="GET"),
     ])
     return ctx
 end
@@ -44,8 +44,8 @@ _serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host=HOST, async=true,
 # The same, with `kind`'s server in the listener's slot (#1021 step 3): `:serve` is HTTP.jl's,
 # `:h1` Nitro's own HTTP/1.1 loop (`_serve_h1`). The testsets that take it run once per server
 # from one body; the rest test what only HTTP.jl's server has (its fields, its contract rows) or what
-# Nitro's loop has not yet (a `STREAM` route is #1021 step 6, WebSockets step 5; SSE and streamed
-# files are written by the loop since step 4).
+# Nitro's loop has not yet (WebSockets are #1021 step 5; SSE, streamed files and `Res.stream` are
+# written by the loop since steps 4 and 6).
 _serve_k(kind, ctx, port; kw...) = core_serve_fn(kind)(ctx; port, host=HOST, async=true,
                                                        show_banner=false, show_errors=false,
                                                        access_log=nothing, kw...)
