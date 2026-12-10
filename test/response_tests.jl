@@ -741,171 +741,175 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/h/empty-post", (req::HTTP.Request) -> Res.status(201); method = "POST"),
 ])
 
-port = get_free_port()
-Nitro.Core.serve(ctx; host = HOST, port = port, async = true,
-                 show_banner = false, show_errors = false, access_log = nothing)
-@test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
+# On both servers (#1021 step 4): `serve`, and Nitro's own HTTP/1.1 loop, which writes the streamed
+# files (`/stream`, `/large`, `/h/file`) over its own connection.
+@testset "on the wire ($kind)" for kind in SERVER_KINDS
+    port = get_free_port()
+    core_serve_fn(kind)(ctx; host = HOST, port = port, async = true,
+                        show_banner = false, show_errors = false, access_log = nothing)
+    @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
 
-try
-    @testset "Content-Length reaches the client even though no builder sets it" begin
-        for (route, expected, ctype) in (
-            ("/page",  BODY_HTML,            "text/html; charset=utf-8"),
-            ("/plain", BODY_TEXT,            "text/plain; charset=utf-8"),
-            ("/sheet", BODY_TEXT,            "text/css; charset=utf-8"),
-            ("/data",  JSON.json(BODY_JSON), "application/json; charset=utf-8"),
-        )
-            r = HTTP.get("http://$HOST:$port$route")
+    try
+        @testset "Content-Length reaches the client even though no builder sets it" begin
+            for (route, expected, ctype) in (
+                ("/page",  BODY_HTML,            "text/html; charset=utf-8"),
+                ("/plain", BODY_TEXT,            "text/plain; charset=utf-8"),
+                ("/sheet", BODY_TEXT,            "text/css; charset=utf-8"),
+                ("/data",  JSON.json(BODY_JSON), "application/json; charset=utf-8"),
+            )
+                r = HTTP.get("http://$HOST:$port$route")
+                @test r.status == 200
+                @test HTTP.header(r, "Content-Type") == ctype
+                # Present on the wire, and a BYTE count of the body actually sent.
+                @test HTTP.header(r, "Content-Length") == string(sizeof(expected))
+                @test String(r.body) == expected
+            end
+        end
+
+        @testset "HEAD carries the Content-Length its GET would (#146)" begin
+            for (route, expected) in (
+                ("/h/page",   sizeof(BODY_HTML)),
+                ("/h/plain",  sizeof(BODY_TEXT)),
+                ("/h/data",   sizeof(JSON.json(BODY_JSON))),
+                ("/h/file",   length(STREAM_BYTES)),
+                ("/h/shared", sizeof(BODY_TEXT)),
+            )
+                got  = HTTP.get("http://$HOST:$port$route")
+                head = HTTP.request("HEAD", "http://$HOST:$port$route")
+                @test head.status == got.status == 200
+                @test isempty(head.body)
+                @test HTTP.header(got,  "Content-Length") == string(expected)
+                @test HTTP.header(head, "Content-Length") == string(expected)
+            end
+
+            # Built, not mutated: the shared response is exactly as it was declared, however many
+            # HEADs it has answered.
+            @test !HTTP.hasheader(SHARED_RESPONSE, "Content-Length")
+
+            # An empty HEAD body cannot be trusted to describe the GET (RFC 9110 §8.6: a wrong
+            # Content-Length is a MUST NOT, a missing one a MAY). `/h/split` is the case that matters:
+            # its GET sends a body, and a `Content-Length: 0` on its HEAD would be a lie. `/h/empty`
+            # is the price -- its GET really is empty, and its HEAD loses a header it was only
+            # permitted to send.
+            split_get  = HTTP.get("http://$HOST:$port/h/split")
+            split_head = HTTP.request("HEAD", "http://$HOST:$port/h/split")
+            @test HTTP.header(split_get, "Content-Length") == string(sizeof(BODY_TEXT))
+            @test split_head.status == 200
+            @test !HTTP.hasheader(split_head, "Content-Length")
+            @test HTTP.header(HTTP.get("http://$HOST:$port/h/empty"), "Content-Length") == "0"
+            @test !HTTP.hasheader(HTTP.request("HEAD", "http://$HOST:$port/h/empty"), "Content-Length")
+            # Since HTTP.jl 2.12 (JuliaWeb/HTTP.jl#1454) its own HEAD write sets the header from
+            # `content_length` -- which wrote `0` on every HEAD above and over the handler's own value
+            # here. The header on a HEAD is Nitro's call alone (`_send_response!`).
+            declared = HTTP.request("HEAD", "http://$HOST:$port/h/declared")
+            @test HTTP.header(declared, "Content-Length") == "5000"
+
+            # No representation, so no length: a 204 must not send the header at all, and a 304's
+            # empty body says nothing about the size of what it stands in for. (Regression guards
+            # only: both bodies are empty, so the empty-body skip already covers them, and HTTP.jl
+            # itself strips the header from a 204.)
+            for route in ("/h/none", "/h/304")
+                r = HTTP.request("HEAD", "http://$HOST:$port$route"; status_exception = false)
+                @test r.status in (204, 304)
+                @test !HTTP.hasheader(r, "Content-Length")
+            end
+        end
+
+        @testset "a GET-only route answers HEAD from its GET handler (#277)" begin
+            # Every route here is registered for GET alone. Before #277 each HEAD was a 405.
+            for route in ("/page", "/plain", "/sheet", "/data", "/buffered", "/stream")
+                got  = HTTP.get("http://$HOST:$port$route")
+                head = HTTP.request("HEAD", "http://$HOST:$port$route"; status_exception = false)
+                @test head.status == got.status == 200
+                @test isempty(head.body)
+                @test HTTP.header(head, "Content-Type") == HTTP.header(got, "Content-Type")
+                @test HTTP.header(head, "Content-Length") == HTTP.header(got, "Content-Length")
+                @test !isempty(HTTP.header(got, "Content-Length"))
+            end
+
+            # The GET handler runs on the HEAD request itself, so it can tell the two apart.
+            @test HTTP.header(HTTP.get("http://$HOST:$port/h/method"), "X-Seen-Method") == "GET"
+            @test HTTP.header(HTTP.request("HEAD", "http://$HOST:$port/h/method"), "X-Seen-Method") == "HEAD"
+
+            # An explicit HEAD route wins in either registration order: its empty body means no
+            # Content-Length, where the auto-HEAD would have sent the GET's.
+            for route in ("/h/split", "/h/split2")
+                head = HTTP.request("HEAD", "http://$HOST:$port$route")
+                @test head.status == 200
+                @test !HTTP.hasheader(head, "Content-Length")
+                @test HTTP.header(HTTP.get("http://$HOST:$port$route"), "Content-Length") == string(sizeof(BODY_TEXT))
+            end
+
+            # Only HEAD is added: other methods on a GET-only route are still refused.
+            @test HTTP.request("POST", "http://$HOST:$port/plain"; status_exception = false).status == 405
+        end
+
+        @testset "a 405 carries Allow over the socket (#281)" begin
+            r = HTTP.request("DELETE", "http://$HOST:$port/plain"; status_exception = false)
+            @test r.status == 405
+            @test HTTP.header(r, "Allow") == "GET, HEAD"
+            # A HEAD to a 405 gets the same header: the write path drops only the body.
+            r = HTTP.request("HEAD", "http://$HOST:$port/h/empty-post"; status_exception = false)
+            @test r.status == 405
+            @test HTTP.header(r, "Allow") == "POST"
+        end
+
+        @testset "a streamed body reaches the client whole (#41)" begin
+            # This is the ONLY coverage of `_write_response_body!(::HTTP.Stream, ::HTTP.AbstractBody)`,
+            # and it has to be over a socket: in-process, `internalrequest` never reaches the write
+            # path at all, so a chunking bug there is invisible to every other assertion in the suite.
+            r = HTTP.get("http://$HOST:$port/stream")
             @test r.status == 200
-            @test HTTP.header(r, "Content-Type") == ctype
-            # Present on the wire, and a BYTE count of the body actually sent.
-            @test HTTP.header(r, "Content-Length") == string(sizeof(expected))
-            @test String(r.body) == expected
-        end
-    end
+            @test r.body == STREAM_BYTES
+            @test HTTP.header(r, "Content-Length") == string(length(STREAM_BYTES))
+            @test HTTP.header(r, "Accept-Ranges") == "bytes"
 
-    @testset "HEAD carries the Content-Length its GET would (#146)" begin
-        for (route, expected) in (
-            ("/h/page",   sizeof(BODY_HTML)),
-            ("/h/plain",  sizeof(BODY_TEXT)),
-            ("/h/data",   sizeof(JSON.json(BODY_JSON))),
-            ("/h/file",   length(STREAM_BYTES)),
-            ("/h/shared", sizeof(BODY_TEXT)),
-        )
-            got  = HTTP.get("http://$HOST:$port$route")
-            head = HTTP.request("HEAD", "http://$HOST:$port$route")
-            @test head.status == got.status == 200
-            @test isempty(head.body)
-            @test HTTP.header(got,  "Content-Length") == string(expected)
-            @test HTTP.header(head, "Content-Length") == string(expected)
-        end
+            # Byte-identical to the buffered path -- the transport must not be observable in the body.
+            @test HTTP.get("http://$HOST:$port/buffered").body == STREAM_BYTES
 
-        # Built, not mutated: the shared response is exactly as it was declared, however many
-        # HEADs it has answered.
-        @test !HTTP.hasheader(SHARED_RESPONSE, "Content-Length")
+            # A streamed body is a CURSOR and is single-use, so each request must open its own. Three
+            # in a row catches a body accidentally shared across requests, which would truncate the
+            # second one, and a handle that is never released.
+            for _ in 1:3
+                @test HTTP.get("http://$HOST:$port/stream").body == STREAM_BYTES
+            end
 
-        # An empty HEAD body cannot be trusted to describe the GET (RFC 9110 §8.6: a wrong
-        # Content-Length is a MUST NOT, a missing one a MAY). `/h/split` is the case that matters:
-        # its GET sends a body, and a `Content-Length: 0` on its HEAD would be a lie. `/h/empty`
-        # is the price -- its GET really is empty, and its HEAD loses a header it was only
-        # permitted to send.
-        split_get  = HTTP.get("http://$HOST:$port/h/split")
-        split_head = HTTP.request("HEAD", "http://$HOST:$port/h/split")
-        @test HTTP.header(split_get, "Content-Length") == string(sizeof(BODY_TEXT))
-        @test split_head.status == 200
-        @test !HTTP.hasheader(split_head, "Content-Length")
-        @test HTTP.header(HTTP.get("http://$HOST:$port/h/empty"), "Content-Length") == "0"
-        @test !HTTP.hasheader(HTTP.request("HEAD", "http://$HOST:$port/h/empty"), "Content-Length")
-        # Since HTTP.jl 2.12 (JuliaWeb/HTTP.jl#1454) its own HEAD write sets the header from
-        # `content_length` -- which wrote `0` on every HEAD above and over the handler's own value
-        # here. The header on a HEAD is Nitro's call alone (`_send_response!`).
-        declared = HTTP.request("HEAD", "http://$HOST:$port/h/declared")
-        @test HTTP.header(declared, "Content-Length") == "5000"
+            etag = HTTP.header(r, "ETag")
+            @test !isempty(etag)
+            cached = HTTP.get("http://$HOST:$port/stream", ["If-None-Match" => etag];
+                              status_exception = false)
+            @test cached.status == 304
+            @test isempty(cached.body)
 
-        # No representation, so no length: a 204 must not send the header at all, and a 304's
-        # empty body says nothing about the size of what it stands in for. (Regression guards
-        # only: both bodies are empty, so the empty-body skip already covers them, and HTTP.jl
-        # itself strips the header from a 204.)
-        for route in ("/h/none", "/h/304")
-            r = HTTP.request("HEAD", "http://$HOST:$port$route"; status_exception = false)
-            @test r.status in (204, 304)
-            @test !HTTP.hasheader(r, "Content-Length")
-        end
-    end
+            ranged = HTTP.get("http://$HOST:$port/stream", ["Range" => "bytes=1000-1099"];
+                              status_exception = false)
+            @test ranged.status == 206
+            @test ranged.body == STREAM_BYTES[1001:1100]
 
-    @testset "a GET-only route answers HEAD from its GET handler (#277)" begin
-        # Every route here is registered for GET alone. Before #277 each HEAD was a 405.
-        for route in ("/page", "/plain", "/sheet", "/data", "/buffered", "/stream")
-            got  = HTTP.get("http://$HOST:$port$route")
-            head = HTTP.request("HEAD", "http://$HOST:$port$route"; status_exception = false)
-            @test head.status == got.status == 200
-            @test isempty(head.body)
-            @test HTTP.header(head, "Content-Type") == HTTP.header(got, "Content-Type")
-            @test HTTP.header(head, "Content-Length") == HTTP.header(got, "Content-Length")
-            @test !isempty(HTTP.header(got, "Content-Length"))
-        end
-
-        # The GET handler runs on the HEAD request itself, so it can tell the two apart.
-        @test HTTP.header(HTTP.get("http://$HOST:$port/h/method"), "X-Seen-Method") == "GET"
-        @test HTTP.header(HTTP.request("HEAD", "http://$HOST:$port/h/method"), "X-Seen-Method") == "HEAD"
-
-        # An explicit HEAD route wins in either registration order: its empty body means no
-        # Content-Length, where the auto-HEAD would have sent the GET's.
-        for route in ("/h/split", "/h/split2")
-            head = HTTP.request("HEAD", "http://$HOST:$port$route")
-            @test head.status == 200
-            @test !HTTP.hasheader(head, "Content-Length")
-            @test HTTP.header(HTTP.get("http://$HOST:$port$route"), "Content-Length") == string(sizeof(BODY_TEXT))
-        end
-
-        # Only HEAD is added: other methods on a GET-only route are still refused.
-        @test HTTP.request("POST", "http://$HOST:$port/plain"; status_exception = false).status == 405
-    end
-
-    @testset "a 405 carries Allow over the socket (#281)" begin
-        r = HTTP.request("DELETE", "http://$HOST:$port/plain"; status_exception = false)
-        @test r.status == 405
-        @test HTTP.header(r, "Allow") == "GET, HEAD"
-        # A HEAD to a 405 gets the same header: the write path drops only the body.
-        r = HTTP.request("HEAD", "http://$HOST:$port/h/empty-post"; status_exception = false)
-        @test r.status == 405
-        @test HTTP.header(r, "Allow") == "POST"
-    end
-
-    @testset "a streamed body reaches the client whole (#41)" begin
-        # This is the ONLY coverage of `_write_response_body!(::HTTP.Stream, ::HTTP.AbstractBody)`,
-        # and it has to be over a socket: in-process, `internalrequest` never reaches the write
-        # path at all, so a chunking bug there is invisible to every other assertion in the suite.
-        r = HTTP.get("http://$HOST:$port/stream")
-        @test r.status == 200
-        @test r.body == STREAM_BYTES
-        @test HTTP.header(r, "Content-Length") == string(length(STREAM_BYTES))
-        @test HTTP.header(r, "Accept-Ranges") == "bytes"
-
-        # Byte-identical to the buffered path -- the transport must not be observable in the body.
-        @test HTTP.get("http://$HOST:$port/buffered").body == STREAM_BYTES
-
-        # A streamed body is a CURSOR and is single-use, so each request must open its own. Three
-        # in a row catches a body accidentally shared across requests, which would truncate the
-        # second one, and a handle that is never released.
-        for _ in 1:3
+            # Interleave 304s (no body at all) with full downloads: if `adopt_stream_io!` failed to
+            # close the handle on the bodyless path, this is where descriptors would pile up.
+            for _ in 1:10
+                HTTP.get("http://$HOST:$port/stream", ["If-None-Match" => etag]; status_exception = false)
+            end
             @test HTTP.get("http://$HOST:$port/stream").body == STREAM_BYTES
         end
 
-        etag = HTTP.header(r, "ETag")
-        @test !isempty(etag)
-        cached = HTTP.get("http://$HOST:$port/stream", ["If-None-Match" => etag];
-                          status_exception = false)
-        @test cached.status == 304
-        @test isempty(cached.body)
-
-        ranged = HTTP.get("http://$HOST:$port/stream", ["Range" => "bytes=1000-1099"];
-                          status_exception = false)
-        @test ranged.status == 206
-        @test ranged.body == STREAM_BYTES[1001:1100]
-
-        # Interleave 304s (no body at all) with full downloads: if `adopt_stream_io!` failed to
-        # close the handle on the bodyless path, this is where descriptors would pile up.
-        for _ in 1:10
-            HTTP.get("http://$HOST:$port/stream", ["If-None-Match" => etag]; status_exception = false)
+        @testset "a large file streams by default and reaches the client whole (#588)" begin
+            for _ in 1:2
+                r = HTTP.get("http://$HOST:$port/large")
+                @test r.status == 200
+                @test r.body == LARGE_BYTES
+                @test HTTP.header(r, "Content-Length") == string(length(LARGE_BYTES))
+            end
+            last_kib = length(LARGE_BYTES) - 1023
+            ranged = HTTP.get("http://$HOST:$port/large", ["Range" => "bytes=$(last_kib - 1)-"];
+                              status_exception = false)
+            @test ranged.status == 206
+            @test ranged.body == LARGE_BYTES[last_kib:end]
         end
-        @test HTTP.get("http://$HOST:$port/stream").body == STREAM_BYTES
+    finally
+        Nitro.Core.terminate(ctx)
     end
-
-    @testset "a large file streams by default and reaches the client whole (#588)" begin
-        for _ in 1:2
-            r = HTTP.get("http://$HOST:$port/large")
-            @test r.status == 200
-            @test r.body == LARGE_BYTES
-            @test HTTP.header(r, "Content-Length") == string(length(LARGE_BYTES))
-        end
-        last_kib = length(LARGE_BYTES) - 1023
-        ranged = HTTP.get("http://$HOST:$port/large", ["Range" => "bytes=$(last_kib - 1)-"];
-                          status_exception = false)
-        @test ranged.status == 206
-        @test ranged.body == LARGE_BYTES[last_kib:end]
-    end
-finally
-    Nitro.Core.terminate(ctx)
 end
 
 end

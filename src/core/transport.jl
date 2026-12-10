@@ -287,6 +287,10 @@ function _peer_gone(stream::HTTP.Stream)::Bool
     return _peer_gone(conn)
 end
 
+# Nitro's own HTTP/1.1 loop (#1021 step 3): the request's socket, until its response is written.
+# After that the connection may already carry the next request, as under `serve` above.
+_peer_gone(peer::_H1Peer)::Bool = !(@atomic :acquire peer.ended) && _peer_gone(peer.tcp)
+
 function _peer_gone(conn::Reseau.TCP.Conn)::Bool
     pfd = conn.fd.pfd
     try
@@ -455,8 +459,9 @@ end
 # module-level `const` error response hand the same object to the writer again and again, and
 # writing the stored bytes — `BytesBody.data`, or a `String`/`Vector{UInt8}` body as-is — leaves
 # any cursor alone so they can. This method is the deliberate
-# opposite. An `HTTP.AbstractBody` that is not a `BytesBody` — `_SeekableResponseBody` from
-# `HTTP.servecontent(req, ::IO)`, or a `CallbackBody` — is a *cursor over a source*, not a buffer.
+# opposite. An `HTTP.AbstractBody` that is not a `BytesBody` — a streamed file (`Res.SeekableFileBody`,
+# which replaced `servecontent`'s `_SeekableResponseBody` in #1021 step 4), or a `CallbackBody` — is
+# a *cursor over a source*, not a buffer.
 # Reading it is the only way to send it, and a second send would produce a truncated body.
 #
 # That is not a violation of nitro-core §4; it is why §4 is phrased about SHARED responses. A
@@ -483,15 +488,16 @@ end
 # rather than a preference:
 #
 #   1. `body_read!`'s own docstring — "Returns `0` on EOF".
-#   2. Every concrete implementation returns 0 once exhausted: `_SeekableResponseBody` and
-#      `CallbackBody` both open with `body_closed(body) && return 0`, and `SSEStream` with
+#   2. Every concrete implementation returns 0 once exhausted: `SeekableFileBody` (and HTTP.jl's
+#      `_SeekableResponseBody` it was ported from) and `CallbackBody` both open with
+#      `body_closed(body) && return 0`, and `SSEStream` with
 #      `eof(buf) && return 0` — which blocks until a byte arrives or the stream closes AND drains.
 #   3. HTTP.jl's own `_write_response_body_to_stream!` is this exact loop, with no pre-check.
 #
 # The bug was latent rather than visible because `SSEStream` is the only body Nitro serves that can
 # hold bytes *after* reporting itself closed — its buffer is a `Base.BufferStream`, where `isopen`
 # flips on `close` while `eof` stays false until the queue drains. The others never reach the
-# pre-check in that state: `_SeekableResponseBody` and `CallbackBody` open `body_read!` with
+# pre-check in that state: `SeekableFileBody` and `CallbackBody` open `body_read!` with
 # `body_closed(body) && return 0`, so the two conditions agree, and `FixedLengthBody`/`EOFBody`
 # report 0 on exhaustion without ever setting `closed` at all — for which the short read is strictly
 # the more correct terminator. (`BytesBody`/`EmptyBody` are excluded by dispatch.)
@@ -637,15 +643,26 @@ function _write_fixed_body!(stream::HTTP.Stream, body::HTTP.AbstractBody,
         written == declared || error("streamed response body ended short of its Content-Length")
     catch err
         stream.response.close = true
-        if writing
-            @debug "Streamed response cut off: writing the response failed" exception=loggable(err)
-        else
-            @warn("Streamed response body failed; connection closed",
-                  exception = (loggable(err), catch_backtrace()), written, declared,
-                  head_sent = (@atomic :acquire stream.head_committed))
-            _mark_reported!(stream, err)
-        end
+        _streamed_body_failed(err, writing, written, declared, (@atomic :acquire stream.head_committed))
+        writing || _mark_reported!(stream, err)
         rethrow()
+    end
+    return nothing
+end
+
+# The record of a streamed body with a declared length that failed, for both servers: `serve`'s
+# `_write_fixed_body!` and Nitro's own loop (`_h1_stream_fixed!`, h1write.jl, #1021 step 4), so the
+# two write the same record by construction. A failed socket write (almost always the client going
+# away) at debug level; a producer error or a length mismatch, a server-side defect, as a warning.
+# Neither carries body bytes, the request target or the live exception (#613, #648). Called from
+# inside the `catch`, so `catch_backtrace()` is the failure's.
+@noinline function _streamed_body_failed(@nospecialize(err), writing::Bool, written::Int64, declared::Int64,
+                                         head_sent::Bool)::Nothing
+    if writing
+        @debug "Streamed response cut off: writing the response failed" exception=loggable(err)
+    else
+        @warn("Streamed response body failed; connection closed",
+              exception = (loggable(err), catch_backtrace()), written, declared, head_sent)
     end
     return nothing
 end
@@ -925,12 +942,13 @@ end
 # debug detail, never an application error with a backtrace.
 
 # The connection a WebSocket takes over: the request's `HTTP.Stream` under `serve`, its `H1Conn` on
-# Nitro's own loop (`_H1_CONN_KEY`), or `nothing` (an `internalrequest`, which has no socket).
+# Nitro's own loop (carried by the request's `_H1Peer` under `_H1_CONN_KEY`), or `nothing` (an
+# `internalrequest`, which has no socket).
 function _ws_transport(req::HTTP.Request)
     stream = get(req.context, :stream, nothing)
     stream isa HTTP.Stream && return stream
-    conn = get(req.context, _H1_CONN_KEY, nothing)
-    conn isa H1Conn && return conn
+    peer = get(req.context, _H1_CONN_KEY, nothing)
+    peer isa _H1Peer && return peer.conn::H1Conn
     return nothing
 end
 
@@ -1508,9 +1526,9 @@ end
 # is written to the request, and no timer or task is started: a check compares the clock with
 # `deadline_ns` (`_request_reason`).
 #
-# `peer` is what the disconnect probe asks: the request's `HTTP.Stream` under `serve`, the
-# connection's socket under Nitro's own HTTP/1.1 loop (#1021 step 3).
-function _arm_deadline!(req::HTTP.Request, peer::Union{HTTP.Stream, Reseau.TCP.Conn},
+# `peer` is what the disconnect probe asks: the request's `HTTP.Stream` under `serve`, the request's
+# `_H1Peer` under Nitro's own HTTP/1.1 loop (#1021 step 3).
+function _arm_deadline!(req::HTTP.Request, peer::Union{HTTP.Stream, _H1Peer},
                         shutting_down::Constants.ShutdownSignal, deadline_ns::UInt64)::CancelToken
     state = CancelToken(shutting_down, peer, deadline_ns)
     req.context[REQUEST_CANCEL_STATE_KEY] = state

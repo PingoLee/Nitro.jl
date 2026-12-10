@@ -21,9 +21,15 @@ P = typeof(NC._pipeline_for(app))
        filter(!typed, collect(fieldtypes(NC.H1RequestTask{P, NC.Types.EmptyRequest})))) ==
       (NC.H1RequestTask{P, NC.Types.EmptyRequest}, [])
 # #1021 step 3: the request's cancellation token holds what the disconnect probe asks, a small union
-# of concrete types (the stream under `serve`, the socket under Nitro's loop), and the server
-# handle holds either server behind its one concrete type.
-@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC.Reseau.TCP.Conn}
+# of concrete types (the stream under `serve`, the request's `_H1Peer` under Nitro's loop: its
+# socket and its end), and the server handle holds either server behind its one concrete type.
+@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC._H1Peer}
+# The peer's fields are concrete but `conn`, the connection a WebSocket upgrade takes (#1021 step 5),
+# typed `AbstractH1Conn` because `H1Conn` is defined after the peer; its one reader asserts it back.
+@test (NC._H1Peer, filter(!typed, collect(fieldtypes(NC._H1Peer)))) == (NC._H1Peer, [NC.Types.AbstractH1Conn])
+@test fieldtype(NC._H1Peer, :conn) === NC.Types.AbstractH1Conn
+@test NC.H1Conn <: NC.Types.AbstractH1Conn && isconcretetype(NC.H1Conn)
+@test fieldtype(NC._H1Peer, :tcp) === NC.Reseau.TCP.Conn      # the probe's read stays concrete
 @test (NC._H1Lifecycle, filter(!typed, collect(fieldtypes(NC._H1Lifecycle)))) == (NC._H1Lifecycle, [])
 @test isconcretetype(NC.AppContext.ServerHandle)
 @test fieldtype(NC.AppContext.ServerHandle, :server) == Union{NC.HTTP.Server, NC.Types.AbstractH1Server}
@@ -39,8 +45,8 @@ const T = NC.Types
 const U = NC.Util
 C, R, O = NC.H1Conn, NC._H1Request, NC.H1Options
 # The write, for every body type `Types.with_response` dispatches over, and for a pipeline value
-# that is not a response. A streamed file and an SSE stream are answered 500 (#1021 step 4), still
-# statically.
+# that is not a response. A streamed file (Nitro's `SeekableFileBody`) and an SSE stream are written
+# over the connection since #1021 step 4 (`_h1_send_streamed!`), still with no dynamic call.
 for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
           T.StreamedFileBody, HTTP.SSEStream)
     @test (B, dynamic_calls(NC._h1_send!, (HTTP.Response{B}, C, R, O))) == (B, String[])
@@ -50,6 +56,21 @@ for (B, V) in ((String, Base.CodeUnits{UInt8, String}), (Vector{UInt8}, Vector{U
                (HTTP.EmptyBody, Vector{UInt8}), (HTTP.BytesBody{T.RangeBytes}, T.RangeBytes))
     @test (B, dynamic_calls(NC._h1_write_response!, (C, HTTP.Response{B}, V, R))) == (B, String[])
 end
+# The streamed bodies' writers (#1021 step 4), and the head they share with the in-memory write,
+# each behind the check that a method compiles for the signature (a drifted one fails, not passes).
+compiles(f, types) = length(code_typed(f, types)) == 1
+@test T.StreamedFileBody === NC.Res.SeekableFileBody{IOStream}
+for B in (T.StreamedFileBody, HTTP.SSEStream)
+    @test compiles(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))
+    @test (B, dynamic_calls(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))) == (B, String[])
+    @test compiles(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))
+    @test (B, dynamic_calls(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))) == (B, String[])
+end
+for B in (String, T.StreamedFileBody, HTTP.SSEStream)
+    @test compiles(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))
+    @test (B, dynamic_calls(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))) == (B, String[])
+end
+@test (NC._H1Framing, filter(!isconcretetype, collect(fieldtypes(NC._H1Framing)))) == (NC._H1Framing, [])
 # A body over the write piece, in rooted pieces (#1021 step 2).
 for V in (Base.CodeUnits{UInt8, String}, Vector{UInt8}, T.RangeBytes)
     @test (V, dynamic_calls(NC._h1_write_body!, (NC.Reseau.TCP.Conn, V))) == (V, String[])
@@ -104,6 +125,9 @@ end
 # The disconnect probe on the loop's socket, through the token a handler polls (row 9).
 @test isempty(dynamic_calls(NC._request_reason, (NC.CancelToken,)))
 @test isempty(dynamic_calls(NC._peer_gone, (NC.Reseau.TCP.Conn,)))
+@test isempty(dynamic_calls(NC._peer_gone, (NC._H1Peer,)))
+# The upgrade's read of the connection out of the peer is an assertion, not a dynamic call.
+@test isempty(dynamic_calls(NC._ws_transport, (NC.Types.EmptyRequest,)))
 @test isempty(dynamic_calls(NC._peer_gone, (C,)))
 # The shutdown path the handle calls (`_shutdown_server`, through the shims in a trimmed build).
 for f in (NC.AppContext._graceful_close, NC.AppContext._force_close, isopen, wait, NC._h1_close_idle!)

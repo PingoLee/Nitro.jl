@@ -10,6 +10,8 @@ using Dates
 using Base: @kwdef
 using DataStructures: CircularDeque
 using ..Util
+# For `StreamedFileBody` (src/routeendpoint.jl): Nitro's own file body, `Res.SeekableFileBody`.
+import ..Res
 using ..Util: BoundedLRU, _count_one, _locked, _trimmed_request_failure
 using ..Errors: ValidationError, StoreInterfaceError, ValidatorFault, SessionStoreFault,
     implements_contract_method, store_contract_error, is_unrecoverable, loggable, LoggedException
@@ -33,6 +35,12 @@ const Server = HTTP.Server
 # exported; the one subtype is `H1Server`, and the handle's calls on it go through the trimmed
 # build's shims as `HTTP.Server`'s do (docs/design/juliac-trim.md §3.3).
 abstract type AbstractH1Server end
+
+# The supertype of Nitro's own HTTP/1.1 connection, `H1Conn` (src/core/h1conn.jl), for the same
+# reason: a request's `_H1Peer` (src/core/request.jl, included before `H1Conn` is defined) carries
+# the connection a WebSocket upgrade takes (#1021 step 5). Internal; the one subtype is `H1Conn`, and
+# its one reader asserts it back (`_ws_transport`).
+abstract type AbstractH1Conn end
 
 # The one router type an `App` holds: Nitro's own route tree (#966), concrete (#625;
 # docs/design/juliac-trim.md §3.1). The miss answers are `App(not_found = …, method_not_allowed = …)`,

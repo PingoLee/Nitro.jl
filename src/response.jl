@@ -223,6 +223,96 @@ function adopt_stream_io!(response::HTTP.Response, io::IO)
 end
 
 """
+    SeekableFileBody{I<:IO}
+
+A file's bytes, or one range of them, read as the response is written: `remaining` bytes from `io`'s
+current position. `owns_io` says whether closing the body closes `io`. Reading it to the end closes
+it, as HTTP.jl's `_SeekableResponseBody` does (ported from HTTP 2.16's `src/http_server_files.jl`,
+MIT, notice in LICENSE.md).
+
+The body of every streamed file Nitro serves since #1021 step 4 (`Types.StreamedFileBody` is
+`SeekableFileBody{IOStream}`): a mount's file over its `stream_threshold` and `Res.file(req, path)`
+streamed, through `adopt_file_body`. It replaced HTTP.jl's
+private `_SeekableResponseBody`, so Nitro names no private body type of HTTP.jl's for files.
+"""
+mutable struct SeekableFileBody{I<:IO} <: HTTP.AbstractBody
+    io::I
+    remaining::Int64
+    owns_io::Bool
+    @atomic closed::Bool
+end
+
+HTTP.body_closed(body::SeekableFileBody)::Bool = @atomic :acquire body.closed
+
+function HTTP.body_read!(body::SeekableFileBody, dst::Vector{UInt8})::Int
+    HTTP.body_closed(body) && return 0
+    isempty(dst) && return 0
+    if body.remaining <= 0
+        HTTP.body_close!(body)
+        return 0
+    end
+    n = readbytes!(body.io, dst, Int(min(Int64(length(dst)), body.remaining)))
+    body.remaining -= n
+    (n == 0 || body.remaining <= 0) && HTTP.body_close!(body)
+    return n
+end
+
+function HTTP.body_close!(body::SeekableFileBody)::Nothing
+    # One closer wins, so two concurrent closes never both close the handle.
+    (@atomicswap body.closed = true) && return nothing
+    if body.owns_io
+        try
+            close(body.io)
+        catch err
+            err isa InterruptException && rethrow()
+        end
+    end
+    return nothing
+end
+
+"""
+    adopt_file_body(response, io::IOStream) -> response
+
+`HTTP.servecontent(req, io)`'s answer for a file, with the file handle handed over: a `200` or `206`
+gets Nitro's own `SeekableFileBody` in place of HTTP.jl's
+private body, owning `io`, so the handle is closed once the body is drained or released; a `304`,
+`412` or `416` carries no body, and `io` is closed at once (`adopt_stream_io!`'s rule).
+
+`servecontent` still decides everything else: the preconditions, the range, the headers, the status
+and the length. Only the body object changes, and it reads the same bytes: the whole file from its
+start for a `200`, `content_length` bytes from the start its `Content-Range` names for a `206`. The
+response is rebuilt field for field around it (its headers are `servecontent`'s own, freshly built
+for this call, so nothing is shared with another response), since `HTTP.Response{B}` cannot change
+`B`. test/filebody_tests.jl holds the result to `servecontent`'s, byte for byte, for every
+precondition and range.
+"""
+function adopt_file_body(response::HTTP.Response, io::IOStream)
+    body = response.body
+    if !(body isa HTTP.AbstractBody) || body isa HTTP.EmptyBody || body isa HTTP.BytesBody
+        close(io)
+        return response
+    end
+    remaining = Int64(response.content_length)
+    if response.status == 206
+        seek(io, _content_range_start(HTTP.header(response, "Content-Range")))
+    else
+        seekstart(io)
+    end
+    fb = SeekableFileBody{IOStream}(io, remaining, true, false)
+    return HTTP.Response{SeekableFileBody{IOStream}}(response.status, response.reason, response.headers,
+        response.trailers, fb, response.content_length, response.proto_major, response.proto_minor,
+        response.close, response.request, response.request_url, response.previous, response.redirect_count)
+end
+
+# The first byte of a `206`'s `Content-Range: bytes <first>-<last>/<total>`, as `servecontent` writes it.
+function _content_range_start(value::AbstractString)::Int64
+    startswith(value, "bytes ") || throw(ArgumentError("not a byte Content-Range: $(repr(value))"))
+    dash = findfirst(isequal('-'), value)
+    dash === nothing && throw(ArgumentError("not a byte Content-Range: $(repr(value))"))
+    return parse(Int64, SubString(value, 7, prevind(value, dash)))
+end
+
+"""
     json(data; status=200, headers=[])
 
 Return an HTTP.Response with the provided data serialized to JSON and the Content-Type header set to application/json.
@@ -430,8 +520,8 @@ function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filen
             resp = HTTP.servecontent(req, io; modtime = modtime,
                                      content_type = file_content_type(path), etag = tag,
                                      headers = extra, allow_ranges = allow_ranges)
-            adopt_stream_io!(resp, io)
-            return apply_headers!(resp, headers)
+            # Nitro's own file body, owning the handle (#1021 step 4); no body closes it.
+            return apply_headers!(adopt_file_body(resp, io), headers)
         catch
             close(io)
             rethrow()

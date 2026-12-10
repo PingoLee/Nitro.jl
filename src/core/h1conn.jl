@@ -148,7 +148,7 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
   more and closes it once the handler returns. Both are written on the request's task while the
   connection's task waits for it.
 """
-mutable struct H1Conn
+mutable struct H1Conn <: Types.AbstractH1Conn
     const tcp::Reseau.TCP.Conn
     const buf::Vector{UInt8}
     lo::Int

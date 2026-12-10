@@ -111,6 +111,7 @@ end
 struct _H1Lifecycle
     adm::Nullable{_Admission}
     deadline::Nullable{CancelToken}
+    peer::_H1Peer
 end
 
 struct H1RequestTask{P, Q} <: Function
@@ -472,9 +473,10 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
                                  head.major, head.minor, head.close, HTTP.RequestContext())
         setip!(req, c.ip)
-        # The connection: its socket for a lazily created cancellation token's disconnect probe
-        # (`_cancel_state`), and itself for a WebSocket upgrade.
-        req.context[_H1_CONN_KEY] = c
+        # The socket for a cancellation token's disconnect probe, the request's end (`_cancel_state`,
+        # `_ended`), and the connection for a WebSocket upgrade: one entry, written once.
+        peer = _H1Peer(c, c.tcp)
+        req.context[_H1_CONN_KEY] = peer
         # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
         if opts.max_upgraded_connections > 0
             a = adm::_Admission
@@ -482,10 +484,10 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
             req.context[_ADMISSION_KEY] = a
         end
         deadline = opts.handler_timeout_ns > 0 ?
-            _arm_deadline!(req, c.tcp, opts.shutting_down, started_ns + UInt64(opts.handler_timeout_ns)) :
+            _arm_deadline!(req, peer, opts.shutting_down, started_ns + UInt64(opts.handler_timeout_ns)) :
             nothing
         c.requests += 1
-        return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline))
+        return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline, peer))
     finally
         adm === nothing || _release_request_slot!(adm)
     end
@@ -560,16 +562,12 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         deadline === nothing || _disarm_deadline!(deadline)
         # A `cancel_token(req)` a task still holds reads `:completed` from now on, on every path,
         # as an `internalrequest`'s does (#662): this request has no `HTTP.Stream` whose
-        # `write_closed` would say so.
-        # One made after it, by a task that asks only then, is born ended: the socket the probe
-        # would ask is the connection's, which carries the next request now, and under `serve` such
-        # a token reads its stream's `write_closed`. Nothing is allocated for it here.
-        state = Base.get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
-        if state isa CancelToken
-            _mark_ended!(state)
-        else
-            req.context[_H1_CONN_KEY] = _REQUEST_ENDED
-        end
+        # `write_closed` would say so, and its peer's `ended` does instead (`_ended`).
+        # One made after it, by a task that asks only then, is born ended for the same reason: the
+        # socket the probe would ask is the connection's, which carries the next request now, and
+        # under `serve` such a token reads its stream's `write_closed`. No `req.context` lookup or
+        # write here: a release store on the request's own peer.
+        @atomic :release life.peer.ended = true
     end
 end
 
@@ -624,10 +622,10 @@ function _ws_disarm_deadline!(req::HTTP.Request, ::H1Conn)::Nothing
     return nothing
 end
 
-# The write under a request cap: a streaming body with no declared length gives its slot back
-# before a write that can last as long as the client stays connected (#298, `_send_response!`'s
-# rule, and only for a response that carries a body). Nitro's loop answers those bodies `500` until
-# #1021 step 4 writes them, so this is the hook that step keeps.
+# The write under a request cap: a streaming body with no declared length (an `SSEStream`) gives its
+# slot back before a write that can last as long as the client stays connected (#298,
+# `_send_response!`'s rule, and only for a response that carries a body). A streamed file declares
+# its length and keeps its slot until its last chunk is written, as under `serve` (#1021 step 4).
 function _h1_send_admitted!(produced::HTTP.Response, c::H1Conn, rq::_H1Request, opts::H1Options,
                             adm::_Admission)::Bool
     !rq.is_head && _h1_body_allowed(produced.status) && _releases_slot_early(produced) &&
@@ -641,6 +639,15 @@ end
 # not specialized on the caught value, so the request task's own code stays free of dynamic calls.
 @noinline function _h1_report_escaped(@nospecialize(err))::Nothing
     @error("Request failed outside the error handler", exception = (loggable(err), catch_backtrace()))
+    Types._trimmed_failure("a request", err)
+    return nothing
+end
+
+# The same record with whether the response's head was already on the wire, as `_report_escaped!`
+# writes it: a streamed body that failed (`_h1_send_streamed!`, #1021 step 4).
+@noinline function _h1_report_escaped(@nospecialize(err), head_sent::Bool)::Nothing
+    @error("Request failed outside the error handler", exception = (loggable(err), catch_backtrace()),
+           head_sent = head_sent)
     Types._trimmed_failure("a request", err)
     return nothing
 end

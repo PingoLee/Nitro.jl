@@ -543,6 +543,23 @@ const CANCEL_PROBE_INTERVAL_NS = UInt64(10_000_000)
 # `req.context`, an unsynchronized `Dict`: hence "call `cancel_reason(req)` from the handler's
 # task". Holding the state itself (`cancel_token(req)`, #662) needs no such lookup, so any task
 # may read it.
+# Nitro's own HTTP/1.1 loop (#1021 step 3): what a request's token probes (the connection's socket),
+# and whether the request has been answered. One per request, written once under `_H1_CONN_KEY`.
+# The loop sets `ended` once the response is written, on every path (`_h1_handle`), so a token
+# made before that and one made after both read `:completed` without a second write to
+# `req.context`: an operation that showed in the loop's 8,1 c=500 throughput (step 3's cost).
+#
+# `conn` is the connection itself, for a WebSocket upgrade, which takes it (#1021 step 5:
+# `_ws_transport`, `_ws_commit!`, `_ws_buffered!`). Typed abstractly because `H1Conn` is defined
+# after this file; its one reader asserts it back to `H1Conn`. The probe reads `tcp`, concrete, so
+# the token's path never touches `conn`.
+mutable struct _H1Peer
+    const conn    :: Types.AbstractH1Conn
+    const tcp     :: Reseau.TCP.Conn
+    @atomic ended :: Bool
+end
+_H1Peer(conn::Types.AbstractH1Conn, tcp::Reseau.TCP.Conn) = _H1Peer(conn, tcp, false)
+
 """
     Nitro.CancelToken
 
@@ -564,20 +581,21 @@ mutable struct CancelToken
     # Set by `internalrequest` once its pipeline has returned: the end of a request with no stream.
     # A request `serve` serves ends at its stream's `write_closed`, which HTTP sets when the response
     # is written (`_ended`), so that path writes nothing here. Nitro's own HTTP/1.1 loop (#1021) has
-    # no stream, and sets this once the response is written, on every path (`_h1_handle`).
+    # no stream: its end is its `_H1Peer`'s `ended`, which the loop sets once the response is written.
     @atomic ended         :: Bool
     # The signal of the server run that is handling this request (`RequestScope`), captured when
     # the state is created: the run's signal, not whatever scope a later call happens to run in.
     const shutting_down   :: Constants.ShutdownSignal
     # What the disconnect probe asks (#466): the request's `HTTP.Stream` under `serve`, the
-    # connection's Reseau socket under Nitro's own HTTP/1.1 loop (#1021 step 3, which holds no
-    # stream; `_peer_gone` has a method for each), and `nothing` for a request with no socket of its
-    # own (`internalrequest`). A small union of concrete types; the `HTTP.Stream` member goes when
-    # `serve` switches to the new loop (#1021 step 9).
-    const peer            :: Union{Nothing, HTTP.Stream, Reseau.TCP.Conn}
+    # request's `_H1Peer` (the connection's Reseau socket and the request's end) under Nitro's own
+    # HTTP/1.1 loop (#1021 step 3, which holds no stream; `_peer_gone` has a method for each), and
+    # `nothing` for a request with no socket of its own (`internalrequest`). A small union of
+    # concrete types; the `HTTP.Stream` member goes when `serve` switches to the new loop (#1021
+    # step 9).
+    const peer            :: Union{Nothing, HTTP.Stream, _H1Peer}
 end
 
-CancelToken(shutting_down::Constants.ShutdownSignal, peer::Union{Nothing, HTTP.Stream, Reseau.TCP.Conn},
+CancelToken(shutting_down::Constants.ShutdownSignal, peer::Union{Nothing, HTTP.Stream, _H1Peer},
              deadline_ns::UInt64 = zero(UInt64)) =
     CancelToken(:none, zero(UInt64), deadline_ns, false, shutting_down, peer)
 
@@ -596,34 +614,31 @@ Base.show(io::IO, ::MIME"text/plain", token::CancelToken) = show(io, token)
 # storing `nothing` under the key (`RequestContext` has no `delete!`), and anything but a state
 # there means "none yet".
 #
-# The peer is the request's `HTTP.Stream` under `serve`, or the connection's socket under Nitro's own
-# HTTP/1.1 loop (#1021 step 3), which writes it under `_H1_CONN_KEY` on every request: one `Dict`
-# write, as `serve`'s `:stream` is.
+# The peer is the request's `HTTP.Stream` under `serve`, or its `_H1Peer` under Nitro's own HTTP/1.1
+# loop (#1021 step 3), which writes it under `_H1_CONN_KEY` on every request: one `Dict` write, as
+# `serve`'s `:stream` is. A request the loop has already answered has `ended` set in that peer, so
+# its token is born `:completed` (`_ended`), with nothing written here to say so.
 function _cancel_state(req::HTTP.Request)::CancelToken
     ctx = req.context
     existing = Base.get(ctx, REQUEST_CANCEL_STATE_KEY, nothing)
     existing isa CancelToken && return existing
     state = CancelToken(Constants.REQUEST_SCOPE[].shutting_down, _request_peer(ctx))
-    # A request Nitro's own loop has already answered: its token is born ended (`_h1_handle`).
-    Base.get(ctx, _H1_CONN_KEY, nothing) isa _RequestEnded && _mark_ended!(state)
     ctx[REQUEST_CANCEL_STATE_KEY] = state
     return state
 end
 
 # `req.context` key under which Nitro's own HTTP/1.1 loop (#1021 step 3) hands the request its
-# connection (`H1Conn`): the Reseau socket for the disconnect probe behind a lazily created token,
-# and the connection a WebSocket upgrade takes (#1021 step 5). Internal.
-# Once the response is written, the loop replaces it with `_REQUEST_ENDED`, so a token created
-# after that reads `:completed`, as one under `serve` does from its stream's `write_closed`.
+# `_H1Peer`: the connection's Reseau socket, for the disconnect probe behind a lazily created token,
+# the request's end, so a token created after the response reads `:completed`, as one under
+# `serve` does from its stream's `write_closed`, and the connection a WebSocket upgrade takes
+# (#1021 step 5). Internal.
 const _H1_CONN_KEY = :__nitro_h1_conn
-struct _RequestEnded end
-const _REQUEST_ENDED = _RequestEnded()
 
-function _request_peer(ctx)::Union{Nothing, HTTP.Stream, Reseau.TCP.Conn}
+function _request_peer(ctx)::Union{Nothing, HTTP.Stream, _H1Peer}
     stream = Base.get(ctx, :stream, nothing)
     stream isa HTTP.Stream && return stream
-    conn = Base.get(ctx, _H1_CONN_KEY, nothing)
-    conn isa H1Conn && return conn.tcp
+    peer = Base.get(ctx, _H1_CONN_KEY, nothing)
+    peer isa _H1Peer && return peer
     return nothing
 end
 
@@ -645,7 +660,9 @@ end
 function _ended(state::CancelToken)::Bool
     (@atomic state.ended) && return true
     stream = state.peer
-    # Nitro's own loop's socket, or no socket: `ended` above is the whole answer.
+    # Nitro's own loop: the request's end is its peer's.
+    stream isa _H1Peer && return @atomic :acquire stream.ended
+    # No socket: `ended` above is the whole answer.
     stream isa HTTP.Stream || return false
     (@atomic :acquire stream.write_closed) || return false
     return !_upgraded(stream)

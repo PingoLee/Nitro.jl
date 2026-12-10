@@ -270,7 +270,7 @@ using Nitro: HTTP
 
 # A handler that keeps its request and asks nothing: the token is made only after the response, by
 # the test, as a task the handler spawned could. Under `serve` it reads the stream's `write_closed`;
-# on Nitro's loop the request is marked answered (`_REQUEST_ENDED`), since the socket the probe
+# on Nitro's loop the request is marked answered (its `_H1Peer`'s `ended`), since the socket the probe
 # would ask now carries the connection's next request.
 kept = Ref{Any}(nothing)
 keep(req) = (kept[] = req; Res.send("kept"))
