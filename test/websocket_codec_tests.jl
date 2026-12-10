@@ -55,16 +55,29 @@ const CLOSE_OK = closeframe(1000)
 
 # What a client reads back: each server frame, unmasked, until the connection ends. Returns the
 # echoed messages (data frames reassembled) and the close code (`nothing` if none came).
-function read_server(sock; limit = 8.0)
+#
+# The reader starts right after the handshake, before the client writes, and runs until the
+# connection ends: a server that closes while the client is still writing (a bad frame early in a
+# sliced case) answers what follows with a reset, and on Windows a reset discards whatever the
+# client had not read yet, the close frame included. Read as it arrives, the close frame is in
+# `buf` before that can happen. (Seen on windows-latest at 2 threads, against both servers.)
+function start_reader(sock)
     buf = UInt8[]
+    lk = ReentrantLock()
     reader = @async try
         while !eof(sock)
-            append!(buf, readavailable(sock))
+            chunk = readavailable(sock)
+            @lock lk append!(buf, chunk)
         end
     catch
     end
-    timedwait(() -> istaskdone(reader), limit; pollint = 0.01)
-    istaskdone(reader) || close(sock)
+    return reader, buf, lk
+end
+
+# Whether the server has sent its close frame yet.
+saw_close(buf, lk) = @lock lk parse_server(copy(buf))[2] !== nothing
+
+function parse_server(buf::Vector{UInt8})
     i = 1
     msgs = Any[]
     code = nothing
@@ -75,8 +88,10 @@ function read_server(sock; limit = 8.0)
         n = Int(b2 & 0x7f)
         j = i + 2
         if n == 126
+            j + 1 <= length(buf) || break            # a header not all here yet
             n = (Int(buf[j]) << 8) | Int(buf[j+1]); j += 2
         elseif n == 127
+            j + 7 <= length(buf) || break
             n = 0
             for k in 0:7
                 n = (n << 8) | Int(buf[j+k])
@@ -109,9 +124,12 @@ function run_case(port, log::Channel, bytes::Vector{UInt8}; sliced = false)
         write(sock, handshake(port))
         head = readuntil(sock, "\r\n\r\n")
         startswith(head, "HTTP/1.1 101") || return (:no_upgrade, head)
+        reader, buf, lk = start_reader(sock)
         if sliced
             i = 1
             while i <= length(bytes)
+                # The server has answered with its close: what follows would only meet a reset.
+                (istaskdone(reader) || saw_close(buf, lk)) && break
                 k = min(length(bytes), i + 6)
                 try
                     write(sock, bytes[i:k]); flush(sock)
@@ -126,7 +144,9 @@ function run_case(port, log::Channel, bytes::Vector{UInt8}; sliced = false)
             catch
             end
         end
-        _, code = read_server(sock)
+        timedwait(() -> istaskdone(reader), 8.0; pollint = 0.01)
+        istaskdone(reader) || close(sock)
+        _, code = @lock lk parse_server(copy(buf))
         received = timedwait(() -> isready(log), 10.0; pollint = 0.005) === :ok ? take!(log) : :handler_did_not_end
         return (received, code)
     finally
