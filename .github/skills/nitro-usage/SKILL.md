@@ -198,6 +198,11 @@ The bare names `text`, `json` and `binary` are **request-body parsers**, not bui
 Returning a raw `Dict` or `String` from a handler works (auto-formatted to JSON / `text/plain`) and
 is **safe**, but prefer a builder so status and content type are explicit rather than inferred.
 
+**WebSockets.** A `method = "WEBSOCKET"` route's handler takes `ws::WebSocket` — Nitro's own type,
+not `HTTP.WebSockets.WebSocket` — and calls its functions qualified: `Nitro.WebSockets.send(ws, msg)`,
+`Nitro.WebSockets.receive(ws)`, `ping`, `pong`, `close(ws)`, `for msg in ws`. A connection that ends
+without a normal close throws `WebSocketError`. Only a client (a test's) uses `HTTP.WebSockets.open`.
+
 **Two defaults worth knowing**, because both differ from what older code did: `Res.file` serves
 **inline** unless you ask for a disposition, and `Res.redirect` is **302**, not 307.
 
