@@ -287,6 +287,10 @@ function _peer_gone(stream::HTTP.Stream)::Bool
     return _peer_gone(conn)
 end
 
+# Nitro's own HTTP/1.1 loop (#1021 step 3): the request's socket, until its response is written.
+# After that the connection may already carry the next request, as under `serve` above.
+_peer_gone(peer::_H1Peer)::Bool = !(@atomic :acquire peer.ended) && _peer_gone(peer.tcp)
+
 function _peer_gone(conn::Reseau.TCP.Conn)::Bool
     pfd = conn.fd.pfd
     try
@@ -1420,9 +1424,9 @@ end
 # is written to the request, and no timer or task is started: a check compares the clock with
 # `deadline_ns` (`_request_reason`).
 #
-# `peer` is what the disconnect probe asks: the request's `HTTP.Stream` under `serve`, the
-# connection's socket under Nitro's own HTTP/1.1 loop (#1021 step 3).
-function _arm_deadline!(req::HTTP.Request, peer::Union{HTTP.Stream, Reseau.TCP.Conn},
+# `peer` is what the disconnect probe asks: the request's `HTTP.Stream` under `serve`, the request's
+# `_H1Peer` under Nitro's own HTTP/1.1 loop (#1021 step 3).
+function _arm_deadline!(req::HTTP.Request, peer::Union{HTTP.Stream, _H1Peer},
                         shutting_down::Constants.ShutdownSignal, deadline_ns::UInt64)::CancelToken
     state = CancelToken(shutting_down, peer, deadline_ns)
     req.context[REQUEST_CANCEL_STATE_KEY] = state

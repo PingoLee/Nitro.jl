@@ -21,9 +21,10 @@ P = typeof(NC._pipeline_for(app))
        filter(!typed, collect(fieldtypes(NC.H1RequestTask{P, NC.Types.EmptyRequest})))) ==
       (NC.H1RequestTask{P, NC.Types.EmptyRequest}, [])
 # #1021 step 3: the request's cancellation token holds what the disconnect probe asks, a small union
-# of concrete types (the stream under `serve`, the socket under Nitro's loop), and the server
-# handle holds either server behind its one concrete type.
-@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC.Reseau.TCP.Conn}
+# of concrete types (the stream under `serve`, the request's `_H1Peer` under Nitro's loop: its
+# socket and its end), and the server handle holds either server behind its one concrete type.
+@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC._H1Peer}
+@test (NC._H1Peer, filter(!typed, collect(fieldtypes(NC._H1Peer)))) == (NC._H1Peer, [])
 @test (NC._H1Lifecycle, filter(!typed, collect(fieldtypes(NC._H1Lifecycle)))) == (NC._H1Lifecycle, [])
 @test isconcretetype(NC.AppContext.ServerHandle)
 @test fieldtype(NC.AppContext.ServerHandle, :server) == Union{NC.HTTP.Server, NC.Types.AbstractH1Server}
@@ -119,6 +120,7 @@ end
 # The disconnect probe on the loop's socket, through the token a handler polls (row 9).
 @test isempty(dynamic_calls(NC._request_reason, (NC.CancelToken,)))
 @test isempty(dynamic_calls(NC._peer_gone, (NC.Reseau.TCP.Conn,)))
+@test isempty(dynamic_calls(NC._peer_gone, (NC._H1Peer,)))
 @test isempty(dynamic_calls(NC._peer_gone, (C,)))
 # The shutdown path the handle calls (`_shutdown_server`, through the shims in a trimmed build).
 for f in (NC.AppContext._graceful_close, NC.AppContext._force_close, isopen, wait, NC._h1_close_idle!)
