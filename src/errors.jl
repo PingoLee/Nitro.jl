@@ -725,7 +725,11 @@ The drain of Nitro's own HTTP/1.1 loop (`_h1_close_listener!`, `_h1_close_idle!`
 `AppContext._force_close` in `src/core/h1server.jl`, #1021 step 3) is shutdown code too: each catch
 wraps one socket `close`, rethrows only the interrupt, and swallows the rest, as HTTP.jl's own
 `close`/`forceclose` do there (`@try_ignore`). A socket that will not close costs nothing the drain
-can act on, and must not stop it closing the others.
+can act on, and must not stop it closing the others. The loop's lingering close
+(`_h1_close_lingering!` in `src/core/h1conn.jl`, #1027) is group 1: one catch around a half-close, a
+read-deadline setter and a `readbytes!` loop that discards bytes, scan-based. It rethrows only the
+interrupt, since a reset, a passed deadline or a socket `_force_close` closed underneath all mean the
+same thing there: the linger is over, and the connection closes.
 
 `src/middleware/extract_ip.jl` uses the predicate despite belonging to group 1, for consistency
 within a file this change already touched.

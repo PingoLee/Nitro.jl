@@ -493,3 +493,233 @@ upgrade = ["Upgrade" => "websocket", "Connection" => "Upgrade", "Sec-WebSocket-V
 # Not an upgrade: the documented 426/400, as before (#384).
 @test Nitro.internalrequest(app, HTTP.Request("GET", "/ws")).status == 426
 end
+
+@testitem "HTTP/1.1 server: the lingering close, on every path where the client may still be sending (#1027)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+using Sockets
+
+# A connection closed with unread input is reset by the kernel, and a reset can make the client drop
+# a response it had received but not read (Windows does so at once). Nitro's loop half-closes, then
+# reads and discards until the client's EOF or its bounds (`_h1_close_lingering!`), then closes.
+H = "Host: localhost\r\n"
+wait_for(f; limit = 10.0) = timedwait(f, limit; pollint = 0.005) === :ok
+
+"`/ok` counts itself; `/slow` answers after 0.3 s, so a test can see its connection registered."
+function linger_app(hits::Threads.Atomic{Int})
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "",
+        Nitro.path("/ok", req -> (Threads.atomic_add!(hits, 1); "ok"); method = "GET"),
+        Nitro.path("/slow", req -> (sleep(0.3); "slow"); method = "GET"))
+    return app
+end
+
+"""
+Read everything until the server's end, from before the first write: `(bytes, how, at)`, where `how`
+is `:eof` for a clean close and `:reset` for a failed read, and `at` is when the read ended.
+"""
+function start_reader(sock)
+    seen = IOBuffer()
+    at = Ref(0.0)
+    task = @async try
+        while true
+            chunk = readavailable(sock)
+            isempty(chunk) && break
+            write(seen, chunk)
+        end
+        at[] = time()
+        (String(take!(seen)), :eof)
+    catch
+        at[] = time()
+        (String(take!(seen)), :reset)
+    end
+    yield()
+    return task, at
+end
+read_result(task) = wait_for(() -> istaskdone(task); limit = 15.0) ? fetch(task) : ("", :timeout)
+
+"The one connection a loop serves, once it is registered."
+function the_conn(h1)
+    wait_for(() -> NC._h1_open_connections(h1) == 1) || return nothing
+    lock(h1.lock) do
+        isempty(h1.conns) ? nothing : first(h1.conns)
+    end
+end
+
+"Write `chunk` until the connection fails or `stop[]`, `pause` seconds apart."
+function start_sender(sock, chunk; stop::Threads.Atomic{Bool}, pause::Real = 0.0)
+    return @async try
+        while !stop[]
+            write(sock, chunk)
+            pause > 0 && sleep(pause)
+        end
+    catch
+    end
+end
+
+@testset "pipelined after Connection: close: the first response, then EOF ($kind)" for kind in SERVER_KINDS
+    # Two shapes. In one write, both requests reach the server's own read buffer with the first
+    # read, so the kernel holds nothing unread when it closes. Written while the first is still
+    # being served, the second waits in the kernel's receive buffer, which is the close that resets.
+    for (label, first_req, later) in (
+            ("Connection: close, one write", "GET /ok HTTP/1.1\r\n$(H)Connection: close\r\n\r\n", false),
+            ("HTTP/1.0, one write", "GET /ok HTTP/1.0\r\n\r\n", false),
+            ("Connection: close, the next request written while the first is served",
+             "GET /slow HTTP/1.1\r\n$(H)Connection: close\r\n\r\n", true))
+        hits = Threads.Atomic{Int}(0)
+        app = linger_app(hits)
+        port = free_port()
+        try
+            serve_fn(kind)(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing)
+            sock = Sockets.connect(Sockets.localhost, port)
+            try
+                reader, _ = start_reader(sock)
+                # The client keeps its side open, as a pipelining client does.
+                next_req = "GET /ok HTTP/1.1\r\n$(H)\r\n"
+                if later
+                    write(sock, first_req)
+                    sleep(0.1)                              # the `/slow` handler holds 0.3 s
+                    write(sock, next_req)
+                else
+                    write(sock, first_req * next_req)
+                end
+                reply, how = read_result(reader)
+                body = later ? "slow" : "ok"
+                whole = count("HTTP/1.", reply) == 1 && endswith(reply, "\r\n\r\n" * body)
+                @testset "$label" begin
+                    @test hits[] == (later ? 0 : 1)        # the pipelined request is never served
+                    if kind === :h1 || !later
+                        # The response in full, then a clean close, on every OS.
+                        @test whole
+                        @test how === :eof
+                    elseif !Sys.iswindows()
+                        # HTTP.jl returns from this path without draining, so it closes with the
+                        # next request unread in the kernel, which resets the connection. On Linux
+                        # the client has read the response by then (10 of 10 runs read a reset
+                        # after it, #1027).
+                        @test whole
+                    else
+                        # On Windows the same reset races the client's read and drops what is still
+                        # queued: CI on PR #1028 saw both outcomes, by thread count. Either the whole
+                        # response or a failed read, never another answer, until #1021 step 9.
+                        @test whole || (how === :reset && !occursin("HTTP/1.", reply))
+                    end
+                end
+            finally
+                close(sock)
+            end
+        finally
+            Nitro.Core.terminate(app)
+        end
+    end
+end
+
+hits = Threads.Atomic{Int}(0)
+pipeline = NC._pipeline_for(linger_app(hits); access_log = nothing)
+
+@testset "a client that keeps sending is cut off at the byte cap" begin
+    h1 = NC._listen_h1(pipeline, "127.0.0.1", 0)
+    sock = Sockets.connect(Sockets.localhost, h1.port)
+    stop = Threads.Atomic{Bool}(false)
+    try
+        reader, _ = start_reader(sock)
+        write(sock, "GET /slow HTTP/1.1\r\n$(H)Connection: close\r\n\r\n")
+        c = the_conn(h1)                                   # reached: registered, the handler sleeping
+        @test c isa NC.H1Conn
+        start_sender(sock, zeros(UInt8, 64 * 1024); stop)  # as fast as the socket takes it
+        reply, _ = read_result(reader)
+        @test startswith(reply, "HTTP/1.1 200") && endswith(reply, "\r\n\r\nslow")
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)   # ended
+        if c isa NC.H1Conn
+            @test c.linger_end == NC._H1_LINGER_BYTES
+            @test c.lingered >= NC.Constants.H1_LINGER_BYTES
+        end
+    finally
+        stop[] = true
+        close(sock)
+        stop_h1(h1)
+    end
+end
+
+@testset "a client that keeps sending slowly is cut off at the time cap" begin
+    h1 = NC._listen_h1(pipeline, "127.0.0.1", 0)
+    sock = Sockets.connect(Sockets.localhost, h1.port)
+    stop = Threads.Atomic{Bool}(false)
+    try
+        reader, eof_at = start_reader(sock)
+        write(sock, "GET /slow HTTP/1.1\r\n$(H)Connection: close\r\n\r\n")
+        c = the_conn(h1)
+        @test c isa NC.H1Conn
+        # 1 KiB every 20 ms: about 25 KiB in the 500 ms cap, far below the byte cap.
+        start_sender(sock, zeros(UInt8, 1024); stop, pause = 0.02)
+        reply, how = read_result(reader)
+        # The half-close: the client reads the response and the server's FIN at once.
+        @test how === :eof
+        @test startswith(reply, "HTTP/1.1 200") && endswith(reply, "\r\n\r\nslow")
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        lingered_s = time() - eof_at[]
+        @test lingered_s >= 0.4                           # the cap, not an early close
+        @test lingered_s < 3.0                            # and not past it
+        if c isa NC.H1Conn
+            @test c.linger_end == NC._H1_LINGER_TIME
+            @test 0 < c.lingered < NC.Constants.H1_LINGER_BYTES
+        end
+    finally
+        stop[] = true
+        close(sock)
+        stop_h1(h1)
+    end
+end
+
+@testset "a client that closes after the response ends the linger at its EOF" begin
+    h1 = NC._listen_h1(pipeline, "127.0.0.1", 0)
+    sock = Sockets.connect(Sockets.localhost, h1.port)
+    try
+        reader, _ = start_reader(sock)
+        write(sock, "GET /slow HTTP/1.1\r\n$(H)Connection: close\r\n\r\n")
+        c = the_conn(h1)
+        @test c isa NC.H1Conn
+        reply, how = read_result(reader)
+        @test how === :eof && endswith(reply, "\r\n\r\nslow")
+        t0 = time()
+        close(sock)
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        @test time() - t0 < 0.4                           # the client's EOF, not the time cap
+        c isa NC.H1Conn && @test c.linger_end == NC._H1_LINGER_EOF
+    finally
+        close(sock)
+        stop_h1(h1)
+    end
+end
+
+@testset "a 413 over the swallow budget still reaches the client ($kind)" for kind in SERVER_KINDS
+    # A declared body past `_MAX_SWALLOW_BYTES` is not swallowed: the refusal is written at once,
+    # while the client is still sending. Both servers then half-close and drain (HTTP.jl's
+    # `_drain_before_close!` for an unread body; the loop's lingering close).
+    app = linger_app(Threads.Atomic{Int}(0))
+    Nitro.urlpatterns(app, "", Nitro.path("/up", req -> "never"; method = "POST"))
+    port = free_port()
+    stop = Threads.Atomic{Bool}(false)
+    try
+        serve_fn(kind)(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing,
+                       max_body_bytes = 1024)
+        sock = Sockets.connect(Sockets.localhost, port)
+        try
+            reader, _ = start_reader(sock)
+            declared = 8 * 1024 * 1024
+            @test declared > NC._MAX_SWALLOW_BYTES
+            write(sock, "POST /up HTTP/1.1\r\n$(H)Content-Length: $(declared)\r\n\r\n")
+            start_sender(sock, zeros(UInt8, 64 * 1024); stop)
+            reply, _ = read_result(reader)
+            @test startswith(reply, "HTTP/1.1 413")
+            @test occursin("exceeds the configured limit", reply)
+        finally
+            stop[] = true
+            close(sock)
+        end
+        @test wait_for(() -> open_connections(app) == 0)
+    finally
+        stop[] = true
+        Nitro.Core.terminate(app)
+    end
+end
+end
