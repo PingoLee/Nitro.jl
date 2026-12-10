@@ -472,8 +472,9 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
                                  head.major, head.minor, head.close, HTTP.RequestContext())
         setip!(req, c.ip)
-        # The socket for a lazily created cancellation token's disconnect probe (`_cancel_state`).
-        req.context[_H1_CONN_KEY] = c.tcp
+        # The connection: its socket for a lazily created cancellation token's disconnect probe
+        # (`_cancel_state`), and itself for a WebSocket upgrade.
+        req.context[_H1_CONN_KEY] = c
         # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
         if opts.max_upgraded_connections > 0
             a = adm::_Admission
@@ -515,19 +516,28 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
                     life::_H1Lifecycle)::Bool where {P, Q}
     adm = life.adm
     deadline = life.deadline
+    # A request that asks to upgrade keeps a copy of its head, made before any middleware runs: what
+    # the handshake is checked against (`_ws_head_request`). On this task, not the connection's, and
+    # only for such a request, so every other request pays one header scan.
+    HTTP.hasheader(req, "Upgrade") && (c.ws_head = _ws_snapshot(req))
     try
         result = try
             pipeline(req)
         catch err
             err isa InterruptException && rethrow()
-            _h1_report_escaped(err)
+            # A WebSocket's close is not logged, as under `serve` (`_report_escaped!`).
+            err isa WebSockets.WebSocketError || _h1_report_escaped(err)
             # The slot first, as under `serve`, where it is free before HTTP.jl writes the 500.
             adm === nothing || _release_request_slot!(adm)
-            _h1_write_error!(c, err isa HTTP.ParseError ? 400 : 500)
+            # A connection a WebSocket took gets nothing more written on it.
+            c.upgraded || _h1_write_error!(c, err isa HTTP.ParseError ? 400 : 500)
             return false
         end
         # The handler is done (#661): no `:timeout` after this point.
         deadline === nothing || _deadline_returned!(deadline, req)
+        # A WebSocket took the connection (#1021 step 5): its handshake, and its session, were the
+        # response. Nothing more is written, and the connection closes.
+        c.upgraded && return false
         return try
             if !(result isa HTTP.Response)
                 _h1_send!(nothing, c, rq, opts)
@@ -561,6 +571,57 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
             req.context[_H1_CONN_KEY] = _REQUEST_ENDED
         end
     end
+end
+
+# ── A WebSocket on Nitro's loop (#1021 step 5) ─────────────────────────────────────────────────
+#
+# `_upgrade_websocket!` (src/core/transport.jl) takes the connection through these, as it takes an
+# `HTTP.Stream` under `serve`. They run on the request's task while the connection's task waits for
+# it, so the connection is the handler's alone.
+
+# The head as the client sent it: a copy, as `serve`'s `stream.message` is the head HTTP.jl parsed.
+_ws_snapshot(req::HTTP.Request)::Types.EmptyRequest =
+    _transport_request(req.method, req.target, copy(req.headers), HTTP.Headers(), UInt8[], req.host,
+                       0x01, 0x01, false, HTTP.RequestContext())::Types.EmptyRequest
+_ws_head_request(c::H1Conn)::HTTP.Request = c.ws_head
+
+# The handshake's answer goes straight to the socket, and the loop writes nothing after it; the
+# connection closes without lingering once the handler returns (the close handshake, or the refusal,
+# was the end of the exchange).
+function _ws_commit!(c::H1Conn, ::Int, bytes::Vector{UInt8})::Reseau.TCP.Conn
+    c.upgraded = true
+    c.quiet_close = true
+    write(c.tcp, bytes)
+    return c.tcp
+end
+
+# The bytes the loop had already read past the head: the client's first frames, when it sent them
+# with the handshake.
+function _ws_buffered!(c::H1Conn)::Vector{UInt8}
+    c.lo > c.hi && return UInt8[]
+    buffered = c.buf[c.lo:c.hi]
+    c.lo = c.hi + 1
+    return buffered
+end
+
+# The body read deadline the loop armed stays armed through the handler, which for a WebSocket is
+# the session: clear it now.
+function _ws_clear_deadlines!(c::H1Conn)::Nothing
+    try
+        _H1_TCP.set_deadline!(c.tcp, Int64(0))
+    catch err
+        err isa InterruptException && rethrow()
+    end
+    return nothing
+end
+
+# The handler's deadline bounds the handshake, not the session (#661). Under `serve`,
+# `_websocket(state)` reads the 101 off the stream; the loop's token has no stream, so the deadline
+# is disarmed here, and `_deadline_returned!` then sees none.
+function _ws_disarm_deadline!(req::HTTP.Request, ::H1Conn)::Nothing
+    state = get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
+    state isa CancelToken && _disarm_deadline!(state)
+    return nothing
 end
 
 # The write under a request cap: a streaming body with no declared length gives its slot back

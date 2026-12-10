@@ -610,8 +610,9 @@ function _cancel_state(req::HTTP.Request)::CancelToken
     return state
 end
 
-# `req.context` key under which Nitro's own HTTP/1.1 loop (#1021 step 3) hands the connection's
-# Reseau socket to the request, for the disconnect probe behind a lazily created token. Internal.
+# `req.context` key under which Nitro's own HTTP/1.1 loop (#1021 step 3) hands the request its
+# connection (`H1Conn`): the Reseau socket for the disconnect probe behind a lazily created token,
+# and the connection a WebSocket upgrade takes (#1021 step 5). Internal.
 # Once the response is written, the loop replaces it with `_REQUEST_ENDED`, so a token created
 # after that reads `:completed`, as one under `serve` does from its stream's `write_closed`.
 const _H1_CONN_KEY = :__nitro_h1_conn
@@ -622,7 +623,7 @@ function _request_peer(ctx)::Union{Nothing, HTTP.Stream, Reseau.TCP.Conn}
     stream = Base.get(ctx, :stream, nothing)
     stream isa HTTP.Stream && return stream
     conn = Base.get(ctx, _H1_CONN_KEY, nothing)
-    conn isa Reseau.TCP.Conn && return conn
+    conn isa H1Conn && return conn.tcp
     return nothing
 end
 
@@ -661,7 +662,8 @@ _upgraded(stream::HTTP.Stream)::Bool = (resp = stream.response; resp !== nothing
 # `handler_timeout` does not bound. Go's `http.TimeoutHandler` likewise refuses to be hijacked.
 function _websocket(state::CancelToken)::Bool
     stream = state.peer
-    # Nitro's own loop has no WebSocket until #1021 step 5.
+    # Nitro's own loop: an upgrade disarms the deadline itself (`_ws_disarm_deadline!`), so this
+    # reads only `serve`'s stream.
     return stream isa HTTP.Stream && (@atomic :acquire stream.write_closed) && _upgraded(stream)
 end
 

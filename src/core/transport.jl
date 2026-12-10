@@ -903,62 +903,157 @@ function _reject_over_capacity!(stream::HTTP.Stream, limit::Int64,
     _send_rejection!(stream, resp, !_expects_continue(stream.message))
 end
 
-# ── The WebSocket upgrade (#374) ─────────────────────────────────────────────────────────────────
+# ── The WebSocket upgrade (#374, #1021 step 5) ─────────────────────────────────────────────────
 #
 # A route whose handler takes a `WebSocket` reaches `_upgrade_websocket!` from `select_handler`
-# (src/handlers.jl), inside the middleware chain. HTTP.jl's `upgrade` answers the handshake and
-# runs the handler on the socket; Nitro supplies the one input HTTP.jl cannot know — which scheme
-# the CLIENT used.
+# (src/handlers.jl), inside the middleware chain. Nitro answers the handshake itself and runs the
+# handler on its own `WebSocket` (`src/websockets.jl`), on either server: the connection is the
+# request's `HTTP.Stream` under `serve` and its `H1Conn` on Nitro's own HTTP/1.1 loop. The
+# handshake's rules are HTTP.jl 2.16's `_upgrade_response` (MIT, notice in LICENSE.md); Nitro
+# supplies the one input HTTP.jl cannot know, which scheme the CLIENT used.
 #
-# HTTP's Origin check is the browser same-origin rule, with the server's scheme read off its own
-# transport (`conn isa TLS.Conn`). Behind a proxy that terminates TLS that is the wrong half of the
-# connection: the browser on `https://app` sends `Origin: https://app`, the proxy reaches Nitro over
-# plain TCP, and every upgrade was refused 403 — with the obvious workaround, stripping `Origin` at
-# the proxy, switching off the only defense against cross-site WebSocket hijacking. So a scheme
-# reported by a TRUSTED proxy (`ExtractIP(forwarded_proto = …)`, which alone writes
-# `REQUEST_FORWARDED_PROTO_KEY`) replaces the transport's. With no such report the transport decides,
-# exactly as HTTP.jl would, and the comparison itself stays HTTP.jl's.
+# The Origin check is the browser same-origin rule, with the server's scheme read off the
+# transport. Behind a proxy that terminates TLS that is the wrong half of the connection: the
+# browser on `https://app` sends `Origin: https://app`, the proxy reaches Nitro over plain TCP, and
+# every upgrade was refused 403 — with the obvious workaround, stripping `Origin` at the proxy,
+# switching off the only defense against cross-site WebSocket hijacking. So a scheme reported by a
+# TRUSTED proxy (`ExtractIP(forwarded_proto = …)`, which alone writes `REQUEST_FORWARDED_PROTO_KEY`)
+# replaces the transport's. With no such report the transport decides, and the comparison itself
+# stays HTTP.jl's (`_http_origin_allowed_default`).
 #
-# A refused handshake used to reach `handlerequest` as an application error: an `@error` with a
-# full backtrace, before any authentication, per request — and a 500 in the access log for a
-# response the client received as 403. It is now logged like the 413 and the capacity 503.
+# A refused handshake is logged like the 413 and the capacity 503: one first-sighting warning and
+# debug detail, never an application error with a backtrace.
 
-# What the `check_origin` and handler closures record. A struct, because a closure that reassigns
-# a captured local boxes it.
-mutable struct _UpgradeAttempt
-    entered        :: Bool   # the 101 went out and the handler started
-    origin_refused :: Bool   # the Origin check said no
-    secure         :: Bool   # the scheme the Origin was compared against was https
+# The connection a WebSocket takes over: the request's `HTTP.Stream` under `serve`, its `H1Conn` on
+# Nitro's own loop (`_H1_CONN_KEY`), or `nothing` (an `internalrequest`, which has no socket).
+function _ws_transport(req::HTTP.Request)
+    stream = get(req.context, :stream, nothing)
+    stream isa HTTP.Stream && return stream
+    conn = get(req.context, _H1_CONN_KEY, nothing)
+    conn isa H1Conn && return conn
+    return nothing
 end
 
-# The scheme the Origin is compared against, as HTTP.jl's `server_secure`. Called from inside
-# `check_origin`, never before `upgrade`: HTTP checks first that this is an HTTP/1.1 server stream,
-# and answers anything else with its own 1011, which this must not pre-empt. (Nitro's listeners
-# refuse HTTP/2 since #375, so that check does not fire through `serve`.)
-function _ws_secure(req::HTTP.Request, stream::HTTP.Stream)::Bool
+# The scheme the Origin is compared against, as HTTP.jl's `server_secure`: a trusted proxy's report,
+# else the transport's. Nitro's own loop serves plain TCP only.
+function _ws_secure(req::HTTP.Request, transport)::Bool
     forwarded = get(req.context, Types.REQUEST_FORWARDED_PROTO_KEY, nothing)
     forwarded === nothing || return forwarded == "https"
-    return getfield(getfield(stream, :tracked), :conn) isa HTTP.TLS.Conn
+    transport isa HTTP.Stream || return false
+    return getfield(getfield(transport, :tracked), :conn) isa HTTP.TLS.Conn
 end
 
-# The status of a REFUSED handshake, or `nothing` for anything else, which the caller rethrows.
-#
-# HTTP writes a refusal straight to the connection — 403 for the Origin, 400 for a malformed
-# handshake, the only two statuses besides 101 that `_upgrade_response` produces — and then
-# throws `WebSocketError` with close code 1002. The code alone does not identify it: a protocol
-# error from the peer mid-session is also 1002. Whether the handler was entered is what does.
-#
-# In practice only the 403 is reachable. `isupgrade(req)` already demands everything the 400
-# branches check (GET, the Upgrade/Connection tokens, version 13, a key), so a malformed handshake
-# never gets this far — `_not_an_upgrade` answers it first (#384). The 400 is kept as the honest
-# mapping for the one way left: a middleware that rewrote `req`, which `isupgrade` sees, while HTTP
-# checks the unmodified head in `stream.message`.
-function _ws_refusal_status(err, entered::Bool, origin_refused::Bool)::Nullable{Int}
-    entered && return nothing
-    err isa HTTP.WebSockets.WebSocketError || return nothing
-    err.message.code == 1002 || return nothing
-    return origin_refused ? 403 : 400
+# The head the handshake is checked against: the one the client sent, never the `req` a middleware
+# may have rebuilt, so a rewritten `Origin` cannot widen what is admitted. Under `serve` that is the
+# stream's own message; on Nitro's loop the head `_h1_request!` built the request from, kept on the
+# connection (`_ws_head_request`, src/core/h1server.jl).
+_ws_head_request(stream::HTTP.Stream)::HTTP.Request = stream.message
+
+# ASCII case-insensitive equality (HTTP.jl's `_ascii_equal_fold`).
+function _ws_ascii_eqfold(a::AbstractString, b::AbstractString)::Bool
+    ncodeunits(a) == ncodeunits(b) || return false
+    for (x, y) in zip(codeunits(a), codeunits(b))
+        lx = UInt8('A') <= x <= UInt8('Z') ? x | 0x20 : x
+        ly = UInt8('A') <= y <= UInt8('Z') ? y | 0x20 : y
+        lx == ly || return false
+    end
+    return true
 end
+
+# A token is present in a comma-separated header value, case-insensitively, after optional
+# whitespace (HTTP.jl's `_ws_headers_have_token`), over every field of that name.
+function _ws_has_token(headers::HTTP.Headers, name::AbstractString, token::AbstractString)::Bool
+    for (k, v) in headers
+        _ws_ascii_eqfold(k, name) || continue
+        for part in eachsplit(v, ',')
+            trimmed = strip(part, (' ', '\t'))
+            isempty(trimmed) && continue
+            _ws_ascii_eqfold(trimmed, token) && return true
+        end
+    end
+    return false
+end
+
+"""
+    _ws_is_upgrade(req) -> Bool
+
+A valid client handshake (RFC 6455 §4.2.1): `GET`, `Upgrade: websocket`, the `upgrade` connection
+option, `Sec-WebSocket-Version: 13`, and a `Sec-WebSocket-Key` of 16 base64 bytes. HTTP.jl 2.16's
+`isupgrade(::Request)`, ported.
+"""
+function _ws_is_upgrade(req::HTTP.Request)::Bool
+    uppercase(req.method) == "GET" || return false
+    _ws_has_token(req.headers, "Upgrade", "websocket") || return false
+    _ws_has_token(req.headers, "Connection", "upgrade") || return false
+    WebSockets._valid_handshake_key(HTTP.header(req, "Sec-WebSocket-Key", "")) || return false
+    return strip(HTTP.header(req, "Sec-WebSocket-Version", ""), (' ', '\t')) == "13"
+end
+
+# HTTP.jl 2.16's `_upgrade_response`, ported for the server half: 400 for a malformed handshake, 403
+# for a refused Origin, else 101 with the accept key. Returns the status and the response head's
+# bytes, written straight to the connection.
+function _ws_handshake(head::HTTP.Request, origin_allowed::Bool)::Tuple{Int, Vector{UInt8}}
+    bad = (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 26\r\n\r\nwebsocket upgrade required"))
+    uppercase(head.method) == "GET" || return bad
+    _ws_has_token(head.headers, "Upgrade", "websocket") || return bad
+    _ws_has_token(head.headers, "Connection", "upgrade") || return bad
+    version = HTTP.header(head, "Sec-WebSocket-Version", nothing)
+    version === nothing && return bad
+    strip(version, (' ', '\t')) == "13" || return bad
+    raw_key = HTTP.header(head, "Sec-WebSocket-Key", nothing)
+    raw_key === nothing &&
+        return (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\n\r\nmissing websocket key"))
+    origin_allowed ||
+        return (403, Vector{UInt8}("HTTP/1.1 403 Forbidden\r\nContent-Length: 25\r\n\r\nwebsocket origin rejected"))
+    key = strip(raw_key, (' ', '\t'))
+    WebSockets._valid_handshake_key(key) ||
+        return (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\n\r\ninvalid websocket key"))
+    return (101, Vector{UInt8}(string("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n",
+                                      "Connection: Upgrade\r\nSec-WebSocket-Accept: ",
+                                      WebSockets.accept_key(key), "\r\n\r\n")))
+end
+
+# Hand the connection to the WebSocket under `serve`, as HTTP.jl 2.16's `upgrade` does: record the
+# handshake as the stream's committed response (so the server loop sends nothing else, even if this
+# write fails, and logs this status), close the stream's read and write sides (so the loop's
+# `closewrite`/`closeread` are no-ops), write the head, and ask for the connection's close (so the
+# loop reads no request from what is now a WebSocket). Each field is pinned in
+# test/http_internals_contract_tests.jl.
+function _ws_commit!(stream::HTTP.Stream, status::Int, bytes::Vector{UInt8})::Reseau.TCP.Conn
+    conn = getfield(getfield(stream, :tracked), :conn)
+    response = HTTP.Response(status)
+    stream.response = response
+    @atomic :release stream.head_committed = true
+    @atomic :release stream.response_started = true
+    @atomic :release stream.write_closed = true
+    @atomic :release stream.read_closed = true
+    try
+        write(conn, bytes)
+    catch err
+        stream.io_error = err
+        rethrow()
+    end
+    # After the write, as HTTP.jl sets it: the connection closes once the handler returns.
+    response.close = true
+    return conn::Reseau.TCP.Conn
+end
+
+# The bytes HTTP.jl's reader had already taken off the socket past the handshake: the client's
+# first frames, when it sent them with the handshake. HTTP.jl 2.16's `_take_conn_reader_buffer!`.
+function _ws_buffered!(stream::HTTP.Stream)::Vector{UInt8}
+    reader = stream.reader
+    reader isa HTTP._ConnReader || return UInt8[]
+    available = HTTP._conn_reader_available(reader)
+    available == 0 && return UInt8[]
+    buffered = Vector{UInt8}(undef, available)
+    copyto!(buffered, 1, reader.buf, reader.next, available)
+    reader.next = reader.stop + 1
+    return buffered
+end
+
+# The server armed a body read deadline before the handler and clears it only once the handler
+# returns, which for a WebSocket is the end of the session: clear it now.
+_ws_clear_deadlines!(stream::HTTP.Stream) = HTTP._clear_deadlines!(getfield(getfield(stream, :tracked), :conn))
 
 # Reachable before any authentication, so — like the 413 and the capacity 503 — one first-sighting
 # warning plus debug detail, never a per-request line a client can use to fill the log, and no
@@ -966,7 +1061,7 @@ end
 # run of malformed handshakes must not spend the one warning that points at the proxy
 # configuration. That warning cannot claim a misconfiguration: a genuine cross-site page is
 # refused exactly the same way.
-function _log_ws_refusal(stream::HTTP.Stream, attempt::_UpgradeAttempt, status::Int)
+function _log_ws_refusal(head::HTTP.Request, secure::Bool, status::Int)
     if status == 403
         @warn("Refusing WebSocket upgrades whose Origin is neither this server's own nor listed with 403 " *
               "(detail at debug level). Behind a proxy that terminates TLS, configure " *
@@ -979,9 +1074,9 @@ function _log_ws_refusal(stream::HTTP.Stream, attempt::_UpgradeAttempt, status::
     end
     @debug("WebSocket upgrade refused",
            status = status,
-           origin = Util._log_escape(HTTP.header(stream.message, "Origin", "")),
-           host   = Util._log_escape(HTTP.header(stream.message, "Host", "")),
-           scheme = status == 403 ? (attempt.secure ? "https" : "http") : nothing)
+           origin = Util._log_escape(HTTP.header(head, "Origin", "")),
+           host   = Util._log_escape(HTTP.header(head, "Host", "")),
+           scheme = status == 403 ? (secure ? "https" : "http") : nothing)
     return nothing
 end
 
@@ -1009,8 +1104,9 @@ end
 #
 # It used to return `false`, which the serializer answered as `200 "false"`: a proxy that dropped
 # `Upgrade`/`Connection` — the most common WebSocket proxy misconfiguration — a malformed handshake
-# and a browser tab all looked like success to every layer, the access log included. HTTP.jl stays
-# the judge of what a VALID handshake is (`isupgrade`); this only classifies a request it rejected.
+# and a browser tab all looked like success to every layer, the access log included.
+# `_ws_is_upgrade` is the judge of what a VALID handshake is; this only classifies a request it
+# rejected.
 #
 # The intent to upgrade needs BOTH tokens. An `Upgrade` without the `upgrade` connection option is
 # ignored by RFC 9110 §7.8, and it is exactly what nginx sends when `proxy_set_header Upgrade` is
@@ -1062,73 +1158,75 @@ end
 """
     _upgrade_websocket!(f, req) -> Union{Nothing, HTTP.Response}
 
-Upgrade `req` to a WebSocket and run `f(ws)` on it, with a proxy-aware Origin check (#374) and,
-under `serve(max_upgraded_connections = n)`, a budget of its own (#376). A request that is not a
-valid upgrade gets a 426 or a 400 from `_not_an_upgrade` (#384). A refused handshake returns the
-`HTTP.Response` whose status HTTP already sent, so the access log records it; a full budget
-returns a 503 that is written normally. Errors raised by `f` rethrow as before.
+Upgrade `req` to a `Nitro.WebSocket` and run `f(ws)` on it, on either server, with a proxy-aware
+Origin check (#374, #382) and, under `serve(max_upgraded_connections = n)`, a budget of its own
+(#376). A request that is not a valid upgrade gets a 426 or a 400 from `_not_an_upgrade` (#384),
+and an `internalrequest`, which has no socket, a 501. A refused handshake returns the
+`HTTP.Response` whose status was already sent, so the access log records it; a full budget returns
+a 503 that is written normally. Errors raised by `f` rethrow, except a normal close.
 """
 function _upgrade_websocket!(f::Function, req::HTTP.Request)
-    # FIRST, before the stream is looked up or a slot taken: a request that is not an upgrade — and
-    # an in-process `internalrequest`, which has no stream — is answered without touching either.
-    HTTP.WebSockets.isupgrade(req) || return _not_an_upgrade(req)
-    raw_stream = get(req.context, :stream, nothing)
-    # Nitro's own HTTP/1.1 server (#1021 step 2) has no `HTTP.Stream` to upgrade, nor has an
-    # `internalrequest` that asks for one: 501, until `Nitro.WebSocket` (#1021 step 5). `serve`
-    # always sets `:stream`.
-    raw_stream isa HTTP.Stream || return Handlers._no_raw_stream("WEBSOCKET")
-    # Asserted into a variable of its own, so the closures below capture an `HTTP.Stream`.
-    stream = raw_stream::HTTP.Stream
+    # FIRST, before the connection is looked up or a slot taken: a request that is not an upgrade
+    # is answered without touching either.
+    _ws_is_upgrade(req) || return _not_an_upgrade(req)
+    transport = _ws_transport(req)
+    transport === nothing && return Handlers._no_raw_stream("WEBSOCKET")
+    return _upgrade_websocket!(f, req, transport)
+end
+
+function _upgrade_websocket!(f::F, req::HTTP.Request, transport::T) where {F, T}
     # Present only under `max_upgraded_connections`. Past this check, `adm !== nothing` means this
-    # socket holds a slot of that budget — assigned once, so the closures below capture it unboxed.
+    # socket holds a slot of that budget.
     adm = get(req.context, _ADMISSION_KEY, nothing)::Nullable{_Admission}
     if adm !== nothing && !_try_acquire_slot!(adm.upgraded, adm.upgraded_limit)
         return _refuse_upgrade_over_capacity(adm.upgraded_limit)
     end
-    attempt = _UpgradeAttempt(false, false, false)
-    # The cross-origin pages a `WebSocketOrigins` layer admits (#382) — the one closest to the route,
-    # since each layer replaces the key. Read once, into a local the closure captures unboxed. The
-    # Origin itself is read from `head`, the head HTTP checks, so a middleware that rewrote `req`'s
-    # `Origin` cannot widen what is admitted. Consulted only after same-origin said no, so an app
-    # without the middleware does exactly what it did.
-    listed = get(req.context, Types.REQUEST_WS_ORIGINS_KEY, nothing)::Nullable{Types.WebSocketOriginPolicy}
-    check_origin = function (head::HTTP.Request)
-        attempt.secure = _ws_secure(req, stream)
-        allowed = _http_origin_allowed_default(head, attempt.secure) ||
-                  (listed !== nothing && Types._origin_listed(listed, HTTP.header(head, "Origin", "")))
-        allowed || (attempt.origin_refused = true)
-        return allowed
-    end
     try
-        HTTP.WebSockets.upgrade(stream; check_origin = check_origin) do ws
-            attempt.entered = true
-            # The 101 is out: switch budgets. From here the socket counts against
-            # `max_upgraded_connections` alone and gives its request slot back for the rest of its
-            # life (#376). Without that budget it keeps the slot, as it always has — a socket
-            # released from both caps would be bounded by neither.
-            #
-            # Unless the handshake carried a BODY. Nothing in a handshake reads one, but
-            # `_http_stream_request` has buffered it (up to `max_body_bytes`), and the request
-            # holding it stays reachable for the socket's whole life — from `stream_handler`, and
-            # from the handler. Handing the slot back then would let `max_upgraded_connections`
-            # idle sockets each pin a full body — body memory the request cap exists to bound. Such
-            # a socket keeps both slots. Both bodies are checked: the one buffered, and the one on
-            # the `req` a middleware may have rebuilt for the handler.
-            adm === nothing || adm.body_buffered || !(req.body isa HTTP.EmptyBody) ||
-                _release_request_slot!(adm)
-            f(ws)
+        head = _ws_head_request(transport)
+        secure = _ws_secure(req, transport)
+        # The cross-origin pages a `WebSocketOrigins` layer admits (#382) — the one closest to the
+        # route, since each layer replaces the key — consulted only after same-origin said no, so an
+        # app without the middleware does exactly what it did.
+        listed = get(req.context, Types.REQUEST_WS_ORIGINS_KEY, nothing)::Nullable{Types.WebSocketOriginPolicy}
+        origin_allowed = _http_origin_allowed_default(head, secure) ||
+            (listed !== nothing && Types._origin_listed(listed, HTTP.header(head, "Origin", "")))
+        status, bytes = _ws_handshake(head, origin_allowed)
+        tcp = _ws_commit!(transport, status, bytes)
+        if status != 101
+            try
+                close(tcp)
+            catch err
+                err isa InterruptException && rethrow()
+            end
+            _log_ws_refusal(head, secure, status)
+            # Never written — the refusal is already on the wire, and neither server writes once
+            # the connection is taken — but every middleware on the way out sees the real status.
+            return HTTP.Response(status)
         end
-    catch err
-        # Deliberately not the `is_unrecoverable` predicate (src/errors.jl): this does not swallow
-        # a class of errors, it recognizes one refusal and rethrows everything else untouched.
-        status = _ws_refusal_status(err, attempt.entered, attempt.origin_refused)
-        status === nothing && rethrow()
-        _log_ws_refusal(stream, attempt, status)
-        # Never written — HTTP already sent it, and `stream_handler` writes nothing once the
-        # response has started — but every middleware on the way out now sees the real status.
-        return HTTP.Response(status)
+        _ws_clear_deadlines!(transport)
+        buffered = _ws_buffered!(transport)
+        # The 101 is out: switch budgets. From here the socket counts against
+        # `max_upgraded_connections` alone and gives its request slot back for the rest of its life
+        # (#376). Without that budget it keeps the slot, as it always has — a socket released from
+        # both caps would be bounded by neither.
+        #
+        # Unless the handshake carried a BODY. Nothing in a handshake reads one, but the server has
+        # buffered it (up to `max_body_bytes`), and the request holding it stays reachable for the
+        # socket's whole life. Handing the slot back then would let `max_upgraded_connections` idle
+        # sockets each pin a full body — body memory the request cap exists to bound. Such a socket
+        # keeps both slots. Both bodies are checked: the one buffered, and the one on the `req` a
+        # middleware may have rebuilt for the handler.
+        adm === nothing || adm.body_buffered || !(req.body isa HTTP.EmptyBody) ||
+            _release_request_slot!(adm)
+        # The handler's deadline bounds the handshake, not the session (#661): a WebSocket's handler
+        # is the socket's loop. Under `serve` `_websocket(state)` reads the 101 off the stream; on
+        # Nitro's loop the deadline is disarmed here.
+        _ws_disarm_deadline!(req, transport)
+        ws = WebSockets.WebSocket(tcp)
+        WebSockets._start!(ws, buffered)
+        WebSockets._run_handler!(f, ws)
     finally
-        # Every way out of `upgrade` — refused, the handler returned or threw, the peer vanished.
+        # Every way out — refused, the handler returned or threw, the peer vanished.
         adm === nothing || Threads.atomic_sub!(adm.upgraded, one(Int64))
         # The socket's life is the request's (#662): an upgraded stream's `write_closed` is set
         # before the handler runs, so `_ended` does not read it, and this is where a WebSocket
@@ -1138,6 +1236,9 @@ function _upgrade_websocket!(f::Function, req::HTTP.Request)
     end
     return nothing
 end
+
+# `serve`: `_websocket(state)` already reads the 101 off the stream.
+_ws_disarm_deadline!(::HTTP.Request, ::HTTP.Stream)::Nothing = nothing
 
 function _end_websocket_request!(req::HTTP.Request)::Nothing
     state = get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
@@ -1640,7 +1741,7 @@ _mark_reported!(stream::HTTP.Stream, err)::Nothing = (stream.io_error = err; not
 #
 # Called from inside a `catch`, which is what makes `catch_backtrace()` the failure's.
 function _report_escaped!(stream::HTTP.Stream, err)::Nothing
-    (err === stream.io_error || err isa HTTP.WebSockets.WebSocketError ||
+    (err === stream.io_error || err isa WebSockets.WebSocketError ||
      err isa InterruptException) && return nothing
     @error("Request failed outside the error handler",
            exception = (loggable(err), catch_backtrace()),
