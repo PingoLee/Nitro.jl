@@ -28,7 +28,8 @@ export NC, HTTP, free_port, h1_exchange, h1_statuses, fixture_app, serve_both, s
        HTTPJL_DIVERGES, input_bytes, Refused, H1_LOOP_DIFFERS, FIXTURE_FILE, FIXTURE_BYTES
 
 # A file under the static mount's streaming threshold, so both servers answer it from memory
-# (`BytesBody`, a `RangeBytes` view for a range). A streamed file is #1021 step 4's.
+# (`BytesBody`, a `RangeBytes` view for a range). A streamed file has its own differential below
+# (#1021 step 4).
 const FIXTURE_BYTES = Vector{UInt8}(codeunits(join(("line $i of the fixture file" for i in 1:40), '\n')))
 const FIXTURE_FILE = "fixture.txt"
 
@@ -721,5 +722,80 @@ end
         stop[] = true
         Nitro.Core.terminate(app)
     end
+end
+end
+
+@testitem "HTTP/1.1 server: a streamed file and an SSE stream, byte for byte with HTTP.jl (#1021 step 4)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+using Random
+
+# The two bodies the loop writes over its own connection since #1021 step 4, held to `serve`'s
+# bytes: a mounted file over its `stream_threshold` (Nitro's `SeekableFileBody`, in FIXED framing,
+# 64 KiB chunks) and an `SSEStream` (CHUNKED, the head with the first event).
+H = "Host: localhost\r\n"
+dir = mktempdir()
+big = rand(Random.RandomDevice(), UInt8, 1_500_000)
+write(joinpath(dir, "big.bin"), big)
+app = Nitro.App()
+function three_events(req)
+    return Nitro.Res.sse() do events
+        for i in 1:3
+            write(events, Nitro.SSEEvent("event-$i"; event = "e", id = string(i)))
+            sleep(0.05)
+        end
+    end
+end
+Nitro.urlpatterns(app, "", Nitro.path("/sse", three_events; method = "GET"),
+                  Nitro.path("/sse", three_events; method = "HEAD"))
+Nitro.staticfiles(app, dir, "files"; stream_threshold = 64 * 1024)
+port, h1 = serve_both(app)
+try
+    # The validators the mount computes per request, from the file: the same for both servers.
+    first_reply = h1_exchange(port, ["GET /files/big.bin HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])
+    etag = match(r"(?i)\r\nETag: ([^\r]+)\r\n", first_reply)[1]
+    exchanges = [
+        "whole file"           => ["GET /files/big.bin HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "one range"            => ["GET /files/big.bin HTTP/1.1\r\n$(H)Range: bytes=70000-200000\r\nConnection: close\r\n\r\n"],
+        "suffix range"         => ["GET /files/big.bin HTTP/1.1\r\n$(H)Range: bytes=-100\r\nConnection: close\r\n\r\n"],
+        "unsatisfiable range"  => ["GET /files/big.bin HTTP/1.1\r\n$(H)Range: bytes=9999999-\r\nConnection: close\r\n\r\n"],
+        "HEAD"                 => ["HEAD /files/big.bin HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+        "304"                  => ["GET /files/big.bin HTTP/1.1\r\n$(H)If-None-Match: $(etag)\r\nConnection: close\r\n\r\n"],
+        "412"                  => ["GET /files/big.bin HTTP/1.1\r\n$(H)If-Match: \"other\"\r\nConnection: close\r\n\r\n"],
+        "keep-alive, then 304" => ["GET /files/big.bin HTTP/1.1\r\n$(H)Range: bytes=0-9\r\n\r\nGET /files/big.bin HTTP/1.1\r\n$(H)If-None-Match: $(etag)\r\nConnection: close\r\n\r\n"],
+        "HTTP/1.0"             => ["GET /files/big.bin HTTP/1.0\r\n\r\n"],
+        "SSE HEAD"             => ["HEAD /sse HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"],
+    ]
+    for (name, parts) in exchanges
+        expected, got = both(port, h1, parts)
+        @test (name, got) == (name, expected)
+    end
+    @test endswith(first_reply, String(copy(big)))
+    # SSE: frame boundaries depend on when the writer reads, on both servers, so the head is compared
+    # exactly and the body once de-chunked; each frame must be well formed.
+    function dechunk(s)
+        body = IOBuffer()
+        i = 1
+        while true
+            j = findnext("\r\n", s, i)
+            n = parse(Int, s[i:first(j)-1]; base = 16)
+            n == 0 && return (String(take!(body)), s[last(j)+1:end])
+            write(body, s[last(j)+1:last(j)+n])
+            @test s[last(j)+n+1:last(j)+n+2] == "\r\n"
+            i = last(j) + n + 3
+        end
+    end
+    for _ in 1:2
+        expected, got = both(port, h1, ["GET /sse HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])
+        he, hg = findfirst("\r\n\r\n", expected), findfirst("\r\n\r\n", got)
+        @test hg !== nothing && he !== nothing
+        @test got[1:last(hg)] == expected[1:last(he)]
+        @test occursin("\r\nTransfer-Encoding: chunked\r\n", got)
+        be, te = dechunk(expected[last(he)+1:end])
+        bg, tg = dechunk(got[last(hg)+1:end])
+        @test bg == be == join(("event: e\nid: $i\ndata: event-$i\n\n" for i in 1:3))
+        @test tg == te == "\r\n"
+    end
+finally
+    stop_both(app, h1)
 end
 end

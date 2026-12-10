@@ -39,8 +39,8 @@ const T = NC.Types
 const U = NC.Util
 C, R, O = NC.H1Conn, NC._H1Request, NC.H1Options
 # The write, for every body type `Types.with_response` dispatches over, and for a pipeline value
-# that is not a response. A streamed file and an SSE stream are answered 500 (#1021 step 4), still
-# statically.
+# that is not a response. A streamed file (Nitro's `SeekableFileBody`) and an SSE stream are written
+# over the connection since #1021 step 4 (`_h1_send_streamed!`), still with no dynamic call.
 for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
           T.StreamedFileBody, HTTP.SSEStream)
     @test (B, dynamic_calls(NC._h1_send!, (HTTP.Response{B}, C, R, O))) == (B, String[])
@@ -50,6 +50,21 @@ for (B, V) in ((String, Base.CodeUnits{UInt8, String}), (Vector{UInt8}, Vector{U
                (HTTP.EmptyBody, Vector{UInt8}), (HTTP.BytesBody{T.RangeBytes}, T.RangeBytes))
     @test (B, dynamic_calls(NC._h1_write_response!, (C, HTTP.Response{B}, V, R))) == (B, String[])
 end
+# The streamed bodies' writers (#1021 step 4), and the head they share with the in-memory write,
+# each behind the check that a method compiles for the signature (a drifted one fails, not passes).
+compiles(f, types) = length(code_typed(f, types)) == 1
+@test T.StreamedFileBody === NC.Res.SeekableFileBody{IOStream}
+for B in (T.StreamedFileBody, HTTP.SSEStream)
+    @test compiles(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))
+    @test (B, dynamic_calls(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))) == (B, String[])
+    @test compiles(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))
+    @test (B, dynamic_calls(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))) == (B, String[])
+end
+for B in (String, T.StreamedFileBody, HTTP.SSEStream)
+    @test compiles(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))
+    @test (B, dynamic_calls(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))) == (B, String[])
+end
+@test (NC._H1Framing, filter(!isconcretetype, collect(fieldtypes(NC._H1Framing)))) == (NC._H1Framing, [])
 # A body over the write piece, in rooted pieces (#1021 step 2).
 for V in (Base.CodeUnits{UInt8, String}, Vector{UInt8}, T.RangeBytes)
     @test (V, dynamic_calls(NC._h1_write_body!, (NC.Reseau.TCP.Conn, V))) == (V, String[])

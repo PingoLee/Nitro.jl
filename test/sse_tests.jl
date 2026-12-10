@@ -132,9 +132,15 @@ const PROBES = Dict(route => (wrote = Threads.Atomic{Int}(0), stopped = Threads.
                     for route in ("/events/head", "/events/head-auto", "/events/status/204",
                                   "/events/status/304", "/events/pin"))
 
+# Producers of `paced_probe` still running. The item runs once per server (`SERVER_KINDS`), and a
+# GET follow-up's producer outlives its testset until it notices the client left: the next server's
+# run waits for this to reach 0 first, so no producer of the previous run writes into its counters.
+const PROBE_LIVE = Threads.Atomic{Int}(0)
+
 function paced_probe(route::String; status::Int = 200, n::Int = HEAD_EVENTS)
     probe = PROBES[route]
     return Res.sse(; status = status) do events
+        Threads.atomic_add!(PROBE_LIVE, 1)
         try
             for _ in 1:n
                 isopen(events) || break
@@ -144,6 +150,7 @@ function paced_probe(route::String; status::Int = 200, n::Int = HEAD_EVENTS)
             end
         finally
             probe.stopped[] = true
+            Threads.atomic_sub!(PROBE_LIVE, 1)
         end
     end
 end
@@ -162,197 +169,203 @@ status_304(req::HTTP.Request) = paced_probe("/events/status/304"; status = 304)
 
 health(req::HTTP.Request) = Res.send("alive")
 
-ctx = App()
+# The same app and the same testsets on both servers (#1021 step 4): `serve` (HTTP.jl) and Nitro's
+# own HTTP/1.1 loop (`Nitro._serve_h1`), which writes an `SSEStream` over its own connection.
+@testset "SSE ($kind)" for kind in SERVER_KINDS
+    ctx = App()
 
-urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/events/ticks", ticks),
-    path("/events/fast", fast_burst),
-    path("/events/nostore", nostore),
-    path("/events/boom", boom),
-    path("/events/forever", forever),
-    path("/events/head", head_probe, methods = ["GET", "HEAD"]),
-    # GET-only: its HEAD is the auto-HEAD (#277), which must not drain the body either.
-    path("/events/head-auto", head_auto_probe),
-    path("/events/status/204", status_204),
-    path("/events/status/304", status_304),
-    path("/health", health),
-])
+    urlpatterns(ctx, "", Nitro.RouteDefinition[
+        path("/events/ticks", ticks),
+        path("/events/fast", fast_burst),
+        path("/events/nostore", nostore),
+        path("/events/boom", boom),
+        path("/events/forever", forever),
+        path("/events/head", head_probe, methods = ["GET", "HEAD"]),
+        # GET-only: its HEAD is the auto-HEAD (#277), which must not drain the body either.
+        path("/events/head-auto", head_auto_probe),
+        path("/events/status/204", status_204),
+        path("/events/status/304", status_304),
+        path("/health", health),
+    ])
 
-port = get_free_port()
-localhost = "http://$HOST:$port"
+    port = get_free_port()
+    localhost = "http://$HOST:$port"
 
-# `Cors` and `SecurityHeaders` are the whole point of the middleware testset below: they add
-# headers to the response the chain returns, which is exactly what a `method="STREAM"` handler
-# throws away.
-serve(ctx; host = HOST, port = port, async = true, show_banner = false, show_errors = false,
-      access_log = nothing,
-      middleware = [Cors(allowed_origins = ["https://app.example"]), SecurityHeaders()])
-@test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
+    # `Cors` and `SecurityHeaders` are the whole point of the middleware testset below: they add
+    # headers to the response the chain returns, which is exactly what a `method="STREAM"` handler
+    # throws away.
+    serve_fn(kind)(ctx; host = HOST, port = port, async = true, show_banner = false, show_errors = false,
+                   access_log = nothing,
+                   middleware = [Cors(allowed_origins = ["https://app.example"]), SecurityHeaders()])
+    @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
 
-try
-    @testset "Res.sse streams events and sets the SSE header contract" begin
-        got = collect_sse("$localhost/events/ticks"; want = 3)
-        @test got.finished === :ok
-        @test got.failure === nothing
-
-        resp = got.response
-        @test resp !== nothing
-        @test resp.status == 200
-        @test HTTP.header(resp, "Content-Type") == "text/event-stream"
-        @test HTTP.header(resp, "Cache-Control") == "no-cache"
-        # Nitro's own addition -- HTTP.jl sets the two above but not this one, and without it nginx
-        # buffers the stream and the endpoint looks hung.
-        @test HTTP.header(resp, "X-Accel-Buffering") == "no"
-        # No length is knowable for a stream, so framing must be chunked and `Content-Length` absent.
-        @test HTTP.header(resp, "Transfer-Encoding") == "chunked"
-        @test !HTTP.hasheader(resp, "Content-Length")
-
-        @test length(got.events) == 3
-        @test [e.data for e in got.events] == ["tick-1", "tick-2", "tick-3"]
-        @test [e.event for e in got.events] == ["tick", "tick", "tick"]
-        @test [e.id for e in got.events] == ["1", "2", "3"]
-    end
-
-    @testset "a producer that closes before the drain begins still delivers (#160)" begin
-        # Fails on the unpatched `_write_response_body!`: 200 with zero events.
-        got = collect_sse("$localhost/events/fast"; want = 2)
-        @test got.finished === :ok
-        @test got.failure === nothing
-        @test got.response !== nothing && got.response.status == 200
-        @test [e.data for e in got.events] == ["burst-1", "burst-2"]
-    end
-
-    @testset "middleware applies to an SSE response" begin
-        # THE reason `Res.sse` is a response builder rather than a STREAM handler. A STREAM handler
-        # sets `response_started`, so `stream_handler` discards the chain's response and every one
-        # of these headers silently vanishes -- which is why the pre-#160 version of this file set
-        # its CORS headers by hand on the raw stream.
-        got = collect_sse("$localhost/events/ticks"; want = 3,
-                          headers = ["Origin" => "https://app.example"])
-        @test got.finished === :ok
-        resp = got.response
-        @test resp !== nothing
-        @test HTTP.header(resp, "Access-Control-Allow-Origin") == "https://app.example"
-        @test HTTP.header(resp, "X-Content-Type-Options") == "nosniff"
-        @test HTTP.header(resp, "X-Frame-Options") == "DENY"   # SecurityHeaders() default
-        # ... and the SSE contract survived the chain rebuilding the response around the body.
-        @test HTTP.header(resp, "Content-Type") == "text/event-stream"
-        @test !HTTP.hasheader(resp, "Content-Length")
-        @test length(got.events) == 3
-    end
-
-    @testset "caller headers override the builder's defaults" begin
-        got = collect_sse("$localhost/events/nostore"; want = 1)
-        @test got.finished === :ok
-        resp = got.response
-        @test resp !== nothing
-        @test HTTP.header(resp, "Cache-Control") == "no-store"
-        @test HTTP.header(resp, "X-Custom") == "1"
-        # Not overridden, so still the builder's.
-        @test HTTP.header(resp, "Content-Type") == "text/event-stream"
-        @test [e.data for e in got.events] == ["once"]
-    end
-
-    @testset "a throwing producer ends the stream and leaves the server serving" begin
-        # NOTE: this testset deliberately provokes one `Nitro.Res.sse: the event producer failed`
-        # @error line in the captured logs. That is the assertion's whole point -- a producer that
-        # throws for its own reasons IS an error -- so the line is expected output, not a failure.
-        # It is not wrapped in `@test_logs`: the log is emitted on the producer's own task,
-        # concurrently with this one, so capturing it would be a race.
-        got = collect_sse("$localhost/events/boom"; want = 5)
-        @test got.finished === :ok
-        # The head went out before the throw, so the status stays 200 and the body is simply short.
-        @test got.response !== nothing && got.response.status == 200
-        @test [e.data for e in got.events] == ["before-the-throw"]
-
-        # The process is still healthy -- a failed producer must not take the server with it.
-        @test HTTP.get("$localhost/health").status == 200
-    end
-
-    @testset "a client disconnect stops the producer" begin
-        PRODUCER_STOPPED[] = false
-        PRODUCER_WROTE[] = 0
-
-        got = collect_sse("$localhost/events/forever"; want = 2)
-        @test got.finished === :ok
-        @test length(got.events) == 2
-
-        # The client hung up. `isopen(events)` going false (or the next `write` throwing) is what
-        # the producer is supposed to notice, and its `finally` is what proves it unwound rather
-        # than leaking a task that writes into a dead socket for the life of the process.
-        @test timedwait(() -> PRODUCER_STOPPED[], 15.0; pollint = 0.05) === :ok
-        # Loose on purpose: the point is "stopped", not a write count. Timing is only ever used
-        # here to separate "unwound" from "did not unwind".
-        @test PRODUCER_WROTE[] >= 2
-
-        @test HTTP.get("$localhost/health").status == 200
-    end
-    # Explicit HEAD route, then the auto-HEAD of a GET-only route (#277), then a GET whose STATUS
-    # forbids a body (#671). Each route counts into its own `PROBES` entry.
-    @testset "a bodyless response does not drain an SSE body (#160, #671): $method $route" for (method, route, status) in (
-            ("HEAD", "/events/head", 200),
-            ("HEAD", "/events/head-auto", 200),
-            ("GET", "/events/status/204", 204),
-            ("GET", "/events/status/304", 304))
-        probe = PROBES[route]
-        probe.wrote[] = 0
-        probe.stopped[] = false
-
-        # Response and error land in `Ref`s rather than being `fetch`ed, for the same reason
-        # `collect_sse` does it: a `fetch` after a failed `timedwait` is an UNBOUNDED wait, which
-        # is precisely what this file's header forbids. On a regression the assertions fail and
-        # the item finishes; it never parks.
-        resp = Ref{Union{Nothing,HTTP.Response}}(nothing)
-        failure = Ref{Any}(nothing)
-        # `request_timeout`, not `readtimeout`: the latter is deprecated in HTTP 2.7 (it warns and
-        # maps to `read_idle_timeout`), and an INACTIVITY timeout never fires against a server that
-        # is steadily streaming -- which is the exact failure this test guards.
-        task = Threads.@spawn begin
-            try
-                resp[] = HTTP.request(method, "$localhost$route"; request_timeout = 15,
-                                      retry = false, status_exception = false)
-            catch err
-                failure[] = err
-            end
-        end
-        @test timedwait(() -> istaskdone(task), 25.0; pollint = 0.05) === :ok
-        @test failure[] === nothing
-
-        r = resp[]
-        @test r !== nothing
-        if r !== nothing
-            @test r.status == status
-            @test isempty(r.body)
-            # `Res.sse` declares no length, so HEAD must not invent one.
-            @test !HTTP.hasheader(r, "Content-Length")
-            method == "HEAD" && @test HTTP.header(r, "Content-Type") == "text/event-stream"
-        end
-
-        # The heart of it: the body was RELEASED, not consumed. `_release_response_body!` closes
-        # the stream, the producer's `isopen` check fails, and it unwinds almost immediately.
-        # Against the unguarded handler the drain consumes every event, so this reads HEAD_EVENTS
-        # -- a value the guarded path cannot reach, because the producer is paced.
-        #
-        # "Almost immediately" is not "before `HTTP.head` returns" (#287): the client returns on the
-        # response head, while the producer only notices the closed stream on its next `isopen`
-        # check, up to one 10ms tick later. Read once, the flag lost that race on loaded CI runners.
-        # Wait for it with a bound, as the PRODUCER_STOPPED check above does. A drained body still
-        # fails, on the count below, which the wait also makes final.
-        @test timedwait(() -> probe.stopped[], 5.0; pollint = 0.01) === :ok
-        @test probe.wrote[] < HEAD_EVENTS
-
-        # And a HEAD route still streams normally over GET, so the guard is scoped to what makes a
-        # response bodyless -- the method or the status -- and not to the route.
-        if method == "HEAD"
-            got = collect_sse("$localhost$route"; want = 3)
+    try
+        @testset "Res.sse streams events and sets the SSE header contract" begin
+            got = collect_sse("$localhost/events/ticks"; want = 3)
             @test got.finished === :ok
+            @test got.failure === nothing
+
+            resp = got.response
+            @test resp !== nothing
+            @test resp.status == 200
+            @test HTTP.header(resp, "Content-Type") == "text/event-stream"
+            @test HTTP.header(resp, "Cache-Control") == "no-cache"
+            # Nitro's own addition -- HTTP.jl sets the two above but not this one, and without it nginx
+            # buffers the stream and the endpoint looks hung.
+            @test HTTP.header(resp, "X-Accel-Buffering") == "no"
+            # No length is knowable for a stream, so framing must be chunked and `Content-Length` absent.
+            @test HTTP.header(resp, "Transfer-Encoding") == "chunked"
+            @test !HTTP.hasheader(resp, "Content-Length")
+
+            @test length(got.events) == 3
+            @test [e.data for e in got.events] == ["tick-1", "tick-2", "tick-3"]
+            @test [e.event for e in got.events] == ["tick", "tick", "tick"]
+            @test [e.id for e in got.events] == ["1", "2", "3"]
+        end
+
+        @testset "a producer that closes before the drain begins still delivers (#160)" begin
+            # Fails on the unpatched `_write_response_body!`: 200 with zero events.
+            got = collect_sse("$localhost/events/fast"; want = 2)
+            @test got.finished === :ok
+            @test got.failure === nothing
+            @test got.response !== nothing && got.response.status == 200
+            @test [e.data for e in got.events] == ["burst-1", "burst-2"]
+        end
+
+        @testset "middleware applies to an SSE response" begin
+            # THE reason `Res.sse` is a response builder rather than a STREAM handler. A STREAM handler
+            # sets `response_started`, so `stream_handler` discards the chain's response and every one
+            # of these headers silently vanishes -- which is why the pre-#160 version of this file set
+            # its CORS headers by hand on the raw stream.
+            got = collect_sse("$localhost/events/ticks"; want = 3,
+                              headers = ["Origin" => "https://app.example"])
+            @test got.finished === :ok
+            resp = got.response
+            @test resp !== nothing
+            @test HTTP.header(resp, "Access-Control-Allow-Origin") == "https://app.example"
+            @test HTTP.header(resp, "X-Content-Type-Options") == "nosniff"
+            @test HTTP.header(resp, "X-Frame-Options") == "DENY"   # SecurityHeaders() default
+            # ... and the SSE contract survived the chain rebuilding the response around the body.
+            @test HTTP.header(resp, "Content-Type") == "text/event-stream"
+            @test !HTTP.hasheader(resp, "Content-Length")
             @test length(got.events) == 3
         end
 
-        @test HTTP.get("$localhost/health").status == 200
+        @testset "caller headers override the builder's defaults" begin
+            got = collect_sse("$localhost/events/nostore"; want = 1)
+            @test got.finished === :ok
+            resp = got.response
+            @test resp !== nothing
+            @test HTTP.header(resp, "Cache-Control") == "no-store"
+            @test HTTP.header(resp, "X-Custom") == "1"
+            # Not overridden, so still the builder's.
+            @test HTTP.header(resp, "Content-Type") == "text/event-stream"
+            @test [e.data for e in got.events] == ["once"]
+        end
+
+        @testset "a throwing producer ends the stream and leaves the server serving" begin
+            # NOTE: this testset deliberately provokes one `Nitro.Res.sse: the event producer failed`
+            # @error line in the captured logs. That is the assertion's whole point -- a producer that
+            # throws for its own reasons IS an error -- so the line is expected output, not a failure.
+            # It is not wrapped in `@test_logs`: the log is emitted on the producer's own task,
+            # concurrently with this one, so capturing it would be a race.
+            got = collect_sse("$localhost/events/boom"; want = 5)
+            @test got.finished === :ok
+            # The head went out before the throw, so the status stays 200 and the body is simply short.
+            @test got.response !== nothing && got.response.status == 200
+            @test [e.data for e in got.events] == ["before-the-throw"]
+
+            # The process is still healthy -- a failed producer must not take the server with it.
+            @test HTTP.get("$localhost/health").status == 200
+        end
+
+        @testset "a client disconnect stops the producer" begin
+            PRODUCER_STOPPED[] = false
+            PRODUCER_WROTE[] = 0
+
+            got = collect_sse("$localhost/events/forever"; want = 2)
+            @test got.finished === :ok
+            @test length(got.events) == 2
+
+            # The client hung up. `isopen(events)` going false (or the next `write` throwing) is what
+            # the producer is supposed to notice, and its `finally` is what proves it unwound rather
+            # than leaking a task that writes into a dead socket for the life of the process.
+            @test timedwait(() -> PRODUCER_STOPPED[], 15.0; pollint = 0.05) === :ok
+            # Loose on purpose: the point is "stopped", not a write count. Timing is only ever used
+            # here to separate "unwound" from "did not unwind".
+            @test PRODUCER_WROTE[] >= 2
+
+            @test HTTP.get("$localhost/health").status == 200
+        end
+        # Explicit HEAD route, then the auto-HEAD of a GET-only route (#277), then a GET whose STATUS
+        # forbids a body (#671). Each route counts into its own `PROBES` entry.
+        @testset "a bodyless response does not drain an SSE body (#160, #671): $method $route" for (method, route, status) in (
+                ("HEAD", "/events/head", 200),
+                ("HEAD", "/events/head-auto", 200),
+                ("GET", "/events/status/204", 204),
+                ("GET", "/events/status/304", 304))
+            probe = PROBES[route]
+            probe.wrote[] = 0
+            probe.stopped[] = false
+
+            # Response and error land in `Ref`s rather than being `fetch`ed, for the same reason
+            # `collect_sse` does it: a `fetch` after a failed `timedwait` is an UNBOUNDED wait, which
+            # is precisely what this file's header forbids. On a regression the assertions fail and
+            # the item finishes; it never parks.
+            resp = Ref{Union{Nothing,HTTP.Response}}(nothing)
+            failure = Ref{Any}(nothing)
+            # `request_timeout`, not `readtimeout`: the latter is deprecated in HTTP 2.7 (it warns and
+            # maps to `read_idle_timeout`), and an INACTIVITY timeout never fires against a server that
+            # is steadily streaming -- which is the exact failure this test guards.
+            task = Threads.@spawn begin
+                try
+                    resp[] = HTTP.request(method, "$localhost$route"; request_timeout = 15,
+                                          retry = false, status_exception = false)
+                catch err
+                    failure[] = err
+                end
+            end
+            @test timedwait(() -> istaskdone(task), 25.0; pollint = 0.05) === :ok
+            @test failure[] === nothing
+
+            r = resp[]
+            @test r !== nothing
+            if r !== nothing
+                @test r.status == status
+                @test isempty(r.body)
+                # `Res.sse` declares no length, so HEAD must not invent one.
+                @test !HTTP.hasheader(r, "Content-Length")
+                method == "HEAD" && @test HTTP.header(r, "Content-Type") == "text/event-stream"
+            end
+
+            # The heart of it: the body was RELEASED, not consumed. `_release_response_body!` closes
+            # the stream, the producer's `isopen` check fails, and it unwinds almost immediately.
+            # Against the unguarded handler the drain consumes every event, so this reads HEAD_EVENTS
+            # -- a value the guarded path cannot reach, because the producer is paced.
+            #
+            # "Almost immediately" is not "before `HTTP.head` returns" (#287): the client returns on the
+            # response head, while the producer only notices the closed stream on its next `isopen`
+            # check, up to one 10ms tick later. Read once, the flag lost that race on loaded CI runners.
+            # Wait for it with a bound, as the PRODUCER_STOPPED check above does. A drained body still
+            # fails, on the count below, which the wait also makes final.
+            @test timedwait(() -> probe.stopped[], 5.0; pollint = 0.01) === :ok
+            @test probe.wrote[] < HEAD_EVENTS
+
+            # And a HEAD route still streams normally over GET, so the guard is scoped to what makes a
+            # response bodyless -- the method or the status -- and not to the route.
+            if method == "HEAD"
+                got = collect_sse("$localhost$route"; want = 3)
+                @test got.finished === :ok
+                @test length(got.events) == 3
+            end
+
+            @test HTTP.get("$localhost/health").status == 200
+        end
+    finally
+        terminate(ctx)
+        # Every producer of this run has ended before the next server's run starts (`PROBE_LIVE`).
+        @test timedwait(() -> PROBE_LIVE[] == 0, 15.0; pollint = 0.02) === :ok
     end
-finally
-    terminate(ctx)
 end
 
 # What the pin costs at shutdown (#160, #671). A drain HTTP is ignoring never touches the socket, so
@@ -365,14 +378,14 @@ end
 # still running when they expire, yet a regression is a slow failure, never a hang.
 pin_probe(req::HTTP.Request) = paced_probe("/events/pin"; status = 204, n = 3000)
 
-@testset "a bodyless SSE response leaves terminate a graceful drain (#671)" begin
+@testset "a bodyless SSE response leaves terminate a graceful drain (#671) ($kind)" for kind in SERVER_KINDS
     probe = PROBES["/events/pin"]
     probe.stopped[] = false
     pin_app = App()
     urlpatterns(pin_app, "", Nitro.RouteDefinition[path("/events/pin", pin_probe)])
     pin_port = get_free_port()
-    serve(pin_app; host = HOST, port = pin_port, async = true, show_banner = false,
-          show_errors = false, access_log = nothing, shutdown_timeout = 5)
+    serve_fn(kind)(pin_app; host = HOST, port = pin_port, async = true, show_banner = false,
+                   show_errors = false, access_log = nothing, shutdown_timeout = 5)
     @test timedwait(() -> Base.isopen(pin_app.service), 10.0) === :ok
 
     stopping = nothing
@@ -562,59 +575,66 @@ end
         return task
     end
 
-    function start(app)
+    function start(app, kind)
         port = get_free_port()
-        serve(app; host = HOST, port = port, async = true, show_banner = false,
-              show_errors = false, access_log = nothing, shutdown_timeout = 5)
+        serve_fn(kind)(app; host = HOST, port = port, async = true, show_banner = false,
+                       show_errors = false, access_log = nothing, shutdown_timeout = 5)
         @test timedwait(() -> Base.isopen(app.service), 10.0) === :ok
         return "http://$HOST:$port"
     end
 
-    app_a, app_b = App(), App()
-    urlpatterns(app_a, "", Nitro.RouteDefinition[path("/a", pause_a)])
-    urlpatterns(app_b, "", Nitro.RouteDefinition[path("/b", pause_b)])
-    url_a = start(app_a)
-    url_b = start(app_b)
-    try
-        client_a = listen_sse("$url_a/a")
-        client_b = listen_sse("$url_b/b")
-        @test timedwait(() -> STATE["a"].started[] == 1 && STATE["b"].started[] == 1, 15.0) === :ok
+    # On both servers (#1021 step 4): the counters start over for each.
+    @testset "terminate wakes Res.pause ($kind)" for kind in SERVER_KINDS
+        for st in values(STATE)
+            st.started[] = 0
+            st.stopped[] = 0
+        end
+        app_a, app_b = App(), App()
+        urlpatterns(app_a, "", Nitro.RouteDefinition[path("/a", pause_a)])
+        urlpatterns(app_b, "", Nitro.RouteDefinition[path("/b", pause_b)])
+        url_a = start(app_a, kind)
+        url_b = start(app_b, kind)
+        try
+            client_a = listen_sse("$url_a/a")
+            client_b = listen_sse("$url_b/b")
+            @test timedwait(() -> STATE["a"].started[] == 1 && STATE["b"].started[] == 1, 15.0) === :ok
 
-        @testset "terminate wakes its own run's producers at once" begin
-            t0 = time()
-            stopping = Threads.@spawn terminate(app_a)
-            # Far under the 60 s pause: only the wake can end it this soon.
-            @test timedwait(() -> STATE["a"].stopped[] == 1, 10.0; pollint = 0.02) === :ok
-            @test time() - t0 < 10
+            @testset "terminate wakes its own run's producers at once" begin
+                t0 = time()
+                stopping = Threads.@spawn terminate(app_a)
+                # Far under the 60 s pause: only the wake can end it this soon.
+                @test timedwait(() -> STATE["a"].stopped[] == 1, 10.0; pollint = 0.02) === :ok
+                @test time() - t0 < 10
+                @test timedwait(() -> istaskdone(stopping), 20.0) === :ok
+                @test timedwait(() -> istaskdone(client_a), 20.0) === :ok
+            end
+
+            @testset "another App's producer is untouched" begin
+                sleep(0.5)
+                @test STATE["b"].stopped[] == 0
+                @test !istaskdone(client_b)
+            end
+
+            @testset "the next run of the same app starts its producers clean" begin
+                url_a2 = start(app_a, kind)
+                client_a2 = listen_sse("$url_a2/a")
+                @test timedwait(() -> STATE["a"].started[] == 2, 15.0) === :ok
+                # A pause on the previous run's (set) signal would return false at once.
+                sleep(0.5)
+                @test STATE["a"].stopped[] == 1
+                stopping = Threads.@spawn terminate(app_a)
+                @test timedwait(() -> STATE["a"].stopped[] == 2, 10.0; pollint = 0.02) === :ok
+                @test timedwait(() -> istaskdone(stopping), 20.0) === :ok
+                @test timedwait(() -> istaskdone(client_a2), 20.0) === :ok
+            end
+
+            stopping = Threads.@spawn terminate(app_b)
+            @test timedwait(() -> STATE["b"].stopped[] == 1, 10.0; pollint = 0.02) === :ok
             @test timedwait(() -> istaskdone(stopping), 20.0) === :ok
-            @test timedwait(() -> istaskdone(client_a), 20.0) === :ok
+            @test timedwait(() -> istaskdone(client_b), 20.0) === :ok
+        finally
+            terminate(app_a)
+            terminate(app_b)
         end
-
-        @testset "another App's producer is untouched" begin
-            sleep(0.5)
-            @test STATE["b"].stopped[] == 0
-            @test !istaskdone(client_b)
-        end
-
-        @testset "the next run of the same app starts its producers clean" begin
-            url_a2 = start(app_a)
-            client_a2 = listen_sse("$url_a2/a")
-            @test timedwait(() -> STATE["a"].started[] == 2, 15.0) === :ok
-            # A pause on the previous run's (set) signal would return false at once.
-            sleep(0.5)
-            @test STATE["a"].stopped[] == 1
-            stopping = Threads.@spawn terminate(app_a)
-            @test timedwait(() -> STATE["a"].stopped[] == 2, 10.0; pollint = 0.02) === :ok
-            @test timedwait(() -> istaskdone(stopping), 20.0) === :ok
-            @test timedwait(() -> istaskdone(client_a2), 20.0) === :ok
-        end
-
-        stopping = Threads.@spawn terminate(app_b)
-        @test timedwait(() -> STATE["b"].stopped[] == 1, 10.0; pollint = 0.02) === :ok
-        @test timedwait(() -> istaskdone(stopping), 20.0) === :ok
-        @test timedwait(() -> istaskdone(client_b), 20.0) === :ok
-    finally
-        terminate(app_a)
-        terminate(app_b)
     end
 end

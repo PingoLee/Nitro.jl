@@ -41,7 +41,9 @@ import Sockets
 #       in src/utilities/misc.jl (#447) uses the same constructor for every header-adding
 #       middleware layer, carrying each field over by position.
 #   • src/routeendpoint.jl — `Types.with_response`'s closed body dispatch names
-#       `_SeekableResponseBody{IOStream}`, the private body `servecontent` builds over a file.
+#       `BytesBody{RangeBytes}`, the body `servecontent` builds for a range over bytes. It no
+#       longer names HTTP.jl's private file body: since #1021 step 4 a streamed file is Nitro's own
+#       `Res.SeekableFileBody` (`Res.adopt_file_body`), and row 10 went with it.
 #   • src/context.jl — `_shutdown_server`'s bounded drain: it depends on `close(::Server)`
 #       releasing the listener BEFORE its unbounded quiesce loop, and escalates to
 #       `HTTP.forceclose`.
@@ -292,18 +294,33 @@ end
         @test streamed.body.owns_io === true               # ... and we do
     end
 
-    # `Types.with_response` (src/routeendpoint.jl) names the two bodies `servecontent` builds that
-    # the builders do not name themselves, so their types are a branch of its closed dispatch: a
-    # streamed file is the private `_SeekableResponseBody` over the `IOStream` `open` returns, and a
-    # range over bytes is a `BytesBody` over a view. Renamed or reparameterized upstream, those
-    # responses would take the dispatch's fallback: one dynamic call under the JIT, a refusal in a
-    # trimmed image. Fail here instead.
+    # `Types.with_response` (src/routeendpoint.jl) names the body `servecontent` builds for a range
+    # over bytes, a `BytesBody` over a view, so its type is a branch of its closed dispatch. Renamed
+    # or reparameterized upstream, that response would take the dispatch's fallback: one dynamic call
+    # under the JIT, a refusal in a trimmed image. Fail here instead.
+    #
+    # A streamed file is no longer HTTP.jl's private `_SeekableResponseBody` (row 10, deleted in
+    # #1021 step 4): `Res.adopt_file_body` replaces it with Nitro's own `SeekableFileBody`, relying
+    # only on what `servecontent` (public) answers: a body that is neither an `EmptyBody` nor a
+    # `BytesBody` for a `200`/`206` over an `IO`, its `content_length`, and a `206`'s
+    # `Content-Range`. Those are pinned here.
     let path = joinpath(mktempdir(), "x.bin")
         write(path, "some streamable bytes")
-        @test isdefined(HTTP, :_SeekableResponseBody)
-        open(path) do io
-            @test typeof(HTTP.servecontent(HTTP.Request("GET", "/x"), io).body) ===
-                  Nitro.Core.Types.StreamedFileBody
+        for (hdrs, status, bytes) in ((Pair{String,String}[], 200, "some streamable bytes"),
+                                      (["Range" => "bytes=5-14"], 206, "streamable"))
+            io = open(path)
+            resp = HTTP.servecontent(HTTP.Request("GET", "/x", hdrs), io)
+            @test resp.status == status
+            @test !(resp.body isa Union{HTTP.EmptyBody, HTTP.BytesBody})
+            @test resp.content_length == sizeof(bytes)
+            status == 206 && @test HTTP.header(resp, "Content-Range") == "bytes 5-14/21"
+            adopted = Nitro.Res.adopt_file_body(resp, io)
+            @test typeof(adopted.body) === Nitro.Core.Types.StreamedFileBody
+            @test adopted.headers === resp.headers && adopted.status == status
+            buf = Vector{UInt8}(undef, 64)
+            n = HTTP.body_read!(adopted.body, buf)
+            @test String(buf[1:n]) == bytes
+            @test HTTP.body_read!(adopted.body, buf) == 0 && !isopen(io)   # drained: the handle closed
         end
         ranged = HTTP.servecontent(HTTP.Request("GET", "/x", ["Range" => "bytes=0-3"]), read(path))
         @test ranged.status == 206
@@ -339,6 +356,18 @@ end
         end
         HTTP.body_close!(full.body)
         @test !isopen(io2)
+
+        # `Res.adopt_file_body`, what both producers call since #1021 step 4: the same two
+        # branches. A body-less answer closes the handle at once; a file body owns it.
+        io3 = open(path, "r")
+        nm = HTTP.servecontent(HTTP.Request("GET", "/x", ["If-None-Match" => tag]), io3;
+                               name = "x.bin", etag = tag)
+        @test Nitro.Res.adopt_file_body(nm, io3) === nm && !isopen(io3)
+        io4 = open(path, "r")
+        owned = Nitro.Res.adopt_file_body(HTTP.servecontent(HTTP.Request("GET", "/x"), io4; name = "x.bin"), io4)
+        @test owned.body.owns_io && isopen(io4)
+        HTTP.body_close!(owned.body)
+        @test !isopen(io4)
     end
 
     # The two outcomes the mount handler relies on, end to end.

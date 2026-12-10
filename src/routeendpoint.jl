@@ -439,10 +439,10 @@ end
 
 # `servecontent`'s 206 over a byte source: `BytesBody(@view(source[a:b]))`.
 const RangeBytes = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int64}}, true}
-# `servecontent(req, ::IO)` over `open(path)`: `Res.file(req, path; stream = true)` and a mount's
-# files over its threshold. HTTP.jl does not declare the type `public`; the name is canaried in
-# test/http_internals_contract_tests.jl.
-const StreamedFileBody = HTTP._SeekableResponseBody{IOStream}
+# A streamed file over `open(path)`: `Res.file(req, path; stream = true)` and a mount's files over
+# its threshold, Nitro's own body since #1021 step 4 (`Res.adopt_file_body` replaces the private one
+# `servecontent(req, ::IO)` builds).
+const StreamedFileBody = Res.SeekableFileBody{IOStream}
 
 """
     with_response(f, resp::HTTP.Response, args...)

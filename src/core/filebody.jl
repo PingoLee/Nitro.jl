@@ -1,59 +1,17 @@
-# ── A Nitro-owned seekable file body (#1021 step 2, contract row 10) ────────────────────────────
+# ── The single-range selection of a file (#1021 step 2) ─────────────────────────────────────────
 # Included into `module Core` by src/core.jl, after h1server.jl.
 #
-# HTTP.jl's `servecontent(req, io)` answers a file with its private `_SeekableResponseBody{IOStream}`
-# (`Types.StreamedFileBody`), which `src/core/staticfiles.jl` and `Res.file(…; stream = true)`
-# produce for files over the streaming threshold, and which contract row 10 canaries. This is the
-# body that replaces it, with the single-range selection it is built from:
-# `SeekableFileBody` and `_file_range_body`, ported from HTTP 2.16's `src/http_server_files.jl`
-# (`_SeekableResponseBody`, `_parse_single_range`, `_source_size`, `_servecontent_body`, MIT, notice
-# in LICENSE.md). test/filebody_tests.jl holds them to `servecontent`'s bodies, byte for byte.
-#
-# NOT WIRED in step 2, by decision: `staticfiles.jl` and `Res.file` still produce HTTP.jl's body, so
-# `serve` is unchanged, and the new connection loop answers a streamed file 500 (h1write.jl). #1021
-# step 4 switches the producers and writes the body over the connection.
+# The file body itself, `Res.SeekableFileBody`, lives in src/response.jl since #1021 step 4, which
+# switched both producers (`src/core/staticfiles.jl` and `Res.file(…; stream = true)`) onto it
+# through `Res.adopt_file_body`: `HTTP.servecontent` still answers the preconditions and the range,
+# and only its private body is replaced (contract row 10 went with it). What is left here is the
+# selection `servecontent` makes for a file, `_select_range` and `_file_range_body`, ported from
+# HTTP 2.16's `src/http_server_files.jl` (`_parse_single_range`, `_source_size`,
+# `_servecontent_body`, MIT, notice in LICENSE.md) and held to it byte for byte by
+# test/filebody_tests.jl: the half a port of `servecontent` itself will use once HTTP.jl leaves the
+# runtime dependencies (#1021's next stage).
 
-"""
-    SeekableFileBody{I<:IO}
-
-A file's bytes, or one range of them, read as the response is written: `remaining` bytes from `io`'s
-current position. `owns_io` says whether closing the body closes `io`. Reading it to the end closes
-it, as HTTP.jl's `_SeekableResponseBody` does.
-"""
-mutable struct SeekableFileBody{I<:IO} <: HTTP.AbstractBody
-    io::I
-    remaining::Int64
-    owns_io::Bool
-    @atomic closed::Bool
-end
-
-HTTP.body_closed(body::SeekableFileBody)::Bool = @atomic :acquire body.closed
-
-function HTTP.body_read!(body::SeekableFileBody, dst::Vector{UInt8})::Int
-    HTTP.body_closed(body) && return 0
-    isempty(dst) && return 0
-    if body.remaining <= 0
-        HTTP.body_close!(body)
-        return 0
-    end
-    n = readbytes!(body.io, dst, Int(min(Int64(length(dst)), body.remaining)))
-    body.remaining -= n
-    (n == 0 || body.remaining <= 0) && HTTP.body_close!(body)
-    return n
-end
-
-function HTTP.body_close!(body::SeekableFileBody)::Nothing
-    # One closer wins, so two concurrent closes never both close the handle.
-    (@atomicswap body.closed = true) && return nothing
-    if body.owns_io
-        try
-            close(body.io)
-        catch err
-            err isa InterruptException && rethrow()
-        end
-    end
-    return nothing
-end
+using .Res: SeekableFileBody
 
 "One byte range of a file: `length` bytes from offset `start`."
 struct _FileRange

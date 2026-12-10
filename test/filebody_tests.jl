@@ -53,3 +53,58 @@ HTTP.body_close!(body2)            # idempotent
 @test HTTP.body_closed(body2) && isopen(io2)
 close(io2)
 end
+
+@testitem "Res.adopt_file_body: servecontent's answer with Nitro's file body, byte for byte, for every precondition and range (#1021 step 4)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: HTTP
+using Dates
+const T = Nitro.Core.Types
+
+# The gate for switching both producers onto `SeekableFileBody`: what `servecontent` answers with its
+# own private body, and what `adopt_file_body` makes of the same answer, must be the same response:
+# status, headers in order, length, and every byte of the body.
+drain(body) = (out = UInt8[]; buf = Vector{UInt8}(undef, 4096);
+               while (n = HTTP.body_read!(body, buf)) > 0; append!(out, view(buf, 1:n)); end; out)
+bytes_of(resp) = resp.body isa HTTP.EmptyBody ? UInt8[] : drain(resp.body)
+
+dir = mktempdir()
+path = joinpath(dir, "big.bin")
+data = UInt8[UInt8(i % 251) for i in 1:100_000]
+write(path, data)
+empty = joinpath(dir, "empty.bin")
+write(empty, UInt8[])
+tag = "W/\"v1\""
+modtime = DateTime(2026, 1, 2, 3, 4, 5)
+past = "Thu, 01 Jan 2026 00:00:00 GMT"
+future = "Fri, 01 Jan 2027 00:00:00 GMT"
+conditions = (Pair{String,String}[], ["If-Match" => tag], ["If-Match" => "\"other\""], ["If-Match" => "*"],
+              ["If-None-Match" => tag], ["If-None-Match" => "\"other\""], ["If-None-Match" => "*"],
+              ["If-Modified-Since" => future], ["If-Modified-Since" => past],
+              ["If-Unmodified-Since" => past], ["If-Unmodified-Since" => future],
+              ["If-Range" => tag], ["If-Range" => "\"v1\""], ["If-Range" => future], ["If-Range" => past])
+ranges = ("", "bytes=0-9", "bytes=10-", "bytes=-5", "bytes=-0", "bytes=99990-200000", "bytes=5-2",
+          "bytes=999999-", "bytes=0-0,5-6", "items=0-5", "bytes=abc")
+cases = 0
+for file in (path, empty), method in ("GET", "HEAD", "POST"), cond in conditions, range in ranges
+    hdrs = copy(cond)
+    isempty(range) || push!(hdrs, "Range" => range)
+    req = HTTP.Request(method, "/f", hdrs)
+    expected = open(file) do io
+        r = HTTP.servecontent(req, io; modtime, etag = tag, content_type = "application/octet-stream")
+        (r.status, copy(r.headers), r.content_length, bytes_of(r))
+    end
+    io = open(file)
+    r = HTTP.servecontent(req, io; modtime, etag = tag, content_type = "application/octet-stream")
+    adopted = Nitro.Res.adopt_file_body(r, io)
+    got = (adopted.status, copy(adopted.headers), adopted.content_length, bytes_of(adopted))
+    @test (file == empty, method, cond, range, got) == (file == empty, method, cond, range, expected)
+    if adopted.body isa HTTP.EmptyBody
+        @test !isopen(io)                                  # no body: the handle is closed at once
+    else
+        @test typeof(adopted.body) === T.StreamedFileBody && !isopen(io)   # drained: closed
+    end
+    cases += 1
+end
+@test cases == 2 * 3 * length(conditions) * length(ranges)
+end

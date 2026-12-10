@@ -116,6 +116,13 @@ layout per round, rotating the order, with the server and the client pinned to d
 `run.sh` pins them. Run it behind `bench/socket/quiet.sh`:
 `SECRETS=… AUTH_HEADER=… bench/socket/quiet.sh realapp bench/spike_server/realapp_tp.sh 3 6s`.
 
+**The streaming harness (#1021 step 4)**, `stream_bench.sh`, measures the two bodies the spike
+answered 500, on `serve` and on Nitro's loop: N SSE clients (`sse_client.jl`, events per second
+delivered and the produce-to-receive latency, read off the producer's `time_ns()` on each event)
+and streamed files through oha (a 64 MiB file at c = 8 and 64, a 2 MiB one at c = 50), against
+`stream_server.jl`. One fresh server per side, layout and round, the order alternating by round,
+pinned as `run.sh` pins: `bench/socket/quiet.sh stream bench/spike_server/stream_bench.sh 3`.
+
 `GC_PROBE=1` loads `gc_probe.jl` with `julia -L` before either entry script, so both sides run the
 same probe and neither entry changes. The harness takes the server's GC counters right before and
 right after every measured run (`realapp-tp-<stamp>-gc.tsv`). Each collection's pause, with

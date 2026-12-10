@@ -10,6 +10,8 @@ using Dates
 using Base: @kwdef
 using DataStructures: CircularDeque
 using ..Util
+# For `StreamedFileBody` (src/routeendpoint.jl): Nitro's own file body, `Res.SeekableFileBody`.
+import ..Res
 using ..Util: BoundedLRU, _count_one, _locked, _trimmed_request_failure
 using ..Errors: ValidationError, StoreInterfaceError, ValidatorFault, SessionStoreFault,
     implements_contract_method, store_contract_error, is_unrecoverable, loggable, LoggedException
