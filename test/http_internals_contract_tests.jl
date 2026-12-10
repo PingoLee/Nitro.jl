@@ -581,11 +581,13 @@ end
     @test fieldtype(HTTP.Stream, :write_closed) === Bool
     @test R.TCP.Conn <: fieldtype(HTTP._ServerConn, :conn)
     # Nitro's own HTTP/1.1 loop's half (#1021 step 3): the connection holds Reseau's socket itself,
-    # and hands it to the request's token, so the probe reaches it with no HTTP.jl in between. The
-    # Reseau links below are the same for both.
+    # and hands it to the request's token in the request's `_H1Peer`, so the probe reaches it with
+    # no HTTP.jl in between. The Reseau links below are the same for both.
     @test fieldtype(Nitro.Core.H1Conn, :tcp) === R.TCP.Conn
-    @test R.TCP.Conn <: fieldtype(Nitro.Core.CancelToken, :peer)
+    @test fieldtype(Nitro.Core._H1Peer, :tcp) === R.TCP.Conn
+    @test Nitro.Core._H1Peer <: fieldtype(Nitro.Core.CancelToken, :peer)
     @test hasmethod(Nitro.Core._peer_gone, Tuple{R.TCP.Conn})
+    @test hasmethod(Nitro.Core._peer_gone, Tuple{Nitro.Core._H1Peer})
     @test hasmethod(Nitro.Core._peer_gone, Tuple{Nitro.Core.H1Conn})
     fd = fieldtype(R.TCP.Conn, :fd)
     @test fieldtype(fd, :pfd) === R.IOPoll.FD
