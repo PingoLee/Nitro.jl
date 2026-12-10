@@ -140,8 +140,15 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
   write found the peer gone, or the lingering close already ran. `linger_end` (`_H1_LINGER_*`) and
   `lingered` (the bytes discarded) record how the lingering close ended. The connection's own task
   writes all three, before the task ends.
+- `ws_head` is the current request's head as the client sent it, copied before the middleware chain
+  runs, for a request that asks to upgrade: what a WebSocket handshake is checked against (#1021
+  step 5), so a middleware that rewrote `req`'s `Origin`, in place or not, cannot widen what is
+  admitted (`serve` copies every request's headers for the same reason). `upgraded` says a WebSocket
+  took the connection (the handshake was answered, 101 or a refusal): the loop then writes nothing
+  more and closes it once the handler returns. Both are written on the request's task while the
+  connection's task waits for it.
 """
-mutable struct H1Conn
+mutable struct H1Conn <: Types.AbstractH1Conn
     const tcp::Reseau.TCP.Conn
     const buf::Vector{UInt8}
     lo::Int
@@ -156,14 +163,21 @@ mutable struct H1Conn
     quiet_close::Bool
     linger_end::UInt8
     lingered::Int
+    ws_head::Types.EmptyRequest
+    upgraded::Bool
 end
+
+# What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
+const _H1_NO_WS_HEAD = _transport_request("GET", "/", HTTP.Headers(), HTTP.Headers(), UInt8[], nothing,
+                                          0x01, 0x01, false, HTTP.RequestContext())::Types.EmptyRequest
 
 function H1Conn(tcp::Reseau.TCP.Conn)
     addr = _H1_TCP.remote_addr(tcp)
     # Fail closed, as `_peer_ip` does (#404): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
-                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0)
+                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0,
+                  _H1_NO_WS_HEAD, false)
 end
 
 # ── Deadlines, in HTTP.jl 2.16's order ──────────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ module Handlers
 using HTTP
 using ..Types: Nullable, BoundKeywords
 using ..Constants: SPECIAL_METHODS, TYPE_ALIASES
+using ..WebSockets: WebSocket
 # `getcontext` and `_upgrade_websocket!` are forward declarations in src/core.jl, above this
 # file's include -- the stub block exists precisely so submodules can bind Core names at include
 # time.
@@ -10,7 +11,7 @@ using ...Core: getcontext, _upgrade_websocket!
 export select_handler, first_arg_type
 
 # Union type of supported Handlers
-const HandlerArgType = Union{HTTP.Request, HTTP.WebSockets.WebSocket, HTTP.Stream}
+const HandlerArgType = Union{HTTP.Request, WebSocket, HTTP.Stream}
 
 
 # ── Call assembly (#984, #987) ──────────────────────────────────────────────────────────────────
@@ -140,11 +141,11 @@ function select_handler(::Type{HTTP.Stream}, has_ctx_kwarg::Bool, has_req_kwarg:
 end
 
 """
-    select_handler(::Type{HTTP.WebSockets.WebSocket})
+    select_handler(::Type{WebSocket})
 
-Returns a handler for `HTTP.WebSockets.WebSocket`types
+Returns a handler for `Nitro.WebSocket` types (#1021 step 5)
 """
-function select_handler(::Type{HTTP.WebSockets.WebSocket}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false)
+function select_handler(::Type{WebSocket}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false)
     invoker = get_invoker_strategy(has_ctx_kwarg, has_req_kwarg, has_path_params, no_args)
     function (req::HTTP.Request, func::Function; parameters::Nullable{Tuple}=nothing)
         # The handshake, the proxy-aware Origin check, the 426/400 for a request that is not a

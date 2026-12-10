@@ -24,7 +24,12 @@ P = typeof(NC._pipeline_for(app))
 # of concrete types (the stream under `serve`, the request's `_H1Peer` under Nitro's loop: its
 # socket and its end), and the server handle holds either server behind its one concrete type.
 @test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC._H1Peer}
-@test (NC._H1Peer, filter(!typed, collect(fieldtypes(NC._H1Peer)))) == (NC._H1Peer, [])
+# The peer's fields are concrete but `conn`, the connection a WebSocket upgrade takes (#1021 step 5),
+# typed `AbstractH1Conn` because `H1Conn` is defined after the peer; its one reader asserts it back.
+@test (NC._H1Peer, filter(!typed, collect(fieldtypes(NC._H1Peer)))) == (NC._H1Peer, [NC.Types.AbstractH1Conn])
+@test fieldtype(NC._H1Peer, :conn) === NC.Types.AbstractH1Conn
+@test NC.H1Conn <: NC.Types.AbstractH1Conn && isconcretetype(NC.H1Conn)
+@test fieldtype(NC._H1Peer, :tcp) === NC.Reseau.TCP.Conn      # the probe's read stays concrete
 @test (NC._H1Lifecycle, filter(!typed, collect(fieldtypes(NC._H1Lifecycle)))) == (NC._H1Lifecycle, [])
 @test isconcretetype(NC.AppContext.ServerHandle)
 @test fieldtype(NC.AppContext.ServerHandle, :server) == Union{NC.HTTP.Server, NC.Types.AbstractH1Server}
@@ -121,6 +126,8 @@ end
 @test isempty(dynamic_calls(NC._request_reason, (NC.CancelToken,)))
 @test isempty(dynamic_calls(NC._peer_gone, (NC.Reseau.TCP.Conn,)))
 @test isempty(dynamic_calls(NC._peer_gone, (NC._H1Peer,)))
+# The upgrade's read of the connection out of the peer is an assertion, not a dynamic call.
+@test isempty(dynamic_calls(NC._ws_transport, (NC.Types.EmptyRequest,)))
 @test isempty(dynamic_calls(NC._peer_gone, (C,)))
 # The shutdown path the handle calls (`_shutdown_server`, through the shims in a trimmed build).
 for f in (NC.AppContext._graceful_close, NC.AppContext._force_close, isopen, wait, NC._h1_close_idle!)
@@ -136,4 +143,33 @@ end
 # abstract `SocketAddr` was a row of the verifier's.
 @test isempty(dynamic_calls(NC._h1_start, (P, String, Int, O, Bool, Int)))
 @test NC._precompile_h1(P)
+end
+
+@testitem "Nitro.WebSocket: the frame path and the read task make no dynamic call (#1021 step 5)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+const NC = Nitro.Core
+const W = NC.WebSockets
+typed(T) = isconcretetype(T) || (T isa Union && all(isconcretetype, Base.uniontypes(T)))
+for T in (W.WebSocket, W._Codec, W.WsDecoder, W.WsFrame, W._WsMaxLengthGuard)
+    @test (T, filter(!typed, collect(fieldtypes(T)))) == (T, [])
+end
+@test W._ReadTask <: Function
+compiled(f, types) = length(code_typed(f, types)) == 1
+WS = W.WebSocket
+for (f, types) in ((W._ws_decode!, (W._FrameSink, W.WsDecoder, W._WsMaxLengthGuard, Vector{UInt8}, Int)),
+                   (W._ws_on_incoming_data!, (W._FrameSink, W._Codec, Vector{UInt8}, Int)),
+                   (W._process_incoming_data!, (WS, Vector{UInt8}, Int)),
+                   (W._process_incoming_frame!, (WS, W.WsFrame)),
+                   (W._read_loop!, (WS, Int)),
+                   (W.send, (WS, String)),
+                   (W.send, (WS, Vector{UInt8})),
+                   (W.receive, (WS,)),
+                   (W.ping, (WS, Vector{UInt8})),
+                   (close, (WS, W.CloseFrameBody)),
+                   (W._ws_mask_into!, (Vector{UInt8}, Int, Vector{UInt8}, Int, Int, NTuple{4, UInt8}, Int)),
+                   (W._ws_append_frame!, (Vector{UInt8}, UInt8, Vector{UInt8}, Bool)))
+    @test (f, compiled(f, types)) == (f, true)
+    @test (f, types, dynamic_calls(f, types)) == (f, types, String[])
+end
 end

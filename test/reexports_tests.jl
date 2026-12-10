@@ -7,7 +7,10 @@ import Nitro
     @test Nitro.Request        == HTTP.Request
     @test Nitro.Response       == HTTP.Response
     @test Nitro.Stream         == HTTP.Stream
-    @test Nitro.WebSocket      == HTTP.WebSockets.WebSocket
+    # Nitro's own since #1021 step 5: a WEBSOCKET handler takes `Nitro.WebSocket`, not HTTP.jl's.
+    @test Nitro.WebSocket      === Nitro.WebSockets.WebSocket
+    @test Nitro.WebSocket      !== HTTP.WebSockets.WebSocket
+    @test Nitro.WebSocketError === Nitro.WebSockets.WebSocketError
     @test Nitro.queryparams    == HTTP.queryparams
 end
 

@@ -20,9 +20,11 @@ import Sockets
 #       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
 #       Nitro its own multipart parser.)
 #   • src/core/transport.jl — `_upgrade_websocket!` (#374) runs the private
-#       `WebSockets._origin_allowed_default` with a proxy-reported scheme, mirrors `upgrade`'s
-#       `stream.tracked.conn isa TLS.Conn`, and classifies a refused handshake by
-#       `WebSocketError.message.code`. `_write_fixed_body!` (#377, #529) streams a known-length
+#       `WebSockets._origin_allowed_default` with a proxy-reported scheme and mirrors HTTP's
+#       `stream.tracked.conn isa TLS.Conn`. Since #1021 step 5 it answers the handshake itself and
+#       takes the stream's connection for `Nitro.WebSocket` as HTTP's `upgrade` does: the `Stream`
+#       state fields it sets, the reader's buffered bytes (`_ConnReader`), `_clear_deadlines!`.
+#       `_write_fixed_body!` (#377, #529) streams a known-length
 #       body through the public `startwrite` + `write`, and reads two `Stream` state fields.
 #       `_mark_reported!` writes `stream.io_error`, the field HTTP 2.11's stream loop reads to
 #       decide whether to log an error itself (JuliaWeb/HTTP.jl#1425).
@@ -538,19 +540,16 @@ end
 end
 
 @testset "WebSocket Origin policy surface (src/core/transport.jl `_upgrade_websocket!`)" begin
-    # #374: Nitro passes `upgrade` a `check_origin` that runs HTTP's own same-origin rule with the
-    # scheme a trusted proxy reported, instead of the transport's. It calls the PRIVATE default
-    # rule (through `_http_origin_allowed_default`), reads `stream.tracked.conn isa TLS.Conn` as
-    # HTTP does, and recognizes a refused handshake by `WebSocketError`'s close code. A rename
-    # here would 500 every upgrade; a change in the rule's meaning would silently re-open or
-    # re-close the #374 case — which is what the truth table pins.
+    # #374: the handshake runs HTTP's own same-origin rule with the scheme a trusted proxy reported,
+    # instead of the transport's. It calls the PRIVATE default rule (through
+    # `_http_origin_allowed_default`) and reads `stream.tracked.conn isa TLS.Conn` as HTTP does. A
+    # rename here would 500 every upgrade; a change in the rule's meaning would silently re-open or
+    # re-close the #374 case — which is what the truth table pins. The rest of what this row pinned
+    # (`upgrade`'s `check_origin`, `WebSocketError`'s fields) went with #1021 step 5, which answers
+    # the handshake itself; the rule stays HTTP's until the types stage ports its URL parsing.
     WS = HTTP.WebSockets
     @test isdefined(WS, :_origin_allowed_default)
     @test hasmethod(WS._origin_allowed_default, Tuple{HTTP.Request, Bool})
-    @test :check_origin in Base.kwarg_decl(only(methods(WS.upgrade, Tuple{Function, HTTP.Stream})))
-    @test fieldnames(WS.WebSocketError) == (:message,)
-    @test fieldtype(WS.WebSocketError, :message) === WS.CloseFrameBody
-    @test :code in fieldnames(WS.CloseFrameBody)
     @test isdefined(HTTP.TLS, :Conn)
 
     req(origin) = HTTP.Request("GET", "/ws",
@@ -567,16 +566,25 @@ end
     @test !allowed("null", true)
 end
 
-@testset "a refused handshake is told apart from a session error (#374)" begin
-    WS = HTTP.WebSockets
-    err(code) = WS.WebSocketError(WS.CloseFrameBody(code, ""))
-    status = Nitro.Core._ws_refusal_status
-    @test status(err(1002), false, true)  == 403    # our Origin check refused
-    @test status(err(1002), false, false) == 400    # HTTP refused a malformed handshake
-    @test status(err(1002), true, false)  === nothing  # a peer protocol error mid-session
-    @test status(err(1011), false, false) === nothing  # e.g. an upgrade attempted over HTTP/2
-    @test status(ErrorException("x"), false, true) === nothing
-    @test status(InterruptException(), false, true) === nothing
+@testset "a WebSocket takes the stream's connection as HTTP's `upgrade` does (#1021 step 5)" begin
+    # `_ws_commit!`, `_ws_buffered!` and `_ws_clear_deadlines!` (src/core/transport.jl) replay what
+    # HTTP 2.16's `upgrade(f, ::Stream)` does to the stream before the handler runs: the 101 as the
+    # stream's committed response, both sides closed (so HTTP's loop writes and reads nothing more),
+    # the reader's unread bytes handed over, the body deadline cleared, and `response.close` once
+    # written. A field renamed or retyped here would leave HTTP's loop writing a second response on
+    # a live WebSocket. They go with HTTP.jl's server at #1021 step 9.
+    S = HTTP.Stream
+    @test fieldtype(S, :response) >: HTTP.Response
+    for f in (:head_committed, :response_started, :write_closed, :read_closed)
+        @test fieldtype(S, f) === Bool
+        @test Base.isfieldatomic(S, Base.fieldindex(S, f))
+    end
+    @test :reader in fieldnames(S)
+    @test isdefined(HTTP, :_ConnReader)
+    @test (:buf, :next, :stop) ⊆ fieldnames(HTTP._ConnReader)
+    @test hasmethod(HTTP._conn_reader_available, Tuple{HTTP._ConnReader})
+    @test hasmethod(HTTP._clear_deadlines!, Tuple{HTTP.TCP.Conn})
+    @test fieldtype(HTTP.Response, :close) === Bool
 end
 
 @testset "the peer IP comes from HTTP's public `peeraddr` (#410)" begin
@@ -614,6 +622,9 @@ end
     # no HTTP.jl in between. The Reseau links below are the same for both.
     @test fieldtype(Nitro.Core.H1Conn, :tcp) === R.TCP.Conn
     @test fieldtype(Nitro.Core._H1Peer, :tcp) === R.TCP.Conn
+    # Since #1021 step 5 the peer also carries the connection for a WebSocket upgrade; the probe
+    # still reads only the socket.
+    @test fieldtype(Nitro.Core._H1Peer, :conn) === Nitro.Core.Types.AbstractH1Conn
     @test Nitro.Core._H1Peer <: fieldtype(Nitro.Core.CancelToken, :peer)
     @test hasmethod(Nitro.Core._peer_gone, Tuple{R.TCP.Conn})
     @test hasmethod(Nitro.Core._peer_gone, Tuple{Nitro.Core._H1Peer})

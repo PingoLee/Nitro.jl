@@ -302,9 +302,9 @@ using Nitro: HTTP
 using Sockets
 const NC = Nitro.Core
 
-# What a handler finds of its admission under `max_upgraded_connections` (#376). Its only reader is
-# the WebSocket upgrade, which Nitro's loop answers 501 until #1021 step 5: here the budget only
-# exists, and is checked with what can reach it now.
+# What a handler finds of its admission under `max_upgraded_connections` (#376), whose only reader
+# is the WebSocket upgrade (on Nitro's loop since #1021 step 5; the budget's behavior is
+# test/server_lifecycle_tests.jl's, on both servers).
 seen = Channel{Any}(Inf)
 function admission(req)
     adm = get(req.context, NC._ADMISSION_KEY, nothing)
@@ -326,13 +326,13 @@ try
     @test HTTP.post("http://$HOST:$port/adm", [], "body"; status_exception = false).status == 200
     @test take!(seen) == (2, true, true)                # a buffered body is recorded
 
-    # A WebSocket handshake reaches the upgrade, which answers 501 here before it takes a slot of
-    # the budget; the request slot comes back once it is answered.
+    # A WebSocket handshake takes a slot of the budget and upgrades; its handler returns at once, so
+    # the session ends, and both slots come back.
     handshake = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\n" *
                 "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     reply = raw_exchange(port, [handshake])
-    @test startswith(reply, "HTTP/1.1 501")
-    @test srv.upgraded[] == 0
+    @test startswith(reply, "HTTP/1.1 101")
+    @test timedwait(() -> srv.upgraded[] == 0, 10.0; pollint = 0.01) === :ok
     @test timedwait(() -> srv.in_flight[] == 0, 10.0; pollint = 0.01) === :ok
     @test HTTP.get("http://$HOST:$port/adm"; status_exception = false).status == 200
     @test take!(seen) == (2, false, true)
@@ -352,5 +352,59 @@ try
     @test take!(seen) === nothing
 finally
     terminate(app2)
+end
+end
+
+@testitem "The drain with an open WebSocket: force-closed at shutdown_timeout, on both servers (#1021 step 5)" tags=[:core, :network] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: HTTP
+
+# A handler that reads until the socket goes away and never asks `cancel_reason`: the drain cannot
+# end it gracefully, so `shutdown_timeout` force-closes its connection, and the handler returns.
+entered = Threads.Atomic{Int}(0)
+returned = Threads.Atomic{Int}(0)
+function hold(ws::Nitro.WebSocket)
+    Threads.atomic_add!(entered, 1)
+    try
+        for _ in ws end
+    catch e
+        e isa Nitro.WebSocketError || rethrow()
+    finally
+        Threads.atomic_add!(returned, 1)
+    end
+end
+@testset "$kind" for kind in SERVER_KINDS
+    entered[] = 0
+    returned[] = 0
+    app = App()
+    urlpatterns(app, "", path("/ws", hold; method = "WEBSOCKET"))
+    port = get_free_port()
+    client = nothing
+    try
+        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                       show_errors = false, shutdown_timeout = 1)
+        client = Threads.@spawn try
+            HTTP.WebSockets.open("ws://$HOST:$port/ws") do ws
+                HTTP.WebSockets.send(ws, "hi")
+                HTTP.WebSockets.receive(ws)          # until the server goes away
+            end
+            :closed
+        catch e
+            :closed
+        end
+        # The state is reached before its end is waited for: the session is open.
+        @test timedwait(() -> entered[] == 1, 20.0; pollint = 0.02) === :ok
+        t0 = time()
+        terminate(app)
+        elapsed = time() - t0
+        @test 0.8 <= elapsed < 10.0                 # the drain waited, then forced the close
+        @test timedwait(() -> returned[] == 1, 10.0; pollint = 0.02) === :ok
+        @test timedwait(() -> istaskdone(client), 10.0; pollint = 0.02) === :ok
+        @test !isopen(app.service)
+    finally
+        terminate(app)
+        client === nothing || timedwait(() -> istaskdone(client), 10.0)
+    end
 end
 end
