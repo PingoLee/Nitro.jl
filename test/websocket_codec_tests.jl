@@ -11,6 +11,13 @@ using Nitro: HTTP
 # ends) and the close code the client then reads (or none) must be the same from HTTP.jl's server
 # and from Nitro's, on `serve` and on Nitro's own loop.
 #
+# Each handler records the messages and the close code its WebSocket settled (`closebody`, the same
+# field in HTTP.jl's type and in the port): the server's own view, compared for every case. The
+# close code the CLIENT reads is compared too, but only for the cases written in one piece: in a
+# sliced case a server that closes early meets the client's next slice, answers it with a reset,
+# and on Windows the reset can discard the close frame before the client reads it, from either
+# server (windows-latest, 1 and 2 threads). That is the client's race, not the server's answer.
+#
 # The handlers record rather than echo. An echo races the close: when a chunk holds a valid message
 # and then a bad frame, HTTP.jl's read task (sticky on the handler's thread) closes the socket before
 # the handler can answer, while Nitro's read task runs on another thread (concurrency §3) and the
@@ -148,7 +155,7 @@ function run_case(port, log::Channel, bytes::Vector{UInt8}; sliced = false)
         istaskdone(reader) || close(sock)
         _, code = @lock lk parse_server(copy(buf))
         received = timedwait(() -> isready(log), 10.0; pollint = 0.005) === :ok ? take!(log) : :handler_did_not_end
-        return (received, code)
+        return (received, sliced ? :client_code_not_compared : code)
     finally
         close(sock)
     end
@@ -165,7 +172,8 @@ http_server = HTTP.WebSockets.listen!("127.0.0.1", http_port) do ws
         end
     catch
     end
-    put!(http_log, got)
+    cb = ws.closebody
+    put!(http_log, (got, cb === nothing ? nothing : cb.code))
 end
 
 logs = Dict(kind => Channel{Any}(Inf) for kind in SERVER_KINDS)
@@ -179,7 +187,8 @@ function nitro_record(log)
         catch e
             e isa Nitro.WebSocketError || rethrow()
         finally
-            put!(log, got)
+            cb = ws.closebody
+            put!(log, (got, cb === nothing ? nothing : cb.code))
         end
     end
 end
@@ -269,7 +278,10 @@ function random_case(rng)
         elseif r < 0.8
             append!(out, frame(0x01, utf8("x"); rsv = rand(rng, 0x01:0x07), rng))
         elseif r < 0.85
+            # A case ends at its first close frame: a second one in the same read would overwrite the
+            # first in the server's `closebody`, and whether both arrive in one read is chunking.
             append!(out, closeframe(rand(rng, (999, 1000, 1001, 1003, 1004, 1005, 1007, 1011, 1015, 2000, 3001, 4500, 5001)); rng))
+            return out
         elseif r < 0.9
             append!(out, frame(0x00, utf8("orphan"); rng))
         else
