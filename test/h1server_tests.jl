@@ -294,11 +294,15 @@ try
         @test count("shared", reply) == 3
         @test SHARED.body == "shared" && !SHARED.close
     end
-    @testset "STREAM and WEBSOCKET routes answer 501 here (#1021 steps 5 and 6)" begin
+    @testset "STREAM routes answer 501 here (#1021 step 6); a WEBSOCKET route upgrades (step 5)" begin
         @test h1_statuses(h1_exchange(h1.port, ["GET /stream HTTP/1.1\r\n$(H)Connection: close\r\n\r\n"])) == [501]
         upgrade = "GET /ws HTTP/1.1\r\n$(H)Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n" *
                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        @test h1_statuses(h1_exchange(h1.port, [upgrade])) == [501]
+        # The handler returns at once, so the session closes: the 101 with RFC 6455's example
+        # accept key, then nothing else on the connection.
+        reply = h1_exchange(h1.port, [upgrade])
+        @test h1_statuses(reply) == [101]
+        @test occursin("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", reply)
     end
 finally
     stop_h1(h1)

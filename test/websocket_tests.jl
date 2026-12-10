@@ -1,99 +1,66 @@
 ﻿@testitem "WebSocket" tags=[:handler, :network, :slow] setup=[NitroCommon] begin
 using Test
 using HTTP
-using HTTP.WebSockets
 using HTTP.WebSockets: send, receive
 using Nitro
 
-port = get_free_port()
+# The server's half is `Nitro.WebSocket` (#1021 step 5) on both servers; the client is HTTP.jl's.
+const wsend = Nitro.WebSockets.send
 
-urlpatterns("",
-    path("/ws", function(ws::HTTP.WebSockets.WebSocket)
+function echo_with(prefix)
+    return function (ws::Nitro.WebSocket)
         try
             for msg in ws
-                send(ws, "Received message: $msg")
+                wsend(ws, "$(prefix)$msg")
             end
         catch e
-            if !isa(e, HTTP.WebSockets.WebSocketError)
-                rethrow(e)
-            end
-        end
-    end, method="WEBSOCKET"),
-    path("/router/ws", function(ws::HTTP.WebSockets.WebSocket)
-        try
-            for msg in ws
-                send(ws, "Received message: $msg")
-            end
-        catch e
-            if !isa(e, HTTP.WebSockets.WebSocketError)
-                rethrow(e)
-            end
-        end
-    end, method="WEBSOCKET"),
-    path("/ws/{x}", function(ws, x::Int)
-        try
-            for msg in ws
-                send(ws, "Received message from $x: $msg")
-            end
-        catch e
-            if !isa(e, HTTP.WebSockets.WebSocketError)
-                rethrow(e)
-            end
-        end
-    end, method="WEBSOCKET"),
-    # WebSocket handler registered via GET method (detected by first arg type)
-    path("/ws/get", function(ws::HTTP.WebSockets.WebSocket)
-        try
-            for msg in ws
-                send(ws, "Received message: $msg")
-            end
-        catch e
-            if !isa(e, HTTP.WebSockets.WebSocketError)
-                rethrow(e)
-            end
-        end
-    end, method="GET"),
-)
-
-serve(port=port, host=HOST, async=true,  show_errors=false, show_banner=false, access_log=nothing)
-
-@testset "Websocket Tests" begin
-
-    @testset "/ws route" begin
-        WebSockets.open("ws://$HOST:$port/ws") do ws
-            send(ws, "Test message")
-            response = receive(ws)
-            @test response == "Received message: Test message"
+            e isa Nitro.WebSocketError || rethrow(e)
         end
     end
-
-    @testset "/router/ws route" begin
-        WebSockets.open("ws://$HOST:$port/router/ws") do ws
-            send(ws, "Test message")
-            response = receive(ws)
-            @test response == "Received message: Test message"
-        end
-    end
-
-    @testset "/ws with arg route" begin
-        WebSockets.open("ws://$HOST:$port/ws/9") do ws
-            send(ws, "Test message")
-            response = receive(ws)
-            @test response == "Received message from 9: Test message"
-        end
-    end
-
-    @testset "/ws with route(GET)" begin
-        WebSockets.open("ws://$HOST:$port/ws/get") do ws
-            send(ws, "Test message")
-            response = receive(ws)
-            @test response == "Received message: Test message"
-        end
-    end
-
 end
 
-terminate()
+function ws_app()
+    app = App()
+    urlpatterns(app, "",
+        path("/ws", echo_with("Received message: "), method="WEBSOCKET"),
+        path("/router/ws", echo_with("Received message: "), method="WEBSOCKET"),
+        path("/ws/{x}", function(ws, x::Int)
+            try
+                for msg in ws
+                    wsend(ws, "Received message from $x: $msg")
+                end
+            catch e
+                e isa Nitro.WebSocketError || rethrow(e)
+            end
+        end, method="WEBSOCKET"),
+        # WebSocket handler registered via GET method (detected by first arg type)
+        path("/ws/get", echo_with("Received message: "), method="GET"),
+    )
+    return app
+end
+
+@testset "Websocket Tests ($kind)" for kind in SERVER_KINDS
+    app = ws_app()
+    port = get_free_port()
+    serve_fn(kind)(app; port=port, host=HOST, async=true, show_errors=false, show_banner=false,
+                   access_log=nothing)
+    try
+        for (target, expected) in (("/ws", "Received message: Test message"),
+                                   ("/router/ws", "Received message: Test message"),
+                                   ("/ws/9", "Received message from 9: Test message"),
+                                   ("/ws/get", "Received message: Test message"))
+            @testset "$target" begin
+                HTTP.WebSockets.open("ws://$HOST:$port$target") do ws
+                    send(ws, "Test message")
+                    @test receive(ws) == expected
+                end
+            end
+        end
+    finally
+        terminate(app)
+    end
+end
+
 println()
 end
 
@@ -117,11 +84,11 @@ const WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 function _ws_context()
     ctx = Nitro.Core.App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/ws", function(ws::HTTP.WebSockets.WebSocket)
+        path("/ws", function(ws::Nitro.WebSocket)
             try
                 for _ in ws end            # until the client goes away
             catch e
-                e isa HTTP.WebSockets.WebSocketError || rethrow()
+                e isa Nitro.WebSocketError || rethrow()
             end
         end, method = "WEBSOCKET"),
         path("/ok", req -> "ok"),
@@ -129,9 +96,9 @@ function _ws_context()
     return ctx
 end
 
-_serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host = HOST, async = true,
-                                            show_banner = false, show_errors = false,
-                                            access_log = nothing, kw...)
+_serve(kind, ctx, port; kw...) = core_serve_fn(kind)(ctx; port, host = HOST, async = true,
+                                                     show_banner = false, show_errors = false,
+                                                     access_log = nothing, kw...)
 
 # A raw handshake rather than `WebSockets.open`: the client has to send a `Host` that is not the
 # address it connects to, which is exactly what a proxy does. Returns the status line.
@@ -159,9 +126,9 @@ forbidden(line) = startswith(line, "HTTP/1.1 403")
 const TRUSTED   = ExtractIP(forwarded_proto = :x_forwarded_proto, trusted_proxies = [ip"127.0.0.1"])
 const UNTRUSTED = ExtractIP(forwarded_proto = :x_forwarded_proto, trusted_proxies = ["10.0.0.0/8"])
 
-@testset "a trusted proxy's scheme decides the same-origin check" begin
+@testset "a trusted proxy's scheme decides the same-origin check ($kind)" for kind in SERVER_KINDS
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port; middleware = [TRUSTED])
+    _serve(kind, ctx, port; middleware = [TRUSTED])
     try
         # THE BUG: this was a 403 for every browser behind a TLS-terminating proxy.
         @test upgraded(_handshake(port; origin = "https://$PUBLIC_HOST", proto = "https"))
@@ -181,9 +148,9 @@ const UNTRUSTED = ExtractIP(forwarded_proto = :x_forwarded_proto, trusted_proxie
     end
 end
 
-@testset "a scheme from an untrusted peer is ignored" begin
+@testset "a scheme from an untrusted peer is ignored ($kind)" for kind in SERVER_KINDS
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port; middleware = [UNTRUSTED])
+    _serve(kind, ctx, port; middleware = [UNTRUSTED])
     try
         @test forbidden(_handshake(port; origin = "https://$PUBLIC_HOST", proto = "https"))
         @test upgraded(_handshake(port; origin = "http://$PUBLIC_HOST", proto = "https"))
@@ -194,11 +161,11 @@ end
 
 # #383: the same check, with the scheme in RFC 7239 `Forwarded` -- over the wire, so the header
 # reaches `ExtractIP` the way HTTP.jl's parser hands it over.
-@testset "a trusted proxy's Forwarded proto= decides the same-origin check (#383)" begin
+@testset "a trusted proxy's Forwarded proto= decides the same-origin check (#383) ($kind)" for kind in SERVER_KINDS
     trusted   = ExtractIP(forwarded_proto = :forwarded, trusted_proxies = [ip"127.0.0.1"])
     untrusted = ExtractIP(forwarded_proto = :forwarded, trusted_proxies = ["10.0.0.0/8"])
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port; middleware = [trusted])
+    _serve(kind, ctx, port; middleware = [trusted])
     try
         https_origin = "https://$PUBLIC_HOST"
         @test upgraded(_handshake(port; origin = https_origin,
@@ -212,7 +179,7 @@ end
         Nitro.Core.terminate(ctx)
     end
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port; middleware = [untrusted])
+    _serve(kind, ctx, port; middleware = [untrusted])
     try
         @test forbidden(_handshake(port; origin = "https://$PUBLIC_HOST", forwarded = "proto=https"))
     finally
@@ -220,9 +187,9 @@ end
     end
 end
 
-@testset "without ExtractIP, HTTP.jl's transport rule is unchanged" begin
+@testset "without ExtractIP, HTTP.jl's transport rule is unchanged ($kind)" for kind in SERVER_KINDS
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port)
+    _serve(kind, ctx, port)
     try
         @test forbidden(_handshake(port; origin = "https://$PUBLIC_HOST", proto = "https"))
         @test upgraded(_handshake(port; origin = "http://$PUBLIC_HOST"))
@@ -232,7 +199,7 @@ end
     end
 end
 
-@testset "a refusal is one warning and the real status, never an error with a backtrace" begin
+@testset "a refusal is one warning and the real status, never an error with a backtrace ($kind)" for kind in SERVER_KINDS
     statuses = Channel{Int}(16)
     record = handle -> req -> begin
         resp = handle(req)
@@ -244,7 +211,7 @@ end
     # `show_errors = true`: the setting under which the refusal used to reach `@error`. The server's
     # tasks are spawned inside `with_logger`, so they inherit this logger.
     with_logger(logger) do
-        _serve(ctx, port; show_errors = true, middleware = [record])
+        _serve(kind, ctx, port; show_errors = true, middleware = [record])
     end
     refused(r) = r.level == Logging.Debug && r.message == "WebSocket upgrade refused"
     # The server's tasks append under the logger's own lock; read under it too.
@@ -287,11 +254,11 @@ const WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 
 function _ws_context()
     ctx = Nitro.Core.App()
-    handler = function (ws::HTTP.WebSockets.WebSocket)
+    handler = function (ws::Nitro.WebSocket)
         try
             for _ in ws end
         catch e
-            e isa HTTP.WebSockets.WebSocketError || rethrow()
+            e isa Nitro.WebSocketError || rethrow()
         end
     end
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
@@ -357,7 +324,7 @@ end
 # What a test asserts on: the status and why the head ended, side by side.
 outcome(r) = (r.status, r.why)
 
-@testset "426, 400 and 101 on the wire" begin
+@testset "426, 400 and 101 on the wire ($kind)" for kind in SERVER_KINDS
     statuses = Channel{Int}(32)
     record = handle -> req -> begin
         resp = handle(req)
@@ -367,8 +334,8 @@ outcome(r) = (r.status, r.why)
     logger = Test.TestLogger(min_level = Logging.Debug)
     ctx, port = _ws_context(), get_free_port()
     with_logger(logger) do
-        Nitro.Core.serve(ctx; port, host = HOST, async = true, show_banner = false,
-                         show_errors = true, access_log = nothing, middleware = [record])
+        core_serve_fn(kind)(ctx; port, host = HOST, async = true, show_banner = false,
+                            show_errors = true, access_log = nothing, middleware = [record])
     end
     records() = @lock logger.lock copy(logger.logs)
     try
@@ -515,11 +482,11 @@ const PUBLIC_HOST = "api.example.com"
 const WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 const SPA = "https://app.example.com"
 
-hold = function (ws::HTTP.WebSockets.WebSocket)
+hold = function (ws::Nitro.WebSocket)
     try
         for _ in ws end
     catch e
-        e isa HTTP.WebSockets.WebSocketError || rethrow()
+        e isa Nitro.WebSocketError || rethrow()
     end
 end
 
@@ -544,9 +511,9 @@ function _ws_context()
     return ctx
 end
 
-_serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host = HOST, async = true,
-                                            show_banner = false, show_errors = false,
-                                            access_log = nothing, kw...)
+_serve(kind, ctx, port; kw...) = core_serve_fn(kind)(ctx; port, host = HOST, async = true,
+                                                     show_banner = false, show_errors = false,
+                                                     access_log = nothing, kw...)
 
 # A raw handshake: the client sends a public `Host`, as a proxy would. Returns the status line.
 function _handshake(port; target = "/ws", origin = nothing, proto = nothing)
@@ -569,9 +536,9 @@ end
 upgraded(line) = startswith(line, "HTTP/1.1 101")
 forbidden(line) = startswith(line, "HTTP/1.1 403")
 
-@testset "without the middleware, a cross-origin page is refused as before" begin
+@testset "without the middleware, a cross-origin page is refused as before ($kind)" for kind in SERVER_KINDS
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port)
+    _serve(kind, ctx, port)
     try
         @test forbidden(_handshake(port; origin = SPA))
         @test upgraded(_handshake(port; origin = "http://$PUBLIC_HOST"))
@@ -586,9 +553,9 @@ forbidden(line) = startswith(line, "HTTP/1.1 403")
     end
 end
 
-@testset "a server-wide list admits exactly its origins" begin
+@testset "a server-wide list admits exactly its origins ($kind)" for kind in SERVER_KINDS
     ctx, port = _ws_context(), get_free_port()
-    _serve(ctx, port; middleware = [WebSocketOrigins([SPA, "http://localhost:5173"])])
+    _serve(kind, ctx, port; middleware = [WebSocketOrigins([SPA, "http://localhost:5173"])])
     try
         # THE FEATURE: an SPA on another origin can open its socket.
         @test upgraded(_handshake(port; origin = SPA))
@@ -621,10 +588,10 @@ end
     end
 end
 
-@testset "it composes with a trusted proxy's scheme" begin
+@testset "it composes with a trusted proxy's scheme ($kind)" for kind in SERVER_KINDS
     ctx, port = _ws_context(), get_free_port()
     trusted = ExtractIP(forwarded_proto = :x_forwarded_proto, trusted_proxies = [ip"127.0.0.1"])
-    _serve(ctx, port; middleware = [trusted, WebSocketOrigins([SPA])])
+    _serve(kind, ctx, port; middleware = [trusted, WebSocketOrigins([SPA])])
     try
         @test upgraded(_handshake(port; origin = SPA, proto = "https"))
         @test upgraded(_handshake(port; origin = "https://$PUBLIC_HOST", proto = "https"))

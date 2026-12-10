@@ -855,7 +855,7 @@ end
     ctx = App()
     urlpatterns(ctx, "",
         path("/stream", (stream::HTTP.Stream) -> nothing; method = "STREAM"),
-        path("/ws", (ws::HTTP.WebSockets.WebSocket) -> nothing; method = "WEBSOCKET"),
+        path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"),
     )
     @test leaf(ctx, "GET", "/stream") isa Function
     @test leaf(ctx, "HEAD", "/stream") === missing
@@ -866,7 +866,7 @@ end
     # Re-registering a GET path as STREAM or WEBSOCKET (Revise, a re-run `urlpatterns`) replaces
     # the GET leaf. The auto-HEAD it left behind must not keep serving the old GET handler.
     for (method, handler) in (("STREAM", (stream::HTTP.Stream) -> nothing),
-                              ("WEBSOCKET", (ws::HTTP.WebSockets.WebSocket) -> nothing))
+                              ("WEBSOCKET", (ws::Nitro.WebSocket) -> nothing))
         ctx = App()
         urlpatterns(ctx, "", path("/swap", seen_method))
         @test head(ctx, "/swap").status == 200

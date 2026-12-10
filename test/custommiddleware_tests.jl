@@ -1171,7 +1171,7 @@ end
     ctx = App()
     urlpatterns(ctx, "",
         path("/sse", (s::HTTP.Stream) -> nothing; method = "STREAM", middleware = [deny]),
-        path("/ws", (ws::HTTP.WebSockets.WebSocket) -> nothing; method = "WEBSOCKET", middleware = [deny]),
+        path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET", middleware = [deny]),
     )
     @test status(ctx, "GET", "/sse") == 403
     @test status(ctx, "POST", "/sse") == 403
@@ -1186,7 +1186,7 @@ end
     # `false` for a request that is not an upgrade, served as `200 "false"`.
     ctx = App()
     urlpatterns(ctx, "",
-        path("/ws", (ws::HTTP.WebSockets.WebSocket) -> nothing; method = "WEBSOCKET",
+        path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET",
              middleware = [tag("route")]),
     )
     resp = internalrequest(ctx, HTTP.Request("GET", "/ws"))
@@ -1200,7 +1200,7 @@ end
     guarded = router(ctx, "/r"; middleware = [deny])
     Nitro.Core.register(ctx, "*", guarded("/w"), ok)
     Nitro.Core.register(ctx, "STREAM", guarded("/sse"), (s::HTTP.Stream) -> nothing)
-    Nitro.Core.register(ctx, "WEBSOCKET", guarded("/ws"), (ws::HTTP.WebSockets.WebSocket) -> nothing)
+    Nitro.Core.register(ctx, "WEBSOCKET", guarded("/ws"), (ws::Nitro.WebSocket) -> nothing)
     @test status(ctx, "GET", "/r/w") == 403
     @test status(ctx, "PUT", "/r/w") == 403
     @test status(ctx, "GET", "/r/sse") == 403
@@ -1249,7 +1249,7 @@ end
     # so every such route registers and its leaf is the `DeclaredMethodHandler` itself.
     for (method, handler, probe) in (("*", ok, "POST"),
                                      ("STREAM", (s::HTTP.Stream) -> nothing, "GET"),
-                                     ("WEBSOCKET", (ws::HTTP.WebSockets.WebSocket) -> nothing, "GET"))
+                                     ("WEBSOCKET", (ws::Nitro.WebSocket) -> nothing, "GET"))
         ctx = App()
         urlpatterns(ctx, "", path("/g", handler; method = method, middleware = [deny]))
         leaf = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(probe, "/g")))

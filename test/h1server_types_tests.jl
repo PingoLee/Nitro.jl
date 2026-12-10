@@ -120,3 +120,32 @@ end
 @test isempty(dynamic_calls(NC._h1_start, (P, String, Int, O, Bool, Int)))
 @test NC._precompile_h1(P)
 end
+
+@testitem "Nitro.WebSocket: the frame path and the read task make no dynamic call (#1021 step 5)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+const NC = Nitro.Core
+const W = NC.WebSockets
+typed(T) = isconcretetype(T) || (T isa Union && all(isconcretetype, Base.uniontypes(T)))
+for T in (W.WebSocket, W._Codec, W.WsDecoder, W.WsFrame, W._WsMaxLengthGuard)
+    @test (T, filter(!typed, collect(fieldtypes(T)))) == (T, [])
+end
+@test W._ReadTask <: Function
+compiled(f, types) = length(code_typed(f, types)) == 1
+WS = W.WebSocket
+for (f, types) in ((W._ws_decode!, (W._FrameSink, W.WsDecoder, W._WsMaxLengthGuard, Vector{UInt8}, Int)),
+                   (W._ws_on_incoming_data!, (W._FrameSink, W._Codec, Vector{UInt8}, Int)),
+                   (W._process_incoming_data!, (WS, Vector{UInt8}, Int)),
+                   (W._process_incoming_frame!, (WS, W.WsFrame)),
+                   (W._read_loop!, (WS, Int)),
+                   (W.send, (WS, String)),
+                   (W.send, (WS, Vector{UInt8})),
+                   (W.receive, (WS,)),
+                   (W.ping, (WS, Vector{UInt8})),
+                   (close, (WS, W.CloseFrameBody)),
+                   (W._ws_mask_into!, (Vector{UInt8}, Int, Vector{UInt8}, Int, Int, NTuple{4, UInt8}, Int)),
+                   (W._ws_append_frame!, (Vector{UInt8}, UInt8, Vector{UInt8}, Bool)))
+    @test (f, compiled(f, types)) == (f, true)
+    @test (f, types, dynamic_calls(f, types)) == (f, types, String[])
+end
+end
