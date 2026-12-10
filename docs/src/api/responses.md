@@ -24,3 +24,23 @@ Res.pause
 Res.SSE_MAX_EVENT_BYTES
 Res.STREAM_MAX_WRITE_BYTES
 ```
+
+## WebSockets
+
+A `method = "WEBSOCKET"` route's handler takes a [`WebSocket`](@ref Nitro.Core.WebSockets.WebSocket),
+on `serve` and on Nitro's own server alike. Its functions live in `Nitro.WebSockets` and are called
+qualified (`Nitro.WebSockets.send(ws, msg)`), since a bare `send` would clash with `Sockets.send`. See
+[WebSockets](@ref websockets-tutorial) for a handler.
+
+```@docs
+Nitro.Core.WebSockets
+Nitro.Core.WebSockets.WebSocket
+Nitro.Core.WebSockets.WebSocketError
+Nitro.Core.WebSockets.CloseFrameBody
+Nitro.Core.WebSockets.send
+Nitro.Core.WebSockets.receive
+Nitro.Core.WebSockets.ping
+Nitro.Core.WebSockets.pong
+Nitro.Core.WebSockets.isclosed
+Nitro.Core.WebSockets.isok
+```

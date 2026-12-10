@@ -1,5 +1,6 @@
 module Constants
 using HTTP
+using ..WebSockets: WebSocket
 using Base.ScopedValues: ScopedValue
 
 
@@ -40,7 +41,7 @@ const METHOD_ALIASES :: Dict{String,String} = Dict(
 )
 
 const TYPE_ALIASES :: Dict{String, Type} = Dict(
-    WEBSOCKET   => HTTP.WebSockets.WebSocket
+    WEBSOCKET   => WebSocket
 )
 
 """

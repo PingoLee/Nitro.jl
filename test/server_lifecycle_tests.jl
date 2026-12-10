@@ -1486,12 +1486,12 @@ function _ws_capacity_context(ws_entered::Threads.Atomic{Int}, entered::Threads.
                               release::Base.Event)
     ctx = Nitro.Core.App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/ws/hold", function(ws::HTTP.WebSockets.WebSocket)
+        path("/ws/hold", function(ws::Nitro.WebSocket)
             Threads.atomic_add!(ws_entered, 1)
             try
                 for _ in ws end
             catch e
-                e isa HTTP.WebSockets.WebSocketError || rethrow()
+                e isa Nitro.WebSocketError || rethrow()
             end
         end; method = "WEBSOCKET"),
         path("/ws/quick", ws -> nothing; method = "WEBSOCKET"),
@@ -1545,11 +1545,11 @@ end
 
 _eventually(f; timeout = 20.0) = timedwait(f, timeout; pollint = 0.05) === :ok
 
-@testset "under max_upgraded_connections an open WebSocket no longer holds a request slot" begin
+@testset "under max_upgraded_connections an open WebSocket no longer holds a request slot ($kind)" for kind in SERVER_KINDS
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2)
     sock = nothing
     try
         sock, line = _ws_open(port, "/ws/hold")
@@ -1565,13 +1565,13 @@ _eventually(f; timeout = 20.0) = timedwait(f, timeout; pollint = 0.05) === :ok
     end
 end
 
-@testset "without max_upgraded_connections a WebSocket keeps its request slot" begin
+@testset "without max_upgraded_connections a WebSocket keeps its request slot ($kind)" for kind in SERVER_KINDS
     # The budget is opt-in. A socket released from the request cap with no budget of its own would
     # be bounded by neither.
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1)
     sock = nothing
     try
         sock, line = _ws_open(port, "/ws/hold")
@@ -1585,14 +1585,14 @@ end
     end
 end
 
-@testset "a handshake that carried a body keeps its request slot" begin
+@testset "a handshake that carried a body keeps its request slot ($kind)" for kind in SERVER_KINDS
     # The body was buffered into `req` (up to `max_body_bytes`) and stays reachable from the handler
     # for the socket's life. Handing the slot back would let every socket in the budget pin one —
     # body memory the request cap exists to bound. Review finding on #376.
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2)
     sock = nothing
     try
         sock = Sockets.connect(Sockets.localhost, port)
@@ -1611,7 +1611,7 @@ end
     end
 end
 
-@testset "...even when a middleware hands the handler a rebuilt, bodyless request" begin
+@testset "...even when a middleware hands the handler a rebuilt, bodyless request ($kind)" for kind in SERVER_KINDS
     # `stream_handler` still holds the request it buffered — and its body — for the socket's life,
     # so the decision cannot rest on the `req` the handler receives. Delta-review finding on #376.
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
@@ -1619,7 +1619,7 @@ end
     port = get_free_port()
     rebuild = handle -> req -> handle(HTTP.Request(req.method, req.target; headers = req.headers,
         body = HTTP.EmptyBody(), context = HTTP.get_request_context(req)))
-    _serve(ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2,
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2,
            middleware = [rebuild])
     sock = nothing
     try
@@ -1639,11 +1639,11 @@ end
     end
 end
 
-@testset "over max_upgraded_connections: 503 before the handshake, and the slot comes back once" begin
+@testset "over max_upgraded_connections: 503 before the handshake, and the slot comes back once ($kind)" for kind in SERVER_KINDS
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_upgraded_connections = 1)
+    _serve_k(kind, ctx, port; max_upgraded_connections = 1)
     held = nothing
     try
         held, line = _ws_open(port, "/ws/hold")
@@ -1670,11 +1670,11 @@ end
     end
 end
 
-@testset "a refused handshake and a handler that throws both give the WebSocket slot back" begin
+@testset "a refused handshake and a handler that throws both give the WebSocket slot back ($kind)" for kind in SERVER_KINDS
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    _serve(ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 1)
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 1)
     held = nothing
     try
         # Refused by the Origin check after the slot was taken (#374's 403).
@@ -1712,7 +1712,7 @@ end
     @test in_flight[] == 0
 end
 
-@testset "a WebSocket hands its request slot back exactly once" begin
+@testset "a WebSocket hands its request slot back exactly once ($kind)" for kind in SERVER_KINDS
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
@@ -1727,7 +1727,7 @@ end
             req.target == "/ws/quick" && (quick_done[] = true)
         end
     end
-    _serve(ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 1, middleware = [mark])
+    _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 1, middleware = [mark])
     parked = nothing
     try
         # The socket gives its request slot back at the 101, and `stream_handler`'s `finally` then

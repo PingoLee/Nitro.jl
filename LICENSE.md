@@ -27,7 +27,8 @@ Portions of `src/utilities/multipart.jl` (the multipart/form-data parser), of
 HTTP/1.1 request parser's checks), of `src/core/h1conn.jl`, `src/core/h1write.jl` and
 `src/core/h1server.jl` (the HTTP/1.1 connection loop's deadlines, error answers and drain, and the
 response head's framing rules and status texts), of `src/core/filebody.jl` (the seekable file body
-and its range selection), of `test/multipart_parser_tests.jl` and of
+and its range selection), of `src/websockets.jl` and `src/core/transport.jl` (the WebSocket frame
+codec, read task and message API, and the server handshake), of `test/multipart_parser_tests.jl` and of
 `test/.helpers/http1/verdict.jl` (the header-joining rule the conformance verdict applies) are
 ported from HTTP.jl, which is licensed under the MIT "Expat" License:
 

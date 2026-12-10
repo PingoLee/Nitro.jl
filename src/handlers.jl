@@ -2,6 +2,7 @@ module Handlers
 using HTTP
 using ..Types: Nullable, BoundKeywords
 using ..Constants: SPECIAL_METHODS, TYPE_ALIASES
+using ..WebSockets: WebSocket
 # `getcontext` and `_upgrade_websocket!` are forward declarations in src/core.jl, above this
 # file's include -- the stub block exists precisely so submodules can bind Core names at include
 # time.
@@ -10,7 +11,7 @@ using ...Core: getcontext, _upgrade_websocket!
 export select_handler, first_arg_type
 
 # Union type of supported Handlers
-const HandlerArgType = Union{HTTP.Request, HTTP.WebSockets.WebSocket}
+const HandlerArgType = Union{HTTP.Request, WebSocket}
 
 
 # ── Call assembly (#984, #987) ──────────────────────────────────────────────────────────────────
@@ -114,21 +115,20 @@ function select_handler(::Type{T}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has
     end
 end
 
-# The `501` a `WEBSOCKET` route answers when its request has no `HTTP.Stream`: on Nitro's own server
-# (#1021 step 2, until step 5), and for an `internalrequest`, which has none either and answered a
-# `KeyError`'s 500 before. Built fresh: it goes through the middleware chain like any
-# response, and nothing may share it.
+# The `501` a `WEBSOCKET` route answers when its request has no connection to take over: an
+# `internalrequest`, which answered a `KeyError`'s 500 before (both servers give a request one since
+# #1021 step 5). Built fresh: it goes through the middleware chain like any response, and nothing
+# may share it.
 _no_raw_stream(kind::String)::HTTP.Response =
     HTTP.Response(501, ["Content-Type" => "text/plain; charset=utf-8"],
                   "$(kind) routes need a raw connection, which this request does not have")
 
-
 """
-    select_handler(::Type{HTTP.WebSockets.WebSocket})
+    select_handler(::Type{WebSocket})
 
-Returns a handler for `HTTP.WebSockets.WebSocket`types
+Returns a handler for `Nitro.WebSocket` types (#1021 step 5)
 """
-function select_handler(::Type{HTTP.WebSockets.WebSocket}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false)
+function select_handler(::Type{WebSocket}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false)
     invoker = get_invoker_strategy(has_ctx_kwarg, has_req_kwarg, has_path_params, no_args)
     function (req::HTTP.Request, func::Function; parameters::Nullable{Tuple}=nothing)
         # The handshake, the proxy-aware Origin check, the 426/400 for a request that is not a

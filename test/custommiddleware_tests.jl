@@ -1170,7 +1170,7 @@ end
 @testset "a guard on a WEBSOCKET route runs for GET" begin
     ctx = App()
     urlpatterns(ctx, "",
-        path("/ws", (ws::HTTP.WebSockets.WebSocket) -> nothing; method = "WEBSOCKET", middleware = [deny]),
+        path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET", middleware = [deny]),
     )
     @test status(ctx, "GET", "/ws") == 403
     @test leaf(ctx, "GET", "/ws").method == "WEBSOCKET"
@@ -1181,7 +1181,7 @@ end
     # `false` for a request that is not an upgrade, served as `200 "false"`.
     ctx = App()
     urlpatterns(ctx, "",
-        path("/ws", (ws::HTTP.WebSockets.WebSocket) -> nothing; method = "WEBSOCKET",
+        path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET",
              middleware = [tag("route")]),
     )
     resp = internalrequest(ctx, HTTP.Request("GET", "/ws"))
@@ -1194,7 +1194,7 @@ end
     ctx = App()
     guarded = router(ctx, "/r"; middleware = [deny])
     Nitro.Core.register(ctx, "*", guarded("/w"), ok)
-    Nitro.Core.register(ctx, "WEBSOCKET", guarded("/ws"), (ws::HTTP.WebSockets.WebSocket) -> nothing)
+    Nitro.Core.register(ctx, "WEBSOCKET", guarded("/ws"), (ws::Nitro.WebSocket) -> nothing)
     @test status(ctx, "GET", "/r/w") == 403
     @test status(ctx, "PUT", "/r/w") == 403
     @test status(ctx, "GET", "/r/ws") == 403
@@ -1240,7 +1240,7 @@ end
     # `NitroRouter` now, which carries none (Service(router = …) is refused, test/routing_tests.jl),
     # so every such route registers and its leaf is the `DeclaredMethodHandler` itself.
     for (method, handler, probe) in (("*", ok, "POST"),
-                                     ("WEBSOCKET", (ws::HTTP.WebSockets.WebSocket) -> nothing, "GET"))
+                                     ("WEBSOCKET", (ws::Nitro.WebSocket) -> nothing, "GET"))
         ctx = App()
         urlpatterns(ctx, "", path("/g", handler; method = method, middleware = [deny]))
         leaf = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(probe, "/g")))

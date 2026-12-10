@@ -552,14 +552,14 @@ end
     end
 end
 
-# A WebSocket's handler runs for the socket's life, and HTTP.jl closes the stream's write side
-# before calling it. On `serve` only: Nitro's own loop answers a WEBSOCKET route 501 until #1021
-# step 5 ports `Nitro.WebSocket`. It must still see `:shutdown`, never the deadline, and its token must not read
+# A WebSocket's handler runs for the socket's life, and under `serve` HTTP.jl's stream has its
+# write side closed before the handler runs. On both servers (`Nitro.WebSocket`, #1021 step 5) it
+# must still see `:shutdown` at the drain, never the deadline, and its token must not read
 # `:completed` while it runs.
 ws_started = Channel{Nothing}(Inf)
 ws_mid = Channel{Tuple{Symbol, Symbol}}(Inf)
 ws_end = Channel{Symbol}(Inf)
-function ws_handler(ws::HTTP.WebSockets.WebSocket; request)
+function ws_handler(ws::Nitro.WebSocket; request)
     token = cancel_token(request)
     put!(ws_started, nothing)
     sleep(TIMEOUT_S + 0.3)                           # past the deadline
@@ -576,7 +576,7 @@ end
 
 # Runs until the client closes: the request ends with the socket, so a held token reads :completed.
 ws_token = Channel{Any}(Inf)
-function ws_until_closed(ws::HTTP.WebSockets.WebSocket; request)
+function ws_until_closed(ws::Nitro.WebSocket; request)
     put!(ws_token, cancel_token(request))
     try
         for _ in ws
@@ -586,7 +586,7 @@ function ws_until_closed(ws::HTTP.WebSockets.WebSocket; request)
     return nothing
 end
 
-@testset "a WebSocket: no deadline, no :completed while open, :shutdown at terminate" begin
+@testset "a WebSocket: no deadline, no :completed while open, :shutdown at terminate ($kind)" for kind in SERVER_KINDS
     wsapp = App()
     urlpatterns(wsapp, "", path("/ws", ws_handler, method = "WEBSOCKET"),
                 path("/ws/closes", ws_until_closed, method = "WEBSOCKET"))
@@ -594,7 +594,7 @@ end
     client = nothing
     stopping = nothing
     try
-        serve(wsapp; host = HOST, port = wsport, async = true, show_banner = false,
+        serve_fn(kind)(wsapp; host = HOST, port = wsport, async = true, show_banner = false,
               access_log = nothing, handler_timeout = TIMEOUT_S, shutdown_timeout = 30)
         @test timedwait(() -> isopen(wsapp.service), 10.0) === :ok
 

@@ -20,6 +20,8 @@ import ..has_revise_hooks, ..revise_hooks, ..ReviseWaitCancelled
 include("errors.jl");       @reexport using .Errors
 # `Constants` depends on nothing but HTTP, and loads this early so the body parsers (`Util`) can
 # read `REQUEST_SCOPE` (#327, #444).
+# Nitro's WebSocket (#1021 step 5): before `Constants`, whose method map names its type.
+include("websockets.jl");   @reexport using .WebSockets
 include("constants.jl");    @reexport using .Constants
 # `Res` loads BEFORE `util.jl`: `Util`'s error formatter builds responses with `Res.json`,
 # and `Res` itself depends on nothing in Nitro (HTTP, MIMEs, JSON only).

@@ -214,15 +214,49 @@ head only.
 the chain adds was silently dropped. Registering a `STREAM` route now throws an `ArgumentError` that
 names `Res.stream`; see the upgrading guide.
 
-WebSockets are the raw shape — `path("/ws", handler, method = "WEBSOCKET")`, where the handler
-takes a `WebSocket`. SSE is one-directional and rides plain HTTP; prefer it when the client only
-needs to *listen*. A request to a WebSocket route that does not ask to upgrade — a browser tab, a
-proxy that dropped `Upgrade`/`Connection` — is answered `426 Upgrade Required` with
-`Upgrade: websocket`, and a handshake for another protocol version gets `426` with
-`Sec-WebSocket-Version: 13`; one that declares the upgrade but is otherwise malformed gets `400`.
-Every upgrade passes a same-origin check on the browser's `Origin`; behind a proxy that terminates
-TLS that check needs to be told the client's scheme — see
-[WebSocket upgrades and the Origin check](@ref).
+## [WebSockets](@id websockets-tutorial)
+
+A WebSocket is the one raw shape left: `path("/ws", handler, method = "WEBSOCKET")`. SSE is
+one-directional and rides plain HTTP; prefer it when the client only needs to *listen*. A request
+to a WebSocket route that does not ask to upgrade — a browser tab, a proxy that dropped
+`Upgrade`/`Connection` — is answered `426 Upgrade Required` with `Upgrade: websocket`, and a
+handshake for another protocol version gets `426` with `Sec-WebSocket-Version: 13`; one that
+declares the upgrade but is otherwise malformed gets `400`. Every upgrade passes a same-origin
+check on the browser's `Origin`; behind a proxy that terminates TLS that check needs to be told the
+client's scheme — see [WebSocket upgrades and the Origin check](@ref).
+
+The handler receives a `WebSocket`, Nitro's own (`Nitro.WebSocket`), on `serve` and on Nitro's own
+server alike. Its functions are in `Nitro.WebSockets`, called qualified:
+
+```julia
+using Nitro
+
+function chat(ws::WebSocket)
+    try
+        for msg in ws                                # a String (text) or a Vector{UInt8} (binary)
+            Nitro.WebSockets.send(ws, "echo: $msg")
+        end
+    catch e
+        e isa WebSocketError || rethrow()            # the client left without a close frame
+    end
+end
+
+urlpatterns("", path("/ws", chat, method = "WEBSOCKET"))
+```
+
+- `Nitro.WebSockets.send(ws, msg)` sends a text message (an `AbstractString`) or a binary one (an
+  `AbstractVector{UInt8}`); `Nitro.WebSockets.receive(ws)` waits for the next message.
+- Iterating `for msg in ws` ends when the client closes normally; a connection that ends any other
+  way throws a `WebSocketError`, whose `message.code` is the close code (1006: no close frame).
+- `Nitro.WebSockets.ping(ws)` and `pong(ws)` send control frames; a client's ping is answered for
+  you. `close(ws)` sends a close frame and waits up to 5 seconds for the client's.
+- When the handler returns, the connection is closed with 1000; when it throws, with 1011.
+- A message larger than 16 MiB, or split into more than 1024 fragments, closes the connection with
+  1009, and a client that sends faster than the handler receives is closed with 1008 once its
+  unread messages pass 64 MiB.
+- permessage-deflate is not negotiated.
+
+A test or a script that needs a *client* uses HTTP.jl's: `HTTP.WebSockets.open(url) do ws … end`.
 
 ## Streaming a large file
 

@@ -51,7 +51,9 @@ import HTTP: Request, Response, queryparams
 # `sse_stream` are NOT re-exported: the stream arrives as an argument to the producer, and
 # building the response is `Res.sse`'s job.
 import HTTP: SSEEvent
-import HTTP.WebSockets: WebSocket
+# `WebSocket` is Nitro's own since #1021 step 5 (`src/websockets.jl`), not HTTP.jl's: a WEBSOCKET
+# route's handler takes one on either server. Its functions are `Nitro.WebSockets.send` & co.
+using .Core: WebSocket, WebSocketError, WebSockets
 using .Core: App, Nullable, HOFRouter
 using .Core: GET, POST, PUT, DELETE, PATCH
 
@@ -104,7 +106,7 @@ export  # The application handle
         # Auth module
         Auth,
         # Common HTTP Types
-        Request, Response, WebSocket, queryparams,
+        Request, Response, WebSocket, WebSocketError, queryparams,
         # `SSEEvent` is what a `Res.sse` producer writes; the builder itself is `Res.sse`.
         SSEEvent,
         # Context Types and methods
@@ -138,6 +140,11 @@ public precompile_request
 # (`parent::Union{Nothing, Nitro.CancelToken}`). Opaque: `cancel_requested`/`cancel_reason` read it.
 using .Core: CancelToken
 public CancelToken
+
+# Public, not exported (#1021 step 5): the module of a WebSocket handler's functions, called
+# qualified (`Nitro.WebSockets.send(ws, msg)`), since a bare `send`/`receive` would clash with
+# `Sockets.send` and with HTTP.jl's client functions.
+public WebSockets
 
 # Public, not exported (#752): what an executable's `@main` prints when start-up fails
 # (docs/src/tutorial/deployment.md). Called qualified, `Nitro.startup_failure_text(e)`.

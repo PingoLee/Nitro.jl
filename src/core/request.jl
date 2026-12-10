@@ -548,11 +548,17 @@ const CANCEL_PROBE_INTERVAL_NS = UInt64(10_000_000)
 # The loop sets `ended` once the response is written, on every path (`_h1_handle`), so a token
 # made before that and one made after both read `:completed` without a second write to
 # `req.context`: an operation that showed in the loop's 8,1 c=500 throughput (step 3's cost).
+#
+# `conn` is the connection itself, for a WebSocket upgrade, which takes it (#1021 step 5:
+# `_ws_transport`, `_ws_commit!`, `_ws_buffered!`). Typed abstractly because `H1Conn` is defined
+# after this file; its one reader asserts it back to `H1Conn`. The probe reads `tcp`, concrete, so
+# the token's path never touches `conn`.
 mutable struct _H1Peer
+    const conn    :: Types.AbstractH1Conn
     const tcp     :: Reseau.TCP.Conn
     @atomic ended :: Bool
 end
-_H1Peer(tcp::Reseau.TCP.Conn) = _H1Peer(tcp, false)
+_H1Peer(conn::Types.AbstractH1Conn, tcp::Reseau.TCP.Conn) = _H1Peer(conn, tcp, false)
 
 """
     Nitro.CancelToken
@@ -623,8 +629,9 @@ end
 
 # `req.context` key under which Nitro's own HTTP/1.1 loop (#1021 step 3) hands the request its
 # `_H1Peer`: the connection's Reseau socket, for the disconnect probe behind a lazily created token,
-# and the request's end, so a token created after the response reads `:completed`, as one under
-# `serve` does from its stream's `write_closed`. Internal.
+# the request's end, so a token created after the response reads `:completed`, as one under
+# `serve` does from its stream's `write_closed`, and the connection a WebSocket upgrade takes
+# (#1021 step 5). Internal.
 const _H1_CONN_KEY = :__nitro_h1_conn
 
 function _request_peer(ctx)::Union{Nothing, HTTP.Stream, _H1Peer}
@@ -672,7 +679,8 @@ _upgraded(stream::HTTP.Stream)::Bool = (resp = stream.response; resp !== nothing
 # `handler_timeout` does not bound. Go's `http.TimeoutHandler` likewise refuses to be hijacked.
 function _websocket(state::CancelToken)::Bool
     stream = state.peer
-    # Nitro's own loop has no WebSocket until #1021 step 5.
+    # Nitro's own loop: an upgrade disarms the deadline itself (`_ws_disarm_deadline!`), so this
+    # reads only `serve`'s stream.
     return stream isa HTTP.Stream && (@atomic :acquire stream.write_closed) && _upgraded(stream)
 end
 

@@ -9,7 +9,10 @@ import Nitro
     # Gone with `method = "STREAM"` (#1021 step 6): `Res.stream` replaced it.
     @test :Stream ∉ names(Nitro)
     @test :startwrite ∉ names(Nitro)
-    @test Nitro.WebSocket      == HTTP.WebSockets.WebSocket
+    # Nitro's own since #1021 step 5: a WEBSOCKET handler takes `Nitro.WebSocket`, not HTTP.jl's.
+    @test Nitro.WebSocket      === Nitro.WebSockets.WebSocket
+    @test Nitro.WebSocket      !== HTTP.WebSockets.WebSocket
+    @test Nitro.WebSocketError === Nitro.WebSockets.WebSocketError
     @test Nitro.queryparams    == HTTP.queryparams
 end
 
