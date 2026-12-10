@@ -387,14 +387,31 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
     )
 end
 
+# `method = "STREAM"` is gone (#1021 step 6): its handlers wrote on HTTP.jl's raw `HTTP.Stream`,
+# which exists only inside HTTP.jl's server, and lost every header the middleware chain adds. A
+# registration that still asks for it, by method or by a handler typed on `HTTP.Stream`, is refused
+# with the replacement, rather than registered as something else.
+const _STREAM_REMOVED = "`method = \"STREAM\"` routes were removed (#1021 step 6): return " *
+    "`Res.stream(producer)` from a `GET` (or `POST`) route instead; the producer writes the body, and " *
+    "the middleware chain applies to it. See `Nitro.upgrade_guide()`, entry \"`Res.stream` replaces " *
+    "`STREAM` routes\"."
+
+function _refuse_stream_route(httpmethod::String, arg_type::Type)::Nothing
+    uppercase(httpmethod) == "STREAM" && throw(ArgumentError(_STREAM_REMOVED))
+    arg_type !== Union{} && arg_type <: HTTP.Stream && throw(ArgumentError(_STREAM_REMOVED))
+    return nothing
+end
+
 function register(ctx::App, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}(),
                   options::RouteOptions = RouteOptions())
+    _refuse_stream_route(httpmethod, Union{})
     route = Util._canonical_route(parse_route(httpmethod, route))
     func_details = parse_func_params(route, func; type_hints, options)
     registerhandler(ctx, ctx.service.router, httpmethod, route, func, func_details)
 end
 
 function register_internal(ctx::App, router::Types.NitroRouter, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
+    _refuse_stream_route(httpmethod, Union{})
     route = Util._canonical_route(parse_route(httpmethod, route))
     func_details = parse_func_params(route, func; type_hints)
     registerhandler(ctx, router, httpmethod, route, func, func_details)
@@ -412,6 +429,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     has_path_params = !isempty(info.sig)
 
     arg_type = first_arg_type(method, httpmethod)
+    _refuse_stream_route(httpmethod, arg_type)
     func_handle = select_handler(arg_type, has_ctx_kwarg, has_req_kwarg, has_path_params; no_args=no_args)
     parse_params = create_param_parser(ctx, func_details)
 
@@ -451,11 +469,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     # It carries the handler with `format_response` folded in as well, which the serializer calls.
     handle = Types.leaf_endpoint(handle)
 
-    resolved_methods = if httpmethod == STREAM
-        [GET, POST]
-    else
-        [get(METHOD_ALIASES, httpmethod, httpmethod)]
-    end
+    resolved_methods = [get(METHOD_ALIASES, httpmethod, httpmethod)]
 
     # `HEAD` on the app's own router goes through the precedence table below (#277). Every caller
     # passes that router today, the static mounts' `"*"` routes included; another `NitroRouter`
@@ -466,7 +480,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
         return nothing
     end
 
-    # No request carries `*`, `STREAM` or `WEBSOCKET`, so the leaf carries the declared method
+    # No request carries `*` or `WEBSOCKET`, so the leaf carries the declared method
     # for `compose` to key this route's middleware on (#282). See `DeclaredMethodHandler`.
     leaf = _is_declared_only(httpmethod) ? DeclaredMethodHandler(httpmethod, handle) : handle
 
@@ -474,12 +488,12 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
         Types.register_route!(router, resolved_httpmethod, route, leaf)
     end
 
-    # Literal `GET` only. `STREAM` and `WEBSOCKET` also resolve to `GET` above, but a handler
-    # that writes to the raw stream or upgrades the connection has no meaningful `HEAD`.
+    # Literal `GET` only. `WEBSOCKET` also resolves to `GET` above, but a handler that upgrades the
+    # connection has no meaningful `HEAD`.
     if owns_head && httpmethod == GET
         _register_head!(ctx, router, route, DeclaredMethodHandler(GET, handle), :auto)
-    elseif owns_head && (httpmethod == STREAM || httpmethod == WEBSOCKET)
-        # These replace the `GET` leaf. An auto-`HEAD` left behind by an earlier `GET` at the same
+    elseif owns_head && httpmethod == WEBSOCKET
+        # This replaces the `GET` leaf. An auto-`HEAD` left behind by an earlier `GET` at the same
         # path (Revise, a re-run `urlpatterns`) would keep serving that old handler.
         misses = Types.MissResponses(ctx.not_found, ctx.method_not_allowed)
         _register_head!(ctx, router, route, RetiredHeadHandler(router, misses), :retired)
@@ -490,12 +504,12 @@ end
 # The declared methods no request carries. A leaf registered under one is reached by other
 # methods, so it must say which method its middleware is keyed on.
 _is_declared_only(httpmethod::String)::Bool =
-    httpmethod == "*" || httpmethod == STREAM || httpmethod == WEBSOCKET
+    httpmethod == "*" || httpmethod == WEBSOCKET
 
 """
     RetiredHeadHandler(router, misses)
 
-The `HEAD` leaf left where an auto-`HEAD` used to be, after a `STREAM`/`WEBSOCKET` route replaced
+The `HEAD` leaf left where an auto-`HEAD` used to be, after a `WEBSOCKET` route replaced
 the `GET` leaf beside it (#277). HTTP.jl cannot remove a leaf, so this one answers `405` in its
 place, with `Allow` (#281). The `405` is the app's own `method_not_allowed` (#625).
 
@@ -582,7 +596,7 @@ Register `handler` as `route`'s `HEAD` leaf, resolving who owns it (#277). `clai
 - `:explicit` — a `HEAD` route. It always wins, in either registration order.
 - `:auto` — the [`DeclaredMethodHandler`](@ref) a `GET` route adds, keyed on `GET`. Skipped while
   an explicit `HEAD` owns the shape.
-- `:retired` — a `STREAM`/`WEBSOCKET` route replaced the `GET` leaf. Only an auto `HEAD` is
+- `:retired` — a `WEBSOCKET` route replaced the `GET` leaf. Only an auto `HEAD` is
   replaced, by a [`RetiredHeadHandler`](@ref) answering `405`, since the tree has no way to
   remove a leaf.
 

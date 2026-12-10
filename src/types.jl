@@ -2533,17 +2533,15 @@ returns the leaf's handler but not the leaf's own method. `compose` (src/routerh
 `method` back from here after the lookup, and keys both the middleware table and the cached chain
 on it. Keyed on `req.method` instead, the lookup finds nothing and the route's guards never run.
 
-Four leaves are registered this way:
+Three leaves are registered this way:
 
 | Declared | Reached by | Keyed on |
 |---|---|---|
 | `GET` (the auto-`HEAD`, #277) | `HEAD` | `GET` |
 | `"*"` | any method | `*` |
-| `STREAM` | `GET`, `POST` | `STREAM` |
 | `WEBSOCKET` | `GET` | `WEBSOCKET` |
 
-`STREAM` and `WEBSOCKET` are not methods on the wire; `registerhandler` resolves them to the
-methods above (#282). Every other leaf is registered bare and keys on `req.method`, which then is
+`WEBSOCKET` is not a method on the wire; `registerhandler` resolves it to `GET` (#282). Every other leaf is registered bare and keys on `req.method`, which then is
 its declared method.
 
 The auto-`HEAD` passes the request on as-is, still saying `req.method == "HEAD"`, and the write

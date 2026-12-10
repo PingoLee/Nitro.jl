@@ -443,13 +443,15 @@ const RangeBytes = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int64}}, tr
 # its threshold, Nitro's own body since #1021 step 4 (`Res.adopt_file_body` replaces the private one
 # `servecontent(req, ::IO)` builds).
 const StreamedFileBody = Res.SeekableFileBody{IOStream}
+# `Res.stream`'s body (#1021 step 6).
+const StreamBody = Res.ByteStream
 
 """
     with_response(f, resp::HTTP.Response, args...)
 
 `f(resp, args...)`, with `resp` at its concrete type `HTTP.Response{B}` whenever `B` is a body
 type Nitro builds: `String`, `Vector{UInt8}`, `HTTP.EmptyBody`, `HTTP.BytesBody` over a vector or
-a range of one, a streamed file, an `HTTP.SSEStream`. The test on `B` is a closed set of `isa`s, so
+a range of one, a streamed file, an `HTTP.SSEStream`, a `Res.stream` body. The test on `B` is a closed set of `isa`s, so
 each branch is a static call.
 
 Any other body is a response an application built itself. Under the JIT it takes one dynamic call,
@@ -467,6 +469,7 @@ function with_response(f::F, @nospecialize(resp::HTTP.Response), args::Vararg{An
     resp isa HTTP.Response{HTTP.BytesBody{RangeBytes}} && return f(resp, args...)
     resp isa HTTP.Response{StreamedFileBody} && return f(resp, args...)
     resp isa HTTP.Response{HTTP.SSEStream} && return f(resp, args...)
+    resp isa HTTP.Response{StreamBody} && return f(resp, args...)
     return _with_unlisted_body(f, resp, args...)
 end
 

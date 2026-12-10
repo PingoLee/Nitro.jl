@@ -372,7 +372,8 @@ function _precompile_listener(listener::L, request_handler::R)::Bool where {L, R
     # and a mount's files over its threshold) and `Res.sse`'s `SSEStream`. The admission is
     # `nothing` unless `max_concurrent_requests` holds a slot.
     for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-              HTTP.BytesBody{Types.RangeBytes}, Types.StreamedFileBody, HTTP.SSEStream),
+              HTTP.BytesBody{Types.RangeBytes}, Types.StreamedFileBody, HTTP.SSEStream,
+              Types.StreamBody),
         Q in (Types.EmptyRequest, Types.BytesRequest), A in (Nothing, _Admission)
         ok &= precompile(_send_response!, (HTTP.Response{B}, stream, Q, A))
     end

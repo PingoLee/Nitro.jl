@@ -476,7 +476,7 @@ bound is the drain that follows: it loops on `HTTP._close_idle_conns!`, which fo
 only `IDLE` connections (and `NEW` ones older than 5s) and returns `true` only once nothing
 is tracked at all. A connection whose handler is still running stays `ACTIVE` for that
 handler's whole lifetime — and HTTP 2.4 declares `_ConnState.HIJACKED` but never assigns it,
-so a WebSocket, SSE, or STREAM handler pins its connection `ACTIVE` forever and that loop
+so a WebSocket, SSE, or `Res.stream` handler pins its connection `ACTIVE` forever and that loop
 never terminates. `terminate()` called from *inside* a handler is the same deadlock against
 its own connection.
 
@@ -546,7 +546,7 @@ function _shutdown_server(server::_AnyServer; timeout::Real)::Bool
     timedwait(() -> istaskdone(drain), Float64(timeout); pollint = 0.05) === :ok && return true
 
     @warn "Nitro: server did not drain within $(timeout)s — force-closing the remaining " *
-          "connections. Long-lived WebSocket/SSE/STREAM handlers are the usual cause: they hold " *
+          "connections. Long-lived WebSocket/SSE/stream handlers are the usual cause: they hold " *
           "their connection for the handler's whole lifetime, so the graceful drain has nothing " *
           "to wait for. Set `serve(shutdown_timeout = …)` or `terminate(timeout = …)` to tune this."
     Types._trimmed_note("Nitro: the server did not drain within the shutdown timeout; force-closing " *
