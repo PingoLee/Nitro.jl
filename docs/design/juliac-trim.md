@@ -154,7 +154,12 @@ branch behind a run-time `Bool` on the `Server`, which the verifier does not han
 verification not yet implemented for builtin Core.invokelatest`) and which leaves every call after
 it unresolved, whatever the flag's value. Passing `invokelatest = false` alone left 36. Nitro's
 `_call_handler` method for its own handler type brought it back to 6, rebuilt 2026-12-05 with Julia
-1.13.4 and JuliaC 0.3.12, the probe still 15 (#1016).
+1.13.4 and JuliaC 0.3.12, the probe still 15 (#1016). #1021 step 7, which puts Nitro's own HTTP/1.1
+loop in the precompile workload (by signature, and a live loopback round trip gated on
+`incremental == 1`) and behind `precompile_server`, moved neither, rebuilt 2026-12-11 with Julia
+1.13.4 and JuliaC 0.3.12: a workload adds code to the package image, never a call the verifier walks
+from an entry point. `app_spike.jl`, the same app on that loop, stayed at 6 too, and both trimmed
+apps answer 200, a keep-alive pair, 404 and a `Connection: close` request (closed after it).
 A change that moves either total updates this paragraph in the same PR. The weekly `Trim count`
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured

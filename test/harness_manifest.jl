@@ -83,6 +83,7 @@ const TEST_FILES = [
     "juliac_internals_contract_tests.jl",
     "trimmed_branches_tests.jl",
     "precompilation_test.jl",
+    "precompile_h1_warmth_tests.jl",
     "precompile_warmth_tests.jl",
     "extractor_tests.jl",
     "reflection_tests.jl",

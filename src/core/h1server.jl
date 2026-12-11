@@ -663,8 +663,9 @@ const _H1_BODY_TYPES = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Ve
 Compile, without running, what `_listen_h1` runs for pipeline type `P`: the accept, connection and
 request tasks, the connection loop, the request's admission, the write for every body type, and
 the drain. `false`, as `precompile`
-returns, when a signature no longer applies. Called from bench/ in #1021 step 2; step 7 puts it in
-Nitro's workload and behind `precompile_server`.
+returns, when a signature no longer applies. Called by Nitro's own workload for the default shape
+(src/precompile.jl, beside a live round trip, `_h1_precompile_workload`) and by the public
+`precompile_server(app; …)` for an app's own pipeline type (#1021 step 7).
 """
 function _precompile_h1(::Type{P})::Bool where {P}
     ok = precompile(Tuple{H1AcceptTask{P}})

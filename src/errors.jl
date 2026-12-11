@@ -731,6 +731,12 @@ read-deadline setter and a `readbytes!` loop that discards bytes, scan-based. It
 interrupt, since a reset, a passed deadline or a socket `_force_close` closed underneath all mean the
 same thing there: the linger is over, and the connection closes.
 
+The precompile workload's live round trip on Nitro's own HTTP/1.1 loop (`src/precompile.jl`, #1021
+step 7) is group 2's argument at build time: no request, no caller that could act on the failure,
+and a failure that costs warmth, never correctness. Its one catch rethrows only the interrupt, so a
+Ctrl-C during `Pkg.precompile` still stops it, and logs anything else at `@debug` while
+precompilation goes on.
+
 `src/middleware/extract_ip.jl` uses the predicate despite belonging to group 1, for consistency
 within a file this change already touched.
 

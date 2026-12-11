@@ -1049,11 +1049,13 @@ end
 
 Compile, without running, what a server built by `serve(app; kwargs...)` runs for each
 connection and request: HTTP.jl's accept loop, connection loop and HTTP/2 stream task (through
-`HTTP.precompile_server`), and Nitro's transport around the app's pipeline. Call it from your
-package's precompile workload with the keywords you pass to `serve`, so the package image keeps
-that code and a fresh process's first request does not compile it: about 1.5 s on Julia 1.13
-for a server with its own `middleware` (#827). Nothing is served, no socket is opened and no
-lifecycle hook is registered.
+`HTTP.precompile_server`), and Nitro's transport around the app's pipeline, and the same for
+Nitro's own HTTP/1.1 server (its accept, connection and request tasks, the connection loop, the
+response write for every body type, and the drain), which takes HTTP.jl's place in `serve` at #1021
+step 9. Call it from your package's precompile workload with the keywords you pass to `serve`, so
+the package image keeps that code and a fresh process's first request does not compile it: about
+1.5 s on Julia 1.13 for a server with its own `middleware` (#827). Nothing is served, no socket is
+opened and no lifecycle hook is registered.
 
 Public, not exported: call it as `Nitro.precompile_server`.
 
@@ -1084,7 +1086,11 @@ function precompile_server(app::App; revise::Symbol = :none, kwargs...)::Bool
     revise in (:none, :lazy, :eager) ||
         throw(ArgumentError("Invalid `revise` value :$revise. Expected one of :none, :lazy, or :eager."))
     revise === :none || return false
-    return Nitro.Core._precompile_listener(Nitro.Core._serve_listener_for(app; kwargs...)...)
+    ok = Nitro.Core._precompile_listener(Nitro.Core._serve_listener_for(app; kwargs...)...)
+    # Nitro's own HTTP/1.1 loop, for the pipeline `serve` hands it (#1021 step 7). `handler` wraps
+    # the pipeline rather than shaping it, so `_pipeline_for` does not take it.
+    pipeline = Nitro.Core._pipeline_for(app; Base.structdiff(values(kwargs), NamedTuple{(:handler,)})...)
+    return ok & Nitro.Core._precompile_h1(typeof(pipeline))
 end
 precompile_server(; kwargs...)::Bool = precompile_server(CONTEXT[]; kwargs...)
 

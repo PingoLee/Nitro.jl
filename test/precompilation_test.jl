@@ -136,6 +136,47 @@ end
 @test Base.ispublic(Nitro, :precompile_server)
 @test !Base.isexported(Nitro, :precompile_server)
 end
+@testitem "Nitro's own loop is warmed for the pipeline it is handed (#1021 step 7)" tags=[:core, :network, :middleware] setup=[NitroCommon] begin
+using Test
+using Nitro
+
+# The loop is specialized on its pipeline's type (`H1Server{P}`), and Nitro's workload and
+# `precompile_server` compile it for `typeof(_pipeline_for(app; kw...))`. That cache is used only if
+# the server `_serve_h1(app; kw...)` starts holds exactly that type, so each shape is served for real
+# and compared, the default one (Nitro's own workload) first.
+tag(name) = handle -> (req -> (name; handle(req)))
+audit = handle -> (req -> handle(req))
+shapes = [
+    "the default shape" => (;),
+    "a Tuple of two middleware" => (; middleware = (tag("t"), audit)),
+    "a Vector, security headers and a skip hook" =>
+        (; middleware = [audit], security_headers = SecurityHeaders(),
+           access_log_skip = (req, resp) -> false),
+    "flags that do not change the type" =>
+        (; middleware = (audit,), serialize = false, access_log = false, show_errors = false),
+]
+for (label, kw) in shapes
+    @testset "$label" begin
+        app = App()
+        urlpatterns(app, "", path("/x", req -> "x"))
+        P = typeof(Nitro.Core._pipeline_for(app; kw...))
+        # `precompile` returns `false` rather than throwing when a signature stops applying, so the
+        # loop's half is checked on its own as well as inside `precompile_server`.
+        @test Nitro.Core._precompile_h1(P) === true
+        @test Nitro.precompile_server(app; kw..., host = HOST, port = 1, shutdown_timeout = 1) === true
+        server = Nitro._serve_h1(app; kw..., host = HOST, port = 0, async = true, show_banner = false)
+        try
+            @test typeof(server) === Nitro.Core.H1Server{P}
+        finally
+            terminate(app)
+        end
+    end
+end
+# A custom `handler` wraps HTTP.jl's listener and says nothing about the loop's pipeline: the loop's
+# half ignores it rather than refusing the call.
+app = App()
+@test Nitro.precompile_server(app; middleware = (audit,), handler = pipeline -> (stream -> nothing)) === true
+end
 @testitem "The app-wide pipeline has one inferable type whatever the flags (#572)" tags=[:core, :middleware] begin
 using Test
 using Nitro
