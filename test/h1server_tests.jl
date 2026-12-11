@@ -778,3 +778,130 @@ finally
     stop_both(app, h1)
 end
 end
+
+@testitem "HTTP/1.1 server: a body read's allocations are pinned, fixed-length and chunked (#1040)" tags=[:core, :network] setup=[NitroCommon] begin
+# The loop's body read (`_h1_read_body!`, src/core/h1conn.jl) allocates per request with a body, so
+# a regression there costs every such request and nothing else would fail: #535 pinned HTTP.jl's
+# read, and #1021 step 9 removed it with HTTP.jl's server. This pins the loop's, for a fixed-length
+# and a chunked body of the same size.
+#
+# The request's bytes are put in the connection's read buffer, as `_h1_fill!` leaves them when the
+# whole request has arrived, so the read never touches the socket and the count is the read's own,
+# not the network's. The connection itself is a real loopback accept, since `H1Conn` holds a
+# Reseau socket. The head is parsed once, outside the measurement; each call reads the body again
+# from the same buffered bytes. A chunked read ends with `_h1_take_trailers!`, which the loop calls
+# after every chunked body, so each call starts from a fresh decoder.
+#
+# A fixed-length read allocates the body once: its bound is the body, plus the read's own overhead,
+# plus half a body of margin. A chunked read allocates more, about 3.2 bodies at this size: the body
+# grows by `append!` from an empty vector, chunk by chunk, and every chunked body gets a fresh
+# decoder. Its bound is that measured cost plus half a body. Either way one more copy of the body
+# (12 KiB) breaks the bound, and the positive controls below show it does. Calibrated at `-O0` (as
+# CI runs) and at the default, under `--check-bounds=yes` (as `Pkg.test` forces): 12,408 and 39,720
+# bytes at both.
+using Test
+using Nitro
+import Sockets
+const NC = Nitro.Core
+const U = NC.Util
+const R = NC.Reseau
+
+const BODY = 12 * 1024          # head and body fit the 16 KiB read buffer (`_H1_READ_BUFFER_BYTES`)
+const CHUNK = 4 * 1024
+const FIXED_CEILING = BODY + 512 + BODY ÷ 2
+const CHUNKED_CEILING = 40 * 1024 + BODY ÷ 2
+const payload = UInt8[UInt8('a' + i % 26) for i in 0:BODY-1]
+const fixed = Vector{UInt8}(codeunits("POST /f HTTP/1.1\r\nHost: x\r\nContent-Length: $BODY\r\n\r\n"))
+append!(fixed, payload)
+const chunked = Vector{UInt8}(codeunits("POST /c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"))
+for i in 1:CHUNK:BODY
+    append!(chunked, codeunits(string(CHUNK; base = 16) * "\r\n"))
+    append!(chunked, view(payload, i:i+CHUNK-1))
+    append!(chunked, codeunits("\r\n"))
+end
+append!(chunked, codeunits("0\r\n\r\n"))
+@test length(chunked) <= NC._H1_READ_BUFFER_BYTES
+
+const limits = U.HTTP1Limits()
+const opts = NC.H1Options(NC.H1Timeouts(), limits, Int64(0), Pair{String,String}[])
+listener = R.TCP.listen("tcp", "127.0.0.1:0"; backlog = 4, reuseaddr = false)
+client = Sockets.connect(Sockets.IPv4(127, 0, 0, 1), Int(R.TCP.addr(listener).port))
+tcp = R.TCP.accept(listener)
+try
+    conn = NC.H1Conn(tcp)
+    # The request's bytes in the read buffer, as a whole request leaves them.
+    function buffer!(wire)
+        copyto!(conn.buf, 1, wire, 1, length(wire))
+        conn.lo, conn.hi = 1, length(wire)
+        return nothing
+    end
+    buffer!(fixed)
+    fixed_head = NC._h1_read_head!(conn, limits)::U.HTTP1Head
+    @test fixed_head.framing == U.HTTP1_FRAMING_LENGTH && fixed_head.content_length == BODY
+    buffer!(chunked)
+    chunked_head = NC._h1_read_head!(conn, limits)::U.HTTP1Head
+    @test chunked_head.framing == U.HTTP1_FRAMING_CHUNKED
+
+    function read_fixed()
+        conn.lo, conn.hi = 1 + fixed_head.consumed, length(fixed)
+        return NC._h1_read_body!(conn, fixed_head, opts)
+    end
+    function read_chunked()
+        conn.lo, conn.hi = 1 + chunked_head.consumed, length(chunked)
+        body = NC._h1_read_body!(conn, chunked_head, opts)
+        NC._h1_take_trailers!(conn)
+        return body
+    end
+    buffer!(fixed)
+    @test read_fixed() == payload
+    buffer!(chunked)
+    @test read_chunked() == payload
+    @test conn.lo == length(chunked) + 1          # the whole chunked body, terminator included
+
+    buffer!(fixed)
+    @testset let fixed_read = allocs(read_fixed), copied = allocs(() -> copy(read_fixed()))
+        @test fixed_read.bytes <= FIXED_CEILING
+        @test copied.bytes > FIXED_CEILING               # positive control: one more copy breaks it
+    end
+    buffer!(chunked)
+    @testset let chunked_read = allocs(read_chunked), copied = allocs(() -> copy(read_chunked()))
+        @test chunked_read.bytes <= CHUNKED_CEILING
+        @test copied.bytes > CHUNKED_CEILING             # positive control
+    end
+finally
+    close(tcp)
+    close(client)
+    close(listener)
+end
+end
+
+@testitem "HTTP/1.1 server: serve's reuseaddr reaches the listening socket (#1040)" tags=[:core, :network] setup=[NitroCommon] begin
+# `serve(reuseaddr = …)` is handed to Reseau's `TCP.listen` (`_h1_start`, src/core/h1server.jl).
+# Read back from the socket the loop listens on, so a keyword dropped on the way fails here: the
+# contract test pins the Reseau internals this reads (test/http_internals_contract_tests.jl).
+#
+# Reseau never sets `SO_REUSEADDR` on a Windows TCP listener, whatever `reuseaddr` says: there it
+# would mean "bind over a live listener", not "rebind a port in TIME_WAIT", which Windows allows
+# without it (Reseau's `TCP.listen`; Go and libuv do the same). So the option reads set exactly
+# when `reuseaddr` is true and the platform is not Windows. `serve`'s default is
+# `reuseaddr = !Sys.iswindows()` (`preprocesskwargs`).
+using Test
+using Nitro
+const NC = Nitro.Core
+const SO = NC.Reseau.SocketOps
+reuse_set(srv) = SO.get_sockopt_int(srv.listener.fd.pfd.sysfd, SO.SOL_SOCKET, SO.SO_REUSEADDR) != 0
+for (kw, expected) in (((; reuseaddr = true), !Sys.iswindows()),
+                       ((; reuseaddr = false), false),
+                       ((;), !Sys.iswindows()))
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
+    srv = Nitro.serve(app; host = HOST, port = 0, async = true, show_banner = false,
+                      access_log = nothing, kw...)
+    try
+        @test srv isa NC.H1Server
+        @test (kw, reuse_set(srv)) == (kw, expected)
+    finally
+        Nitro.terminate(app)
+    end
+end
+end
