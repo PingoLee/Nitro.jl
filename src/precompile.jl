@@ -1,4 +1,6 @@
 using PrecompileTools
+# The workload's one log record goes through `loggable`, as every `exception =` in src/ does (#658).
+using .Core: loggable
 
 """
     PrecompileRecord
@@ -27,6 +29,174 @@ end
 Base.@kwdef struct PrecompileUpload
     category::String = ""
     file::FormFile
+end
+
+# ── Nitro's own HTTP/1.1 loop, served for real (#1021 step 7) ────────────────────────────────
+#
+# What `_precompile_h1` compiles by signature, run end to end over loopback, so the package image
+# also holds what a signature cannot name: the parser on real bytes, the reads, the keep-alive loop,
+# each body's write, the WebSocket takeover and codec, and the drain `terminate` runs. Called by the
+# workload below only while Nitro's own package image is built (`incremental == 1`): a JuliaC build
+# that loaded a package from source segfaulted on a live-socket workload (#1017,
+# bench/spike_server/README.md), and the precompile worker is the sanctioned place for a socket the
+# module body must never open.
+#
+# Every wait is bounded: the client runs under one Reseau deadline (`_H1_WORKLOAD_DEADLINE_NS`), so a
+# server that stops answering ends the workload with an error rather than hanging the build, and
+# `terminate` bounds the drain by `shutdown_timeout`. The workload's caller catches a failure and
+# lets precompilation go on (see there).
+
+const _H1_WORKLOAD_DEADLINE_NS = Int64(30_000_000_000)
+const _H1_WORKLOAD_WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+
+_h1_workload_get(req::Request) = Res.send("ok")
+_h1_workload_post(req::Request) = Res.send(string(length(req.body)))
+_h1_workload_sse(req::Request) = Res.sse(events -> write(events, SSEEvent("tick")))
+_h1_workload_stream(req::Request) = Res.stream(body -> write(body, "a,b\n1,2\n"))
+function _h1_workload_ws(ws)
+    try
+        for msg in ws
+            WebSockets.send(ws, msg)
+        end
+    catch err
+        err isa WebSocketError || rethrow()
+    end
+    return nothing
+end
+
+# Bytes from `client` until `done(buf)` holds, under the client's deadline. `false` when the
+# connection ends first.
+function _h1_workload_read_until!(done::F, client, buf::Vector{UInt8})::Bool where {F}
+    chunk = Vector{UInt8}(undef, 16 * 1024)
+    while !done(buf)
+        n = readbytes!(client, chunk, length(chunk); all = false)
+        n == 0 && return false
+        append!(buf, view(chunk, 1:n))
+    end
+    return true
+end
+
+# The end of a response's head in `buf`, or `nothing` while it has not all arrived.
+_h1_workload_head_end(buf::Vector{UInt8}) = findfirst(codeunits("\r\n\r\n"), buf)
+
+# One whole response from `client`, a fixed-length or chunked one, as a `String`; what arrives past
+# it stays in `buf` for the next one (none does: each request waits for its answer).
+function _h1_workload_response!(client, buf::Vector{UInt8})::String
+    _h1_workload_read_until!(b -> _h1_workload_head_end(b) !== nothing, client, buf) ||
+        error("Nitro precompile workload: the connection closed inside a head")
+    head_end = last(_h1_workload_head_end(buf)::UnitRange{Int})
+    head = String(buf[1:head_end])
+    m = match(r"\r\nContent-Length: (\d+)\r\n"i, head)
+    total = if m !== nothing
+        len = parse(Int, m.captures[1])
+        _h1_workload_read_until!(b -> length(b) >= head_end + len, client, buf) ||
+            error("Nitro precompile workload: the connection closed inside a body")
+        head_end + len
+    elseif occursin(r"\r\nTransfer-Encoding: chunked\r\n"i, head)
+        # The last chunk ends the body; the workload's bodies never contain that byte sequence.
+        ended(b) = (s = String(b[head_end+1:end]); s == "0\r\n\r\n" || endswith(s, "\r\n0\r\n\r\n"))
+        _h1_workload_read_until!(ended, client, buf) ||
+            error("Nitro precompile workload: the connection closed inside a chunked body")
+        length(buf)
+    else
+        head_end
+    end
+    response = String(buf[1:total])
+    deleteat!(buf, 1:total)
+    return response
+end
+
+function _h1_workload_expect(response::String, status::Int, what::String)::Nothing
+    startswith(response, string("HTTP/1.1 ", status, ' ')) ||
+        error("Nitro precompile workload: ", what, " was not answered ", status)
+    return nothing
+end
+
+# A masked client frame: the server refuses an unmasked one.
+function _h1_workload_frame(opcode::UInt8, payload::Vector{UInt8})::Vector{UInt8}
+    length(payload) < 126 || error("Nitro precompile workload: a frame payload over 125 bytes")
+    key = UInt8[0x37, 0xfa, 0x21, 0x3d]
+    out = UInt8[0x80 | opcode, 0x80 | UInt8(length(payload))]
+    append!(out, key)
+    for (i, b) in enumerate(payload)
+        push!(out, b ⊻ key[mod1(i, 4)])
+    end
+    return out
+end
+
+"""
+    _h1_precompile_workload() -> H1Server
+
+Serve a throwaway `App` on Nitro's own HTTP/1.1 loop over loopback (port 0), with `serve`'s
+defaults, and send it what an application's traffic is made of: on one kept-alive connection a GET
+with no body, a POST with one, a streamed file, an SSE stream and a `Res.stream` response, then on a
+second connection a WebSocket handshake, one echoed message and a close. Then `terminate`, and
+return the stopped server. Internal; called by Nitro's precompile workload (#1021 step 7), and by its
+test, which reads off that server that everything it started has stopped. Throws when an answer is
+not the expected one.
+"""
+function _h1_precompile_workload()::Core.H1Server
+    TCP = Core._H1_TCP
+    return mktempdir() do dir
+        file = joinpath(dir, "w.bin")
+        # Over one 64 KiB chunk, so the streamed file is written in two.
+        write(file, rand(UInt8, 70 * 1024))
+        app = App()
+        Core.Routing.urlpatterns(app, "", RouteDefinition[
+            path("/w", _h1_workload_get; method = "GET"),
+            path("/w", _h1_workload_post; method = "POST"),
+            path("/file", (req::Request) -> Res.file(req, file; stream = true); method = "GET"),
+            path("/sse", _h1_workload_sse; method = "GET"),
+            path("/stream", _h1_workload_stream; method = "GET"),
+            path("/ws", _h1_workload_ws; method = "WEBSOCKET"),
+        ])
+        server = _serve_h1(app; host = "127.0.0.1", port = 0, async = true, show_banner = false)
+        try
+            address = string("127.0.0.1:", server.port)
+            client = TCP.connect("tcp", address; timeout_ns = _H1_WORKLOAD_DEADLINE_NS)
+            try
+                TCP.set_deadline!(client, Int64(time_ns()) + _H1_WORKLOAD_DEADLINE_NS)
+                buf = UInt8[]
+                host = "Host: localhost\r\n"
+                write(client, "GET /w HTTP/1.1\r\n", host, "\r\n")
+                _h1_workload_expect(_h1_workload_response!(client, buf), 200, "GET /w")
+                write(client, "POST /w HTTP/1.1\r\n", host, "Content-Length: 5\r\n\r\nhello")
+                _h1_workload_expect(_h1_workload_response!(client, buf), 200, "POST /w")
+                write(client, "GET /file HTTP/1.1\r\n", host, "\r\n")
+                _h1_workload_expect(_h1_workload_response!(client, buf), 200, "GET /file")
+                write(client, "GET /sse HTTP/1.1\r\n", host, "\r\n")
+                _h1_workload_expect(_h1_workload_response!(client, buf), 200, "GET /sse")
+                write(client, "GET /stream HTTP/1.1\r\n", host, "Connection: close\r\n\r\n")
+                _h1_workload_expect(_h1_workload_response!(client, buf), 200, "GET /stream")
+            finally
+                close(client)
+            end
+            ws = TCP.connect("tcp", address; timeout_ns = _H1_WORKLOAD_DEADLINE_NS)
+            try
+                TCP.set_deadline!(ws, Int64(time_ns()) + _H1_WORKLOAD_DEADLINE_NS)
+                buf = UInt8[]
+                write(ws, "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n",
+                      "Connection: Upgrade\r\nSec-WebSocket-Key: ", _H1_WORKLOAD_WS_KEY,
+                      "\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                _h1_workload_expect(_h1_workload_response!(ws, buf), 101, "the WebSocket handshake")
+                write(ws, _h1_workload_frame(0x01, Vector{UInt8}(codeunits("hi"))))
+                # The echo: an unmasked text frame of 2 bytes.
+                _h1_workload_read_until!(b -> length(b) >= 4, ws, buf) && buf[1:4] == UInt8[0x81, 0x02, 0x68, 0x69] ||
+                    error("Nitro precompile workload: the WebSocket message was not echoed")
+                empty!(buf)
+                write(ws, _h1_workload_frame(0x08, UInt8[0x03, 0xe8]))
+                # The server's close frame, then the end of the connection.
+                _h1_workload_read_until!(b -> false, ws, buf)
+                !isempty(buf) && buf[1] == 0x88 ||
+                    error("Nitro precompile workload: the WebSocket close was not answered")
+            finally
+                close(ws)
+            end
+        finally
+            terminate(app)
+        end
+        server
+    end
 end
 
 @compile_workload begin
@@ -83,7 +253,7 @@ end
     # so a cold `ChainCache` (#255): every request here takes the miss + publish path, and the
     # hit path is the same `cached_chain` call returning early. Honest scope: only this generic
     # plumbing carries over — the composed chain itself specializes on the app's own
-    # handler/middleware closure types, per the NOTE below.
+    # handler/middleware closure types, per the note at the end of this workload.
     precompile_mw = handle -> (req::Request -> handle(req))
     Core.Routing.urlpatterns(ctx, "", RouteDefinition[
         path("/precompile/cached", (req::Request) -> Res.json(Dict("cached" => true)),
@@ -119,7 +289,7 @@ end
     # first asset request, which is the *first page load*, after a package that was precompiled.
     #
     # This is cheap to warm because it goes through `internalrequest`, exactly like every block
-    # above: no socket, no live-server round trip (see the NOTE at the end for why that stays out).
+    # above: no socket (the one live round trip, at the end, is for Nitro's own loop).
     #
     # The temp directory is created and removed INSIDE the workload. `@compile_workload` bodies run
     # in the precompile worker, which is the sanctioned place for this — a top-level `mktempdir`
@@ -420,13 +590,38 @@ end
         Core._precompile_listener(listener, request_handler)
     end
 
-    # NOTE: a live-server round-trip (serve! + loopback HTTP.get) is still intentionally NOT
-    # added. Binding a real port inside the precompile worker is the one thing in this file that
-    # could hang a build rather than merely slow it; the earlier Reseau loopback deadlock (fixed in
-    # HTTP 2.3.0 / Reseau 1.3.1) is why that is not hypothetical. The block above warms what a
-    # socket would have, HTTP.jl's own loops included (#827, #868), by signature.
+    # Nitro's own HTTP/1.1 loop (#1021 step 7), for the same default shape: by signature first
+    # (`_precompile_h1`, the accept, connection and request tasks and every body's write), then for
+    # real over loopback (`_h1_precompile_workload`, above). The pipeline `_pipeline_for` builds is
+    # the one `serve` hands the loop; test/precompilation_test.jl asserts the two agree. Before this,
+    # a fresh process compiled the loop on its first requests: about 40 MiB of peak memory in #1029.
+    Core._precompile_h1(typeof(Core._pipeline_for(ctx)))
+
+    # A live round trip binds a real port, so it is held to two bounds. It runs only while Nitro's
+    # own package image is built (`incremental == 1`), never when a JuliaC build loads Nitro from
+    # source, where #1017's live-socket workload segfaulted. And every wait in it is bounded (the
+    # client's deadline, `terminate`'s drain), so a server that stops answering costs an error, not a
+    # hung build: the hang the NOTE here used to cite (a Reseau loopback deadlock, fixed in HTTP 2.3.0 /
+    # Reseau 1.3.1) is why the deadline is there.
     #
-    # (Until #242 this NOTE also claimed the live path "is specialized on the user's specific
+    # A failure is caught and precompilation goes on: a sandbox without loopback must still install
+    # Nitro, and what the round trip adds is warmth, which the signature pass above already gives in
+    # part. test/precompile_h1_warmth_tests.jl is what notices the round trip stopping. The interrupt
+    # is rethrown, so a Ctrl-C during `Pkg.precompile` still stops it (src/errors.jl's catch table).
+    if Base.JLOptions().incremental == 1
+        try
+            Base.CoreLogging.with_logger(_h1_precompile_workload, Base.CoreLogging.NullLogger())
+        catch err
+            err isa InterruptException && rethrow()
+            @debug "Nitro precompile: the HTTP/1.1 loop's live workload failed; its warmth is lost" exception = loggable(err)
+        end
+    end
+
+    # The live round trip above is Nitro's own server only. HTTP.jl's listener (the block before
+    # it) is still warmed by signature alone: its loop is HTTP.jl's code, compiled through
+    # `HTTP.precompile_server` (#827, #868), and #1021 step 9 removes it.
+    #
+    # (Until #242 the NOTE that stood here also claimed the live path "is specialized on the user's specific
     # handler/middleware closure types ... so the first real network request recompiles them
     # regardless". Measurement did not support it: two structurally identical routes with
     # different anonymous closures cost ~0.43 s and ~0.014 s on their first requests. The
