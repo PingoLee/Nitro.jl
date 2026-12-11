@@ -16,7 +16,7 @@ import Nitro: GET, POST, PUT, DELETE, PATCH, WEBSOCKET
 export HOST
 export values_present, value_absent, value_count, has_property
 export get_free_port
-export SERVER_KINDS, serve_fn, core_serve_fn, open_connections
+export open_connections
 export jwtkey
 export raw_exchange, read_failed, abort_with_reset!
 export allocs, Allocs
@@ -119,26 +119,6 @@ function get_free_port()
 end
 
 # ── The server (#1021 steps 3 and 9) ─────────────────────────────────
-
-"""
-    SERVER_KINDS
-
-The servers a behavior pinned on `serve` runs against, from one test body. Between #1021 steps 3
-and 9 it was `(:serve, :h1)`: HTTP.jl's listener, which `serve` ran, and Nitro's own HTTP/1.1 loop
-(`Nitro._serve_h1`). Since step 9 `serve` IS the loop, so one kind is left, and the bodies that
-looped over both run once. Kept as a tuple so those bodies did not need rewriting at the switch.
-"""
-const SERVER_KINDS = (:serve,)
-
-"""
-    serve_fn(kind) -> Function
-    core_serve_fn(kind) -> Function
-
-The `serve` to call for `kind`, with `serve`'s keywords: `Nitro.serve`, and its `Nitro.Core` form
-(`Core.serve`), which skips the public wrapper as the tests that called `Nitro.Core.serve` did.
-"""
-serve_fn(kind::Symbol) = kind === :serve ? Nitro.serve : error("kind $kind")
-core_serve_fn(kind::Symbol) = kind === :serve ? Nitro.Core.serve : error("kind $kind")
 
 """
     open_connections(app) -> Int

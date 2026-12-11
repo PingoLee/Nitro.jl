@@ -127,12 +127,12 @@ import Nitro
 
 const AC = Nitro.Core.AppContext
 
-# Both servers the handle can hold (#1021 step 3): HTTP.jl's, and Nitro's own HTTP/1.1 loop.
-@testset "under the JIT the handle holds only the server ($kind)" for kind in SERVER_KINDS
+# The server the handle holds: Nitro's own HTTP/1.1 loop since #1021 step 9 (HTTP.jl's too until then).
+@testset "under the JIT the handle holds only the server" begin
     app = Nitro.Core.App()
     try
-        server = serve_fn(kind)(app; host = "127.0.0.1", port = get_free_port(), async = true,
-                                show_banner = false, access_log = false)
+        server = Nitro.serve(app; host = "127.0.0.1", port = get_free_port(), async = true,
+                             show_banner = false, access_log = false)
         h = app.service.server[]
         @test h isa AC.ServerHandle && h.server === server
         @test h.isopen_c == C_NULL && h.wait_c == C_NULL && h.close_c == C_NULL
@@ -148,7 +148,7 @@ end
 # process to its `ccall` path. The child registers no route and sends no request, so only the
 # server handle takes it: `serve` builds it through the real constructor, and `isopen`, `wait`
 # and `close(::Service)` make the real `ccall`s.
-@testset "the trimmed branches make their foreign calls ($kind)" for kind in SERVER_KINDS
+@testset "the trimmed branches make their foreign calls" begin
     serve_call = "Nitro.serve"
     script = """
     import Nitro

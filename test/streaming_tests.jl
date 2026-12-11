@@ -67,13 +67,13 @@ function raw(port, request)
     end
 end
 
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
     app = stream_app()
     port = get_free_port()
     local_url = "http://$HOST:$port"
-    serve_fn(kind)(app; port, host = HOST, async = true, show_errors = false, show_banner = false,
-                   access_log = nothing,
-                   middleware = [Cors(allowed_origins = ["https://app.example.com"]), SecurityHeaders()])
+    Nitro.serve(app; port, host = HOST, async = true, show_errors = false, show_banner = false,
+                access_log = nothing,
+                middleware = [Cors(allowed_origins = ["https://app.example.com"]), SecurityHeaders()])
     try
         @testset "the bytes" begin
             r = HTTP.get("$local_url/chunks"; headers = ["Connection" => "close"])
@@ -161,13 +161,13 @@ pacer(req) = Res.stream() do body
     put!(stopped, :paused_out)
 end
 
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
     started[] = 0
     app = App()
     urlpatterns(app, "", path("/endless", endless; method = "GET"), path("/pacer", pacer; method = "GET"))
     port = get_free_port()
-    serve_fn(kind)(app; port, host = HOST, async = true, show_errors = false, show_banner = false,
-                   access_log = nothing, shutdown_timeout = 10)
+    Nitro.serve(app; port, host = HOST, async = true, show_errors = false, show_banner = false,
+                access_log = nothing, shutdown_timeout = 10)
     try
         sock = Sockets.connect(Sockets.localhost, port)
         write(sock, "GET /endless HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -219,13 +219,13 @@ flood(req) = Res.stream() do body
     end
 end
 
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
     began[] = 0
     app = App()
     urlpatterns(app, "", path("/flood", flood; method = "GET"))
     port = get_free_port()
-    serve_fn(kind)(app; port, host = HOST, async = true, show_errors = false, show_banner = false,
-                   access_log = nothing, write_timeout = 0.5)
+    Nitro.serve(app; port, host = HOST, async = true, show_errors = false, show_banner = false,
+                access_log = nothing, write_timeout = 0.5)
     sock = nothing
     try
         # A client that sends the request and never reads: the socket buffers fill, the next write
