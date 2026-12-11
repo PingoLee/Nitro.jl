@@ -9,7 +9,7 @@ using ..Constants: HTTP_METHODS
 using ..Types: NitroRouter, RouteNode, RouteLeaf, EMPTY_PARAMS, EXACT_SCAN_MAX, route_lookup,
                 _exact_child, _method_leaf_index
 using ..Types: Nullable, LifecycleMiddleware, CopyOnWriteDict, snapshot,
-                publish!, RouteResolution, ROUTE_RESOLUTION_KEY,
+                publish!, RouteResolution, ROUTE_RESOLUTION_KEY, REQUEST_WS_TAKEN_KEY,
                 RouteMiddleware, NO_ROUTE_MIDDLEWARE, DeclaredMethodHandler,
                 ChainCache, cached_chain, cache_chain!,
                 RouteEndpoint, RouteNext, RouteChainRecord, PipelineHandler, PipelineRoutes,
@@ -721,7 +721,9 @@ end
 # reads (the router's `:route`, else the stash `compose` wrote before a route chain ran, else none:
 # a global layer before `compose`, or a request that missed every route).
 @noinline function _not_a_response(@nospecialize(value), req::HTTP.Request)::HTTP.Response
-    _response_started(req) && return HTTP.Response(200)
+    # A WebSocket took the connection: nothing is written after its handshake, so its handler's
+    # return value is not a missing response (#1021 step 9; `serve` read the started stream before).
+    get(req.context, REQUEST_WS_TAKEN_KEY, false) === true && return HTTP.Response(200)
     @error("A middleware returned a value that is not an HTTP.Response; answering 500. Every " *
            "middleware returns a response, and under `serialize = false` so does every handler.",
            type = typeof(value), route = get(req.context, :route, nothing))
@@ -729,12 +731,6 @@ end
     return Res.json(("message" => "500: Internal Server Error"), status = 500)
 end
 
-# Whether the request's handler already started writing on the stream (`_response_started` in
-# src/core/transport.jl, which this module is included before). An in-process request has none.
-function _response_started(req::HTTP.Request)::Bool
-    stream = get(req.context, :stream, nothing)
-    return stream isa HTTP.Stream && (@atomic :acquire stream.response_started)
-end
 
 
 """

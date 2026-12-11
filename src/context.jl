@@ -2,7 +2,6 @@ module AppContext
 import Base: @kwdef, wait, close, isopen
 import Base.Threads: ReentrantLock
 using HTTP
-using HTTP: Server
 using ..Types
 using ..Types: AbstractH1Server
 # Unexported from `Types` on purpose: `CopyOnWriteDict` is internal plumbing for `compose`,
@@ -101,19 +100,17 @@ struct ServerCallFailure
     err :: Any
 end
 
-# The servers a handle holds: HTTP.jl's (`serve`), or Nitro's own HTTP/1.1 server (`H1Server{P}`,
-# src/core/h1server.jl), which tests and bench/ start through the same lifecycle until #1021 step 9
-# switches `serve` over. Each one's type depends on the pipeline's, so both are abstract here.
-const _AnyServer = Union{Server, AbstractH1Server}
+# The server a handle holds: Nitro's own HTTP/1.1 server (`H1Server{P}`, src/core/h1server.jl),
+# which `serve` runs since #1021 step 9 (HTTP.jl's `HTTP.Server` until then). Its type depends on
+# the pipeline's, so it is abstract here.
+const _AnyServer = AbstractH1Server
 
 """
-    ServerHandle(server::Union{HTTP.Server, H1Server})
+    ServerHandle(server::H1Server)
 
 The running server, behind one concrete type, for `Service.server` (docs/design/juliac-trim.md
 §3.3). The server's own type depends on the pipeline's, so a field holding it is abstract, and
-`juliac --trim=safe` rejects each call made through it: `isopen`, `wait` and the shutdown. That
-holds for both servers it can hold (HTTP.jl's, and Nitro's own `H1Server`, #1021), and both get
-the same shims.
+`juliac --trim=safe` rejects each call made through it: `isopen`, `wait` and the shutdown.
 
 **Under the JIT the handle holds only the server**, and each call is the direct call the bare
 field made before. **In a trimmed build** (`Types._trimmed()`) the constructor, which
@@ -188,7 +185,7 @@ end
 # `juliac --trim` build hits. `Ref{T}(x)` constructs a `RefValue{T}`, so the defaults and every
 # `x[]`/`x[] = v` call site are unchanged.
 @kwdef struct Service
-    # Set by `startserver`, cleared by `close`. A `ServerHandle`, not the `HTTP.Server`, so that
+    # Set by `startserver`, cleared by `close`. A `ServerHandle`, not the `H1Server`, so that
     # every call through it resolves in a trimmed build.
     server              :: Base.RefValue{Nullable{ServerHandle}} = Ref{Nullable{ServerHandle}}(nothing)
     # Concrete, so every pipeline closure that captures it is too (#625). It is not a
@@ -322,8 +319,8 @@ otherwise have to mutate that global.
   already carries one.
 
   Both are **fixed values**, shared by every request they answer, and never changed: `Allow`
-  goes on a new response, and the server hands HTTP.jl a copy of whatever it sends, as it does
-  for every response. The copies share the body, so it must be one that can be sent any number
+  goes on a new response, and the server never writes to a response it sends. Each send reads
+  the same body, so it must be one that can be sent any number
   of times: **no body** (`HTTP.Response(404)`), a **`String`** or a
   **`Vector{UInt8}`**, which is what `Res.json(…; status = 404)` and `Res.send(…; status = 404)`
   build. Another string or byte vector (a `SubString`, a `view`) is copied into one of those. A
@@ -357,8 +354,8 @@ removed.
     # on every request, as it was for the `Service` slots before #571.
     app_context :: Base.RefValue{Any} = Ref{Any}(missing) # This stores a reference to an Context{T} object
     # Only the three resendable body types (`Types.MissResponse`); the constructor below converts
-    # or refuses anything else. Shared by every miss; the transport hands HTTP.jl a copy
-    # (`_handoff_copy` in src/core/transport.jl, #628).
+    # or refuses anything else. Shared by every miss; the loop's write never mutates what it sends
+    # (`_h1_send!`, nitro-core §4; #628 was the copy HTTP.jl's server needed).
     not_found          :: MissResponse = HTTP.Response(404)
     method_not_allowed :: MissResponse = HTTP.Response(405)
     # The app-wide denial factories of every `Claims{T}` parameter (#988). Read once, when a route
@@ -380,8 +377,8 @@ end
 
 # SECURITY: `App` is public now, so it lands in REPL auto-display, `@show`, and interpolated
 # log lines. The default `show` would walk `service`, whose router and middleware closures
-# capture the cookie/JWT `secret_key`, DB credentials and API keys — the same disclosure the
-# `NitroStreamHandler` override exists to prevent for `HTTP.Server` (src/core/lifecycle.jl).
+# capture the cookie/JWT `secret_key`, DB credentials and API keys — the same disclosure
+# `H1Server`'s own `show` prevents for the server handle (src/core/h1server.jl).
 # Print only the module and whether it is serving. (`dump` still walks raw fields; that is
 # explicit introspection, not accidental disclosure.)
 function Base.show(io::IO, app::App)
@@ -452,40 +449,36 @@ function Base.wait(service::Service)
     return !isnothing(handle) && wait(handle)
 end
 
-# The two closes `_shutdown_server` is written against, one method per server. HTTP.jl's: `close`
-# (stop accepting, then drain: in-flight work finishes and idle connections close) and
-# `forceclose`. Nitro's own `H1Server` adds its methods in src/core/h1server.jl, ported from
-# those two, so one shutdown body, with one order, one set of timeouts and one set of log records,
-# serves both servers (#1021 step 3).
-_graceful_close(server::Server)::Nothing = (close(server); nothing)
-_force_close(server::Server)::Nothing = (HTTP.forceclose(server); nothing)
+# The two closes `_shutdown_server` is written against: a graceful `close` (stop accepting, then
+# drain: in-flight work finishes and idle connections close) and a forced one. `H1Server` defines
+# its methods in src/core/h1server.jl, ported from HTTP.jl 2.16's `close` and `forceclose`, which
+# `serve`'s server was until #1021 step 9; the order, timeouts and log records here are unchanged.
+function _graceful_close end
+function _force_close end
 
 """
     _shutdown_server(server; timeout::Real) -> Bool
 
-Bounded graceful shutdown of an `HTTP.Server`, or of Nitro's own `H1Server` (#1021, through the
-same body: `_graceful_close` and `_force_close` are its only per-server calls), modeled on Go's
-`http.Server.Shutdown(ctx)`:
+Bounded graceful shutdown of Nitro's `H1Server` (`_graceful_close` and `_force_close` are its only
+calls into the server), modeled on Go's `http.Server.Shutdown(ctx)`:
 stop accepting, let in-flight work finish for at most `timeout` seconds, then cut whatever
 is left. Returns `true` when the graceful drain finished on its own, `false` when it had to
 be forced.
 
-`HTTP.close(::Server)` already releases the **listening socket first**, so the port is freed
-either way and the timeout only ever escalates *connection* teardown. What `close` does not
-bound is the drain that follows: it loops on `HTTP._close_idle_conns!`, which force-closes
-only `IDLE` connections (and `NEW` ones older than 5s) and returns `true` only once nothing
-is tracked at all. A connection whose handler is still running stays `ACTIVE` for that
-handler's whole lifetime — and HTTP 2.4 declares `_ConnState.HIJACKED` but never assigns it,
-so a WebSocket, SSE, or `Res.stream` handler pins its connection `ACTIVE` forever and that loop
-never terminates. `terminate()` called from *inside* a handler is the same deadlock against
+The graceful close releases the **listening socket first**, so the port is freed either way and
+the timeout only ever escalates *connection* teardown. What it does not bound is the drain that
+follows: it loops on `_h1_close_idle!`, which closes only `IDLE` connections (and `NEW` ones older
+than 5s, HTTP.jl's rule) and returns `true` only once nothing is tracked at all. A connection whose
+handler is still running stays `ACTIVE` for that handler's whole lifetime, so a WebSocket, SSE, or
+`Res.stream` handler pins its connection forever and that loop never terminates. `terminate()` called from *inside* a handler is the same deadlock against
 its own connection.
 
-Overlapping `close` and `forceclose` is safe: `_begin_shutdown!` and `_close_listener!` are
-lock-guarded and idempotent, and Reseau documents a repeated `close` on a connection as a
+Overlapping the graceful and the forced close is safe: `closing` is an atomic flag, the listener
+and connection closes are idempotent, and Reseau documents a repeated `close` on a connection as a
 no-op.
 
 The drain task is *not* waited on after the force. A handler blocked on its own socket
-unwinds as soon as `forceclose` tears the transport down, and the task exits within
+unwinds as soon as the forced close tears the transport down, and the task exits within
 milliseconds. A handler blocked on something else — an app lock, an `Event`, a long `sleep` —
 never unwinds, so its drain task keeps polling for the life of the process. That is a bounded
 per-forced-shutdown cost (one task in a backoff loop, capped at a 0.5s poll), and it can hold
@@ -496,14 +489,13 @@ again to every forced shutdown and still not collect it.
 function _shutdown_server(server::_AnyServer; timeout::Real)::Bool
     timeout >= 0 || throw(ArgumentError("`timeout` must be >= 0 seconds, got $timeout"))
 
-    # `HTTP.close` and `HTTP.forceclose` both call `wait(server)` (and so do `H1Server`'s), which
-    # rethrows a serve task
+    # `_graceful_close` and `_force_close` both call `wait(server)`, which rethrows a serve task
     # that already died (an accept-loop error is rethrown, not swallowed). Tolerate exactly
     # that — a shutdown must still be able to finish over a server that is already broken, and
     # letting it escape would stop the caller clearing its own handle.
     #
     # Everything else must stay loud. A bare `catch` here would demote structural breakage —
-    # an HTTP upgrade renaming `forceclose`, say — to a debug line, silently skipping the
+    # a renamed close, say — to a debug line, silently skipping the
     # force-close and quietly reinstating the unbounded hang this function exists to prevent.
     _expected(err) = err isa TaskFailedException
 
@@ -560,7 +552,7 @@ function _shutdown_server(server::_AnyServer; timeout::Real)::Bool
     end
 
     # Deliberately do NOT wait on `drain` — see the docstring. Briefly: the case that reaches
-    # this branch is often a handler that `forceclose` cannot unblock, so waiting would cost
+    # this branch is often a handler that the forced close cannot unblock, so waiting would cost
     # the whole grace period again and still not collect the task.
     return false
 end
@@ -575,10 +567,10 @@ function Base.close(service::Service; timeout::Real = service.shutdown_timeout[]
     handle = service.server[]
     if !isnothing(handle)
         _shutdown_server(handle; timeout)
-        # Drop the handle — a closed `HTTP.Server` can never be restarted, so keeping it only
+        # Drop the handle — a closed server can never be restarted, so keeping it only
         # lets `serve()`'s already-serving guard mistake a corpse for a live listener.
         #
-        # Compare-and-clear, NOT an unconditional nil. `HTTP.close` releases the listener up
+        # Compare-and-clear, NOT an unconditional nil. The graceful close releases the listener up
         # front, so `isopen(service)` goes false while the drain is still running. A concurrent
         # `serve()` used to be admitted there, and clearing blindly afterwards stranded *that*
         # server: live, listening, and unreachable from `terminate()`. `serve` now refuses until

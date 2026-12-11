@@ -1,6 +1,7 @@
 # Resident memory of a server by phase, for bench/spike_server/rss_phases.sh (#1021 step 7): #1029's
 # reading, made a script. It serves `/plaintext` and `/sse` (stream_server.jl's paced stream) on
-# `serve` (HTTP.jl) or on Nitro's own HTTP/1.1 loop (`Nitro._serve_h1`), and prints a reading each time
+# `serve` (`MODE=serve|h1`: both Nitro's own HTTP/1.1 loop since #1021 step 9; on a checkout before
+# it, `serve` is HTTP.jl's server and `h1` the loop, `_serve_h1`), and prints a reading each time
 # a line arrives on stdin:
 #
 #   <label>\t<VmRSS MiB>\t<VmHWM MiB>\t<live heap MiB>
@@ -54,7 +55,7 @@ urlpatterns(app, "",
     path("/sse", sse; method = "GET"),
     path("/plaintext", req -> Res.send("Hello, World!"); method = "GET"))
 
-serve_fn = MODE == "h1" ? Nitro._serve_h1 : serve
+serve_fn = MODE == "h1" && isdefined(Nitro, :_serve_h1) ? getfield(Nitro, :_serve_h1) : serve
 serve_fn(app; host = "127.0.0.1", port = PORT, async = true, show_banner = false, access_log = nothing)
 # The driver waits for the listening socket, then sends one line per reading; end of input stops.
 for line in eachline(stdin)

@@ -166,12 +166,13 @@ const MQ_VALIDATE = VARIANT_SET && MULTIQ_VALIDATE && MULTIQ_FIFO
 
 const MODE       = get(ENV, "MODE", "nitro")
 # `spike` / `spike_notimeouts` (#1017): the same app and `serve` keywords as `nitro` /
-# `nitro_notimeouts`, served on PORT by Nitro's own HTTP/1.1 server in the listener's slot of
-# `serve`'s start-up order (`Nitro._serve_h1`, #1021 step 3; beside an unused HTTP.jl listener in
-# step 2, the bench/spike_server package before) instead of HTTP.jl's server. The modes keep the name.
+# `nitro_notimeouts`. Until #1021 step 9 they ran Nitro's own HTTP/1.1 loop (`Nitro._serve_h1`) where
+# `nitro` ran HTTP.jl's server; since step 9 `serve` is the loop, so they are the same server, kept
+# so the scripts that name them still run.
 const SPIKE_MODE = MODE in ("spike", "spike_notimeouts")
-# `h1` / `h1_notimeouts` (#1021 step 7): the same server as `spike`, `Nitro._serve_h1`, but WITHOUT
-# H1Bench, so nothing outside Nitro's own package image warms the loop. That is what step 7
+# `h1` / `h1_notimeouts` (#1021 step 7): the same server as `spike`, but WITHOUT H1Bench, so nothing
+# outside Nitro's own package image warms the loop (`_serve_h1` on a checkout before #1021 step 9,
+# `serve` from it on). That is what step 7
 # measures: on a commit before it the loop is cold here, and from it on Nitro's workload warms it.
 # Run it from another checkout with `BASE_ROOT` (`first_request.sh`, `run.sh`), which takes this
 # script and that checkout's Nitro.
@@ -770,7 +771,7 @@ function start_nitro()
     end)
     # The spike modes: Nitro's own server in the listener's slot, through `serve`'s lifecycle.
     # (PROBE wraps HTTP.jl's `stream_handler`, so it is the `nitro` modes' alone.)
-    serve_fn = LOOP_MODE ? Nitro._serve_h1 : serve
+    serve_fn = LOOP_MODE && isdefined(Nitro, :_serve_h1) ? getfield(Nitro, :_serve_h1) : serve
     serve_fn(app; host = "127.0.0.1", port = PORT, async = true, show_banner = false,
              access_log = ACCESS_LOG, (PROBE && !LOOP_MODE ? probed : (;))...,
              (MODE in ("nitro_notimeouts", "spike_notimeouts", "h1_notimeouts") ? (; read_header_timeout = 0, idle_timeout = 0) : (;))...)

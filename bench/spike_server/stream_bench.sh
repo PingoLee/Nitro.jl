@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# SSE streams and streamed files, `serve` (HTTP.jl) against Nitro's own HTTP/1.1 loop
-# (`Nitro._serve_h1`): the two bodies the spike answered 500 (#1021 step 4).
+# SSE streams and streamed files, `serve` (HTTP.jl until #1021 step 9) against Nitro's own HTTP/1.1
+# loop: the two bodies the spike answered 500 (#1021 step 4). Since step 9 both sides of one checkout
+# are the loop; `BASE_ROOT` adds a `base` side served from another checkout (a parent commit).
 #
 #   bench/socket/quiet.sh stream bench/spike_server/stream_bench.sh [rounds=3]
 #
-# Per round, per layout (LAYOUTS, default "8,1 8,0"), per side (serve, h1; the order alternates by
+# Per round, per layout (LAYOUTS, default "8,1 8,0"), per side (SIDES, below; the order alternates by
 # round), one fresh server (stream_server.jl) on SERVER_CPUS, and on CLIENT_CPUS:
 #   - SSE: N clients (SSE_NS, default "100 1000"), each one stream of SSE_RATE events/s (default 10),
 #     for SSE_SECONDS (default 30): events/s delivered, produce-to-receive p50/p99/max (sse_client.jl);
@@ -27,6 +28,12 @@ FILE_SECONDS="${FILE_SECONDS:-20}"
 SMALL_SECONDS="${SMALL_SECONDS:-10}"
 SERVER_CPUS="${SERVER_CPUS:-0,1,2,3,6,7,8,9}"
 CLIENT_CPUS="${CLIENT_CPUS:-4,5,10,11}"
+# SIDES: the servers each round runs, the order reversed every other round. Default `serve h1` (the
+# same server since #1021 step 9); with BASE_ROOT set, `base serve`: `base` is `serve` from that
+# checkout's tree and bench/ env, so a change is measured against its parent commit.
+BASE_ROOT="${BASE_ROOT:-}"
+if [ -n "$BASE_ROOT" ]; then SIDES="${SIDES:-base serve}"; else SIDES="${SIDES:-serve h1}"; fi
+case " $SIDES " in *" base "*) [ -n "$BASE_ROOT" ] || { echo "$0: side base needs BASE_ROOT" >&2; exit 2; } ;; esac
 PORT="${PORT:-18750}"
 JULIA="${JULIA:-julia +1.13}"
 read -r -a JULIA_CMD <<<"$JULIA"
@@ -46,8 +53,12 @@ rss() { awk -v k="$2" '$1 == k":" { printf "%d", $2 / 1024 }' "/proc/$1/status" 
 
 start_server() {  # side threads -> sets SPID
   local side=$1 threads=$2 log="$ROOT/bench/results/stream-$STAMP-$side-${threads/,/_}-r$r.log"
-  MODE=$side PORT=$PORT FILES=$FILES taskset -c "$SERVER_CPUS" "${JULIA_CMD[@]}" --project="$ROOT/bench" \
-      --threads="$threads" "$HERE/stream_server.jl" >"$log" 2>&1 &
+  # `base` is `serve` from BASE_ROOT's tree, in its own bench/ env: HTTP.jl's server on a checkout
+  # before #1021 step 9, the parent commit of a change.
+  local tree=$ROOT mode=$side
+  [ "$side" = base ] && { tree=$BASE_ROOT; mode=serve; }
+  MODE=$mode PORT=$PORT FILES=$FILES taskset -c "$SERVER_CPUS" "${JULIA_CMD[@]}" --project="$tree/bench" \
+      --threads="$threads" "$tree/bench/spike_server/stream_server.jl" >"$log" 2>&1 &
   SPID=$!
   for _ in $(seq 600); do
     ss -ltn "( sport = :$PORT )" 2>/dev/null | grep -q LISTEN && break
@@ -77,7 +88,7 @@ oha_cell() {  # cell url c seconds
 
 for r in $(seq "$ROUNDS"); do
   for threads in $LAYOUTS; do
-    sides="serve h1"; [ $((r % 2)) -eq 0 ] && sides="h1 serve"
+    sides="$SIDES"; [ $((r % 2)) -eq 0 ] && sides="$(echo "$SIDES" | awk '{for (i = NF; i > 0; i--) printf "%s%s", $i, (i > 1 ? " " : "")}')"
     for side in $sides; do
       start_server "$side" "$threads"
       # Warm-up: one stream and both files.

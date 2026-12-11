@@ -118,8 +118,8 @@ Res.redirect(url::String;     status::Int=302, headers::Vector=[])
 
 Caller-supplied `headers` are applied **last** and override the defaults, `Content-Type` included.
 
-Only `Res.file` sets `Content-Length` explicitly; the others leave it to HTTP.jl, which computes it
-from the body when the response is serialized.
+Only `Res.file` sets `Content-Length` explicitly; the others leave it to the server, which computes it
+from the body when it writes the response.
 
 ### Request body parsers (same names, opposite direction)
 

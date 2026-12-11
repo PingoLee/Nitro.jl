@@ -149,7 +149,7 @@ end
 # server handle takes it: `serve` builds it through the real constructor, and `isopen`, `wait`
 # and `close(::Service)` make the real `ccall`s.
 @testset "the trimmed branches make their foreign calls ($kind)" for kind in SERVER_KINDS
-    serve_call = kind === :h1 ? "Nitro._serve_h1" : "Nitro.serve"
+    serve_call = "Nitro.serve"
     script = """
     import Nitro
     const AC = Nitro.Core.AppContext

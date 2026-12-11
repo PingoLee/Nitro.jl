@@ -536,7 +536,7 @@ const REQUEST_CANCEL_STATE_KEY = :__nitro_request_cancel_state
 const CANCEL_PROBE_INTERVAL_NS = UInt64(10_000_000)
 
 # Per request. Created on the first `cancel_reason`/`cancel_requested`/`cancel_token` call, or by
-# `stream_handler` before the body read when `serve(handler_timeout = …)` is set (#661), and never
+# the loop (`_h1_request!`) before the body read when `serve(handler_timeout = …)` is set (#661), and never
 # otherwise: a handler that never asks, on a server without a deadline, pays nothing.
 #
 # Every field is atomic or `const`. Reaching the state through `req` means a lookup in
@@ -578,29 +578,27 @@ mutable struct CancelToken
     # created and once more, to `0`, when the handler returns (`_disarm_deadline!`): the deadline
     # bounds the handler, not what outlives it (a streamed body's producer, a spawned task).
     @atomic deadline_ns   :: UInt64
-    # Set by `internalrequest` once its pipeline has returned: the end of a request with no stream.
-    # A request `serve` serves ends at its stream's `write_closed`, which HTTP sets when the response
-    # is written (`_ended`), so that path writes nothing here. Nitro's own HTTP/1.1 loop (#1021) has
-    # no stream: its end is its `_H1Peer`'s `ended`, which the loop sets once the response is written.
+    # Set by `internalrequest` once its pipeline has returned, and by a WebSocket's end
+    # (`_end_websocket_request!`). A request `serve` serves otherwise ends at its `_H1Peer`'s
+    # `ended`, which the loop sets once the response is written (`_ended`), so that path writes
+    # nothing here.
     @atomic ended         :: Bool
     # The signal of the server run that is handling this request (`RequestScope`), captured when
     # the state is created: the run's signal, not whatever scope a later call happens to run in.
     const shutting_down   :: Constants.ShutdownSignal
-    # What the disconnect probe asks (#466): the request's `HTTP.Stream` under `serve`, the
-    # request's `_H1Peer` (the connection's Reseau socket and the request's end) under Nitro's own
-    # HTTP/1.1 loop (#1021 step 3, which holds no stream; `_peer_gone` has a method for each), and
-    # `nothing` for a request with no socket of its own (`internalrequest`). A small union of
-    # concrete types; the `HTTP.Stream` member goes when `serve` switches to the new loop (#1021
-    # step 9).
-    const peer            :: Union{Nothing, HTTP.Stream, _H1Peer}
+    # What the disconnect probe asks (#466): the request's `_H1Peer` (the connection's Reseau socket
+    # and the request's end, #1021 step 3), or `nothing` for a request with no socket of its own
+    # (`internalrequest`). The `HTTP.Stream` member went with HTTP.jl's server (#1021 step 9).
+    const peer            :: Union{Nothing, _H1Peer}
 end
 
-CancelToken(shutting_down::Constants.ShutdownSignal, peer::Union{Nothing, HTTP.Stream, _H1Peer},
+CancelToken(shutting_down::Constants.ShutdownSignal, peer::Union{Nothing, _H1Peer},
              deadline_ns::UInt64 = zero(UInt64)) =
     CancelToken(:none, zero(UInt64), deadline_ns, false, shutting_down, peer)
 
-# The state, never the request: the default `show` walks `peer.message`, whose headers carry the
-# client's cookies and `Authorization` (the same rule as `App`'s and the server handle's `show`). A
+# The state, never the request: the default `show` could walk the peer's connection, and a request
+# carries the client's cookies and `Authorization` (the same rule as `App`'s and the server handle's
+# `show`). A
 # read with no side effect: the settled reason, not a check that could settle one.
 function Base.show(io::IO, token::CancelToken)
     deadline = (@atomic token.deadline_ns) == 0 ? :none : :armed
@@ -614,9 +612,8 @@ Base.show(io::IO, ::MIME"text/plain", token::CancelToken) = show(io, token)
 # storing `nothing` under the key (`RequestContext` has no `delete!`), and anything but a state
 # there means "none yet".
 #
-# The peer is the request's `HTTP.Stream` under `serve`, or its `_H1Peer` under Nitro's own HTTP/1.1
-# loop (#1021 step 3), which writes it under `_H1_CONN_KEY` on every request: one `Dict` write, as
-# `serve`'s `:stream` is. A request the loop has already answered has `ended` set in that peer, so
+# The peer is the request's `_H1Peer`, which the loop (#1021 step 3) writes under `_H1_CONN_KEY` on
+# every request: one `Dict` write. A request the loop has already answered has `ended` set in that peer, so
 # its token is born `:completed` (`_ended`), with nothing written here to say so.
 function _cancel_state(req::HTTP.Request)::CancelToken
     ctx = req.context
@@ -629,14 +626,12 @@ end
 
 # `req.context` key under which Nitro's own HTTP/1.1 loop (#1021 step 3) hands the request its
 # `_H1Peer`: the connection's Reseau socket, for the disconnect probe behind a lazily created token,
-# the request's end, so a token created after the response reads `:completed`, as one under
-# `serve` does from its stream's `write_closed`, and the connection a WebSocket upgrade takes
+# the request's end, so a token created after the response reads `:completed`, and the connection a
+# WebSocket upgrade takes
 # (#1021 step 5). Internal.
 const _H1_CONN_KEY = :__nitro_h1_conn
 
-function _request_peer(ctx)::Union{Nothing, HTTP.Stream, _H1Peer}
-    stream = Base.get(ctx, :stream, nothing)
-    stream isa HTTP.Stream && return stream
+function _request_peer(ctx)::Union{Nothing, _H1Peer}
     peer = Base.get(ctx, _H1_CONN_KEY, nothing)
     peer isa _H1Peer && return peer
     return nothing
@@ -652,36 +647,16 @@ end
 # Whether the request is over: its response written (served), or its pipeline returned
 # (`internalrequest`).
 #
-# A WebSocket is NOT over at its `101`: HTTP.jl closes the stream's write side before it calls the
-# handler (`WebSockets.upgrade`), and the handler then runs for the socket's whole life. Reading
-# `write_closed` alone made every WebSocket handler "ended" from its first frame: blind to
-# `:shutdown`, and its token `:completed` while it ran. A WebSocket request ends when
-# `_upgrade_websocket!` returns, which sets `ended`.
+# A WebSocket is NOT over at its `101`: the handler then runs for the socket's whole life, and the
+# loop marks its peer ended only once `_h1_handle` returns. A WebSocket request ends when
+# `_upgrade_websocket!` returns, which sets `ended`. (Under HTTP.jl's server, until #1021 step 9,
+# the stream's `write_closed` was set at the 101, which is why this used to need care.)
 function _ended(state::CancelToken)::Bool
     (@atomic state.ended) && return true
-    stream = state.peer
-    # Nitro's own loop: the request's end is its peer's.
-    stream isa _H1Peer && return @atomic :acquire stream.ended
-    # No socket: `ended` above is the whole answer.
-    stream isa HTTP.Stream || return false
-    (@atomic :acquire stream.write_closed) || return false
-    return !_upgraded(stream)
-end
-
-# Whether the stream was handed to a WebSocket. Read only once `write_closed` has been observed
-# with acquire: HTTP.jl assigns `stream.response` before its release store of `write_closed`, and
-# does not assign it again, so the read is ordered and cannot race. Both orderings this and `_ended`
-# rest on are pinned in test/http_internals_contract_tests.jl, so an HTTP bump that moves them fails
-# there.
-_upgraded(stream::HTTP.Stream)::Bool = (resp = stream.response; resp !== nothing && resp.status == 101)
-
-# A request whose stream became a WebSocket (#661): its handler is the socket's loop, which
-# `handler_timeout` does not bound. Go's `http.TimeoutHandler` likewise refuses to be hijacked.
-function _websocket(state::CancelToken)::Bool
-    stream = state.peer
-    # Nitro's own loop: an upgrade disarms the deadline itself (`_ws_disarm_deadline!`), so this
-    # reads only `serve`'s stream.
-    return stream isa HTTP.Stream && (@atomic :acquire stream.write_closed) && _upgraded(stream)
+    peer = state.peer
+    # The request's end is its peer's; with no socket, `ended` above is the whole answer.
+    peer isa _H1Peer && return @atomic :acquire peer.ended
+    return false
 end
 
 # `internalrequest`'s end of the request (#662), for a token a task still holds.
@@ -713,7 +688,8 @@ function _request_reason(state::CancelToken)::Symbol
     peer = state.peer
     deadline == zero(UInt64) && peer === nothing && return :none
     now = time_ns()
-    if deadline != zero(UInt64) && now >= deadline && !_websocket(state)
+    # A WebSocket's deadline was disarmed at its 101 (`_ws_disarm_deadline!`), so it never gets here.
+    if deadline != zero(UInt64) && now >= deadline
         return _settle_cancel!(state, :timeout)
     end
     peer === nothing && return :none

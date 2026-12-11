@@ -310,7 +310,7 @@ end
 
 # `misses.not_found` is the app's `App(not_found = …)` (#650): a path outside the prefix is a miss
 # like any other, so it gets the same answer the router gives one. It is returned as-is, shared by
-# every miss; the transport hands HTTP.jl a copy (`_handoff_copy`, #628).
+# every miss; the loop's write never mutates what it sends (nitro-core §4, #628).
 #
 # The `MissResponses` value, not the bare response, because a closure's field takes the runtime
 # type of what it captures: the response alone made the layer's type depend on which of the three
@@ -370,7 +370,7 @@ _formatted_response(handle, req::HTTP.Request) = format_response(handle(req))
 # rest on its way out. This layer therefore only ever sees what escapes middleware; a handler's
 # exception has already become a response, which is also why nothing is logged twice.
 #
-# Before this, such an exception left `stream_handler` unhandled and HTTP.jl answered with a
+# Before this, such an exception left HTTP.jl's `stream_handler` unhandled and it answered with a
 # bodyless 500 and no Nitro log line at all -- the path #254 made reachable from `BearerAuth` and
 # `CookieAuthMiddleware` by letting `StackOverflowError`/`OutOfMemoryError` through them. This is
 # Plug's `Plug.ErrorHandler` shape: the boundary sits at the top of the pipeline, not next to the

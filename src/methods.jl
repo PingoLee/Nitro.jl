@@ -65,17 +65,18 @@ function _blocking_serve_cleanup!(app::App, won::Base.RefValue{UInt64})::Bool
 end
 
 """
-    serve(; middleware=(), host="127.0.0.1", port=8080, kwargs...) -> Union{Server, Nothing}
+    serve(; middleware=(), host="127.0.0.1", port=8080, kwargs...) -> Union{H1Server, Nothing}
 
 Start the Nitro HTTP server with the registered routes. Runs until `terminate()`
 (or `Ctrl-C`); pass `async=true` to return as soon as the server is listening, its startup
 hooks done, and serve in the background.
 
-Returns the running `Server` in `async=true` mode; in blocking mode it returns
-`nothing`, since the server has already shut down by the time control returns and a
-shut-down handle is not useful. The returned handle is safe to display: Nitro gives
-its servers a custom `show` that prints only the address (see `NitroStreamHandler`),
-so secrets captured in the handler closures — cookie/JWT `secret_key`, API keys, DB
+Nitro serves with its own HTTP/1.1 server, on Reseau's sockets (#1021; HTTP.jl's server
+until #1021 step 9). Returns the running server (`Nitro.Core.H1Server`) in `async=true` mode:
+`close`, `isopen` and `wait` work on it, and `server.port` is the port it bound (useful with
+`port = 0`). In blocking mode it returns `nothing`, since the server has already shut down by
+the time control returns and a shut-down handle is not useful. The returned handle is safe to
+display: its `show` prints only the port and whether it is closing, so secrets captured in the handler closures — cookie/JWT `secret_key`, API keys, DB
 credentials — are never printed by an accidental REPL auto-display, `@show`, string
 interpolation, or logging. (`dump` bypasses `show` and still walks raw fields; that
 is explicit introspection, not accidental disclosure.)
@@ -97,13 +98,14 @@ is explicit introspection, not accidental disclosure.)
   authorize.
 - `host="127.0.0.1"`, `port=8080`: listen address. Keep `host` on loopback when a
   reverse proxy terminates TLS in front of Nitro. The listener is plaintext **HTTP/1.x only**
-  (#375): a client that opens with the cleartext HTTP/2 (h2c) preface is answered `400` and
-  disconnected, and HTTP.jl's `allow_h2c = true` is refused with an `ArgumentError`. Put
-  HTTP/2 and TLS at the proxy, and have it speak HTTP/1.1 upstream.
-- `async=false`: when `true`, return the running `Server` instead of blocking.
+  (#375): a client that opens with the cleartext HTTP/2 (h2c) preface is answered
+  `505 HTTP Version Not Supported` and disconnected, and `allow_h2c = true` is refused with an
+  `ArgumentError` (`allow_h2c = false` is accepted, and changes nothing). Put HTTP/2 and TLS at
+  the proxy, and have it speak HTTP/1.1 upstream.
+- `async=false`: when `true`, return the running server instead of blocking.
 - Every request runs on its own `Threads.@spawn` task in Julia's default thread pool; there is
-  no option to turn it off (#525). This is what lets `--threads` reach your handlers: HTTP.jl
-  runs its accept loop and every connection task on the separate *interactive* pool, which
+  no option to turn it off (#525). This is what lets `--threads` reach your handlers: Nitro's
+  server runs its accept loop and every connection task on the separate *interactive* pool, which
   `--threads=N` (N > 1) gives one thread, and a handler left on its connection task would run
   there whatever `-t` says. The spawn also measured faster with no interactive thread
   (`--threads=N,0`). For handlers that are not thread-safe, start the process with
@@ -137,9 +139,9 @@ is explicit introspection, not accidental disclosure.)
   including the ones Nitro builds outside your middleware: the `400` for a malformed target, the
   `404` outside `prefix`, the `500` for a middleware exception, and the `413`/`503` refusals of
   `max_body_bytes`/`max_concurrent_requests`. `SecurityHeaders()` in `middleware` reaches only
-  what comes back through the router. Opt-in; a custom `handler` gets the pipeline layer but not
-  the `413`/`503`, which only Nitro's own `stream_handler` builds. Responses HTTP.jl writes itself
-  (a malformed request, the bare `500` under `catch_errors = false`) are out of reach.
+  what comes back through the router. Opt-in. The server's own refusals of a malformed request
+  (a `400`, `408`, `414`, `431`, `501` or `505` before any middleware) and the bare `500` under
+  `catch_errors = false` carry it too.
 - `prefix=nothing`: strip a global URL prefix (e.g. `"/api"`) before routing. It matches whole
   path segments: `/api`, `/api/users` and `/api?x=1` are served (as `/`, `/users` and `/?x=1`),
   while `/apiadmin/users` is a `404`, not `/admin/users`. Everything outside the prefix is a
@@ -159,14 +161,11 @@ is explicit introspection, not accidental disclosure.)
   can finish inside it.
 - `max_body_bytes=64*1024*1024`: ceiling on a buffered request body. A request declaring or
   sending more is answered **413** before any middleware runs, and its connection is closed.
-  Pass `nothing` to buffer without a ceiling. The default matches the cap the bundled HTTP fork
-  already enforces on its non-streaming path, which Nitro's stream handler bypasses (#17).
-  Two limits of the check are worth knowing: it does **not** cover WebSocket frames, which leave
-  the HTTP stream entirely at upgrade and are bounded by HTTP's own `maxframesize`; and it is a
-  floor, not a replacement for `client_max_body_size` at your reverse proxy, which rejects
-  oversized uploads before they reach Julia at all. Asking for a ceiling alongside a custom
-  `handler` throws, because the handler reads the body itself and Nitro cannot enforce one there;
-  pass `max_body_bytes = nothing` if you want to state that explicitly.
+  Pass `nothing` to buffer without a ceiling (#17). Two limits of the check are worth knowing: it
+  does **not** cover WebSocket frames, which leave HTTP entirely at upgrade and are bounded by
+  `Nitro.WebSocket`'s own frame cap (16 MiB); and it is a floor, not a replacement for
+  `client_max_body_size` at your reverse proxy, which rejects oversized uploads before they
+  reach Julia at all.
 - `max_fields=1000`: ceiling on the number of fields in one request, per source: query
   parameters, urlencoded form fields, multipart parts, and the object keys of a JSON body (the
   whole document). A request over it is answered **400** before those fields are hashed into a
@@ -193,8 +192,7 @@ is explicit introspection, not accidental disclosure.)
   head and then trickles its body holds a slot as long as it likes, and without `write_timeout`
   so does one that stops reading its response — so a handful of slow clients can hold every
   slot. Behind a proxy that buffers requests and responses (nginx's default), neither happens;
-  **exposed directly, set both timeouts alongside the cap.** Throws with a custom `handler`,
-  like `max_body_bytes`. The refusal happens before any middleware runs, so it produces no
+  **exposed directly, set both timeouts alongside the cap.** The refusal happens before any middleware runs, so it produces no
   access-log line (one warning is logged the first time).
 - `max_upgraded_connections=nothing`: a separate budget for open WebSockets (#376), like Kestrel's
   `MaxConcurrentUpgradedConnections`. `nothing` means no limit, and then a WebSocket keeps its
@@ -204,10 +202,9 @@ is explicit introspection, not accidental disclosure.)
   the budget full is answered **503** with `Retry-After: 1` and no `101`. Because the WebSocket is
   the route's handler, that refusal comes after the middleware chain: it gets an access-log line,
   and a request auth refuses never takes a slot. The budget also bounds the per-socket reader
-  tasks HTTP.jl starts; it bounds how many sockets are open, not the memory each one holds. A
+  tasks `Nitro.WebSocket` starts; it bounds how many sockets are open, not the memory each one holds. A
   handshake that carried a request body keeps its request slot, since the body stays reachable for
-  the socket's life. Throws with a custom
-  `handler`.
+  the socket's life.
 - `handler_timeout=nothing`: seconds a request's handler may run before `cancel_reason(req)` reads
   **`:timeout`** (#661). `nothing` means no deadline, and then nothing about it runs per request:
   no clock read, no timer, nothing written to the request. The clock starts when the request's
@@ -218,9 +215,9 @@ is explicit introspection, not accidental disclosure.)
   `@debug` record names the route and the overrun. The four timeouts below bound the socket; this
   is the one that bounds the handler. A task the handler spawns sees it through
   `cancel_token(req)`, and a background job through `submit_task(…; parent = cancel_token(req))`.
-  Throws with a custom `handler`, and is not applied to `internalrequest`, nor to a WebSocket
-  handler once its `101` is sent: that handler is the socket's loop, not a request.
-- `reuseaddr`: forwarded to `HTTP.listen!`. Defaults to `true` on Linux/macOS, where it
+  It is not applied to `internalrequest`, nor to a WebSocket handler once its `101` is sent:
+  that handler is the socket's loop, not a request.
+- `reuseaddr`: `SO_REUSEADDR` on the listening socket. Defaults to `true` on Linux/macOS, where it
   allows rebinding a port still in `TIME_WAIT`, and to **`false` on Windows**, where
   `SO_REUSEADDR` instead lets a second process bind a port another is actively listening
   on — turning a port conflict into two servers silently splitting the traffic.
@@ -238,18 +235,17 @@ is explicit introspection, not accidental disclosure.)
   `0`; with both `0` an idle connection is kept until the client closes it. Behind nginx or an
   AWS ALB, whose idle upstream connections time out at 60 seconds, keep it above that so the
   proxy is the side that closes first.
-- `read_timeout`, `write_timeout`: **off** by default, forwarded to `HTTP.listen!`.
+- `read_timeout`, `write_timeout`: **off** by default.
   `read_timeout` is one deadline for the body *and* every read the handler makes, counted from
   the end of the head, and answers **408** when it fires. `write_timeout`
   limits each write to the socket. A streamed body — `Res.file(req, path)` of a file over 8 MiB
   or with `stream = true`, a mounted file over `stream_threshold` — is written in 64 KiB chunks,
   so it bounds each chunk: a long download is cut only when the client takes longer than
-  `write_timeout` to accept one of them. For `Res.sse` it bounds each event. An in-memory body with a length (`Res.json`, `Res.send`, a
-  buffered `Res.file`) goes out as one write on HTTP/1.1, so there it bounds the whole body —
-  size it for the largest such response to the slowest client. On Windows `write_timeout` does
-  not currently bound a write the client stops reading (a limitation of Reseau's Windows write
-  path, #1021: one large send is accepted whole into the kernel, so the write never waits);
-  deploy behind a reverse proxy there, as the deploy checklist says.
+  `write_timeout` to accept one of them. For `Res.sse` and `Res.stream` it bounds each write. An
+  in-memory body with a length (`Res.json`, `Res.send`, a buffered `Res.file`) is written under
+  one deadline per response, so there it bounds the whole body — size it for the largest such
+  response to the slowest client. That holds on Windows too: a body over 1 MiB is written in
+  1 MiB pieces, so a client that stops reading is cut at the deadline (#1021).
 
   Every timeout is in seconds (any real `>= 0`); `0` or `nothing` disables it. Each also takes a
   `_ns` spelling in integer nanoseconds (`read_header_timeout_ns = …`), and passing one suppresses
@@ -257,11 +253,13 @@ is explicit introspection, not accidental disclosure.)
   starts. These are a floor, not a replacement for your reverse proxy's own timeouts — see
   *Behind a Reverse Proxy* in the docs.
 
-`reuseaddr` and the four timeouts, in either spelling, are the only keywords forwarded to
-`HTTP.listen!`. Any keyword not listed here is an `ArgumentError` at this call, before anything
-starts, and the message names it (#963). That includes HTTP.jl's `invokelatest` (use
-`revise = :lazy` or `:eager` instead), its deprecated `readtimeout` (use `read_timeout`), and
-`queuesize`, which the server never used.
+`reuseaddr` and the four timeouts, in either spelling, are the server's socket options, with the
+names and meanings they had when `serve` forwarded them to HTTP.jl's `listen!`. Any keyword not
+listed here is an `ArgumentError` at this call, before anything starts, and the message names it
+(#963). That includes HTTP.jl's `invokelatest` (use `revise = :lazy` or `:eager` instead), its
+deprecated `readtimeout` (use `read_timeout`), `queuesize`, which the server never used, and
+`handler`, which took an HTTP.jl stream handler until #1021 step 9 (wrap requests with
+`middleware`, stream a body with `Res.stream`, take a raw connection with a `WEBSOCKET` route).
 
 Calling `serve` on an app that is **already serving** throws an `ArgumentError`: the second
 call would overwrite the running server's handle and strand its port. Terminate that app
@@ -308,23 +306,19 @@ When `on_shutdown` and `on_stopped` hooks must run, stop the server with `termin
 Ctrl-C: serve with `async = true`, keep the main task alive yourself, and call `terminate(app)`
 from your own code.
 
-**What the socket path costs (#453).** HTTP.jl runs every connection on Julia's `:interactive`
-thread pool, which `julia -t N` sizes at one thread, so anything a request does on its connection
-task is serialized across the whole server. Nitro does only what it must there: parse the head
-(HTTP.jl), clear the header deadline, and spawn the request onto the default pool. Building the
-request, the middleware chain, the handler, and writing the response all run on the spawned
-task. On a loopback benchmark (`bench/socket/`, `-t 8`, no middleware, `access_log = false`,
-`/plaintext`) that puts `serve` within about 10–15% of bare HTTP.jl with the same per-request
-spawn; the default console access log costs more than that on its own (see `access_log`). Before #453 the
-response write ran on the connection task, and `serve` ran at about the speed of bare HTTP.jl
-*without* a spawn, roughly half. What remains on the interactive thread is mostly HTTP.jl's own
-head parsing and the cost of waking a thread for the spawn; `julia -t 6,2` gives the pool a
-second thread within the same total, and `julia -t 8,0` removes it, so HTTP.jl's connection tasks
-share the default pool (see "Running in Production" for what each trades). To measure your own
-deployment, run `bench/socket/run.sh`.
+**What the socket path costs (#453).** The server runs every connection on Julia's
+`:interactive` thread pool, which `julia -t N` sizes at one thread, so anything a request does on
+its connection task is serialized across the whole server. Nitro does only what it must there:
+parse the head, read the body, and spawn the request onto the default pool. The middleware
+chain, the handler, and writing the response all run on the spawned task. What remains on the
+interactive thread is the head and body reads and the cost of waking a thread for the spawn;
+`julia -t 6,2` gives the pool a second thread within the same total, and `julia -t 8,0` removes
+it, so the connection tasks share the default pool (see "Running in Production" for what each
+trades). The default console access log costs more than the socket path on a trivial route (see
+`access_log`). To measure your own deployment, run `bench/socket/run.sh`.
 
-IP-based controls (rate limiting, audit logging) key on the socket peer address,
-resolved for both plain-HTTP and direct-TLS listeners. Behind a reverse proxy,
+IP-based controls (rate limiting, audit logging) key on the socket peer address. Behind a
+reverse proxy,
 configure `ExtractIP`/`RateLimiter` with both `trusted_proxies` and the
 `forwarded_header` your proxy writes so per-client limits work.
 
@@ -341,11 +335,10 @@ function serve(; async::Bool = false, kwargs...)
     won = Ref(zero(UInt64))
     try
         try
-            # Returns the running `HTTP.Server` when async; `nothing` in blocking mode (the
-            # server is already down by then, so the handle would be useless), and in either
-            # mode when `terminate` cancelled the start (#834). The handle is safe to display —
-            # `Nitro.Core.NitroStreamHandler` gives it a `show` that prints only the address,
-            # never the secrets captured in handler closures.
+            # Returns the running server when async; `nothing` in blocking mode (the server is
+            # already down by then, so the handle would be useless), and in either mode when
+            # `terminate` cancelled the start (#834). The handle is safe to display: its `show`
+            # prints only the port, never the secrets captured in handler closures.
             return Nitro.Core.serve(app; async, _won_run = won, kwargs...)
         finally
             # close server on exit if we aren't running asynchronously
@@ -1023,36 +1016,14 @@ function serve(app::App; async::Bool = false, secret_key = nothing, kwargs...)
     end
 end
 
-# `serve(app; …)` with Nitro's own HTTP/1.1 server in the listener's slot (#1021 step 3): the same
-# keywords, lifecycle, `terminate` and drain. Internal and unexported, for tests and bench/ only:
-# no application selects the new server until #1021 step 9 switches `serve` itself (#967). The same
-# wrapper as `serve(app; …)` above, kept a copy of its own rather than a shared helper: `serve`'s
-# compiled shape (which callers' static-call pins and a trimmed app read) does not move for a server
-# no app runs yet. Step 9 makes `serve` this, and this goes.
-function _serve_h1(app::App; async::Bool = false, secret_key = nothing, kwargs...)
-    _warn_shadowed_cookie_key(app, secret_key)
-    won = Ref(zero(UInt64))
-    try
-        try
-            return Nitro.Core._serve_h1(app; async, secret_key, _won_run = won, kwargs...)
-        finally
-            async || _blocking_serve_cleanup!(app, won)
-        end
-    catch e
-        _rethrow_value_free(e)
-    end
-end
-
 """
     Nitro.precompile_server(app::App; kwargs...) -> Bool
     Nitro.precompile_server(; kwargs...) -> Bool
 
 Compile, without running, what a server built by `serve(app; kwargs...)` runs for each
-connection and request: HTTP.jl's accept loop, connection loop and HTTP/2 stream task (through
-`HTTP.precompile_server`), and Nitro's transport around the app's pipeline, and the same for
-Nitro's own HTTP/1.1 server (its accept, connection and request tasks, the connection loop, the
-response write for every body type, and the drain), which takes HTTP.jl's place in `serve` at #1021
-step 9. Call it from your package's precompile workload with the keywords you pass to `serve`, so
+connection and request: Nitro's HTTP/1.1 server for the app's pipeline type (its accept,
+connection and request tasks, the connection loop, the response write for every body type, and the
+drain). Call it from your package's precompile workload with the keywords you pass to `serve`, so
 the package image keeps that code and a fresh process's first request does not compile it: about
 1.5 s on Julia 1.13 for a server with its own `middleware` (#827). Nothing is served, no socket is
 opened and no lifecycle hook is registered.
@@ -1068,8 +1039,7 @@ run() = serve(app; server_options()..., port = 8080)
 end
 ```
 
-The keywords that decide the server's handler type are read: `middleware`, `handler`,
-`serialize`, `catch_errors`, `show_errors`, `access_log`, `access_log_query`, `access_log_skip`
+The keywords that decide the pipeline's type are read: `middleware`, `serialize`, `catch_errors`, `show_errors`, `access_log`, `access_log_query`, `access_log_skip`
 and `security_headers`. Every other keyword `serve` takes is accepted and ignored, so one
 `NamedTuple` serves both calls. A keyword `serve` refuses is refused here too, with the same
 `ArgumentError`, so the two calls cannot accept different keywords. **They must match the ones given to `serve`:** with a different
@@ -1086,11 +1056,8 @@ function precompile_server(app::App; revise::Symbol = :none, kwargs...)::Bool
     revise in (:none, :lazy, :eager) ||
         throw(ArgumentError("Invalid `revise` value :$revise. Expected one of :none, :lazy, or :eager."))
     revise === :none || return false
-    ok = Nitro.Core._precompile_listener(Nitro.Core._serve_listener_for(app; kwargs...)...)
-    # Nitro's own HTTP/1.1 loop, for the pipeline `serve` hands it (#1021 step 7). `handler` wraps
-    # the pipeline rather than shaping it, so `_pipeline_for` does not take it.
-    pipeline = Nitro.Core._pipeline_for(app; Base.structdiff(values(kwargs), NamedTuple{(:handler,)})...)
-    return ok & Nitro.Core._precompile_h1(typeof(pipeline))
+    # Nitro's HTTP/1.1 loop, for the pipeline `serve` hands it (#1021 steps 7 and 9).
+    return Nitro.Core._precompile_h1(typeof(Nitro.Core._pipeline_for(app; kwargs...)))
 end
 precompile_server(; kwargs...)::Bool = precompile_server(CONTEXT[]; kwargs...)
 

@@ -490,14 +490,14 @@ end
 
 end
 
-@testitem "Revise -- an edited handler is served with the server's `invokelatest` off (#1016)" tags=[:extension, :network] setup=[NitroCommon] begin
+@testitem "Revise -- an edited handler is served though the server calls the pipeline directly (#1016)" tags=[:extension, :network] setup=[NitroCommon] begin
 
 using Test
 using Nitro
 using HTTP
 
-# #1016: Nitro serves with HTTP.jl's `invokelatest = false` and calls its stream handler directly
-# (`HTTP._call_handler` for `NitroStreamHandler`). A connection task runs in the world of the task
+# #1016: Nitro's server calls its pipeline directly (HTTP.jl's server did, with `invokelatest =
+# false`, until #1021 step 9). A connection task runs in the world of the task
 # that started the server, so a method defined after `serve` is not visible to it on its own:
 # `serve(revise = :lazy)` reaches it through `ReviseHandler`'s own `invokelatest`, inside the
 # pipeline. The hooks above count calls; this one redefines the handler's body for real, in a
@@ -518,7 +518,7 @@ port = get_free_port()
 try
     srv = serve(app; host = HOST, port, async = true, show_banner = false, show_errors = false,
                 access_log = nothing, revise = :lazy)
-    @test srv.invokelatest === false
+    @test srv isa Nitro.Core.H1Server   # no `invokelatest` on the server (HTTP.jl's flag, until #1021 step 9)
     @test String(HTTP.get("http://$HOST:$port/rv").body) == "v1"
     pending[] = true
     @test String(HTTP.get("http://$HOST:$port/rv").body) == "v2"

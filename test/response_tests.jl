@@ -855,8 +855,8 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
         end
 
         @testset "a streamed body reaches the client whole (#41)" begin
-            # This is the ONLY coverage of `_write_response_body!(::HTTP.Stream, ::HTTP.AbstractBody)`,
-            # and it has to be over a socket: in-process, `internalrequest` never reaches the write
+            # The streamed-body write over a real socket (`_h1_send_streamed!` since #1021 step 9;
+            # HTTP.jl's `_write_response_body!` path before it), and it has to be over a socket: in-process, `internalrequest` never reaches the write
             # path at all, so a chunking bug there is invisible to every other assertion in the suite.
             r = HTTP.get("http://$HOST:$port/stream")
             @test r.status == 200

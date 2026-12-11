@@ -605,3 +605,44 @@ end
 end
 
 end
+
+@testitem "Under serialize = false, a WebSocket handler's return value is not a missing response (#1021 step 9)" tags=[:handler, :network] setup=[NitroCommon] begin
+using Test
+using HTTP
+using Nitro
+const Logging = Base.CoreLogging   # `Logging` is not a test dependency; the levels live here
+using .Logging: with_logger
+
+# A WebSocket handler is the socket's loop: once its handshake is on the wire nothing more is
+# written, so what it returns reaches no client. Under `serialize = false` the check that every
+# layer returns a response (`_not_a_response`) used to see that through the started `HTTP.Stream`;
+# the loop marks the request instead (`REQUEST_WS_TAKEN_KEY`). Without the mark, every WebSocket
+# session ended with an `@error` about a value that is not an HTTP.Response.
+logger = Test.TestLogger(min_level = Logging.Debug)
+ctx, port = App(), get_free_port()
+echoed = Channel{String}(1)
+urlpatterns(ctx, "", path("/ws", function (ws::Nitro.WebSocket)
+    for msg in ws
+        Nitro.WebSockets.send(ws, msg)
+    end
+    return nothing
+end; method = "WEBSOCKET"))
+with_logger(logger) do
+    serve(ctx; port, host = HOST, async = true, show_banner = false, serialize = false, access_log = nothing)
+end
+try
+    HTTP.WebSockets.open("ws://$HOST:$port/ws") do ws
+        HTTP.WebSockets.send(ws, "hi")
+        put!(echoed, HTTP.WebSockets.receive(ws))
+    end
+    @test take!(echoed) == "hi"
+finally
+    terminate(ctx)
+end
+# The session is over once `terminate` returns (the drain waits for the handler), so the log is final.
+lock(logger.lock) do
+    errors = filter(r -> r.level >= Logging.Error, logger.logs)
+    @test isempty(errors)
+    isempty(errors) || foreach(r -> println(r.message), errors)
+end
+end

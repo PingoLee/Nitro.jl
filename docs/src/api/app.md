@@ -21,7 +21,7 @@ Nitro.Core.Constants.DEFAULT_MAX_FIELDS
 
 ## Warming a Server in a Precompile Workload
 
-A server with its own `middleware` compiles HTTP.jl's connection loop on its first request.
+A server with its own `middleware` compiles its connection loop on its first request.
 Calling `Nitro.precompile_server` from your package's workload, with the keywords you pass to
 `serve`, caches that code in the package image. The recipe is in
 [Warming your own server shape](@ref). A workload that also runs requests through

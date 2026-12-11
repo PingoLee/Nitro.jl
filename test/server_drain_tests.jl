@@ -1,6 +1,6 @@
-# The drain `terminate` runs, against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and
-# Nitro's own HTTP/1.1 loop in the listener's slot (`Nitro._serve_h1`). One body per behavior,
-# `for kind in SERVER_KINDS`: the two must agree on what a client sees.
+# The drain `terminate` runs (#1021 step 3), on the server `serve` runs: Nitro's own HTTP/1.1 loop
+# since #1021 step 9. Written `for kind in SERVER_KINDS` when it ran against HTTP.jl's listener too;
+# one kind is left (`:serve`), so each body runs once.
 #
 # Every wait asserts what it waits for, and waits for the state to be REACHED before it waits for
 # it to end: a count read before a connection registered once passed a test for the wrong reason
@@ -162,8 +162,7 @@ end
         @test timedwait(() -> open_connections(app) == 1, 10.0; pollint = 0.01) === :ok
         # The server itself, read after `terminate` has released the handle.
         srv = app.service.server[].server
-        tracked() = srv isa Nitro.Core.H1Server ? Nitro.Core._h1_open_connections(srv) :
-                                                  length(Nitro.HTTP._server_conns(srv))
+        tracked() = Nitro.Core._h1_open_connections(srv)
         reader = start_reader(sock)
         # A 30 s budget that an idle connection must not use: it is closed at once.
         elapsed = @elapsed terminate(app)
@@ -237,23 +236,11 @@ end
         # The held response reaches the client in full, then a clean close. Nitro's loop closes with
         # a lingering close (#1027): it half-closes, then reads and discards the unread next request
         # until the client's EOF or its bounds, so the kernel has nothing unread to reset the
-        # connection over, on every OS.
-        #
-        # HTTP.jl's server closes with the next request still unread in its receive buffer (its
-        # `_server_shutting_down` return does not drain), so the kernel resets the connection. On
-        # Linux the client has read the response by then, and the reply ends in "(read failed)".
-        # On Windows it is a race between the client's read and Winsock's reset, which drops what
-        # is still queued: CI on PR #1028 saw the response lost at 1 thread and delivered at 2
-        # (`broken = Sys.iswindows()` was an Unexpected Pass there). So on Windows HTTP.jl's half
-        # accepts either outcome, the response or a failed read, never another answer, as step 3's
-        # item did, until #1021 step 9 removes HTTP.jl's server.
+        # connection over, on every OS. (HTTP.jl's server, which `serve` ran until #1021 step 9, closed
+        # with the next request unread, so this was a reset, and on Windows a race, for its half.)
         held = startswith(reply, "HTTP/1.1 200") && count("HTTP/1.1 ", reply) == 1 && occursin("held", reply)
-        if kind === :h1 || !Sys.iswindows()
-            @test held
-            kind === :h1 && @test endswith(reply, "held")   # a clean close, no reset after it
-        else
-            @test held || reply == "(read failed)"
-        end
+        @test held
+        @test endswith(reply, "held")   # a clean close, no reset after it
     finally
         notify(release)
         stopping === nothing || wait(stopping)
@@ -316,8 +303,8 @@ urlpatterns(app, "", path("/adm", admission; method = "GET"), path("/adm", admis
             path("/ws", ws -> nothing; method = "WEBSOCKET"))
 port = get_free_port()
 try
-    srv = Nitro._serve_h1(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
-                          max_concurrent_requests = 1, max_upgraded_connections = 2)
+    srv = serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                max_concurrent_requests = 1, max_upgraded_connections = 2)
     @test srv isa NC.H1Server
     @test app.service.server[].server === srv
 
@@ -341,13 +328,13 @@ finally
     terminate(app)
 end
 
-# Without the budget the key is absent, as under `serve`.
+# Without the budget the key is absent.
 app2 = App()
 urlpatterns(app2, "", path("/adm", admission; method = "GET"))
 port2 = get_free_port()
 try
-    Nitro._serve_h1(app2; host = HOST, port = port2, async = true, show_banner = false, access_log = nothing,
-                    max_concurrent_requests = 1)
+    serve(app2; host = HOST, port = port2, async = true, show_banner = false, access_log = nothing,
+          max_concurrent_requests = 1)
     @test HTTP.get("http://$HOST:$port2/adm"; status_exception = false).status == 200
     @test take!(seen) === nothing
 finally

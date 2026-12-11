@@ -113,11 +113,10 @@ const DEFAULT_IDLE_TIMEOUT_SECONDS :: Float64 = 120.0
 Default ceiling, in bytes, on a buffered request body before `serve()` answers **413** instead
 of reading it.
 
-64 MiB is not a number Nitro invented: it is `HTTP._SERVER_DEFAULT_MAX_BODY_BYTES`, the cap the
-bundled fork already enforces on its ordinary `serve!` path. Nitro serves through `HTTP.listen!`
-with a raw stream handler, which the fork documents as "application-managed large uploads" and
-therefore leaves entirely uncapped — so this constant restores a guarantee that was already being
-made one layer down, rather than inventing a new policy. Peer defaults sit lower (Plug 8 MB,
+64 MiB is not a number Nitro invented: it is `HTTP._SERVER_DEFAULT_MAX_BODY_BYTES`, the cap HTTP.jl
+enforces on its ordinary `serve!` path. Nitro served through `HTTP.listen!` with a raw stream
+handler until #1021 step 9, which HTTP.jl leaves uncapped, so this constant restored a guarantee
+made one layer down rather than inventing a new policy; Nitro's own loop enforces it the same way. Peer defaults sit lower (Plug 8 MB,
 ASP.NET Core 30 MB, Express 100 KB), but matching the fork keeps the migration story to "the
 ceiling you already had", which is the smallest possible break.
 

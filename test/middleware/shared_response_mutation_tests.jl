@@ -229,16 +229,17 @@ keyword_rebuild(resp, headers) = HTTP.Response(resp.status, resp.body; reason = 
 end
 end
 
-@testitem "A shared response on the wire is never handed to HTTP.jl itself (#628)" tags=[:core, :middleware, :network, :security] setup=[NitroCommon] begin
+@testitem "A shared response on the wire is never mutated by the server (#628)" tags=[:core, :middleware, :network, :security] setup=[NitroCommon] begin
 using Test
 using HTTP
 using Nitro
 using Nitro: App, Claims
-using Nitro.Core: _handoff_copy
 using Sockets
 
-# The transport sets `.request` on the response it hands HTTP.jl, and HTTP.jl writes `.close`,
-# `.content_length`, and on its error path the status and headers, on that object in place. A
+# Under HTTP.jl's server (until #1021 step 9) the transport set `.request` on the response it handed
+# HTTP.jl, and HTTP.jl wrote `.close`, `.content_length`, and on its error path the status and headers,
+# on that object in place, so the transport handed it a copy (`_handoff_copy`). Nitro's loop writes
+# nothing to the response it sends (nitro-core §4); these pin that on the wire. A
 # shared value -- a handler's module-level `const`, a middleware's captured one (the shape of the
 # framework layers' `BAD_REQUEST` and the app's miss values), the auth rejections, the guards'
 # 403, the `Claims` 401 -- answered as-is kept the last request it answered, credentials and body
@@ -257,19 +258,6 @@ const BIG = HTTP.Response(200, repeat("x", 32 * 1024 * 1024))
 
 struct Who
     sub::String
-end
-
-@testset "the hand-off copy owns every mutable part but the body" begin
-    resp = HTTP.Response(201, ["X-A" => "1"], "body")
-    owned = _handoff_copy(resp)
-    @test owned !== resp
-    @test owned.headers == resp.headers && owned.headers !== resp.headers
-    @test owned.trailers !== resp.trailers
-    @test owned.body === resp.body
-    @test (owned.status, owned.content_length, owned.close) == (201, 4, false)
-    # A handler's own `close` is its decision, and survives the copy.
-    resp.close = true
-    @test _handoff_copy(resp).close
 end
 
 validator(t) = t == "user-token" ? Dict("sub" => "2", "role" => "user") : nothing

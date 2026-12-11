@@ -8,9 +8,8 @@ import Sockets
 #
 # Nitro reaches into the HTTP internals asserted below from:
 #   • src/core/ — `getfield(req, :context)` on the raw `HTTP.RequestContext`
-#       (`request_input`, `Types.request_cache!`), and the `Stream` head/body split that
-#       `_http_stream_request` reads to cap a request body (#17), and `_request_nocopy`, the typed
-#       positional constructor it rebuilds the request through (#856).
+#       (`request_input`, `Types.request_cache!`), and `_request_nocopy`, the typed positional
+#       constructor `_transport_request` builds every served request through (#856, #921).
 #   • `_request_context_metadata!` — reached TRANSITIVELY, which is why it is still canaried
 #       below. Nitro no longer calls it directly (the wrapper that did died with #151), but
 #       every `req.context[…]` read and write in `src/` now goes through HTTP's own
@@ -20,22 +19,12 @@ import Sockets
 #       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
 #       Nitro its own multipart parser.)
 #   • src/core/transport.jl — `_upgrade_websocket!` (#374) runs the private
-#       `WebSockets._origin_allowed_default` with a proxy-reported scheme and mirrors HTTP's
-#       `stream.tracked.conn isa TLS.Conn`. Since #1021 step 5 it answers the handshake itself and
-#       takes the stream's connection for `Nitro.WebSocket` as HTTP's `upgrade` does: the `Stream`
-#       state fields it sets, the reader's buffered bytes (`_ConnReader`), `_clear_deadlines!`.
-#       `_write_fixed_body!` (#377, #529) streams a known-length
-#       body through the public `startwrite` + `write`, and reads two `Stream` state fields.
-#       `_mark_reported!` writes `stream.io_error`, the field HTTP 2.11's stream loop reads to
-#       decide whether to log an error itself (JuliaWeb/HTTP.jl#1425).
-#   • src/core/request.jl — `_ended`/`_upgraded` (#662) read a request as over once its stream's
-#       `write_closed` is set, unless its response is a `101`: HTTP sets `write_closed` at
-#       `closewrite` for a plain response but BEFORE the handler for a WebSocket upgrade, and assigns
-#       `stream.response` before that release store. Pinned on a raw listener in
-#       "HTTP closes a stream's write side at closewrite, and before a WebSocket handler (#662)".
-#   • src/core/lifecycle.jl — refuses cleartext HTTP/2 (#375) with `listen!`'s `allow_h2c = false`.
-#       Public since HTTP.jl 2.9, so no longer an internal; pinned anyway because it is the whole
-#       of the refusal (it replaced an override of the private `_probe_h2_preface!`).
+#       `WebSockets._origin_allowed_default` with a proxy-reported scheme; and the disconnect
+#       probe (`_peer_gone`, #466) reads Reseau internals on the loop's own socket.
+#   • src/core/h1write.jl — the loop's write of a large body in rooted pieces through Reseau's
+#       `TCP._write_rooted!` (#1021 step 2), and its bodyless-status rule, ported from HTTP.jl.
+#   • src/core/h1server.jl — `_h1_address_in_use` reads Reseau's `HostResolvers.OpError` around a
+#       bind's EADDRINUSE, so a taken port is HTTP.jl's public `AddressInUseError` (#1021 step 9).
 #   • src/response.jl — `Res._new_response` (#446) builds every `Res` and `format_response`
 #       response through `HTTP.Response`'s positional FIELD constructor, skipping the keyword
 #       form's header normalize-and-copy. It depends on the field order and on storing what
@@ -46,15 +35,15 @@ import Sockets
 #       `BytesBody{RangeBytes}`, the body `servecontent` builds for a range over bytes. It no
 #       longer names HTTP.jl's private file body: since #1021 step 4 a streamed file is Nitro's own
 #       `Res.SeekableFileBody` (`Res.adopt_file_body`), and row 10 went with it.
-#   • src/context.jl — `_shutdown_server`'s bounded drain: it depends on `close(::Server)`
-#       releasing the listener BEFORE its unbounded quiesce loop, and escalates to
-#       `HTTP.forceclose`.
-#   • src/core/lifecycle.jl — `_precompile_listener` compiles HTTP's accept loop, connection
-#       loop and HTTP/2 stream task through `HTTP.precompile_server` (public since HTTP 2.15,
-#       #868), so a warmed server's first request does not compile them. Pinned anyway: it
-#       returns `false` rather than throwing when a signature stops applying, which no request
-#       would notice.
 #
+# #1021 step 9 deleted the server rows with the code that reached them, since `serve` no longer runs
+# HTTP.jl's server: the `Stream` head/body split and `startread` (row 6), the swallow deadline
+# (row 7), the WebSocket takeover of the stream (row 8's rest), the bounded-shutdown surface of
+# `close`/`forceclose` (row 12), the listener's parts of row 13 (`reuseaddr`, `allow_h2c`,
+# `HTTP.precompile_server`), the `_call_handler` method (#1016), `_write_fixed_body!`'s stream
+# fields, `stream.io_error` (HTTP 2.11) and `write_closed` (#662). The type rows stay until the
+# types stage (#964): the request and response types and their constructors, and `SSEStream`.
+
 # None of these are part of HTTP's public, SemVer-guaranteed API, so a 2.x bump
 # can rename or remove them WITHOUT a breaking-version signal. The compat pin
 # (`HTTP = "~2.16"`) caps that exposure to 2.16 patch releases; this testset is the
@@ -82,40 +71,8 @@ import Sockets
     # remembering if the delegation is ever tempting again.
 end
 
-@testset "the request-building API the body cap depends on is still supported" begin
-    # These are not private reaches -- `startread` is exported, `readbytes!` is the Base IO
-    # interface, and `get_request_context` is declared public. They are asserted anyway because
-    # `_http_stream_request` reimplements `_buffered_stream_request` on top of them (#17), so a
-    # signature change upstream breaks every request rather than one call site. A failure here
-    # is a smoke test, not the structural alarm the private canaries above raise.
-    # `hasmethod(f, Tuple{HTTP.Stream})` is the wrong tool twice over, and both traps are worth
-    # naming because the obvious spelling fails silently in opposite directions. `HTTP.Stream` is
-    # a UnionAll over `{ISCLIENT, Req}` while the server methods are defined on `Stream{false}`,
-    # so `hasmethod` answers FALSE for a method that plainly exists. And `readbytes!` answers TRUE
-    # for any `IO` because of Base's own fallback -- which would make the assertion vacuous, since
-    # it would keep passing after HTTP dropped its method entirely. Matching on the signature and
-    # filtering by defining module avoids both.
-    # `Stream{false}`, not `HTTP.Stream`. The UnionAll covers `Stream{true}` too, and HTTP defines
-    # BOTH -- so matching on it stays green if the fork drops only the server dispatch, which is
-    # the exact method `_http_stream_request` calls. The 3-arg arity is pinned for the same reason:
-    # it is the form Nitro uses.
-    defines_server_stream_method(f, arity) =
-        any(m -> m.sig <: Tuple{Any, HTTP.Stream{false}, Vararg{Any}} &&
-                 parentmodule(m) === HTTP &&
-                 m.nargs - 1 == arity,
-            methods(f))
-
-    @test :startread in names(HTTP)
-    @test defines_server_stream_method(HTTP.startread, 1)
-    @test defines_server_stream_method(Base.readbytes!, 3)
-    @test hasmethod(HTTP.get_request_context, Tuple{HTTP.Request})
-
-    # Control: the matcher must be capable of answering false, or none of the above means anything.
-    @test !defines_server_stream_method(Base.countlines, 1)
-end
-
 @testset "_request_nocopy: the typed constructor the rebuilt request goes through (#856)" begin
-    # Private: `_http_stream_request` builds its request through it instead of the keyword
+    # Private: `_transport_request` builds every request through it instead of the keyword
     # `Request(method, target; …)`, whose call a trimmed build on Julia 1.14 cannot resolve. The
     # exact positional signature is the contract: a renamed, reordered or retyped argument must
     # fail here, not as a `MethodError` on the first request.
@@ -135,23 +92,12 @@ end
     @test HTTP.get_request_context(r) === ctx
 end
 
-@testset "Stream keeps the head and the body separate" begin
-    # The mechanism the body cap rests on: `Stream`'s constructor splits the parsed request, so
-    # `message` carries the head (headers, `content_length`) with an `EmptyBody` substituted while
-    # the live reader stays on `request_body`. That is what lets `_http_stream_request` read a
-    # declared Content-Length and refuse an oversized upload with ZERO bytes read -- and it is
-    # what keeps an `Expect: 100-continue` client from ever being told to send.
-    flds = fieldnames(HTTP.Stream)
-    @test :message      in flds
-    @test :request_body in flds
-end
-
 @testset "Request struct still exposes the fields we read" begin
     flds = fieldnames(HTTP.Request)
     @test :proto_major    in flds
     @test :proto_minor    in flds
     @test :context        in flds
-    # Read by `_http_stream_request` as the declared body length: -1 chunked, 0 none, >0 fixed.
+    # Set by `_transport_request` as the body length: -1 chunked, 0 none, >0 fixed.
     @test :content_length in flds
 end
 
@@ -256,7 +202,7 @@ end
     @test resp.body isa HTTP.BytesBody
     before_index, before_closed = body.next_index, body.closed
 
-    # Exactly what `_write_response_body!(::HTTP.Stream, ::HTTP.BytesBody)` does.
+    # Exactly what the loop's write does with a `BytesBody` (`.data`, never the cursor).
     buf = IOBuffer()
     for _ in 1:3
         isempty(body.data) || write(buf, body.data)
@@ -389,160 +335,20 @@ end
     @test isempty(HTTP.header(cond, "Content-Length"))  # `_not_modified_headers` strips it
 end
 
-@testset "bounded-shutdown surface (src/context.jl `_shutdown_server`)" begin
-    # `terminate(timeout=…)` runs `close(server)` on its own task and escalates to
-    # `HTTP.forceclose`. `forceclose` is HTTP *public* API declared via `public`, not
-    # `export` — so `test/reexports_tests.jl` would not notice its removal, and a rename
-    # here would not fail loudly: it would silently reinstate the unbounded hang this
-    # canary exists to prevent.
-    @test isdefined(HTTP, :forceclose)
-    @test hasmethod(HTTP.forceclose, Tuple{HTTP.Server})
-    @test hasmethod(close,  Tuple{HTTP.Server})
-    @test hasmethod(isopen, Tuple{HTTP.Server})
-
-    # The whole design rests on `close` releasing the LISTENER before the (unbounded)
-    # connection drain, so the timeout only ever escalates connection teardown and never
-    # delays freeing the port. These two are the halves of that contract.
-    @test isdefined(HTTP, :_close_listener!)
-    @test isdefined(HTTP, :_close_idle_conns!)
-end
-
-@testset "`reuseaddr` is a Server knob (src/core/lifecycle.jl `preprocesskwargs`)" begin
-    # Nitro injects `reuseaddr=false` on Windows, where SO_REUSEADDR lets a second process
-    # bind a port another is actively listening on. It travels as a `listen!` kwarg and has
-    # to land on this field, which `test/server_lifecycle_tests.jl` asserts against.
-    @test :reuseaddr in fieldnames(HTTP.Server)
-    @test fieldtype(HTTP.Server, :reuseaddr) === Bool
-    # `serve` forwards only an allowlist to `listen!` (`_LISTEN_KWARGS`, #963), and documents each
-    # keyword on it as a `serve` option. A release that dropped one from `listen!` would turn a
-    # documented `serve` keyword into a `MethodError` at bind time, after the App was mutated.
-    for k in Nitro.Core._LISTEN_KWARGS
-        @test hasmethod(HTTP.listen!, Tuple{Function, String, Int}, (k,))
-    end
-end
-
-@testset "swallow-deadline surface (src/core/transport.jl `_bound_swallow!`)" begin
-    # #298: before swallowing a refused request's body, `_bound_swallow!` arms a read deadline on
-    # the connection through this internal setter, and reads these fields to reach it and to skip
-    # HTTP/2. A rename would not fail loudly: the setter's `try` tolerates a failure, so the
-    # swallow would quietly lose its time bound. (This section used to pin the header-deadline
-    # clear too, `_clear_header_deadline!` (#316), which HTTP.jl 2.9 made unnecessary: JuliaWeb/HTTP.jl#1382.)
-    @test :h2_conn in fieldnames(HTTP.Stream)
-    @test :tracked in fieldnames(HTTP.Stream)
-    # `tracked.conn` is read directly by `_bound_swallow!` and by the WebSocket TLS check. It used
-    # to be pinned by the peer-IP field-chain canary, which #410 retired along with the walk.
-    @test isdefined(HTTP, :_ServerConn)
-    @test :conn in fieldnames(HTTP._ServerConn)
-    @test isdefined(HTTP, :_set_read_deadline!)
-    @test hasmethod(HTTP._set_read_deadline!, Tuple{HTTP.TCP.Conn, Int64})
-    @test hasmethod(HTTP._set_read_deadline!, Tuple{HTTP.TLS.Conn, Int64})
-    # #894: `_SWALLOW_SKIP_ABOVE_BYTES` is Nitro's 2 MiB plus HTTP's after-response drain budget,
-    # 1 MiB for 500 ms (JuliaWeb/HTTP.jl#1494). HTTP keeps that budget as literals in
-    # `_drain_before_close!`, with no name to pin, so its source is read: a bump that moves it fails
-    # here, and the skip line in src/core/transport.jl is then re-derived rather than left stale.
-    @test isdefined(HTTP, :_drain_before_close!)
-    drain_src = read(joinpath(pkgdir(HTTP), "src", "http_server.jl"), String)
-    @test occursin("while drained < 1024 * 1024", drain_src)
-    @test occursin("_deadline_after(Int64(500_000_000))", drain_src)
-end
-
-@testset "connection-loop surface (src/core/lifecycle.jl `_precompile_listener`, #827, #868)" begin
-    # The workload, and an app's `Nitro.precompile_server`, cache HTTP's accept loop, connection
-    # loop and HTTP/2 stream task for a listener type through `HTTP.precompile_server`. It is
-    # public, but it reports a signature that stopped applying by returning `false`, as
-    # `precompile` does, and the cost of that is invisible: a fresh server's first request is
-    # ~1.5 s again, with nothing failing. So the `true` is pinned here, for the default listener.
-    @test Base.ispublic(HTTP, :precompile_server)
-    @test hasmethod(HTTP.precompile_server, Tuple{Type})
-    app = Nitro.App()
-    listener, _ = Nitro.Core._default_serve_listener(app)
-    @test HTTP.precompile_server(typeof(listener)) === true
-end
-
-@testset "h2c refusal surface (src/core/lifecycle.jl `preprocesskwargs`, `allow_h2c`)" begin
-    # #375: Nitro keeps HTTP/2 off its plaintext listeners with HTTP.jl's `allow_h2c = false`
-    # (HTTP.jl #1388, 2.9). Before 2.9 there was no switch and Nitro overrode the private preface
-    # probe. This is documented API now, but it is also the whole of the refusal, so a release
-    # that dropped the keyword from `listen!` (a `MethodError` at every `serve`, loud) or stopped
-    # storing it on the `Server` (quiet) is pinned here; test/h2c_tests.jl is the behavioral net.
-    # The method `serve` calls: `HTTP.listen!(listener, host, port; kwargs...)`. The others are
-    # forwarding wrappers that take `kwargs...`.
-    @test hasmethod(HTTP.listen!, Tuple{Function, String, Int}, (:allow_h2c,))
-    @test fieldtype(HTTP.Server, :allow_h2c) === Bool
-end
-
-@testset "direct handler call (src/core/lifecycle.jl `_call_handler` method, #1016)" begin
-    # HTTP.jl 2.16 calls the server's handler through `_call_handler`, which reads `invokelatest`
-    # from a run-time `Bool` field: both branches are compiled, and the `Base.invokelatest` one
-    # returns `Any`, so every call after it in HTTP's connection loop was dynamic, and a
-    # `juliac --trim` build carried 30 unresolved rows for it. Nitro adds a method for its own
-    # handler type that calls the handler directly, and passes `invokelatest = false` so the stored
-    # flag says the same thing. A release that renamed `_call_handler` or changed its arguments
-    # would leave Nitro's method unused, with nothing failing but the trim count; this fails first.
-    @test isdefined(HTTP, :_call_handler)
-    @test hasmethod(HTTP.listen!, Tuple{Function, String, Int}, (:invokelatest,))
-    @test fieldtype(HTTP.Server, :invokelatest) === Bool
-    @test Nitro.Core.preprocesskwargs(pairs((;)))[:invokelatest] === false
-
-    app = Nitro.App()
-    listener, _ = Nitro.Core._default_serve_listener(app)
-    S = HTTP.Server{typeof(listener)}
-    # The stream type every server request is handed as, HTTP/1.1 and HTTP/2 alike
-    # (`Stream{false, Request{EmptyBody}}`, see `_precompile_listener`).
-    X = HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}
-    @test which(HTTP._call_handler, Tuple{S, X}).module === Nitro.Core
-    rt = only(Base.return_types(HTTP._call_handler, Tuple{S, X}))
-    @test rt !== Any
-    @test isconcretetype(rt)
-    @test isempty(dynamic_calls(HTTP._call_handler, (S, X)))
-    # Another handler type keeps HTTP's own method: the method is Nitro's type only, not piracy.
-    @test which(HTTP._call_handler, Tuple{HTTP.Server{typeof(identity)}, Any}).module === HTTP
-end
-
-@testset "streamed FIXED body (src/core/transport.jl `_write_fixed_body!`)" begin
-    # #377 wrote a known-length streaming body through three HTTP.jl internals, because HTTP/1.1
-    # buffered a FIXED stream response whole until `closewrite`. HTTP.jl 2.9 streams it after an
-    # explicit `startwrite` (JuliaWeb/HTTP.jl#1389), so #529 moved onto that: `startwrite` and
-    # `write` are public, and pinned here only for that. What no signature can pin is the BEHAVIOR —
-    # that `startwrite` makes a FIXED body past 4 KiB go out as it is written; that is
-    # test/streaming_write_tests.jl's job, the only check that sees WHEN bytes reach the wire.
-    @test Base.ispublic(HTTP, :startwrite)
-    # Still read directly, by `_holds_fixed_head`. `ignore_writes` marks a bodyless response (HEAD,
-    # 1xx, 204, 304); `head_committed` still false after `startwrite` is how Nitro tells HTTP chose FIXED
-    # framing and is holding the head. It is also logged when a body fails, and is what makes HTTP's
-    # error path close the connection after the head instead of appending a raw 500.
-    # `response_started` is read by `_response_started` in src/core/transport.jl.
-    @test fieldtype(HTTP.Stream, :ignore_writes) === Bool
-    for f in (:head_committed, :response_started)
-        @test fieldtype(HTTP.Stream, f) === Bool
-    end
-end
-
-@testset "Nitro's bodyless-status rule is HTTP's (src/core/transport.jl `_status_allows_body`, #671)" begin
-    # `stream_handler` must skip the drain for exactly the responses whose writes HTTP's
-    # `startwrite` discards (`ignore_writes`): drain one of those and an open-ended body pins the
-    # request, connection and producer tasks (#160). Nitro cannot read `ignore_writes` at the point
-    # it decides — `startwrite` has not run, and running it early would change framing on every
-    # response — so it restates HTTP's rule. This holds the restatement to the original: if a `~`
-    # bump ever widens HTTP's set, a bodyless status would be drained again with nothing failing,
-    # and this is what fails instead. The method half (`HEAD`) is test/sse_tests.jl's to cover.
+@testset "Nitro's bodyless-status rule is HTTP's (src/core/h1write.jl `_h1_body_allowed`, #671)" begin
+    # The loop never writes or drains a body for a status RFC 9110 gives no content (1xx, 204, 304):
+    # draining one of those, an open-ended body would pin the request, connection and producer tasks
+    # (#160). The rule is ported from HTTP.jl, the differential's oracle, and held to it here (until
+    # #1021 step 9 the same check pinned `_status_allows_body`, the HTTP.jl-era transport's copy).
     @test isdefined(HTTP, :_body_allowed_for_status)
     # Past 100..599 too: `Res.sse(; status::Int)` takes any `Int`, and both rules answer there.
-    @test all(s -> Nitro.Core._status_allows_body(s) == HTTP._body_allowed_for_status(s), 0:999)
-end
-
-@testset "reported-error surface (src/core/transport.jl `_mark_reported!`)" begin
-    # Nitro WRITES `stream.io_error` for an error it has already logged, so HTTP.jl 2.11's stream loop
-    # neither logs it again -- with the live exception and the query string -- nor overrides its status
-    # (JuliaWeb/HTTP.jl#1425). `Any`, because Nitro stores whatever it caught. The behavior HTTP keys
-    # on it is pinned on a live listener in the last item of this file.
-    @test fieldtype(HTTP.Stream, :io_error) === Any
+    @test all(s -> Nitro.Core._h1_body_allowed(s) == HTTP._body_allowed_for_status(s), 0:999)
 end
 
 @testset "WebSocket Origin policy surface (src/core/transport.jl `_upgrade_websocket!`)" begin
     # #374: the handshake runs HTTP's own same-origin rule with the scheme a trusted proxy reported,
     # instead of the transport's. It calls the PRIVATE default rule (through
-    # `_http_origin_allowed_default`) and reads `stream.tracked.conn isa TLS.Conn` as HTTP does. A
+    # `_http_origin_allowed_default`). A
     # rename here would 500 every upgrade; a change in the rule's meaning would silently re-open or
     # re-close the #374 case — which is what the truth table pins. The rest of what this row pinned
     # (`upgrade`'s `check_origin`, `WebSocketError`'s fields) went with #1021 step 5, which answers
@@ -550,7 +356,6 @@ end
     WS = HTTP.WebSockets
     @test isdefined(WS, :_origin_allowed_default)
     @test hasmethod(WS._origin_allowed_default, Tuple{HTTP.Request, Bool})
-    @test isdefined(HTTP.TLS, :Conn)
 
     req(origin) = HTTP.Request("GET", "/ws",
         origin === nothing ? ["Host" => "app.example.com"] :
@@ -566,38 +371,6 @@ end
     @test !allowed("null", true)
 end
 
-@testset "a WebSocket takes the stream's connection as HTTP's `upgrade` does (#1021 step 5)" begin
-    # `_ws_commit!`, `_ws_buffered!` and `_ws_clear_deadlines!` (src/core/transport.jl) replay what
-    # HTTP 2.16's `upgrade(f, ::Stream)` does to the stream before the handler runs: the 101 as the
-    # stream's committed response, both sides closed (so HTTP's loop writes and reads nothing more),
-    # the reader's unread bytes handed over, the body deadline cleared, and `response.close` once
-    # written. A field renamed or retyped here would leave HTTP's loop writing a second response on
-    # a live WebSocket. They go with HTTP.jl's server at #1021 step 9.
-    S = HTTP.Stream
-    @test fieldtype(S, :response) >: HTTP.Response
-    for f in (:head_committed, :response_started, :write_closed, :read_closed)
-        @test fieldtype(S, f) === Bool
-        @test Base.isfieldatomic(S, Base.fieldindex(S, f))
-    end
-    @test :reader in fieldnames(S)
-    @test isdefined(HTTP, :_ConnReader)
-    @test (:buf, :next, :stop) ⊆ fieldnames(HTTP._ConnReader)
-    @test hasmethod(HTTP._conn_reader_available, Tuple{HTTP._ConnReader})
-    @test hasmethod(HTTP._clear_deadlines!, Tuple{HTTP.TCP.Conn})
-    @test fieldtype(HTTP.Response, :close) === Bool
-end
-
-@testset "the peer IP comes from HTTP's public `peeraddr` (#410)" begin
-    # `_peer_ip` used to walk the private `stream.tracked.conn.{fd,tcp.fd}.raddr` chain, and
-    # this testset canaried every link of it. Since #410 it calls `HTTP.peeraddr`, HTTP's
-    # supported API for the client address (TCP and TLS, HTTP/1 and HTTP/2). The canary is now
-    # that the API is still there AND still declared public — a future HTTP dropping either
-    # fails HERE, by name, instead of sending every client down `_peer_ip`'s fallback.
-    @test isdefined(HTTP, :peeraddr)
-    @test Base.ispublic(HTTP, :peeraddr)
-    @test hasmethod(HTTP.peeraddr, Tuple{HTTP.Stream})
-end
-
 @testset "H1 body write surface (src/core/h1write.jl `_h1_write_pieces!`, #1021 step 2)" begin
     # The loop writes a large body in rooted pieces through the function Reseau's own `write(conn,
     # buf)` calls with the whole buffer; under the `~1.7` pin, a rename fails here, not only on a
@@ -606,20 +379,40 @@ end
     @test hasmethod(R.TCP._write_rooted!, Tuple{R.TCP.Conn, Ptr{UInt8}, Int, Any})
 end
 
+@testset "a taken port's error (src/core/h1server.jl `_h1_address_in_use`, #1021 step 9)" begin
+    # `serve` on a port in use raises HTTP.jl's public `AddressInUseError`, as HTTP.jl's server did.
+    # The loop recognizes the bind failure by Reseau's shape for it: a `HostResolvers.OpError` whose
+    # `err` is the bind's `SystemError` with EADDRINUSE. A rename or a new wrapper fails here.
+    R = Nitro.Core.Reseau
+    @test hasfield(R.HostResolvers.OpError, :err)
+    held = Sockets.listen(Sockets.IPv4("127.0.0.1"), 0)
+    try
+        port = Int(Sockets.getsockname(held)[2])
+        err = try
+            close(R.TCP.listen("tcp", "127.0.0.1:$port"; backlog = 16, reuseaddr = false))
+            nothing
+        catch e
+            e
+        end
+        @test err isa R.HostResolvers.OpError
+        @test err isa R.HostResolvers.OpError && err.err isa Base.SystemError &&
+              Int(err.err.errnum) == Int(Base.Libc.EADDRINUSE)
+        @test Nitro.Core._h1_address_in_use(err)
+        @test !Nitro.Core._h1_address_in_use(ErrorException("not a bind"))
+    finally
+        close(held)
+    end
+end
+
 @testset "disconnect probe surface (src/core/transport.jl `_peer_gone`, #466)" begin
     # `cancel_reason(req)` asks the kernel whether the client left, through Reseau internals that
     # no HTTP.jl release covers: hence the direct `Reseau = "~1.7"` pin. A rename here would not
     # fail loudly at every request, only when a handler polls, so each link is pinned by name.
     # test/request_cancellation_tests.jl is the behavioral net (FIN, RST, still connected).
     R = Nitro.Core.Reseau
-    # `serve`'s half: the probe reaches Reseau's socket through HTTP.jl's stream. It goes with
-    # HTTP.jl's server at #1021 step 9.
-    @test HTTP.TCP === R.TCP                      # the Reseau HTTP's conns come from is the one pinned
-    @test fieldtype(HTTP.Stream, :write_closed) === Bool
-    @test R.TCP.Conn <: fieldtype(HTTP._ServerConn, :conn)
-    # Nitro's own HTTP/1.1 loop's half (#1021 step 3): the connection holds Reseau's socket itself,
-    # and hands it to the request's token in the request's `_H1Peer`, so the probe reaches it with
-    # no HTTP.jl in between. The Reseau links below are the same for both.
+    # The connection holds Reseau's socket itself (#1021 step 3), and hands it to the request's token
+    # in the request's `_H1Peer`, so the probe reaches it with no HTTP.jl in between. (Until #1021
+    # step 9 `serve`'s half reached it through HTTP.jl's `Stream.tracked.conn`.)
     @test fieldtype(Nitro.Core.H1Conn, :tcp) === R.TCP.Conn
     @test fieldtype(Nitro.Core._H1Peer, :tcp) === R.TCP.Conn
     # Since #1021 step 5 the peer also carries the connection for a WebSocket upgrade; the probe
@@ -646,9 +439,15 @@ struct _FakeAddr4;   ip::NTuple{4, UInt8};  port::UInt16; end
 struct _FakeAddr6;   ip::NTuple{16, UInt8}; port::UInt16; end
 struct _FakeAddrOdd; ip::String;            port::UInt16; end
 
-@testset "_peer_ip converts what peeraddr returns, and survives what it cannot" begin
-    peer(lookup) = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-        Nitro.Core._peer_ip(lookup, :stream)
+@testset "_socketaddr_ip converts what Reseau reports, and the fallback fails closed" begin
+    # Since #1021 step 9 the loop reads the peer off Reseau's accepted connection (`H1Conn`) through
+    # `_socketaddr_ip`, and falls back to `_UNKNOWN_PEER` when it has none; `_peer_ip`, which read
+    # it through HTTP.jl's `peeraddr` and caught its failures, went with HTTP.jl's server.
+    peer(lookup) = try
+        addr = lookup(nothing)
+        addr === nothing ? Nitro.Core._UNKNOWN_PEER : Nitro.Core._socketaddr_ip(addr)
+    catch
+        Nitro.Core._UNKNOWN_PEER
     end
     mapped = (0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00, 0xff,0xff, 203,0,113,7)
     real6  = (0x20,0x01, 0x0d,0xb8, 0,0,0,0, 0,0,0,0, 0,0,0,0x01)
@@ -804,51 +603,18 @@ end
 
 end
 
-@testitem "A served listener stores `invokelatest = false` and answers through Nitro's `_call_handler` (#1016)" tags=[:core, :network] setup=[NitroCommon] begin
-    using Test
-    using HTTP
-    using Nitro
-
-    # The unit testset above pins the method and its inferred type; this one pins that a real
-    # `serve` builds the `Server` the method applies to, with the flag Nitro sets, and that a
-    # request is answered through it.
-    app = App(mod = @__MODULE__)
-    urlpatterns(app, "", path("/ok", req -> "ok"; method = "GET"))
-    port = get_free_port()
-    srv = serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
-    try
-        @test srv.invokelatest === false
-        @test srv.handler isa Nitro.Core.NitroStreamHandler
-        X = HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}
-        @test which(HTTP._call_handler, Tuple{typeof(srv), X}).module === Nitro.Core
-        resp = HTTP.get("http://$HOST:$port/ok"; status_exception = false)
-        @test resp.status == 200
-        @test String(resp.body) == "ok"
-    finally
-        terminate(app)
-    end
-    # A caller still cannot pass it (#963): Nitro sets it, and the refusal points at `revise`.
-    @test_throws "revise" serve(app; host = HOST, port = get_free_port(), async = true,
-                                show_banner = false, invokelatest = true)
-end
-
 @testitem "A served request's peer is the real socket peer (#410)" tags=[:core, :network] setup=[NitroCommon] begin
     using Test
     using HTTP
     using Nitro
     import Sockets
 
-    # The unit tests above drive `_peer_ip` through a stand-in lookup. This one goes through a
-    # real socket, so it pins that `HTTP.peeraddr` actually yields an address on a stream
-    # `serve` hands Nitro — the case where its `nothing` would send every client down the
-    # fallback without any unit test noticing.
+    # The unit tests above drive `_socketaddr_ip` with stand-ins. This one goes through a real
+    # socket, so it pins that the loop reads an address off Reseau's accepted connection: the
+    # case where an unreadable peer would send every client down the `0.0.0.0` fallback without
+    # any unit test noticing. (Until #1021 step 9 it pinned HTTP.jl's `peeraddr` on the stream.)
     app = App(mod = @__MODULE__)
-    urlpatterns(app, "",
-        path("/peer", req -> begin
-            addr = HTTP.peeraddr(req.context[:stream])
-            string(addr === nothing ? "none" : "some", " ", getpeerip(req))
-        end),
-    )
+    urlpatterns(app, "", path("/peer", req -> string("some ", getpeerip(req))))
     port = get_free_port()
     serve(app; host = HOST, port = port, async = true, show_errors = false, show_banner = false)
     try
@@ -858,269 +624,4 @@ end
     finally
         terminate(app)
     end
-end
-
-@testitem "The rebuilt request owns its headers and adopts its trailers (#533)" tags=[:core, :network] setup=[NitroCommon] begin
-using Test
-import HTTP
-import Nitro
-import Sockets
-
-# `_http_stream_request` rebuilds the head HTTP.jl parsed into the `Request` the pipeline sees.
-# The HEADERS must be a separate vector: HTTP.jl reads the head after the pipeline has run (the
-# WebSocket handshake's Origin check among others), so a middleware rewriting `req`'s headers in
-# place must not reach it (#374). The TRAILERS are adopted: nothing reads the head's copy once the
-# body is read, so copying them cost two allocations per request for no isolation.
-
-# HTTP's half of the contract: `copyheaders = false` stores the given `Headers` as-is. Nitro
-# builds the request through `_request_nocopy` since #856, which stores everything as given (the
-# contract item pins it); the keyword form below is the reference the field comparison builds.
-h = HTTP.Headers(["A" => "1"])
-t = HTTP.Headers()
-adopted = HTTP.Request("GET", "/"; headers = h, trailers = t, copyheaders = false)
-@test adopted.headers === h
-@test adopted.trailers === t
-@test HTTP.Request("GET", "/"; headers = h, trailers = t).headers !== h
-
-const SEEN = Channel{Any}(1)
-const FIELDS = Channel{Any}(2)
-
-# #856: the request `_http_stream_request` builds through `_request_nocopy`, against the one the
-# keyword form it replaced builds from the same head: every field, by name.
-body_bytes(b::HTTP.BytesBody) = b.data
-body_bytes(::HTTP.EmptyBody) = UInt8[]
-function mismatched_fields(req::HTTP.Request, head::HTTP.Request)
-    ref = HTTP.Request(head.method, head.target; headers = copy(head.headers),
-                       trailers = head.trailers, copyheaders = false,
-                       body = req.body isa HTTP.EmptyBody ? HTTP.EmptyBody() : HTTP.BytesBody(copy(body_bytes(req.body))),
-                       host = head.host, content_length = length(body_bytes(req.body)),
-                       proto_major = Int(head.proto_major), proto_minor = Int(head.proto_minor),
-                       close = head.close, context = HTTP.get_request_context(head))
-    checks = (method = req.method == ref.method,
-              target = req.target == ref.target,
-              headers = collect(req.headers) == collect(ref.headers) && req.headers !== head.headers,
-              trailers = req.trailers === ref.trailers,
-              body = typeof(req.body) == typeof(ref.body) && body_bytes(req.body) == body_bytes(ref.body),
-              host = req.host == ref.host,
-              content_length = req.content_length == ref.content_length,
-              proto_major = req.proto_major == ref.proto_major,
-              proto_minor = req.proto_minor == ref.proto_minor,
-              close = req.close == ref.close,
-              context = HTTP.get_request_context(req) === HTTP.get_request_context(ref),
-              type = typeof(req) == typeof(ref))
-    return (target = req.target, body = String(copy(body_bytes(req.body))),
-            mismatched = [k for (k, ok) in pairs(checks) if !ok])
-end
-
-function handler(stream::HTTP.Stream)
-    head = HTTP.startread(stream)
-    req = Nitro.Core._http_stream_request(stream, Int64(1 << 20))
-    # A throw is reported as the mismatch, so the item names it instead of timing out.
-    put!(FIELDS, try
-        mismatched_fields(req, head)
-    catch e
-        (target = head.target, body = "", mismatched = [Symbol("threw ", nameof(typeof(e)))])
-    end)
-    if req.target == "/x"
-        HTTP.setheader(req, "Origin" => "https://rewritten.example")
-        put!(SEEN, (; owns = req.headers !== head.headers,
-                      head_origin = HTTP.header(head, "Origin", ""),
-                      same_text = HTTP.header(req, "X-Probe", "") == HTTP.header(head, "X-Probe", ""),
-                      adopts = req.trailers === head.trailers))
-    end
-    HTTP.setstatus(stream, 204)
-    HTTP.startwrite(stream)
-    return nothing
-end
-
-port = get_free_port()
-server = HTTP.listen!(handler, HOST, port)
-try
-    sock = Sockets.connect(HOST, port)
-    try
-        write(sock, "POST /x HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nX-Probe: p\r\n" *
-                    "Content-Length: 2\r\n\r\nhi")
-        # Timed, so a handler that throws fails this item instead of hanging it.
-        timedwait(() -> isready(SEEN), 30.0; pollint = 0.01) === :ok || error("the handler reported nothing in 30 s")
-        seen = take!(SEEN)
-        @test seen.owns
-        @test seen.head_origin == "https://app.example"   # the rewrite stayed on `req`
-        @test seen.same_text
-        @test seen.adopts
-        fields = take!(FIELDS)
-        @test (fields.target, fields.body) == ("/x", "hi")
-        @test isempty(fields.mismatched)
-    finally
-        close(sock)
-    end
-    # A request with no body: the other body type, and no `Host`.
-    sock = Sockets.connect(HOST, port)
-    try
-        write(sock, "GET /y?q=1 HTTP/1.0\r\n\r\n")
-        timedwait(() -> isready(FIELDS), 30.0; pollint = 0.01) === :ok || error("the handler reported nothing in 30 s")
-        fields = take!(FIELDS)
-        @test (fields.target, fields.body) == ("/y?q=1", "")
-        @test isempty(fields.mismatched)
-    finally
-        close(sock)
-    end
-finally
-    close(server)
-end
-end
-
-@testitem "The transport builds its request without a keyword call (#856)" tags=[:core] setup=[NitroCommon] begin
-using Test
-import HTTP
-import Nitro
-
-# `_http_stream_request` used to build the request through `Request(method, target; …)`. That
-# call's `NamedTuple` holds the body and `host`, both `Union`s, so it was static only while the
-# compiler split or inlined it: Julia 1.13 did, 1.14 does not, and a trimmed server failed every
-# request. Pinned on the shape: on 1.13 the keyword call was static too, so only
-# `optimize = false` tells it from the positional `_request_nocopy`.
-const F = Nitro.Core._http_stream_request
-const T = (HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}, Int64)
-@test isconcretetype(T[1])        # the stream type a served request arrives on
-@test isempty(kwcalls(F, T; optimize = false))
-@test isempty(kwcalls(F, T))
-@test constructs(F, T, HTTP.Request)
-end
-
-@testitem "HTTP logs a stream handler's error unless it is `stream.io_error` (HTTP 2.11)" tags=[:core, :network] setup=[NitroCommon] begin
-using Test
-import HTTP
-import Sockets
-const Logging = Base.CoreLogging
-
-# Since HTTP.jl 2.11 (JuliaWeb/HTTP.jl#1425) the stream loop logs every error a stream handler
-# throws at `@error`, with the live exception and `request.target` (the query string included
-# until 2.12, JuliaWeb/HTTP.jl#1473) -- except the one it recorded itself as `stream.io_error`,
-# which it treats as the peer's. Nitro's `_mark_reported!` (src/core/transport.jl) relies on
-# exactly that: it records an error Nitro has already logged there, so HTTP derives the status and
-# logs nothing. This pins HTTP's half on a raw
-# listener, with no Nitro in the path: if HTTP stops keying on identity, or keys on another field,
-# the unmarked cases below still log and the marked ones start to.
-#
-# The status is the other half. Unmarked, 2.11 answers every handler error 500; marked, it derives
-# the status from the type, as every error got through 2.9 -- which is what keeps a `ParseError` a
-# 400 under Nitro (`parallel_stream_handler`'s comment, #316).
-function handler(stream::HTTP.Stream)
-    HTTP.startread(stream)
-    target = stream.message.target
-    err = occursin("kind=parse", target) ? HTTP.ParseError("bad input") : ErrorException("handler failed")
-    occursin("marked=1", target) && (stream.io_error = err)
-    throw(err)
-end
-
-logger = Test.TestLogger(min_level = Logging.Warn)
-port = get_free_port()
-server = Logging.with_logger(() -> HTTP.listen!(handler, HOST, port), logger)
-http_records() = lock(() -> filter(r -> r._module === HTTP, copy(logger.logs)), logger.lock)
-try
-    for (marked, kind, status, logs) in ((false, "error", 500, true), (true, "error", 500, false),
-                                         (false, "parse", 500, true), (true, "parse", 400, false))
-        lock(() -> empty!(logger.logs), logger.lock)
-        sock = Sockets.connect(HOST, port)
-        try
-            write(sock, "GET /x?token=Q5ECRET&kind=$kind&marked=$(Int(marked)) HTTP/1.1\r\nHost: x\r\n\r\n")
-            reader = @async String(read(sock))
-            @test timedwait(() -> istaskdone(reader), 10.0) === :ok
-            @test startswith(fetch(reader), "HTTP/1.1 $status")
-        finally
-            close(sock)
-        end
-        # HTTP logs before it answers, so by now a record that will exist does.
-        if logs
-            record = only(http_records())
-            @test record.message == "server handler error"
-            # Why Nitro must not let an unreported error through: the record carries the live
-            # exception, where Nitro's carry a `LoggedException` (#613). Since 2.12
-            # (JuliaWeb/HTTP.jl#1473) the target is logged without its query.
-            live = kind == "parse" ? HTTP.ParseError : ErrorException
-            @test first(record.kwargs[:exception]) isa live
-            @test string(record.kwargs[:target]) == "/x"
-        else
-            @test isempty(http_records())
-        end
-    end
-finally
-    close(server)
-end
-end
-
-@testitem "HTTP closes a stream's write side at closewrite, and before a WebSocket handler (#662)" tags=[:core, :network] setup=[NitroCommon] begin
-using Test
-import HTTP
-import Nitro
-
-# `cancel_token(req)` reads `:completed` once the request has ended, and `src/core/request.jl` takes
-# a served request's end from HTTP's own state rather than writing one: `_ended` is the stream's
-# `write_closed` (acquire), unless `_upgraded`, the stream's response being a `101`. That rests on
-# two orderings in HTTP, pinned here on a raw listener with no Nitro in the path:
-#
-#   1. A plain response: `write_closed` is still false after the handler's writes and turns true at
-#      the `closewrite` the server loop makes once the handler returns. If HTTP set it earlier, a
-#      token would read `:completed` while the response is still being written; if never, never.
-#   2. A WebSocket upgrade: `upgrade` assigns `stream.response` (the `101`), release-stores
-#      `write_closed`, and only then calls the handler, which runs for the socket's life. So in the
-#      handler `write_closed` is already true, and `stream.response.status == 101` is visible after
-#      the acquire. If HTTP stopped assigning the response first, `_upgraded` could read the old one
-#      and a live WebSocket would read as ended: blind to `:shutdown`, its token `:completed`.
-PLAIN = Channel{NamedTuple}(1)
-WS = Channel{NamedTuple}(1)
-STREAMS = Channel{HTTP.Stream}(2)
-
-closed(stream) = @atomic :acquire stream.write_closed
-
-function handler(stream::HTTP.Stream)
-    HTTP.startread(stream)
-    put!(STREAMS, stream)
-    if HTTP.WebSockets.isupgrade(stream.message)
-        before = closed(stream)
-        HTTP.WebSockets.upgrade(stream) do ws
-            wc = closed(stream)                       # the acquire, then the response it orders
-            resp = stream.response
-            put!(WS, (; before, in_handler = wc, status = resp === nothing ? 0 : resp.status,
-                        upgraded = Nitro.Core._upgraded(stream)))
-            HTTP.WebSockets.send(ws, "seen")
-        end
-    else
-        before = closed(stream)
-        HTTP.setstatus(stream, 200)
-        HTTP.setheader(stream, "Content-Length" => "2")
-        HTTP.startwrite(stream)
-        write(stream, "ok")
-        put!(PLAIN, (; before, after_writes = closed(stream)))
-    end
-    return nothing
-end
-
-port = get_free_port()
-server = HTTP.listen!(handler, HOST, port)
-try
-    resp = HTTP.get("http://$HOST:$port/plain"; status_exception = false, retry = false)
-    @test (resp.status, String(resp.body)) == (200, "ok")
-    @test timedwait(() -> isready(PLAIN), 10.0) === :ok
-    plain = take!(PLAIN)
-    @test !plain.before
-    @test !plain.after_writes                         # not over while the handler still holds it
-    s = take!(STREAMS)
-    @test timedwait(() -> closed(s), 10.0) === :ok    # over at the loop's `closewrite`
-    @test s.response.status == 200
-    @test !Nitro.Core._upgraded(s)
-
-    got = HTTP.WebSockets.open("ws://$HOST:$port/ws") do ws
-        String(HTTP.WebSockets.receive(ws))
-    end
-    @test got == "seen"
-    @test timedwait(() -> isready(WS), 10.0) === :ok
-    ws = take!(WS)
-    @test !ws.before
-    @test ws.in_handler                               # closed before the handler ran
-    @test ws.status == 101
-    @test ws.upgraded
-finally
-    close(server)
-end
 end

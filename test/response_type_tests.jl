@@ -214,10 +214,12 @@ end
     @test r.body isa String && r.body == "hel"
 end
 
-@testset "the transport's body methods are the ones the list was checked against" begin
-    # A new `_write_response_body!` or `_release_response_body!` method is a new body type the
-    # transport writes: add it to `with_response` (and to LISTED above) in the same change.
-    @test length(methods(Nitro.Core._write_response_body!)) == 5
+@testset "the server's body types are the ones the list was checked against" begin
+    # The server writes the bodies in `_H1_BODY_TYPES` (src/core/h1server.jl, which its precompile list
+    # walks), and releases what `_release_response_body!` dispatches on: a new body type is added to
+    # `with_response`, to that tuple and to LISTED above in the same change (#1021 step 9; before it,
+    # HTTP.jl's path counted `_write_response_body!`'s methods here).
+    @test Set(Nitro.Core._H1_BODY_TYPES) == Set(LISTED)
     @test length(methods(Nitro.Core._release_response_body!)) == 4
 end
 
@@ -238,25 +240,6 @@ end
     # handler's raw value under `serialize = false`, before the boundary does.
     @test SecurityHeaders()(req -> "raw")(HTTP.Request("GET", "/")) == "raw"
 end
-end
-
-@testitem "The transport writes each listed body without a dynamic call" tags=[:core] setup=[NitroCommon] begin
-using Test
-using HTTP
-using Nitro
-
-# `stream_handler` hands the pipeline's response to `_send_response!` through
-# `Types.with_response`, so each body type gets its own compiled write path: the HEAD length, the
-# hand-off copy, the early slot release, the write and the release, all static (#453, #298, #654).
-const T = Nitro.Core.Types
-const S = HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}
-const A = T.Nullable{Nitro.Core._Admission}
-for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-          HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
-    @test isempty(dynamic_calls(Nitro.Core._send_response!, (HTTP.Response{B}, S, HTTP.Request{HTTP.EmptyBody}, A)))
-end
-# A pipeline value that is not a response (the transport answers it with an empty `200`).
-@test isempty(dynamic_calls(Nitro.Core._send_response!, (Nothing, S, HTTP.Request{HTTP.EmptyBody}, A)))
 end
 
 @testitem "Nitro's own middleware reaches the response and the session at concrete types" tags=[:core, :middleware] setup=[NitroCommon] begin

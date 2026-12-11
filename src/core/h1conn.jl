@@ -1,15 +1,15 @@
 # ── Nitro's HTTP/1.1 connection: the type and the read side (#1021 step 2) ──────────────────────
-# Included into `module Core` by src/core.jl, after transport.jl. Not exported, and not reachable
-# from `serve` until #1021 step 9: only tests and bench/ start it (`_listen_h1`, h1server.jl).
+# Included into `module Core` by src/core.jl, after transport.jl. Not exported. It is the server
+# `serve` runs since #1021 step 9 (`_listen_h1`, h1server.jl), in place of HTTP.jl's.
 #
 # One concrete struct around Reseau's TCP connection (#967 point 2): the read buffer, the head
 # parser's resume state, the chunked decoder, and the connection's state. It is the type the write
 # path (h1write.jl) takes, so the write is typed through and `--trim` sees every call. It is not
-# public API: no application sees it in this step (STREAM is #1021 step 6).
+# public API: no application sees it.
 #
 # What the connection does between and around requests follows HTTP.jl 2.16's `_serve_h1_conn!`
-# (src/http_server.jl, MIT, notice in LICENSE.md), since `serve` runs on that loop today and the
-# differential test (test/h1server_tests.jl) holds this one to it: the four deadlines in its order,
+# (src/http_server.jl, MIT, notice in LICENSE.md), which `serve` ran until #1021 step 9 and which the
+# differential test (test/h1server_tests.jl) still holds this one to, as a test-only oracle: the four deadlines in its order,
 # the error statuses it answers before closing, its drain before a close, its `100 Continue`. One
 # departure (#1027): the loop closes with a lingering close (`_h1_close_lingering!`) on EVERY path
 # where the client may still be sending, a pipelined request after `Connection: close` and the
@@ -33,10 +33,10 @@ const _H1_COALESCE_BYTES = 4096
 """
     H1Timeouts(; read_header_ns, read_ns, idle_ns, write_ns)
 
-The four timeouts `serve` forwards to HTTP.jl today (`read_header_timeout`, `read_timeout`,
+The four timeouts `serve` takes (`read_header_timeout`, `read_timeout`,
 `idle_timeout`, `write_timeout`), in nanoseconds, `0` for none. The defaults are what `serve` hands
 HTTP.jl when the caller says nothing (`preprocesskwargs`): 15 s for the head and 120 s idle, no
-read or write timeout. `HTTP.listen!`'s own defaults are all off; `serve` never uses them.
+read or write timeout.
 
 Each bounds what it bounds in HTTP.jl 2.16:
 - `read_header_ns`: the request head, from the first iteration's start (the first request) or from
@@ -71,9 +71,9 @@ _h1_any_timeout(t::H1Timeouts)::Bool = t.read_header_ns > 0 || t.read_ns > 0 || 
 
 What one `_listen_h1` server applies to every connection: the timeouts, the parser's limits, the
 body cap (`0` = none, as `serve(max_body_bytes = nothing)`), and the headers a refusal written
-before the middleware chain carries (`SecurityHeaders`' vector, as `stream_handler` takes it).
+before the middleware chain carries (`SecurityHeaders`' vector).
 
-Then what `stream_handler` takes for admission and lifecycle (#1021 step 3), with its meanings and
+Then what `serve` passes for admission and lifecycle (#1021 step 3), with its meanings and
 its `0` = off: the request cap (#298) and the WebSocket budget (#376), the handler's deadline in
 nanoseconds (#661), and the run's shutdown signal, which a request's eager cancellation token
 captures (`serve` passes `app.service.shutting_down[]`).
@@ -94,7 +94,7 @@ H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
     H1Options(timeouts, limits, max_body_bytes, rejection_headers, zero(Int64), zero(Int64), zero(Int64),
               Constants.NEVER_SHUTTING_DOWN)
 
-# Whether either cap is on, so a request needs an `_Admission` (`stream_handler`'s `capped`).
+# Whether either cap is on, so a request needs an `_Admission`.
 _h1_capped(o::H1Options)::Bool = o.max_concurrent_requests > 0 || o.max_upgraded_connections > 0
 
 # A connection's state, read by the drain (`_graceful_close`), HTTP.jl 2.16's `_ConnState`:
@@ -143,7 +143,7 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
 - `ws_head` is the current request's head as the client sent it, copied before the middleware chain
   runs, for a request that asks to upgrade: what a WebSocket handshake is checked against (#1021
   step 5), so a middleware that rewrote `req`'s `Origin`, in place or not, cannot widen what is
-  admitted (`serve` copies every request's headers for the same reason). `upgraded` says a WebSocket
+  admitted (HTTP.jl's server, until #1021 step 9, copied every request's headers for the same reason). `upgraded` says a WebSocket
   took the connection (the handshake was answered, 101 or a refusal): the loop then writes nothing
   more and closes it once the handler returns. Both are written on the request's task while the
   connection's task waits for it.
@@ -173,7 +173,7 @@ const _H1_NO_WS_HEAD = _transport_request("GET", "/", HTTP.Headers(), HTTP.Heade
 
 function H1Conn(tcp::Reseau.TCP.Conn)
     addr = _H1_TCP.remote_addr(tcp)
-    # Fail closed, as `_peer_ip` does (#404): an unreadable peer is `0.0.0.0`, never loopback.
+    # Fail closed (#404, `_UNKNOWN_PEER`): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
                   HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0,
@@ -328,8 +328,8 @@ const _H1_CONTINUE = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
 """
     _h1_read_body!(c, head, opts) -> Vector{UInt8} | _H1Abort
 
-Read the request's body whole, under `opts.max_body_bytes`, as `stream_handler`'s
-`_http_stream_request` does today:
+Read the request's body whole, under `opts.max_body_bytes`, as the HTTP.jl-era `stream_handler`'s
+`_http_stream_request` did:
 
 - a `Content-Length` over the cap is refused before any read (`413`, and no `100 Continue`, so a
   client waiting for one never sends the body);
@@ -484,7 +484,7 @@ function _h1_close_lingering!(c::H1Conn)::Nothing
     return nothing
 end
 
-# The 413 for a body past `max_body_bytes`, as `stream_handler` answers it today
+# The 413 for a body past `max_body_bytes`, as the HTTP.jl-era `stream_handler` answered it
 # (`_reject_oversized_body!`, `_send_rejection!`): the same log records, the same body and headers,
 # and the same bounded swallow first when the client is already sending, then the close. HTTP.jl
 # then half-closes and drains, since the body was left unread; here that is the lingering close

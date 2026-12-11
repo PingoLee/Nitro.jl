@@ -550,7 +550,7 @@ end
 
 # An unspecified address (`0.0.0.0`, `::`, and `::ffff:0.0.0.0`, which `_norm` folds onto the
 # first) is never a proxy, whatever `trusted_proxies` says. No connection has it as its peer: it
-# is what `_peer_ip` records when it could NOT read the peer (src/core/transport.jl, #404), so
+# is what the server records when it could NOT read the peer (`_UNKNOWN_PEER`, #404), so
 # trusting it would hand the forwarding header to every client whose address was lost. Refused
 # here, at the one check `_resolve`, `_walk_chain`, `_walk_forwarded` and
 # `_record_forwarded_proto!` all go through, rather than by rejecting entries: a range like

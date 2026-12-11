@@ -168,8 +168,8 @@ function send_get(target; at = port)
     return sock
 end
 
-# The same body against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own
-# HTTP/1.1 loop in its slot, whose probe asks the connection's socket rather than an `HTTP.Stream`.
+# On the server `serve` runs, Nitro's own HTTP/1.1 loop since #1021 step 9, whose probe asks the
+# connection's socket (HTTP.jl's `HTTP.Stream` until then; `SERVER_KINDS` held both servers).
 @testset "$kind" for kind in SERVER_KINDS
 global port = get_free_port()
 serve_kind = serve_fn(kind)
@@ -283,14 +283,14 @@ end
 end
 end
 
-@testitem "Request cancellation: the deadline and the token, without a socket (#661, #662)" tags=[:core] setup=[NitroCommon] begin
+@testitem "Request cancellation: the deadline and the token, without a client (#661, #662)" tags=[:core, :network] setup=[NitroCommon] begin
 using Test
 using HTTP
 using Nitro
 using Base.CoreLogging: with_logger, Debug
 using Test: TestLogger
-using Nitro.Core: REQUEST_CANCEL_STATE_KEY, CancelToken, _deadline_returned!, _serve_listener,
-                  _handler_timeout_ns, setupmiddleware, stream_handler, DEFAULT_MAX_BODY_BYTES
+using Nitro.Core: REQUEST_CANCEL_STATE_KEY, CancelToken, _deadline_returned!, _listen_h1,
+                  _handler_timeout_ns, setupmiddleware, DEFAULT_MAX_BODY_BYTES
 using Nitro.Core.Constants: ShutdownSignal, NEVER_SHUTTING_DOWN, signal_shutdown!
 
 @testset "handler_timeout is refused before anything is mutated" begin
@@ -302,24 +302,26 @@ using Nitro.Core.Constants: ShutdownSignal, NEVER_SHUTTING_DOWN, signal_shutdown
                                          handler_timeout = bad)
         @test !isopen(app.service)
     end
-    custom = pipeline -> (stream -> nothing)
-    @test_throws ArgumentError serve(app; port = get_free_port(), async = true, show_banner = false,
-                                     access_log = nothing, handler = custom, handler_timeout = 1)
-    @test !isopen(app.service)
     @test _handler_timeout_ns(nothing) == 0
     @test _handler_timeout_ns(1.5) == 1_500_000_000
     @test _handler_timeout_ns(1e-12) == 1            # never rounds down to "off"
 end
 
-@testset "the listener's type does not depend on the deadline" begin
-    # So a server with a deadline runs the code the precompile workload compiled, and the unset
-    # case captures the same two fields, an `Int64` and a `ShutdownSignal`, it only branches on.
+@testset "the server's type does not depend on the deadline" begin
+    # So a server with a deadline runs the code the precompile workload compiled: the deadline and
+    # the signal are values in the server's options (an `Int64` and a `ShutdownSignal`), never part
+    # of its type. (Until #1021 step 9 this pinned HTTP.jl's listener closure the same way.)
     app = App()
     pipeline = setupmiddleware(app)
-    off = first(_serve_listener(pipeline, stream_handler, DEFAULT_MAX_BODY_BYTES, 0, 0, nothing))
-    on = first(_serve_listener(pipeline, stream_handler, DEFAULT_MAX_BODY_BYTES, 0, 0, nothing,
-                               Int64(5_000_000_000), ShutdownSignal()))
-    @test typeof(off) === typeof(on)
+    off = _listen_h1(pipeline, "127.0.0.1", 0)
+    on = _listen_h1(pipeline, "127.0.0.1", 0; handler_timeout_ns = 5_000_000_000,
+                    shutting_down = ShutdownSignal())
+    try
+        @test typeof(off) === typeof(on)
+    finally
+        Nitro.Core.AppContext._shutdown_server(off; timeout = 5.0)
+        Nitro.Core.AppContext._shutdown_server(on; timeout = 5.0)
+    end
 end
 
 @testset "a token reads the request's causes, then :completed; the request never does" begin
@@ -770,10 +772,10 @@ try
     @test token isa Nitro.CancelToken
     @test (@atomic info.parent) === token          # the run is still running, still linked
 
-    # The control: without the methods, the request is one walk away under `serve`, whose token
-    # holds the `HTTP.Stream`. Nitro's own loop's token holds the connection's socket and never the
-    # request (#1021 step 3), so there is nothing to walk to: the one intended difference here.
-    @test leaks(sprint(Base.show_default, token)) == (kind === :serve)
+    # Under HTTP.jl's server (until #1021 step 9) the token held the `HTTP.Stream`, and the default
+    # `show` walked to the request's cookie. Nitro's loop's token holds the connection's socket and
+    # never the request (#1021 step 3), so there is nothing to walk to even without the methods.
+    @test !leaks(sprint(Base.show_default, token))
 
     for s in renders(token)
         @test !leaks(s)

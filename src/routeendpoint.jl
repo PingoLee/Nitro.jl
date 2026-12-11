@@ -214,7 +214,7 @@ function _failure_route(req::Union{Nothing,HTTP.Request})::Union{Nothing,String}
     return nothing
 end
 
-# The two concrete requests `stream_handler` builds (src/core/transport.jl).
+# The two concrete requests the server builds (`_transport_request`, src/core/transport.jl).
 const EmptyRequest = HTTP.Request{HTTP.EmptyBody}
 const BytesRequest = HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}
 

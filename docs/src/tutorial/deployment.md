@@ -8,7 +8,8 @@ process — TLS, static assets, body caps, the real client IP — is covered in
 ## HTTP/1.x only
 
 `serve` listens in plaintext and speaks **HTTP/1.x only**. A client that opens a connection with
-the cleartext HTTP/2 (h2c) preface is answered `400` and disconnected. No browser speaks h2c, so
+the cleartext HTTP/2 (h2c) preface is answered `505 HTTP Version Not Supported` and disconnected.
+No browser speaks h2c, so
 the only clients this turns away are ones configured for it on purpose. HTTP/2 and TLS belong at
 the reverse proxy, which should talk HTTP/1.1 to Nitro. nginx's `proxy_pass` never speaks HTTP/2
 upstream (keep the `proxy_http_version 1.1` from [Behind a Reverse Proxy](reverse_proxy.md): its
@@ -16,10 +17,11 @@ default is 1.0, which loses keep-alive). Proxies and platforms that can be told 
 upstream need that turned off: Caddy's `versions h2c` transport option, an Envoy cluster with
 HTTP/2 protocol options, Cloud Run's "end-to-end HTTP/2".
 
-h2c is refused rather than served because Nitro's request handling, and HTTP.jl's HTTP/2 server
-under it, were not safe on it. For example, a `413` or `503` refusal on an HTTP/2 stream could not
-bound its wait for a body that never arrives, and so could hold a `max_concurrent_requests` slot
-forever ([#375](https://github.com/PingoLee/Nitro.jl/issues/375)).
+h2c is refused rather than served because Nitro's own server speaks HTTP/1.1 only: its parser
+refuses any other version at the request line. Before Nitro had its own server (#1021), HTTP.jl's
+HTTP/2 server sat under it and was not safe for Nitro's request handling: a `413` or `503` refusal
+on an HTTP/2 stream could not bound its wait for a body that never arrives, and so could hold a
+`max_concurrent_requests` slot forever ([#375](https://github.com/PingoLee/Nitro.jl/issues/375)).
 
 ## Threads
 
@@ -43,8 +45,8 @@ covered in [Memory and GC](@ref) below — check it on the target machine, not o
 
 The thread count is the default pool, where handlers run. Since 1.12, Julia also starts one
 *interactive* thread, in a pool of its own: `--threads=8` means 8 default threads **and** 1
-interactive one. HTTP.jl runs its accept loop and every connection's task there, reading each
-request's head before handing it on. Nitro then starts every request on its own task in the
+interactive one. Nitro's server runs its accept loop and every connection's task there, reading
+each request's head and body before handing it on. Nitro then starts every request on its own task in the
 default pool, so no handler runs on the interactive thread.
 
 A process with no GC target prints `GC target: none`. When the environment is `prod`
@@ -64,7 +66,7 @@ only when the CPUs it would use belong to something else.
 
 The per-request task is not optional: `serve` has no keyword to turn it off. Go can serve a
 connection's requests on that connection's goroutine and still use every core, because goroutines
-run on all of them; HTTP.jl's connection tasks run only on the interactive pool, so in Julia the
+run on all of them; the server's connection tasks run only on the interactive pool, so in Julia the
 per-request task is what reaches the other threads. Without it the whole server would handle
 requests on the interactive pool alone (**one** thread unless `--threads=N,M` raised it), however
 many default threads `--threads` gave it.
@@ -78,14 +80,14 @@ If your handlers are not thread-safe, say so for the whole process: start it wit
 ### The interactive thread
 
 For N above 1, `--threads=N` is short for `--threads=N,1`: the second number is the interactive
-pool. (`--threads=1` gives it none.) Every request passes through that pool once, for HTTP.jl to
-read its head and for Nitro to start its task, so at a high enough request rate the one
+pool. (`--threads=1` gives it none.) Every request passes through that pool once, for the server to
+read it and start its task, so at a high enough request rate the one
 interactive thread is the bottleneck while the default threads wait for work. Handler cost decides
 where that happens. A route that does real work (a database query, a template) runs into the
 default pool's limit first, and the interactive thread changes nothing. Small, fast responses at
 tens of thousands of requests per second hit the interactive thread first.
 
-`--threads=N,0` removes the interactive pool. HTTP.jl then runs its connection tasks in the
+`--threads=N,0` removes the interactive pool. The server then runs its connection tasks in the
 default pool, spread over every thread, the way Go places goroutines. On one machine, with the
 server pinned to 4 cores (8 logical CPUs) and serving a minimal route (`bench/socket/run.sh` and
 `bench/socket/contention.sh`, Julia 1.12.7 and 1.13.1 alike):
@@ -141,8 +143,8 @@ a hook, which goes on running while the process ends and may log an error from a
 closed. At `--threads=N,0`
 and `--threads=1` every thread is a default one, and the hooks still run on thread 1. Give the
 supervisor a stop timeout that ends in `SIGKILL`; systemd's `TimeoutStopSec=` does, after 90 s by
-default. One thing this does not change: HTTP.jl's connection tasks still run on the interactive
-thread, where the first request compiles their loop (#827). (The listener now opens only after the
+default. One thing this does not change: the server's connection tasks still run on the interactive
+thread, where an unwarmed server shape compiles their loop on its first request (#827). (The listener now opens only after the
 hooks have returned, so an answered request does mean start-up has finished, #799.)
 
 ### Handlers that compute
@@ -532,8 +534,8 @@ heap at the remainder, and starts collecting hard at about 80% of that. Two cons
   `--heap-size-hint=400M` (a working target of ~120 MiB) ran 1,246 full collections and did not
   finish, where the same job with no hint took 14 seconds.
 - **Size it from peak concurrent load, not idle memory.** Every in-flight request holds its own
-  live data, and `--threads` does **not** limit how many are in flight. HTTP.jl starts a task per
-  connection and Nitro one per request, and a task waiting on a slow body yields its thread to the
+  live data, and `--threads` does **not** limit how many are in flight. The server starts a task per
+  connection and one per request, and a task waiting on a slow body yields its thread to the
   next request. So unless you cap it, the bound is open connections, not threads. With the 64 MiB
   `serve(max_body_bytes = …)` default, 200 concurrent uploads can hold ~12.8 GB of request bodies
   before any handler allocates anything. That memory is **live**, so no hint reclaims it.
@@ -576,7 +578,8 @@ holds no slot while Nitro discards the rest of its body. Before answering `413`,
 reads and discards up to 2 MiB of the rest of that body, for at most 5 seconds. A connection
 closed with data still unread is reset, and a reset can cost the client the `413` it was sent.
 Reading first lets a client that sends its whole body before reading the response get its
-status. HTTP.jl reads up to 1 MiB more after the response. A body that declares more than about
+status. After the response the server reads and discards up to 1 MiB more, for at most 500 ms, before
+it closes (a lingering close, #1027). A body that declares more than about
 3 MiB, past both of those, is answered at once with nothing read: such a client usually gets a
 reset whatever is read first, and reading it would only hold the refusal open. So is a client
 that sent `Expect: 100-continue` and is still waiting for permission to send its body.
@@ -600,8 +603,9 @@ refuses never takes a slot. A handshake that carried a request body is the excep
 that socket keeps its request slot as well.
 
 The budget bounds how many sockets are open, not what each one holds. An idle socket costs little,
-but a message a client sends is buffered whole, up to HTTP.jl's frame and fragment limits, which
-Nitro does not currently lower — and messages your handler has not read yet queue without a limit,
+but a message a client sends is buffered whole, up to the WebSocket's frame and fragment limits
+(16 MiB and 1,024 fragments, HTTP.jl's defaults, kept when Nitro ported its WebSocket), which Nitro
+does not currently lower — and messages your handler has not read yet queue without a limit,
 so a handler that falls behind a fast client lets that one socket grow.
 
 The cap bounds how many requests are held, not for how long. With `read_timeout` off (the default),
@@ -686,25 +690,27 @@ request a fresh process serves pays for compiling the code it reaches. On a defa
 `serve()` with one plain route (Julia 1.13.2, `bench/juliac/app.jl`), the first request takes
 about **50 ms**, most of it the access log's first line; with `access_log = false` it is about
 10 ms. Pass your own `middleware` to `serve` and the first request costs about
-**1.5 seconds** more, unless your package warms it (below): HTTP.jl compiles its connection loop
-for each server's handler type, and that type changes with the middleware stack. That cost is
+**1.5 seconds** more, unless your package warms it (below): Nitro's server compiles its
+connection loop for each pipeline type, and that type changes with the middleware stack. That cost is
 paid once per process; every route your app adds then pays its own, smaller share the first time
 it is hit.
 
 Nitro already ships what it can: its `PrecompileTools` workload (`src/precompile.jl`) runs the
 router, the serializer, the typed extractors and static and SPA mounts while the package
-precompiles. It also compiles, without running, the transport layer of a default `serve()` and
-HTTP.jl's connection loop for it, so that code is cached with Nitro itself. A default `serve()`
-means no `middleware`; flags such as the access log do not change the shape. What Nitro's
-workload cannot reach is the transport and connection loop of a server with any other middleware
-stack, and your application's handlers.
+precompiles. It also compiles the server a default `serve()` runs (its accept, connection and
+request tasks, the connection loop and the response write) and serves it once over loopback while
+Nitro's package image is built, so that code is cached with Nitro itself. A default `serve()` means
+no `middleware`; flags such as the access log do not change the shape. What Nitro's workload cannot
+reach is the connection loop of a server with any other middleware stack, and your application's
+handlers.
 
 ### Warming your own server shape
 
 When your application is a package, its own precompile workload can cache the loop for the server
 it really runs. [`Nitro.precompile_server`](@ref) takes the same keywords as `serve`, builds the
-handler `serve` would build from them, and compiles HTTP.jl's accept loop, connection loop and
-Nitro's transport for its type. It binds no socket and runs no request:
+pipeline `serve` would build from them, and compiles the server's accept, connection and request
+tasks, its connection loop and its response write for that type. It binds no socket and runs no
+request:
 
 ```julia
 module MyApp
@@ -806,7 +812,7 @@ Two more remedies, in order of effort:
   routes are compiled, so point the probe at a route, not at the bare port.
 - **Build a system image** with [PackageCompiler.jl](https://github.com/JuliaLang/PackageCompiler.jl),
   giving it a precompile script that exercises your routes over a real socket. The compiled code
-  is then in the image the process starts from, including the HTTP.jl paths the workload above
+  is then in the image the process starts from, including the paths the workload above
   cannot reach. It costs a build step, an image to rebuild whenever a dependency changes, and a
   larger file to ship.
 
@@ -856,7 +862,7 @@ is one. Two more things matter for a deployed executable:
   `main.jl` reads `APP_ROOT`, else the working directory. That folder is the *deploy root*: it
   ships next to the executable, never inside it.
 - **Pass `serve`'s `middleware` as a `Tuple`**, as the generated `main.jl` does. The listener's
-  type then infers from `main`, so HTTP.jl's connection loop for it is compiled into the image. A
+  type then infers from `main`, so the server's connection loop for it is compiled into the image. A
   `Vector` is converted at run time, so the listener's type is known only then, and its loop is
   compiled at run time instead.
 

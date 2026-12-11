@@ -118,41 +118,37 @@ function get_free_port()
     end
 end
 
-# ── The two servers (#1021 step 3) ───────────────────────────────────
+# ── The server (#1021 steps 3 and 9) ─────────────────────────────────
 
 """
     SERVER_KINDS
 
-The servers a behavior pinned on `serve` runs against, from one test body (#1021 step 3):
-`:serve`, HTTP.jl's listener, which `serve` runs; and `:h1`, Nitro's own HTTP/1.1 loop in the
-listener's slot (`Nitro._serve_h1`), which only tests and bench/ select until #1021 step 9. Both go
-through the same lifecycle, so both stop with `terminate(app)`.
+The servers a behavior pinned on `serve` runs against, from one test body. Between #1021 steps 3
+and 9 it was `(:serve, :h1)`: HTTP.jl's listener, which `serve` ran, and Nitro's own HTTP/1.1 loop
+(`Nitro._serve_h1`). Since step 9 `serve` IS the loop, so one kind is left, and the bodies that
+looped over both run once. Kept as a tuple so those bodies did not need rewriting at the switch.
 """
-const SERVER_KINDS = (:serve, :h1)
+const SERVER_KINDS = (:serve,)
 
 """
     serve_fn(kind) -> Function
     core_serve_fn(kind) -> Function
 
-The `serve` to call for `kind`, with `serve`'s keywords: `Nitro.serve` or `Nitro._serve_h1`, and
-their `Nitro.Core` forms (`Core.serve`, `Core._serve_h1`), which skip the public wrapper as the
-tests that called `Nitro.Core.serve` did.
+The `serve` to call for `kind`, with `serve`'s keywords: `Nitro.serve`, and its `Nitro.Core` form
+(`Core.serve`), which skips the public wrapper as the tests that called `Nitro.Core.serve` did.
 """
-serve_fn(kind::Symbol) = kind === :h1 ? Nitro._serve_h1 : (kind === :serve ? Nitro.serve : error("kind $kind"))
-core_serve_fn(kind::Symbol) =
-    kind === :h1 ? Nitro.Core._serve_h1 : (kind === :serve ? Nitro.Core.serve : error("kind $kind"))
+serve_fn(kind::Symbol) = kind === :serve ? Nitro.serve : error("kind $kind")
+core_serve_fn(kind::Symbol) = kind === :serve ? Nitro.Core.serve : error("kind $kind")
 
 """
     open_connections(app) -> Int
 
-The connections `app`'s running server tracks: HTTP.jl's (`HTTP._server_conns`, an internal) or
-Nitro's own loop's (`_h1_open_connections`). `0` when nothing serves.
+The connections `app`'s running server tracks (`_h1_open_connections`). `0` when nothing serves.
 """
 function open_connections(app)::Int
     handle = app.service.server[]
     handle === nothing && return 0
-    srv = handle.server
-    return srv isa HTTP.Server ? length(HTTP._server_conns(srv)) : Nitro.Core._h1_open_connections(srv)
+    return Nitro.Core._h1_open_connections(handle.server)
 end
 
 # ── Raw-socket exchanges (#490) ──────────────────────────────────────
@@ -741,7 +737,7 @@ end
 end # module SharedClaimStore
 
 # A request token whose disconnect probe THROWS, with something other than the `NetClosingError` it
-# reads as "gone" (#909, #910). Real objects, no mock: the stream's connection holds a poll FD whose
+# reads as "gone" (#909, #910). Real objects, no mock: the peer's connection holds a poll FD whose
 # lifetime lock is already closed, and marked a file, so `_with_fd_ref` refuses the reference with
 # Reseau's `FileClosingError`, which `_peer_gone` rethrows. Closing the lock flips atomics only:
 # no syscall runs, nothing is destroyed, and a poll FD built directly (not through `_new_netfd`)
@@ -760,16 +756,19 @@ export throwing_probe_token, probe_now!, probe_after!
 
 const R = Nitro.Core.Reseau
 
+# The connection a request's `_H1Peer` carries for a WebSocket upgrade, which the probe never reads:
+# a stand-in, since `H1Conn` wants a live server. (Until #1021 step 9 the token held an `HTTP.Stream`.)
+struct StubConn <: Nitro.Core.Types.AbstractH1Conn end
+
 function throwing_probe_token()
     pfd = R.IOPoll.FD(R.IOPoll.INVALID_FD; is_file = true)
     R.IOPoll._fdlock_incref_and_close!(pfd.fdlock) || error("ThrowingProbe: the FD lock was already closed")
     nfd = R.NetCommon.FD(pfd, R.SocketOps.AF_INET, R.SocketOps.SOCK_STREAM, :tcp, true,
                          nothing, nothing, nothing)
     conn = R.TCP.Conn(nfd)
-    stream = HTTP.Stream(HTTP.Request("GET", "/"))
-    stream.tracked = HTTP._ServerConn(conn, ReentrantLock(), nothing, HTTP._ConnState.ACTIVE, Int64(0))
-    @test_throws R.IOPoll.FileClosingError Nitro.Core._peer_gone(stream)
-    return Nitro.CancelToken(ShutdownSignal(), stream)
+    peer = Nitro.Core._H1Peer(StubConn(), conn)
+    @test_throws R.IOPoll.FileClosingError Nitro.Core._peer_gone(peer)
+    return Nitro.CancelToken(ShutdownSignal(), peer)
 end
 
 # The probe claims one 10 ms interval through a CAS on `next_probe_ns`, so these aim the throw:

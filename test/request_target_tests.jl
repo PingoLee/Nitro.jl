@@ -377,7 +377,12 @@ try
     @test status_of("/admin/users") == 403
     @test status_of("//admin/users") == 400
     @test status_of("/admin//users") == 400
-    @test status_of("http://x/admin/users") == 403
+    # An absolute-form target reaches the middleware reduced to its path (#341), when its authority is
+    # the request's `Host`. One that names another authority is refused before any middleware runs, by
+    # the server's strict policy (#1021 step 9: two authorities that disagree are not resolved, RFC 9112
+    # §3.2.2), so it can never reach the gate as something else either.
+    @test status_of("http://$HOST:$port/admin/users") == 403
+    @test status_of("http://x/admin/users") == 400
     # #351: a spelling the client did not normalize is gated like the plain one.
     @test status_of("/%61dmin/users") == 403
     @test status_of("/admin/%2E%2E/admin/users") == 400

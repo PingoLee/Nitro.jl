@@ -150,7 +150,7 @@ function _h1_precompile_workload()::Core.H1Server
             path("/stream", _h1_workload_stream; method = "GET"),
             path("/ws", _h1_workload_ws; method = "WEBSOCKET"),
         ])
-        server = _serve_h1(app; host = "127.0.0.1", port = 0, async = true, show_banner = false)
+        server = serve(app; host = "127.0.0.1", port = 0, async = true, show_banner = false)
         try
             address = string("127.0.0.1:", server.port)
             client = TCP.connect("tcp", address; timeout_ns = _H1_WORKLOAD_DEADLINE_NS)
@@ -567,34 +567,16 @@ end
         )
     end
 
-    # The transport layer (#450): `NitroStreamHandler` → the spawn → `stream_handler` → this
-    # pipeline, for the listener a default `serve` builds, compiled by `_precompile_listener`
-    # (src/core/lifecycle.jl). `_default_serve_listener` builds the types through the same function
-    # `serve` does, so they are the types a default server really has (pinned by
-    # test/precompilation_test.jl).
-    #
-    # Measured over a socket (`ACCESS_LOG=1 bench/socket/first_request.sh`, `-t 8`): without the
-    # connection loop, the first `/plaintext` request to a fresh default server dropped from
-    # ~2.4 s to ~1.5 s; with it (#827), on `main` at ec5625c9 (Julia 1.13.2, HTTP 2.13.5,
-    # `-t 8,1`, `bench/juliac/app.jl`), from 1,462–1,469 ms to 10–12 ms. The loop costs ~0.9 s of
-    # Nitro's precompile time and ~0.7 MB of pkgimage. It is named through HTTP's public
-    # `precompile_server` since HTTP 2.15 (#868), which also covers the accept loop and the
-    # HTTP/2 stream task; #827 named the private `_serve_conn!`.
-    #
-    # Only the DEFAULT shape benefits here, and `serve`'s flags do not leave it: every framework
-    # layer is built whatever they say (#572), so `access_log` does not change the listener type,
-    # and neither does a `LifecycleMiddleware` whose `middleware` is `identity`. User middleware
-    # that wraps the handler does: that server has another listener type, which the app warms in
-    # its own workload with `Nitro.precompile_server(app; …)`.
-    let (listener, request_handler) = Core._default_serve_listener(ctx)
-        Core._precompile_listener(listener, request_handler)
-    end
-
-    # Nitro's own HTTP/1.1 loop (#1021 step 7), for the same default shape: by signature first
-    # (`_precompile_h1`, the accept, connection and request tasks and every body's write), then for
-    # real over loopback (`_h1_precompile_workload`, above). The pipeline `_pipeline_for` builds is
-    # the one `serve` hands the loop; test/precompilation_test.jl asserts the two agree. Before this,
-    # a fresh process compiled the loop on its first requests: about 40 MiB of peak memory in #1029.
+    # The server `serve` runs, Nitro's own HTTP/1.1 loop (#1021 steps 7 and 9), for the default shape
+    # (no `middleware`): by signature first (`_precompile_h1`, the accept, connection and request
+    # tasks and every body's write), then for real over loopback (`_h1_precompile_workload`, above).
+    # The pipeline `_pipeline_for` builds is the one `serve` hands the loop;
+    # test/precompilation_test.jl asserts the two agree. Before step 7 a fresh process compiled the
+    # loop on its first requests: about 40 MiB of peak memory in #1029, and 2.6 s on the first
+    # request. Only the DEFAULT shape benefits: `serve`'s flags do not leave it (every framework layer
+    # is built whatever they say, #572), but user middleware does, and the app warms that shape in its
+    # own workload with `Nitro.precompile_server(app; …)`. (Until step 9 HTTP.jl's listener was
+    # warmed here too, by signature, through `HTTP.precompile_server`, #827, #868.)
     Core._precompile_h1(typeof(Core._pipeline_for(ctx)))
 
     # A live round trip binds a real port, so it is held to two bounds. It runs only while Nitro's
@@ -617,10 +599,6 @@ end
         end
     end
 
-    # The live round trip above is Nitro's own server only. HTTP.jl's listener (the block before
-    # it) is still warmed by signature alone: its loop is HTTP.jl's code, compiled through
-    # `HTTP.precompile_server` (#827, #868), and #1021 step 9 removes it.
-    #
     # (Until #242 the NOTE that stood here also claimed the live path "is specialized on the user's specific
     # handler/middleware closure types ... so the first real network request recompiles them
     # regardless". Measurement did not support it: two structurally identical routes with
