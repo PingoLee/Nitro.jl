@@ -1,6 +1,6 @@
 # ── Nitro's HTTP/1.1 connection: the response write (#1021 step 2) ─────────────────────────────
-# Included into `module Core` by src/core.jl, after h1conn.jl. Reached only from `_listen_h1`
-# (h1server.jl) until #1021 step 9.
+# Included into `module Core` by src/core.jl, after h1conn.jl. Reached from `_listen_h1`
+# (h1server.jl), which `serve` runs since #1021 step 9.
 #
 # The non-consuming write (nitro-core §4) over `H1Conn`, through `Types.with_response`'s closed
 # dispatch on the body type: the bytes of a `String`, a `Vector{UInt8}`, an `EmptyBody` or a
@@ -8,12 +8,12 @@
 # reader, and nothing is written to the response the pipeline returned, so a shared `const`
 # response can be sent concurrently and again.
 #
-# The head is HTTP.jl 2.16's, for the same response and request: `serve` writes through HTTP.jl's
-# server stream today (`_server_stream_write_mode`, `_write_server_stream_head!`,
+# The head is HTTP.jl 2.16's, for the same response and request, as `serve` wrote it through HTTP.jl's
+# server stream until #1021 step 9 (`_server_stream_write_mode`, `_write_server_stream_head!`,
 # `_suppressed_body_content_length!`, `_response_reason_phrase`, `_normalize_outgoing_headers!`,
 # src/http_server_streams.jl and src/http1.jl, MIT, notice in LICENSE.md), plus what Nitro's own
-# `_send_response!` does to a `HEAD`'s head (`_with_head_content_length`). The differential test
-# (test/h1server_tests.jl) holds the bytes to it. HTTP.jl writes no `Date` and no `Server` header,
+# `_send_response!` did to a `HEAD`'s head. The differential test (test/h1server_tests.jl) holds the
+# bytes to HTTP.jl's server, kept as a test-only oracle. HTTP.jl writes no `Date` and no `Server` header,
 # so neither does this.
 
 using .Util: _h1_eq_fold, _h1_has_token, _h1_content_length, _h1_canonical_key, _H1_FORBIDDEN_TRAILERS
@@ -235,13 +235,13 @@ const _H1_IDENTITY = 0x03   # HTTP/1.0 with no length: the body ends at the clos
     _h1_send!(produced, conn, rq, opts) -> Bool
 
 Write `produced` (the pipeline's value at a concrete body type, through `Types.with_response`, or
-`nothing` when it returned no response, answered `200` as `stream_handler` answers it) to the
+`nothing` when it returned no response, answered `200` as the HTTP.jl-era `stream_handler` answered it) to the
 connection, on the request's task. Returns whether the connection stays open.
 
 An in-memory body (`String`, `Vector{UInt8}`, `EmptyBody`, `BytesBody`) is written from its bytes,
 under one write deadline. Any other `HTTP.AbstractBody` is streamed (#1021 step 4): a streamed file
 (`StreamedFileBody`), an `SSEStream`, and under the JIT a body outside `with_response`'s list, which
-it reaches through its one dynamic call, as `serve` does (`_h1_send_streamed!`).
+it reaches through its one dynamic call, as the HTTP.jl-era path did (`_h1_send_streamed!`).
 """
 function _h1_send!(produced::Union{Nothing, HTTP.Response}, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool
     try
@@ -565,10 +565,10 @@ end
 """
     _h1_send_streamed!(conn, resp, body, rq, opts) -> Bool
 
-Write `resp`, whose body is streamed, as `serve`'s `_send_response!` writes it (see above). Returns
+Write `resp`, whose body is streamed, as HTTP.jl-era `_send_response!` wrote it (see above). Returns
 whether the connection stays open. A failure before the head is on the wire is answered `500`, and a
 failure after it closes the connection with no second status, which is how the client learns the
-body is truncated. Each failure is logged once, as `serve` logs it: a FIXED body's by
+body is truncated. Each failure is logged once, as `serve` logged it on HTTP.jl: a FIXED body's by
 `_streamed_body_failed`, any other body's as `_report_escaped!`'s record with `head_sent`, and a peer
 that left or a passed write deadline not at all.
 """
@@ -640,13 +640,13 @@ function _h1_send_streamed!(conn::H1Conn, resp::HTTP.Response, body::B, rq::_H1R
         err isa InterruptException && rethrow()
         if writing
             # The socket failed: a peer that left sends nothing more, and neither it nor a passed
-            # write deadline is logged, as under `serve`.
+            # write deadline is logged, as under HTTP.jl's server (before #1021 step 9).
             gone = _h1_peer_gone(err)
             gone && (conn.quiet_close = true)
             (gone || _h1_timed_out(err)) || _h1_report_escaped(err, head_sent)
         else
             # The body failed. Nothing on the wire yet: the clean `500` serve answers. Logged once,
-            # as `serve`'s `_report_escaped!` logs it, with whether the head was sent.
+            # as the HTTP.jl-era `_report_escaped!` logged it, with whether the head was sent.
             head_sent || _h1_write_error!(conn, 500)
             _h1_report_escaped(err, head_sent)
         end

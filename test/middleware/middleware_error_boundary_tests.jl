@@ -191,8 +191,8 @@ using HTTP
 using JSON
 using Nitro
 
-# The shape the issue reported: through the real `stream_handler`, a throwing middleware used to
-# hand HTTP.jl the exception, which answered with a zero-length 500. Now the body is Nitro's.
+# The shape the issue reported: through a real server, a throwing middleware used to hand HTTP.jl
+# the exception, which answered with a zero-length 500. Now the body is Nitro's.
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/ok", () -> "ok"), path("/boom", () -> "unreachable"))
@@ -229,10 +229,10 @@ using HTTP
 using Nitro
 const Logging = Base.CoreLogging
 
-# `serve(catch_errors = false)` hands a handler's exception to HTTP.jl. Since 2.11 HTTP's stream loop
-# logs it itself (JuliaWeb/HTTP.jl#1425): the live exception, so a `MethodError`'s arguments, and the
-# whole target, so the query string. `parallel_stream_handler` logs it first, as a
-# `LoggedException` without the target, and marks it reported, so HTTP only answers it.
+# `serve(catch_errors = false)` hands a handler's exception to the server. HTTP.jl's server, until
+# #1021 step 9, logged it itself (JuliaWeb/HTTP.jl#1425): the live exception and the whole target.
+# Nitro's loop logs it once, as a `LoggedException` without the target (`_h1_report_escaped`), and
+# answers it 500.
 
 needs_int(::Int) = 0
 app = App(mod = @__MODULE__)

@@ -638,7 +638,7 @@ outcome and keeps serving:
   (#314). Catching the overflow is not the defence; bounding the input is.
 - `OutOfMemoryError` — same class, one resource over.
 - `InterruptException` — a catch that eats it makes Ctrl-C a no-op. Rethrowing *it* was already
-  the house rule (`src/middleware/janitor.jl` #190, `src/core/transport.jl`); #254 is where the
+  the house rule (`src/middleware/janitor.jl` #190, the server's own catches); #254 is where the
   other two joined it on the request path.
 
 ### Which sites use this, and which deliberately do not
@@ -674,7 +674,7 @@ different reasons**, and conflating them is how this list rots:
 1. **Nothing recursive is reachable.** `src/types.jl` `_pathparams_uncached` and
    `_queryvars_uncached` (`unescapeuri`, `queryparams`), `src/utilities/fileutil.jl`
    `mount_remainder`, `src/utilities/misc.jl` `_log_target_path` (`HTTP.URI`), and
-   `src/core/transport.jl` `_swallow_request_body!` (`readbytes!`). All scan-based; no request
+   `src/core/h1conn.jl` `_h1_swallow!` (`readbytes!`, the 413's pre-response swallow). All scan-based; no request
    input makes them overflow, so widening them would be churn.
 2. **Not a request path — a background task, where the caught failure has no request to fail.**
    `_janitor_loop` (`src/middleware/janitor.jl`) and the Workers retention scheduler's
@@ -711,14 +711,14 @@ different reasons**, and conflating them is how this list rots:
 3. **The error boundary itself — the place the other two are MEANT to arrive.**
    `ErrorBoundary` in `src/core/framework_middleware.jl` (#256) wraps the whole middleware chain
    so that what this predicate lets through gets logged and answered with a 500. Widening it would
-   send `StackOverflowError`/`OutOfMemoryError` straight back to HTTP.jl as the bodyless, unlogged
-   500 it exists to replace. Only the interrupt goes past it. The console access log's
+   send `StackOverflowError`/`OutOfMemoryError` straight back to the server as the bare 500 it
+   exists to replace (HTTP.jl's server answered it bodyless and unlogged; Nitro's loop logs it once,
+   `_h1_report_escaped`). Only the interrupt goes past it. The console access log's
    `_console_skips` (`src/core/framework_middleware.jl`, #649) keeps the same narrow form for the
    same reason: it runs OUTSIDE the boundary, so the app's `access_log_skip` hook overflowing is
-   logged as a warning rather than rethrown into HTTP.jl unlogged.
+   logged as a warning rather than rethrown into the server.
 
-Group 1 also holds `_bound_swallow!` in `src/core/transport.jl` (it wraps a Reseau read-deadline
-setter, #298) and `_gc_target_bytes` in
+Group 1 also holds `_gc_target_bytes` in
 `src/core/lifecycle.jl` (a `ccall`, #299).
 
 The drain of Nitro's own HTTP/1.1 loop (`_h1_close_listener!`, `_h1_close_idle!` and

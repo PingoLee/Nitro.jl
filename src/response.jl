@@ -746,8 +746,8 @@ function sse(producer::Function; status::Int=200, headers::Vector=NO_HEADERS,
     response = sse(; status = status, headers = headers, max_len = max_len)
     events = response.body::HTTP.SSEStream
     # Spawned, not sticky: the producer runs for the connection's whole life and must not pin the
-    # thread that served the request. Same reasoning as `parallel_stream_handler`
-    # (src/core/transport.jl) and the janitor discipline (src/middleware/janitor.jl).
+    # thread that served the request. Same reasoning as the loop's per-request task
+    # (`H1RequestTask`, src/core/h1server.jl) and the janitor discipline (src/middleware/janitor.jl).
     errormonitor(Threads.@spawn _run_sse_producer(producer, events))
     return response
 end

@@ -1,8 +1,10 @@
 # Nitro's own HTTP/1.1 server (#1021 step 2): the connection loop and the write path, against
-# HTTP.jl's server (`serve`, today's transport) as the oracle, over real sockets.
+# HTTP.jl's server as the oracle, over real sockets. `serve` ran HTTP.jl's server until #1021 step 9;
+# since then the oracle is test-only, started here directly with HTTP.jl's public `HTTP.serve!`
+# around the same pipeline, never through `serve`.
 #
-# The same `App` is served twice: by `serve` (HTTP.jl 2.16's loop, Nitro's `stream_handler`) and by
-# `_listen_h1` over `_pipeline_for(app; …)`, the pipeline `serve` builds. The same raw bytes go to
+# The same `App`'s pipeline is served twice: by HTTP.jl 2.16's server (`HTTP.serve!` over
+# `_pipeline_for(app; …)`) and by `_listen_h1` over the same pipeline, the one `serve` builds. The same raw bytes go to
 # both, and what comes back is compared byte for byte: status lines, headers in order, bodies, and
 # where each closes. Where the two must differ, the difference is listed with its reason
 # (`H1_LOOP_DIFFERS`, and the corpus verdicts in `HTTPJL_DIVERGES`, where Nitro's parser is the
@@ -77,19 +79,23 @@ end
 """
     serve_both(app; max_body_bytes, read_header_timeout, idle_timeout) -> (http_port, h1)
 
-Serve `app` with `serve` (HTTP.jl) and with `_listen_h1` (Nitro), at the same limits and
-timeouts, each on its own loopback port.
+Serve `app`'s pipeline with HTTP.jl's server (the test-only oracle, `HTTP.serve!`, #1021 step 9) and
+with `_listen_h1` (Nitro), at the same limits and timeouts, each on its own loopback port. The
+oracle is kept in `ORACLES` under the loop's port, so `stop_both` can close it.
 """
+const ORACLES = Dict{Int,Any}()
+
 function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real = 5.0,
                     idle_timeout::Real = 5.0)
     port = free_port()
-    Nitro.Core.serve(app; port, host = "127.0.0.1", async = true, show_banner = false, access_log = nothing,
-                     max_body_bytes, read_header_timeout, idle_timeout)
     pipeline = NC._pipeline_for(app; access_log = nothing)
+    oracle = HTTP.serve!(pipeline, "127.0.0.1", port; max_body_bytes, read_header_timeout, idle_timeout,
+                         allow_h2c = false)
     h1 = NC._listen_h1(pipeline, "127.0.0.1", 0;
                        timeouts = NC.H1Timeouts(read_header_ns = round(Int64, read_header_timeout * 1e9),
                                                 idle_ns = round(Int64, idle_timeout * 1e9)),
                        max_body_bytes)
+    ORACLES[h1.port] = oracle
     return port, h1
 end
 
@@ -99,6 +105,8 @@ stop_h1(h1) = (NC.AppContext._shutdown_server(h1; timeout = 10.0); nothing)
 
 function stop_both(app, h1)
     stop_h1(h1)
+    oracle = pop!(ORACLES, h1.port, nothing)
+    oracle === nothing || HTTP.forceclose(oracle)
     Nitro.Core.terminate(app)
     return nothing
 end
@@ -109,15 +117,28 @@ both(port::Int, h1, parts; kw...) = (h1_exchange(port, parts; kw...), h1_exchang
 """
 Where Nitro's loop answers differently from HTTP.jl's on purpose: case or exchange id => why.
 """
+const _ORACLE_413 =
+    "HTTP.jl's server answers a body over `max_body_bytes` with its own bodyless 413; Nitro answers it with " *
+    "`serve`'s 413, whose body names the limit (`_h1_reject_oversized!`, as `stream_handler` did)"
 const H1_LOOP_DIFFERS = Dict{String,String}(
     "HTTP/1.0 response, pipelined" =>
         "a response the handler made HTTP/1.0 without keep-alive: HTTP.jl writes `Connection: close` on a copy " *
         "of its headers and keeps the connection open, so the next request is answered after a response that " *
         "said close; Nitro closes, as the header says (RFC 9112 §9.6)",
-    "expect/100-continue-http10" =>
-        "HTTP.jl sends `HTTP/1.0 100 Continue` to an HTTP/1.0 client; a server MUST NOT send a 100 to one " *
-        "(RFC 9110 §10.1.1), and Nitro's parser reports `expect_continue` only for HTTP/1.1 (#1021 step 1)",
+    # The oracle is HTTP.jl's request-handler server (`HTTP.serve!`) since #1021 step 9, and it answers
+    # these itself, the way HTTP.jl does, where Nitro's `serve` used to answer them through Nitro's own
+    # stream handler. The loop still sends what `serve` sent before the switch.
+    "413 declared" => _ORACLE_413,
+    "413 chunked" => _ORACLE_413,
+    "100-continue over the cap" => _ORACLE_413,
+    "cl/int64-max-no-body" => _ORACLE_413,
+    "HEAD empty" =>
+        "HTTP.jl's writer puts `Content-Length: 0` on a HEAD response whose body is empty; Nitro's `serve` wrote " *
+        "no length there before the switch (the GET's own length, here none), and the loop keeps that",
 )
+# (Before #1021 step 9 this list also held `expect/100-continue-http10`: HTTP.jl's stream server sent
+# `HTTP/1.0 100 Continue` to an HTTP/1.0 client, which RFC 9110 §10.1.1 forbids. HTTP.jl's
+# request-handler server, the oracle now, does not, so the two agree there.)
 end # module H1Fixtures
 
 @testitem "HTTP/1.1 server: the same bytes as HTTP.jl's server on typical requests (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
@@ -410,35 +431,6 @@ end
     end
 end
 
-@testset "write_timeout bounds a write the client does not read: HTTP.jl's server, the same test" begin
-    # The test above, against `serve` (HTTP.jl 2.16's loop): the same 64 MiB body, the same 0.3 s
-    # write deadline, idle timeout off, a client that never reads, and the same wait for HTTP.jl's
-    # tracked connections to reach 0.
-    big = repeat("w", 64 * 1024 * 1024)
-    app3 = Nitro.App()
-    Nitro.urlpatterns(app3, "", Nitro.path("/big", req -> big; method = "GET"))
-    port = free_port()
-    Nitro.Core.serve(app3; port, host = "127.0.0.1", async = true, show_banner = false, access_log = nothing,
-                     write_timeout = 0.3, idle_timeout = 0)
-    try
-        server = app3.service.server[].server
-        sock = Sockets.connect(Sockets.localhost, port)
-        write(sock, "GET /big HTTP/1.1\r\n$(H)\r\n")   # and never read
-        @test wait_for(() -> !isempty(HTTP._server_conns(server)))
-        # Broken on Windows (#1021 step 2): HTTP.jl writes the body in one call, which Reseau gives
-        # to one `WSASend`, and Winsock accepts a stream send of any size whole while the socket
-        # holds fewer than `SO_SNDBUF` unsent bytes. The write returns at once, so the deadline has
-        # nothing to end, and the connection then waits for a next request. Not a deadline bug: a
-        # send that does wait is ended at the deadline. Nitro's loop sends in pieces (the test
-        # above). This goes with HTTP.jl's server at step 9, or with a Reseau change that bounds
-        # the send, which then reports an Unexpected Pass here and the marker comes off.
-        @test wait_for(() -> isempty(HTTP._server_conns(server)); limit = 20.0) broken = Sys.iswindows()
-        close(sock)
-    finally
-        Nitro.Core.terminate(app3)
-    end
-end
-
 @testset "close() stops accepting and closes idle connections" begin
     s = NC._listen_h1(pipeline, "127.0.0.1", 0)
     sock = Sockets.connect(Sockets.localhost, s.port)
@@ -586,22 +578,11 @@ end
                 whole = count("HTTP/1.", reply) == 1 && endswith(reply, "\r\n\r\n" * body)
                 @testset "$label" begin
                     @test hits[] == (later ? 0 : 1)        # the pipelined request is never served
-                    if kind === :h1 || !later
-                        # The response in full, then a clean close, on every OS.
-                        @test whole
-                        @test how === :eof
-                    elseif !Sys.iswindows()
-                        # HTTP.jl returns from this path without draining, so it closes with the
-                        # next request unread in the kernel, which resets the connection. On Linux
-                        # the client has read the response by then (10 of 10 runs read a reset
-                        # after it, #1027).
-                        @test whole
-                    else
-                        # On Windows the same reset races the client's read and drops what is still
-                        # queued: CI on PR #1028 saw both outcomes, by thread count. Either the whole
-                        # response or a failed read, never another answer, until #1021 step 9.
-                        @test whole || (how === :reset && !occursin("HTTP/1.", reply))
-                    end
+                    # The response in full, then a clean close, on every OS: the loop's lingering close
+                    # (#1027). HTTP.jl's server, which `serve` ran until #1021 step 9, reset the
+                    # connection when the next request was written while the first was served.
+                    @test whole
+                    @test how === :eof
                 end
             finally
                 close(sock)

@@ -799,8 +799,8 @@ mutable struct QueueItem
     const options::TaskOptions
     const created_at::DateTime
     # The request this item was submitted under with `submit_queued_task(…; parent =
-    # cancel_token(req))` (#906), or `nothing`. The token holds the request's `HTTP.Stream` (its
-    # body, headers and response), so the item lets go of it the moment it leaves the buffer, by
+    # cancel_token(req))` (#906), or `nothing`. The token holds the request's peer (its connection;
+    # under HTTP.jl's server, until #1021 step 9, the whole stream), so the item lets go of it the moment it leaves the buffer, by
     # whichever way it leaves: `_execute_queued_task` takes it (`_take_parent!`) before anything
     # else, handing it to the run object only for the run's duration; `_abandon_queued_item!` and a
     # failed `put!` clear it. A buffered item must not keep the stream alive for longer than it

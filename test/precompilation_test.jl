@@ -44,106 +44,16 @@ end
 stop()
 
 end
-@testitem "The precompile workload warms the listener a default serve builds (#450)" tags=[:core, :network] setup=[NitroCommon] begin
+@testitem "Nitro.precompile_server warms the loop serve runs, for the same keywords (#827, #1021 steps 7 and 9)" tags=[:core, :network, :middleware] setup=[NitroCommon] begin
 using Test
 using Nitro
 
-# src/precompile.jl compiles the transport layer for `_default_serve_listener`'s types. HTTP.jl
-# specializes its connection loop on the listener's type and every closure in the chain is typed
-# by what it captures, so the warmed code is only used if a default `serve` builds EXACTLY that
-# type. A changed default (a new layer, a kwarg whose type moves) would otherwise leave the
-# workload caching a shape no server runs, with nothing failing. Arguments that do not reach the
-# chain (`host`, `port`, `async`, `show_banner`) are the only ones passed.
-app = App()
-urlpatterns(app, "", path("/x", req -> "x"))
-server = serve(app; host = HOST, port = get_free_port(), async = true, show_banner = false)
-try
-    listener, request_handler = Nitro.Core._default_serve_listener(app)
-    @test typeof(server.handler) == typeof(listener)
-    # HTTP's connection loop is specialized on the server's type, so the workload names it as
-    # `Server{typeof(listener)}` (#827); a server built some other way would miss that cache.
-    @test typeof(server) === Nitro.Core.HTTP.Server{typeof(listener)}
-    # And the workload's `precompile` calls are not silently refused: `precompile` returns `false`
-    # rather than throwing when a signature does not apply, e.g. if HTTP changes `Stream`'s
-    # parameters, and the workload would then cache nothing.
-    # `_precompile_listener` ANDs every one of them, HTTP's `precompile_server` included (#868).
-    @test Nitro.Core._precompile_listener(listener, request_handler) === true
-finally
-    terminate(app)
-end
-end
-@testitem "Nitro.precompile_server warms the listener serve builds for the same keywords (#827)" tags=[:core, :network, :middleware] setup=[NitroCommon] begin
-using Test
-using Nitro
-
-# An app warms a non-default server from its own workload with `Nitro.precompile_server(app;
-# kw...)`. The cache is only used if `serve(app; kw...)` builds EXACTLY the handler type the helper
-# compiled, and a drift between `_serve_listener_for` and `serve` would fail nothing: the first
-# request would just compile the loop again. So each shape is served for real and compared.
-# Two distinct closure types; `tag` captures its argument, so the layer's type carries it.
-tag(name) = handle -> (req -> (name; handle(req)))
-audit = handle -> (req -> handle(req))
-shapes = [
-    "a Tuple of two middleware" => (; middleware = (tag("t"), audit)),
-    "a Vector, security headers and a skip hook" =>
-        (; middleware = [audit], security_headers = SecurityHeaders(),
-           access_log_skip = (req, resp) -> false),
-    "flags that do not change the type" =>
-        (; middleware = (audit,), serialize = false, access_log = false, show_errors = false),
-    # `_serve_listener` calls a custom `handler` on the pipeline, so its type is the listener's.
-    "a custom handler" => (; middleware = (audit,), handler = pipeline -> (stream -> nothing)),
-]
-for (label, kw) in shapes
-    @testset "$label" begin
-        app = App()
-        urlpatterns(app, "", path("/x", req -> "x"))
-        listener, _ = Nitro.Core._serve_listener_for(app; kw...)
-        # The keywords `serve` takes that do not shape the type are accepted and ignored, so one
-        # `NamedTuple` serves both calls.
-        @test Nitro.precompile_server(app; kw..., host = HOST, port = 1, secret_key = "ignored",
-                                      max_body_bytes = 10, shutdown_timeout = 1) === true
-        server = serve(app; kw..., host = HOST, port = get_free_port(), async = true,
-                       show_banner = false)
-        try
-            @test typeof(server.handler) === typeof(listener)
-            @test typeof(server) === Nitro.Core.HTTP.Server{typeof(listener)}
-        finally
-            terminate(app)
-        end
-    end
-end
-
-# A middleware stack is a different type from the default one: that is the whole reason the helper
-# exists, and if it ever stopped being one, Nitro's own workload would cover every app.
-app = App()
-@test typeof(first(Nitro.Core._serve_listener_for(app; middleware = (audit,)))) !==
-      typeof(first(Nitro.Core._default_serve_listener(app)))
-# And the default keywords give the default shape, which Nitro's own workload already warms.
-@test typeof(first(Nitro.Core._serve_listener_for(app))) ===
-      typeof(first(Nitro.Core._default_serve_listener(app)))
-@test_throws "`security_headers` must be a `SecurityHeaders(...)`" Nitro.precompile_server(
-    app; security_headers = ["X-A" => "b"])
-# A development shape is not warmed, and says so rather than warming the `:none` one.
-@test Nitro.precompile_server(app; middleware = (audit,), revise = :lazy) === false
-@test_throws "Invalid `revise` value :lazzy" Nitro.precompile_server(app; revise = :lazzy)
-# It refuses what `serve` refuses (#963), so a workload and the server it warms cannot accept
-# different keywords. The forwarded ones are accepted, as `serve` accepts them.
-for refused in (:invokelatest, :queuesize, :readtimeout, :made_up_option)
-    @test_throws "`$refused`" Nitro.precompile_server(app; NamedTuple{(refused,)}((true,))...)
-end
-@test Nitro.precompile_server(app; reuseaddr = true, read_header_timeout = 1, read_timeout = 2,
-                              idle_timeout = 3, write_timeout_ns = 4, allow_h2c = false) === true
-@test Base.ispublic(Nitro, :precompile_server)
-@test !Base.isexported(Nitro, :precompile_server)
-end
-@testitem "Nitro's own loop is warmed for the pipeline it is handed (#1021 step 7)" tags=[:core, :network, :middleware] setup=[NitroCommon] begin
-using Test
-using Nitro
-
-# The loop is specialized on its pipeline's type (`H1Server{P}`), and Nitro's workload and
-# `precompile_server` compile it for `typeof(_pipeline_for(app; kw...))`. That cache is used only if
-# the server `_serve_h1(app; kw...)` starts holds exactly that type, so each shape is served for real
-# and compared, the default one (Nitro's own workload) first.
+# The loop `serve` runs is specialized on its pipeline's type (`H1Server{P}`), and Nitro's workload
+# and `precompile_server` compile it for `typeof(_pipeline_for(app; kw...))`. That cache is used only
+# if the server `serve(app; kw...)` starts holds exactly that type, and a drift would fail nothing:
+# the first request would just compile the loop again. So each shape is served for real and
+# compared, the default one (Nitro's own workload) first. (Until #1021 step 9 this compared HTTP.jl's
+# listener type, `HTTP.Server{F}`, the same way.)
 tag(name) = handle -> (req -> (name; handle(req)))
 audit = handle -> (req -> handle(req))
 shapes = [
@@ -164,7 +74,7 @@ for (label, kw) in shapes
         # loop's half is checked on its own as well as inside `precompile_server`.
         @test Nitro.Core._precompile_h1(P) === true
         @test Nitro.precompile_server(app; kw..., host = HOST, port = 1, shutdown_timeout = 1) === true
-        server = Nitro._serve_h1(app; kw..., host = HOST, port = 0, async = true, show_banner = false)
+        server = serve(app; kw..., host = HOST, port = 0, async = true, show_banner = false)
         try
             @test typeof(server) === Nitro.Core.H1Server{P}
         finally
@@ -172,10 +82,25 @@ for (label, kw) in shapes
         end
     end
 end
-# A custom `handler` wraps HTTP.jl's listener and says nothing about the loop's pipeline: the loop's
-# half ignores it rather than refusing the call.
+# A middleware stack is a different type from the default one: that is the whole reason the helper
+# exists, and if it ever stopped being one, Nitro's own workload would cover every app.
 app = App()
-@test Nitro.precompile_server(app; middleware = (audit,), handler = pipeline -> (stream -> nothing)) === true
+@test typeof(Nitro.Core._pipeline_for(app; middleware = (audit,))) !== typeof(Nitro.Core._pipeline_for(app))
+@test_throws "`security_headers` must be a `SecurityHeaders(...)`" Nitro.precompile_server(
+    app; security_headers = ["X-A" => "b"])
+# A development shape is not warmed, and says so rather than warming the `:none` one.
+@test Nitro.precompile_server(app; middleware = (audit,), revise = :lazy) === false
+@test_throws "Invalid `revise` value :lazzy" Nitro.precompile_server(app; revise = :lazzy)
+# It refuses what `serve` refuses (#963), so a workload and the server it warms cannot accept
+# different keywords; `handler` included, which `serve` no longer takes (#1021 step 9). The socket
+# keywords are accepted, as `serve` accepts them.
+for refused in (:invokelatest, :queuesize, :readtimeout, :made_up_option, :handler)
+    @test_throws "`$refused`" Nitro.precompile_server(app; NamedTuple{(refused,)}((true,))...)
+end
+@test Nitro.precompile_server(app; reuseaddr = true, read_header_timeout = 1, read_timeout = 2,
+                              idle_timeout = 3, write_timeout_ns = 4, allow_h2c = false) === true
+@test Base.ispublic(Nitro, :precompile_server)
+@test !Base.isexported(Nitro, :precompile_server)
 end
 @testitem "The app-wide pipeline has one inferable type whatever the flags (#572)" tags=[:core, :middleware] begin
 using Test

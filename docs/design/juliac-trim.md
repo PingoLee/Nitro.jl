@@ -160,6 +160,9 @@ loop in the precompile workload (by signature, and a live loopback round trip ga
 1.13.4 and JuliaC 0.3.12: a workload adds code to the package image, never a call the verifier walks
 from an entry point. `app_spike.jl`, the same app on that loop, stayed at 6 too, and both trimmed
 apps answer 200, a keep-alive pair, 404 and a `Connection: close` request (closed after it).
+#1021 step 9 makes `serve` run that loop, so `app.jl` and `app_spike.jl` now build the same server;
+its recount is in step 9's PR and moves this paragraph if it differs (HTTP.jl's `_call_handler` row
+above has no code left to reach).
 A change that moves either total updates this paragraph in the same PR. The weekly `Trim count`
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured
@@ -453,20 +456,21 @@ and the bounded shutdown. `startserver`, where the server's type `S` is concrete
   The new catch is in `src/errors.jl`'s list. A handle without pointers is refused, not called.
 - **The blocking `serve` waits on its own server**, whose type is concrete there, not through the
   handle, so no foreign frame sits under Ctrl-C for the server's whole life.
-- `serve(async = true)` still returns the `HTTP.Server`; `terminate`, `isopen`/`wait(::Service)`,
-  the double-`serve` guard and the compare-and-clear in `close` (now on handles) are unchanged.
+- `serve(async = true)` still returned the `HTTP.Server` (Nitro's `H1Server` since #1021 step 9);
+  `terminate`, `isopen`/`wait(::Service)`, the double-`serve` guard and the compare-and-clear in
+  `close` (now on handles) are unchanged.
 
-**Two servers, one handle (#1021 step 3).** Nitro's own HTTP/1.1 server, `H1Server{P}`, takes the
-listener's slot through the same `startserver` when the internal `_serve_h1` starts it (tests and
-bench/ only until step 9). Its type depends on the pipeline's too, so the handle's field is
-`server :: Union{HTTP.Server, AbstractH1Server}`, both members abstract, and the constructor and the
-three shims take `S <: Union{HTTP.Server, AbstractH1Server}`: each server gets its own static
-`@cfunction`s, made where `S` is concrete, as before. `AbstractH1Server` lives in `src/types.jl`
+**One server, one handle (#1021 steps 3 and 9).** Nitro's own HTTP/1.1 server, `H1Server{P}`, took
+the listener's slot through the same `startserver` at step 3 (then through the internal `_serve_h1`
+only), and since step 9 it is the only server `serve` starts. Its type depends on the pipeline's
+too, so the handle's field is `server :: AbstractH1Server`, and the constructor and the three shims
+take `S <: AbstractH1Server`: the static `@cfunction`s are made where `S` is concrete, as before.
+(Between steps 3 and 9 the field was `Union{HTTP.Server, AbstractH1Server}`, with shims for each.) `AbstractH1Server` lives in `src/types.jl`
 because `AppContext` is included before `src/core/`. The bounded shutdown is one body for both
 (`_shutdown_server`), written against `_graceful_close` and `_force_close`, whose `H1Server`
 methods are ported from HTTP.jl 2.16's `close` and `forceclose`, so the order, the timeouts and the
-log records of a `terminate` do not depend on the server. `test/juliac_internals_contract_tests.jl`
-runs the trimmed branches against both. A non-parametric `H1Server`, which would make its calls
+log records of a `terminate` did not change at the switch. `test/juliac_internals_contract_tests.jl`
+runs the trimmed branches against it. A non-parametric `H1Server`, which would make its calls
 static and need no shims, was left for later: it would rewrite step 2's tasks.
 
 A scratch program first checked the mechanism under `juliac --trim=safe` on 1.13.2: 0 errors, and

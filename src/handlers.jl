@@ -116,7 +116,7 @@ function select_handler(::Type{T}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has
 end
 
 # The `501` a `WEBSOCKET` route answers when its request has no connection to take over: an
-# `internalrequest`, which answered a `KeyError`'s 500 before (both servers give a request one since
+# `internalrequest`, which answered a `KeyError`'s 500 before (the server gives a request one since
 # #1021 step 5). Built fresh: it goes through the middleware chain like any response, and nothing
 # may share it.
 _no_raw_stream(kind::String)::HTTP.Response =

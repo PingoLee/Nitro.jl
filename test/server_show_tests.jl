@@ -3,9 +3,11 @@ using Test
 using HTTP
 using Nitro
 
-# Regression test for the `NitroStreamHandler` secret-safe `show` (src/core/lifecycle.jl):
-# displaying the server handle returned by `serve(async=true)` must never print
-# secrets captured in middleware/handler closures.
+# Regression test for the server handle's secret-safe `show`: displaying the server handle
+# returned by `serve(async=true)` must never print secrets captured in middleware/handler
+# closures. Since #1021 step 9 the handle is Nitro's `H1Server` (src/core/h1server.jl), whose `show`
+# prints the port and its state; until then it was HTTP.jl's `HTTP.Server`, behind the
+# `NitroStreamHandler` override.
 
 const SECRET = "NITRO-TEST-SECRET-2f7c91"
 
@@ -68,8 +70,8 @@ server = serve(port=port, host=HOST, async=true, show_errors=false, show_banner=
                access_log=nothing, middleware=[secret_middleware(SECRET)])
 
 try
-    @testset "handle is a real HTTP.Server and the server works" begin
-        @test server isa HTTP.Server
+    @testset "handle is Nitro's server and the server works" begin
+        @test server isa Nitro.Core.H1Server
         response = HTTP.get("$localhost/ping")
         @test response.status == 200
     end
@@ -85,13 +87,13 @@ try
         @test reachable_string(server, SECRET) === :found
     end
 
-    @testset "show / display / interpolation print only the address" begin
+    @testset "show / display / interpolation print only the port and state" begin
         shown   = sprint(show, server)
         display = sprint((io, x) -> show(io, MIME("text/plain"), x), server)
         interp  = "$server"
         for s in (shown, display, interp)
             @test !occursin(SECRET, s)
-            @test occursin(string(port), s)   # the address, the one thing it should print
+            @test occursin(string(port), s)   # the port, the one identifying thing it prints
         end
     end
 finally

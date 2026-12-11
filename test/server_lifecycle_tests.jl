@@ -41,15 +41,13 @@ _serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host=HOST, async=true,
                                             show_banner=false, show_errors=false,
                                             access_log=nothing, kw...)
 
-# The same, with `kind`'s server in the listener's slot (#1021 step 3): `:serve` is HTTP.jl's,
-# `:h1` Nitro's own HTTP/1.1 loop (`_serve_h1`). The testsets that take it run once per server
-# from one body; the rest test what only HTTP.jl's server has (its fields, its contract rows) or what
-# Nitro's loop has not yet (WebSockets are #1021 step 5; SSE, streamed files and `Res.stream` are
-# written by the loop since steps 4 and 6).
+# The same, for `kind` (#1021 step 3). Until #1021 step 9 `SERVER_KINDS` was `(:serve, :h1)`,
+# HTTP.jl's server and Nitro's loop; since then `serve` is the loop and one kind is left, so these
+# testsets run once.
 _serve_k(kind, ctx, port; kw...) = core_serve_fn(kind)(ctx; port, host=HOST, async=true,
                                                        show_banner=false, show_errors=false,
                                                        access_log=nothing, kw...)
-# The forced close, for either server: `HTTP.forceclose`, or the loop's own.
+# The loop's forced close (`HTTP.forceclose` until #1021 step 9).
 _force(srv) = Nitro.Core.AppContext._force_close(srv)
 
 @testset "terminate() is bounded even with a connection pinned ACTIVE" begin
@@ -91,7 +89,7 @@ _force(srv) = Nitro.Core.AppContext._force_close(srv)
         isnothing(sock) || close(sock)
         # Survives even a regression in terminate() itself, so one failure here cannot
         # strand the port for every later test item.
-        isnothing(srv) || HTTP.forceclose(srv)
+        isnothing(srv) || _force(srv)
     end
 end
 
@@ -118,7 +116,7 @@ end
     finally
         notify(release)
         isnothing(sock) || close(sock)
-        isnothing(srv) || HTTP.forceclose(srv)
+        isnothing(srv) || _force(srv)
         ctx.service.server[] = nothing
     end
 end
@@ -169,7 +167,7 @@ end
 end
 
 @testset "a serve() during the drain window is refused until terminate() returns (#812)" begin
-    # `HTTP.close` releases the listener up front, so `isopen(service)` goes false while the
+    # The graceful close releases the listener up front, so `isopen(service)` goes false while the
     # drain is still running. A `serve()` used to be admitted there, and the old run's
     # `on_stopped` hooks then ran against the new run. The phase keeps it refused until the
     # whole teardown is over, and the refusal must leave the draining run untouched.
@@ -222,7 +220,7 @@ end
         notify(release)
         isnothing(sock) || close(sock)
         isnothing(srvB) || Nitro.Core.terminate(ctx; timeout = 2.0)
-        isnothing(srvA) || HTTP.forceclose(srvA)
+        isnothing(srvA) || _force(srvA)
     end
 end
 
@@ -452,7 +450,9 @@ end
         stopper[] = Threads.@spawn Nitro.Core.terminate(ctx)
         @test timedwait(() -> AC._phase(ctx.service.phase[]) === AC.PHASE_CANCELLING, 10.0;
                         pollint = 0.01) === :ok
-        opened[] = HTTP.listen!((stream) -> nothing, HOST, port; kwargs...)
+        # Nitro's loop, the server `serve` starts since #1021 step 9 (HTTP.jl's `listen!` before it).
+        opened[] = Nitro.Core._listen_h1(Nitro.Core.setupmiddleware(ctx), HOST, port;
+                                         reuseaddr = kwargs.reuseaddr)
         return opened[]
     end
 
@@ -470,7 +470,7 @@ end
         AC._idle(ctx.service) || AC._settle_idle!(ctx.service, claim.gen)
     end
     @test returned === nothing
-    @test opened[] isa HTTP.Server                # the bind really happened
+    @test opened[] isa Nitro.Core.H1Server        # the bind really happened
     @test !isopen(opened[])                       # ... and its listener was closed
     @test timedwait(() -> istaskdone(stopper[]), 10.0; pollint = 0.05) === :ok
     @test !istaskfailed(stopper[])
@@ -654,9 +654,9 @@ end
     @test Nitro.Core.preprocesskwargs(pairs((; reuseaddr = false)))[:reuseaddr] === false
 end
 
-@testset "the keywords serve hands listen! keep a concrete type (docs/design/juliac-trim.md §3)" begin
-    # A `Dict{Symbol,Any}` here made the keyword call into `HTTP.listen!` one `juliac --trim`
-    # cannot resolve. Each shape covers one branch: nothing passed, a default's `_ns` spelling
+@testset "the socket keywords serve hands its listener keep a concrete type (docs/design/juliac-trim.md §3)" begin
+    # A `Dict{Symbol,Any}` here made the keyword call into HTTP.jl's `listen!` (until #1021 step 9)
+    # one `juliac --trim` cannot resolve. Each shape covers one branch: nothing passed, a default's `_ns` spelling
     # (the default is skipped), an explicit value (the default is overridden), and every
     # forwarded keyword at once. `@inferred` also shows the allowlist check (#963) folds: it works
     # on the key names, which are part of the type, so it leaves nothing behind at run time.
@@ -672,15 +672,16 @@ end
     got = Nitro.Core.preprocesskwargs(pairs((; idle_timeout_ns = 5, read_timeout = 2.5)))
     @test got.idle_timeout_ns === 5 && !haskey(got, :idle_timeout)   # no default beside `_ns`
     @test got.read_header_timeout == Nitro.Core.Constants.DEFAULT_READ_HEADER_TIMEOUT_SECONDS
-    @test got.read_timeout === 2.5 && got.allow_h2c === false
-    # A keyword off the list never reaches `listen!`, even through this function on its own.
+    @test got.read_timeout === 2.5
+    @test !haskey(got, :allow_h2c) && !haskey(got, :invokelatest)   # HTTP.jl's, gone at #1021 step 9
+    # A keyword off the list never reaches the listener, even through this function on its own.
     @test_throws ArgumentError Nitro.Core.preprocesskwargs(pairs((; parallel = true)))
 end
 
 @testset "serve refuses a keyword it does not own, before anything starts (#963)" begin
-    # `serve` used to hand every keyword it did not know to `HTTP.listen!`, so each HTTP.jl minor
+    # `serve` used to hand every keyword it did not know to HTTP.jl's `listen!`, so each HTTP.jl minor
     # could widen it: 2.16's `invokelatest` was accepted, and changed behavior. Now only the
-    # allowlist is forwarded. Each refusal must come at the call, with the `App` left exactly as
+    # allowlist reaches the listener. Each refusal must come at the call, with the `App` left exactly as
     # it was and no port bound, so the caller can fix the call and serve again.
     snapshot(ctx) = (ctx.service.phase[], ctx.service.server[], ctx.service.cookies[],
                      ctx.service.external_url[], ctx.service.prefix[], ctx.service.max_fields[],
@@ -719,18 +720,18 @@ end
     end
 end
 
-@testset "every forwarded keyword reaches listen! (#963)" begin
-    # The other half of the allowlist: what it admits still lands on the `HTTP.Server`, which
-    # stores every timeout in nanoseconds.
+@testset "every socket keyword reaches the loop (#963, #1021 step 9)" begin
+    # The other half of the allowlist: what it admits still lands on the server, which stores every
+    # timeout in nanoseconds (`H1Timeouts`, on HTTP.jl's `Server` until #1021 step 9). `reuseaddr` is
+    # the listening socket's option and is not stored on the server; its default is pinned by
+    # `reuseaddr platform default (unit)` above, and an explicit value by `preprocesskwargs`.
     ctx = Nitro.Core.App()
     srv = _serve(ctx, get_free_port(); reuseaddr = false, read_header_timeout = 1,
                  read_timeout = 2, idle_timeout = 3, write_timeout = 4)
     try
-        @test srv.reuseaddr === false
-        @test srv.read_header_timeout_ns == 1_000_000_000
-        @test srv.read_timeout_ns == 2_000_000_000
-        @test srv.idle_timeout_ns == 3_000_000_000
-        @test srv.write_timeout_ns == 4_000_000_000
+        t = srv.opts.timeouts
+        @test (t.read_header_ns, t.read_ns, t.idle_ns, t.write_ns) ==
+              (1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000)
     finally
         Nitro.Core.terminate(ctx)
     end
@@ -738,9 +739,8 @@ end
     srv2 = _serve(ctx2, get_free_port(); reuseaddr = true, read_header_timeout_ns = 5,
                   read_timeout_ns = 6, idle_timeout_ns = 7, write_timeout_ns = 8)
     try
-        @test srv2.reuseaddr === true
-        @test (srv2.read_header_timeout_ns, srv2.read_timeout_ns, srv2.idle_timeout_ns,
-               srv2.write_timeout_ns) == (5, 6, 7, 8)
+        t = srv2.opts.timeouts
+        @test (t.read_header_ns, t.read_ns, t.idle_ns, t.write_ns) == (5, 6, 7, 8)
     finally
         Nitro.Core.terminate(ctx2)
     end
@@ -750,47 +750,14 @@ end
     # `precompile_server` accepts what `serve` owns and refuses the rest through
     # `_SERVE_OWN_KWARGS`, a hand-kept copy of `serve`'s keywords. A keyword added to `serve` and
     # not to the copy would make `precompile_server` refuse a valid `serve` call; this fails first.
-    # `serve`'s body, `_serve_with`, which both listeners share (#1021 step 3); `serve` itself only
-    # forwards its keywords there.
-    m = only(methods(Nitro.Core._serve_with, (Any, Nitro.Core.App)))
+    # `serve`'s body, `_serve_with` (#1021 step 3); `serve` itself only forwards its keywords there.
+    # `handler` left the signature at #1021 step 9.
+    m = only(methods(Nitro.Core._serve_with, (Nitro.Core.App,)))
     declared = Set(filter(k -> !endswith(String(k), "..."), Base.kwarg_decl(m)))
-    pipeline = (:middleware, :handler, :serialize, :catch_errors, :show_errors, :access_log,
+    pipeline = (:middleware, :serialize, :catch_errors, :show_errors, :access_log,
                 :access_log_query, :access_log_skip, :security_headers, :revise, :_won_run)
     @test declared == Set((Nitro.Core._SERVE_OWN_KWARGS..., pipeline...))
     @test isempty(intersect(Set(Nitro.Core._SERVE_OWN_KWARGS), Set(Nitro.Core._LISTEN_KWARGS)))
-end
-
-@testset "reuseaddr reaches the Server" begin
-    ctx = Nitro.Core.App()
-    srv = _serve(ctx, get_free_port())
-    try
-        @test srv.reuseaddr == !Sys.iswindows()
-    finally
-        Nitro.Core.terminate(ctx)
-    end
-
-    # These two cover a *clobbering* regression — `get!` becoming `setindex!`, which would
-    # overwrite whatever the caller asked for — and prove the kwarg pathway end to end. They do
-    # NOT catch removing the injection entirely: `reuseaddr` is not a named parameter of
-    # `serve`, so an explicit value rides `kwargs...` through to `HTTP.listen!` whether or not
-    # `preprocesskwargs` mentions it. The unit assertion above (`preprocesskwargs(pairs((;)))`)
-    # is what fails on a revert; the end-to-end revert guard is the platform-default check on
-    # the previous server, which only discriminates on Windows.
-    ctx2 = Nitro.Core.App()
-    srv2 = _serve(ctx2, get_free_port(); reuseaddr = false)
-    try
-        @test srv2.reuseaddr === false
-    finally
-        Nitro.Core.terminate(ctx2)
-    end
-
-    ctx3 = Nitro.Core.App()
-    srv3 = _serve(ctx3, get_free_port(); reuseaddr = true)
-    try
-        @test srv3.reuseaddr === true      # an explicit value always wins over the platform default
-    finally
-        Nitro.Core.terminate(ctx3)
-    end
 end
 
 @testset "serve() warnings name serve() (#149)" begin
@@ -936,14 +903,15 @@ end
     end
 end
 
-@testset "the timeout defaults reach the Server, and an explicit 0 disables them" begin
+@testset "the timeout defaults reach the server, and an explicit 0 disables them" begin
     ctx = Nitro.Core.App()
     srv = _serve(ctx, get_free_port())
     try
-        @test srv.read_header_timeout_ns == round(Int64, 1e9 * Nitro.Core.DEFAULT_READ_HEADER_TIMEOUT_SECONDS)
-        @test srv.idle_timeout_ns == round(Int64, 1e9 * Nitro.Core.DEFAULT_IDLE_TIMEOUT_SECONDS)
-        @test srv.read_timeout_ns == 0
-        @test srv.write_timeout_ns == 0
+        t = srv.opts.timeouts
+        @test t.read_header_ns == round(Int64, 1e9 * Nitro.Core.DEFAULT_READ_HEADER_TIMEOUT_SECONDS)
+        @test t.idle_ns == round(Int64, 1e9 * Nitro.Core.DEFAULT_IDLE_TIMEOUT_SECONDS)
+        @test t.read_ns == 0
+        @test t.write_ns == 0
     finally
         Nitro.Core.terminate(ctx)
     end
@@ -951,8 +919,8 @@ end
     ctx2 = Nitro.Core.App()
     srv2 = _serve(ctx2, get_free_port(); read_header_timeout = 0, idle_timeout = nothing)
     try
-        @test srv2.read_header_timeout_ns == 0
-        @test srv2.idle_timeout_ns == 0
+        @test srv2.opts.timeouts.read_header_ns == 0
+        @test srv2.opts.timeouts.idle_ns == 0
     finally
         Nitro.Core.terminate(ctx2)
     end
@@ -1073,7 +1041,7 @@ end
         @test !isopen(ctx.service)
         @test isnothing(ctx.service.external_url[])
     end
-    # A custom handler reads its own body, so Nitro cannot hold a slot around it.
+    # `handler` is refused before the cap is even read (#1021 step 9).
     err = try
         _serve(ctx, get_free_port(); max_concurrent_requests = 4,
                handler = mw -> (stream -> nothing), max_body_bytes = nothing)
@@ -1082,7 +1050,7 @@ end
         e
     end
     @test err isa ArgumentError
-    @test occursin("custom `handler`", sprint(showerror, err))
+    @test occursin("no longer takes `handler`", sprint(showerror, err))
     @test !isopen(ctx.service)
 end
 
@@ -1208,8 +1176,8 @@ end
         # A handler error, caught and answered by the middleware chain.
         @test startswith(_get(port, "/boom"), "HTTP/1.1 500")
         @test startswith(_get(port, "/ok"), "HTTP/1.1 200")
-        # An error that escapes `stream_handler` itself — HTTP.jl's chunk parser — so only the
-        # outer `finally` can return the slot.
+        # An error in the body read itself — the chunk parser — so only the outer `finally`
+        # (`_h1_request!`'s) can return the slot.
         bad = "POST /echo HTTP/1.1\r\nHost: $HOST\r\nTransfer-Encoding: chunked\r\n" *
               "Connection: close\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"
         @test startswith(raw_exchange(port, [bad]), "HTTP/1.1 400")
@@ -1236,8 +1204,8 @@ end
     ctx = _capacity_context(entered, release)
     port = get_free_port()
     # The server's tasks are spawned inside `with_logger`, so they inherit this logger. The debug
-    # record `_reject_oversized_body!` writes is the synchronization point: `stream_handler` gives
-    # the slot back before calling it, and the swallow runs after it. Read under the logger's lock.
+    # record the 413 refusal writes (`_h1_reject_oversized!`) is the synchronization point: the loop
+    # gives the slot back before calling it, and the swallow runs after it. Read under the logger's lock.
     logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
     Base.CoreLogging.with_logger(() -> _serve_k(kind, ctx, port; max_concurrent_requests = 1,
                                               max_body_bytes = 1024), logger)
@@ -1285,7 +1253,7 @@ end
     end
 end
 
-# #402. The 413 and 503 are built in `stream_handler`, before the middleware pipeline exists for
+# #402. The 413 and 503 are built by the server (`_h1_request!`), before the middleware pipeline exists for
 # the request, so `SecurityHeaders` as ordinary middleware can never reach them. Under
 # `serve(security_headers = …)` they carry the same frozen pairs as every pipeline response.
 @testset "serve(security_headers=…) reaches the transport's 413 and 503 ($kind)" for kind in SERVER_KINDS
@@ -1346,8 +1314,8 @@ end
 
 @testset "a buffered response holds its slot until it is on the wire ($kind)" for kind in SERVER_KINDS
     # Review finding on #298. On HTTP/1.1 HTTP.jl buffers a fixed-length response whole and sends
-    # it at `closewrite`, which its loop ran AFTER `stream_handler` returned and the slot was
-    # released — so a client that stopped reading held the whole response, and the request body
+    # it at `closewrite`, which its loop ran AFTER HTTP.jl's `stream_handler` returned and the slot was
+    # released (HTTP.jl's server, until #1021 step 9; the loop writes inside the slot) — so a client that stopped reading held the whole response, and the request body
     # it pins, with its slot already free. Unpatched, the `/ok` below is a 200.
     entered, release = Threads.Atomic{Bool}(false), Base.Event()
     big_entered = Threads.Atomic{Bool}(false)
@@ -1369,7 +1337,7 @@ end
         # Checked rather than assumed, because it is the platform's call, not Nitro's: Linux and
         # macOS loopback sockets buffer a few MiB, but the first Windows CI run of this test
         # served `/ok` while the write should have been blocked.
-        # (`open_connections` reads either server's table: HTTP.jl's `_server_conns`, or the loop's.)
+        # (`open_connections` reads the loop's connection table.)
         stalled = timedwait(() -> open_connections(ctx) == 0, 2.0; pollint = 0.05) !== :ok
         # Where the premise is known to hold, require it — this path must not go untested there.
         Sys.iswindows() || @test stalled
@@ -1473,7 +1441,7 @@ end
         e
     end
     @test err isa ArgumentError
-    @test occursin("custom `handler`", sprint(showerror, err))
+    @test occursin("no longer takes `handler`", sprint(showerror, err))
     @test !isopen(ctx.service)
 end
 
@@ -1612,7 +1580,7 @@ end
 end
 
 @testset "...even when a middleware hands the handler a rebuilt, bodyless request ($kind)" for kind in SERVER_KINDS
-    # `stream_handler` still holds the request it buffered — and its body — for the socket's life,
+    # The server still holds the request it buffered — and its body — for the socket's life,
     # so the decision cannot rest on the `req` the handler receives. Delta-review finding on #376.
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
@@ -1716,8 +1684,8 @@ end
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    # Set once `/ws/quick`'s whole chain has returned, which leaves only `stream_handler`'s own
-    # `finally` — the second release site — between it and the assertions below. Without it, a
+    # Set once `/ws/quick`'s whole chain has returned, which leaves only the request's own
+    # `finally` (`_h1_request!`'s) — the second release site — between it and the assertions below. Without it, a
     # slow runner could check before that `finally` ran, and pass whether it released twice or not.
     quick_done = Threads.Atomic{Bool}(false)
     mark = handle -> req -> begin
@@ -1730,7 +1698,7 @@ end
     _serve_k(kind, ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 1, middleware = [mark])
     parked = nothing
     try
-        # The socket gives its request slot back at the 101, and `stream_handler`'s `finally` then
+        # The socket gives its request slot back at the 101, and the request's `finally` then
         # runs for the same request: that must not give it back a second time.
         @test _upgraded(_ws_status(port, "/ws/quick"))
         @test timedwait(() -> quick_done[], 20.0; pollint = 0.02) === :ok

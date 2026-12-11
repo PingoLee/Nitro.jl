@@ -89,7 +89,7 @@ export serve, terminate,
 # include/export hub it had only partly become. Each file below is included INTO
 # `module Core` and defines no module of its own, so every name in them is still a
 # `Nitro.Core.<name>` — which is how `src/methods.jl`, `src/precompile.jl` and the
-# suite reach `serve`, `internalrequest`, `setupmiddleware`, `_peer_ip` and the
+# suite reach `serve`, `internalrequest`, `setupmiddleware`, `_transport_request` and the
 # `REQUEST_*_CACHE_KEY` consts. Wrapping any of them in a submodule breaks that.
 #
 # They must stay BELOW the submodule includes above, and the forward-declaration
@@ -99,7 +99,7 @@ export serve, terminate,
 # that `using` something to bind to.
 include("core/request.jl")
 include("core/transport.jl")
-# Nitro's own HTTP/1.1 server (#1021 step 2): reachable from tests and bench/ only until step 9.
+# Nitro's own HTTP/1.1 server (#1021), which `serve` runs since step 9.
 include("core/h1conn.jl")
 include("core/h1write.jl")
 include("core/h1server.jl")

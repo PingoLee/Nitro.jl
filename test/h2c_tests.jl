@@ -5,10 +5,10 @@ using HTTP
 using Nitro
 using Nitro: path
 
-# #375. HTTP.jl serves the cleartext HTTP/2 preface on a plain listener unless `listen!` gets
-# `allow_h2c = false` (HTTP.jl 2.9); Nitro always passes it (`preprocesskwargs` in
-# `src/core/lifecycle.jl`), so the preface reaches the HTTP/1.1 parser and no HTTP/2 frame is
-# ever read or written.
+# #375. Nitro serves HTTP/1.1 only. Its parser reads the cleartext HTTP/2 preface as a request
+# line, `PRI * HTTP/2.0`, and refuses it at the version: `505 HTTP Version Not Supported`, then
+# closes. No HTTP/2 frame is ever read or written. (Under HTTP.jl's server, until #1021 step 9,
+# Nitro passed `allow_h2c = false` and the preface got a 400 for its missing `Host`.)
 
 const H2_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -30,7 +30,7 @@ _serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host = HOST, async = true
 # the preface with nothing at all: it waits for the client's SETTINGS frame, so the marker — not
 # a hang — is what the refusal assertions fail on.
 
-@testset "the prior-knowledge preface gets an HTTP/1.1 400 and a closed connection" begin
+@testset "the prior-knowledge preface gets an HTTP/1.1 505 and a closed connection" begin
     ctx = _h2c_context()
     port = get_free_port()
     _serve(ctx, port)
@@ -38,11 +38,11 @@ _serve(ctx, port; kw...) = Nitro.Core.serve(ctx; port, host = HOST, async = true
         # A server speaking h2 would answer with a binary SETTINGS frame, never an HTTP/1.1
         # status line; `raw_exchange` returning at all means the server closed the connection.
         reply = raw_exchange(port, [H2_PREFACE]; limit = 10.0)
-        @test startswith(reply, "HTTP/1.1 400")
+        @test startswith(reply, "HTTP/1.1 505")
         # The same preface followed by the client's SETTINGS frame, as a real h2c client sends it.
         settings = UInt8[0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00]
         reply = raw_exchange(port, [vcat(Vector{UInt8}(codeunits(H2_PREFACE)), settings)]; limit = 10.0)
-        @test startswith(reply, "HTTP/1.1 400")
+        @test startswith(reply, "HTTP/1.1 505")
     finally
         Nitro.Core.terminate(ctx)
     end
@@ -79,7 +79,7 @@ end
     try
         @test HTTP.get("http://$HOST:$port/ok"; retry = false).status == 200
         # `POST` shares its first byte with `PRI`: HTTP.jl's probe used to read it and the next
-        # byte before handing the connection to HTTP/1.1.
+        # byte before handing the connection to HTTP/1.1. Kept as a plain HTTP/1.1 check.
         reply = raw_exchange(port, ["POST /echo HTTP/1.1\r\nHost: $HOST\r\n" *
                                     "Content-Length: 5\r\nConnection: close\r\n\r\nhello"]; limit = 10.0)
         @test startswith(reply, "HTTP/1.1 200")
@@ -89,42 +89,33 @@ end
     end
 end
 
-@testset "a custom handler is refused too" begin
+@testset "`handler` is refused at the call (#1021 step 9)" begin
+    # `serve(handler = …)` took an HTTP.jl stream handler, which cannot run on Nitro's loop.
     ctx = _h2c_context()
-    port = get_free_port()
-    # The refusal is a `listen!` keyword, so it does not depend on which handler `serve` wraps.
-    _serve(ctx, port; handler = mw -> Nitro.Core.stream_handler(mw), max_body_bytes = nothing)
-    try
-        @test startswith(raw_exchange(port, [H2_PREFACE]; limit = 10.0), "HTTP/1.1 400")
-        @test HTTP.get("http://$HOST:$port/ok"; retry = false).status == 200
-    finally
-        Nitro.Core.terminate(ctx)
-    end
+    @test_throws "no longer takes `handler`" _serve(ctx, get_free_port(); handler = mw -> mw)
+    @test isnothing(ctx.service.server[])
 end
 
 @testset "`allow_h2c = true` is refused at the call, before anything starts" begin
-    # HTTP.jl accepts the keyword since 2.9, so it would otherwise ride `serve`'s `kwargs...`
-    # to `listen!` and turn h2c back on.
+    # `allow_h2c = true` asks for HTTP/2, which Nitro does not serve; `false` is accepted and
+    # changes nothing.
     ctx = _h2c_context()
     @test_throws "allow_h2c" _serve(ctx, get_free_port(); allow_h2c = true)
     @test isnothing(ctx.service.server[])
     @test_throws "allow_h2c" _serve(ctx, get_free_port(); allow_h2c = 1)
     @test isnothing(ctx.service.server[])
 
-    # `false` is what Nitro passes anyway, so saying it is fine -- and it reaches the Server.
-    srv = _serve(ctx, get_free_port(); allow_h2c = false)
+    # `false` says what Nitro does anyway, so it is accepted, and the server still refuses h2c.
+    port = get_free_port()
+    srv = _serve(ctx, port; allow_h2c = false)
     try
-        @test srv.allow_h2c === false
+        @test srv isa Nitro.Core.H1Server
+        @test startswith(raw_exchange(port, [H2_PREFACE]; limit = 10.0), "HTTP/1.1 505")
     finally
         Nitro.Core.terminate(ctx)
     end
-    srv = _serve(ctx, get_free_port())
-    try
-        @test srv.allow_h2c === false
-    finally
-        Nitro.Core.terminate(ctx)
-    end
-    @test Nitro.Core.preprocesskwargs(pairs((;)))[:allow_h2c] === false
+    # Nothing about h2c reaches the listener's keywords any more (#1021 step 9).
+    @test !haskey(Nitro.Core.preprocesskwargs(pairs((;))), :allow_h2c)
 end
 
 end

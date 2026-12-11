@@ -117,7 +117,7 @@ end
 # take the whole leg down instead of failing one item.
 #
 # Paced because without a `sleep` the producer can run to completion before `_release_response_body!`
-# (which fires in `stream_handler`'s `finally`, after the whole chain unwinds) ever closes the
+# (which fires in the server's write `finally`, after the whole chain unwinds) ever closes the
 # stream. Nothing synchronizes those two, so an unpaced producer reaches `HEAD_EVENTS` on the
 # GUARDED path too under multithreading -- which would make the pass and fail values overlap and
 # the assertion meaningless. At 10ms a tick the release always wins by orders of magnitude, while an
@@ -169,8 +169,9 @@ status_304(req::HTTP.Request) = paced_probe("/events/status/304"; status = 304)
 
 health(req::HTTP.Request) = Res.send("alive")
 
-# The same app and the same testsets on both servers (#1021 step 4): `serve` (HTTP.jl) and Nitro's
-# own HTTP/1.1 loop (`Nitro._serve_h1`), which writes an `SSEStream` over its own connection.
+# The same app and the same testsets on the server `serve` runs: Nitro's own HTTP/1.1 loop since
+# #1021 step 9, which writes an `SSEStream` over its own connection (`SERVER_KINDS` held HTTP.jl's
+# server too until then).
 @testset "SSE ($kind)" for kind in SERVER_KINDS
     ctx = App()
 
@@ -234,7 +235,7 @@ health(req::HTTP.Request) = Res.send("alive")
 
         @testset "middleware applies to an SSE response" begin
             # THE reason `Res.sse` is a response builder rather than a STREAM handler. A STREAM handler
-            # sets `response_started`, so `stream_handler` discards the chain's response and every one
+            # (until #1021 step 6) set `response_started`, so HTTP.jl's `stream_handler` discarded the chain's response and every one
             # of these headers silently vanishes -- which is why the pre-#160 version of this file set
             # its CORS headers by hand on the raw stream.
             got = collect_sse("$localhost/events/ticks"; want = 3,

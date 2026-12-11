@@ -182,12 +182,8 @@ const UNLISTED_OK = String[]
 # no amount of provisioning can supply. It is not defensible when the missing capability is a
 # package the suite already declares it needs.
 const SKIPS_OK = String[
-    # `@test … broken = Sys.iswindows()`, not a skip, on HTTP.jl's server only: it writes a body
-    # in one call, which on Windows is one `WSASend` that Winsock accepts whole into the kernel,
-    # so the write never waits and `write_timeout` has nothing to end (#1021 step 2). Nitro's loop
-    # sends in pieces and is not marked. The check still runs, so a Reseau change that bounds the
-    # send shows up as an Unexpected Pass; it goes with HTTP.jl's server at step 9.
-    "h1server_tests.jl",
+    # Empty since #1021 step 9: the one entry was HTTP.jl's server's `write_timeout` check on Windows,
+    # `broken = Sys.iswindows()` in h1server_tests.jl, which went with HTTP.jl's server.
 ]
 
 # The complete tag vocabulary.
@@ -415,7 +411,7 @@ const GLOBAL_API_BASELINE = Dict{String, Int}(
     "extensions/timezone_tests.jl"         => 2,
     "extractor_tests.jl"                   => 1,
     "handler_tests.jl"                     => 2,
-    "max_body_bytes_tests.jl"              => 6,
+    "max_body_bytes_tests.jl"              => 5,   # one custom-`handler` call went with #1021 step 9
     "middleware/authmiddleware_tests.jl"   => 2,
     "middleware/cors_middleware_tests.jl"  => 10,
     "middleware/ratelimitter_lru_tests.jl" => 9,

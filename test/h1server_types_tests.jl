@@ -20,10 +20,10 @@ P = typeof(NC._pipeline_for(app))
 @test (NC.H1RequestTask{P, NC.Types.EmptyRequest},
        filter(!typed, collect(fieldtypes(NC.H1RequestTask{P, NC.Types.EmptyRequest})))) ==
       (NC.H1RequestTask{P, NC.Types.EmptyRequest}, [])
-# #1021 step 3: the request's cancellation token holds what the disconnect probe asks, a small union
-# of concrete types (the stream under `serve`, the request's `_H1Peer` under Nitro's loop: its
-# socket and its end), and the server handle holds either server behind its one concrete type.
-@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC.HTTP.Stream, NC._H1Peer}
+# #1021 steps 3 and 9: the request's cancellation token holds what the disconnect probe asks (the
+# request's `_H1Peer`: its socket and its end, or nothing), and the server handle holds the loop
+# behind its one concrete type. The `HTTP.Stream` and `HTTP.Server` members went at step 9.
+@test fieldtype(NC.CancelToken, :peer) == Union{Nothing, NC._H1Peer}
 # The peer's fields are concrete but `conn`, the connection a WebSocket upgrade takes (#1021 step 5),
 # typed `AbstractH1Conn` because `H1Conn` is defined after the peer; its one reader asserts it back.
 @test (NC._H1Peer, filter(!typed, collect(fieldtypes(NC._H1Peer)))) == (NC._H1Peer, [NC.Types.AbstractH1Conn])
@@ -32,7 +32,7 @@ P = typeof(NC._pipeline_for(app))
 @test fieldtype(NC._H1Peer, :tcp) === NC.Reseau.TCP.Conn      # the probe's read stays concrete
 @test (NC._H1Lifecycle, filter(!typed, collect(fieldtypes(NC._H1Lifecycle)))) == (NC._H1Lifecycle, [])
 @test isconcretetype(NC.AppContext.ServerHandle)
-@test fieldtype(NC.AppContext.ServerHandle, :server) == Union{NC.HTTP.Server, NC.Types.AbstractH1Server}
+@test fieldtype(NC.AppContext.ServerHandle, :server) == NC.Types.AbstractH1Server
 @test NC.H1Server{P} <: NC.Types.AbstractH1Server
 end
 

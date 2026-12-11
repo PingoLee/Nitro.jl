@@ -189,7 +189,8 @@ function streaming_app(release::Base.Event)
                                               needs_int_chunk(LEAK_SENTINEL)
              end, () -> nothing))),
         # The same failure on the chunked path, which declares no length: nothing in the write
-        # path logs it, so it reaches `parallel_stream_handler` unreported (HTTP.jl 2.11).
+        # path logs it, so it escapes the write unreported, and the request task logs it once
+        # (`_h1_report_escaped`; under HTTP.jl's server, until #1021 step 9, `parallel_stream_handler`).
         path("/chunked-leaky", (req::HTTP.Request) -> HTTP.Response(200,
              HTTP.CallbackBody(let calls = Ref(0)
                  dst -> (calls[] += 1) == 1 ? (copyto!(dst, SMALL); length(SMALL)) :
@@ -529,101 +530,6 @@ end
     closed = finish(abort = false)
     @test closed.bytes == reply
     @test closed.ended == "closed"
-end
-
-end
-
-@testitem "stream_handler puts the response on the wire itself, on every path (#453)" tags=[:core, :network] setup=[NitroCommon] begin
-
-using Test
-using HTTP
-using Nitro
-import Nitro: App
-
-# HTTP.jl's connection loop calls `closewrite` only after the stream handler returns, on the
-# connection task -- and HTTP.jl 2.x runs every connection task on the single `:interactive`
-# thread. On HTTP/1.1 a buffered fixed-length response reaches the socket only at `closewrite`, so
-# leaving that call to the loop put every response the server wrote on one thread: ~30k rps
-# against ~60k for bare HTTP.jl on the same box (bench/socket/). `stream_handler` now closes the
-# write side itself, on the request's own task, whether or not a `max_concurrent_requests` slot is
-# held. This pins it where it is observable: the moment `stream_handler`'s closure returns.
-#
-# Uncapped is the case that matters: the capped path already closed writes itself (#298), so an
-# assertion only under a cap would pass against the unpatched code.
-
-ctx = App()
-Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/text", (req::HTTP.Request) -> Res.send("hello"); methods = ["GET", "HEAD"]),
-    path("/json", (req::HTTP.Request) -> Res.json(Dict("a" => 1))),
-    path("/boom", (req::HTTP.Request) -> error("handler failed")),
-])
-
-closed_on_return = Bool[]
-connections = UInt[]            # objectid of the server-side connection each request arrived on
-seen_lock = ReentrantLock()
-# The wrapper is `stream_handler` itself plus one observation after it returns. A custom `handler`
-# is refused alongside a body cap, which only Nitro's own handler can enforce -- hence
-# `max_body_bytes = nothing`.
-recording = function (mw)
-    inner = Nitro.Core.stream_handler(mw)
-    return function (stream::HTTP.Stream)
-        inner(stream)
-        closed = @atomic :acquire stream.write_closed
-        conn = objectid(getfield(stream, :tracked))
-        lock(seen_lock) do
-            push!(closed_on_return, closed)
-            push!(connections, conn)
-        end
-        return nothing
-    end
-end
-
-port = get_free_port()
-Nitro.Core.serve(ctx; host = HOST, port = port, async = true, show_banner = false,
-                 show_errors = false, access_log = nothing, max_body_bytes = nothing,
-                 handler = recording)
-@test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
-# A client of its own: reuse is decided by the CLIENT's pool, and the process-wide default one keeps
-# at most 64 idle connections in all (HTTP.jl's `max_idle_total`), for 90 s each, counting those to
-# servers earlier items already stopped. Once the suite has filled it, the default client closes
-# every connection after its response instead of pooling it, and the one-connection claim below
-# reads six for a reason that is not the server's.
-client = HTTP.Client()
-try
-    # Keep-alive reuse is part of the claim: closing writes early must not cost the connection.
-    responses = [
-        HTTP.get("http://$HOST:$port/text"; client, status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/json"; client, status_exception = false, retry = false),
-        HTTP.head("http://$HOST:$port/text"; client, status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/missing"; client, status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/boom"; client, status_exception = false, retry = false),
-        HTTP.get("http://$HOST:$port/text"; client, status_exception = false, retry = false),
-    ]
-    @test [r.status for r in responses] == [200, 200, 200, 404, 500, 200]
-    @test String(responses[1].body) == "hello"
-    @test String(responses[2].body) == "{\"a\":1}"
-    @test isempty(responses[3].body)
-    @test HTTP.header(responses[3], "Content-Length") == "5"
-    @test String(responses[6].body) == "hello"
-
-    # `recording` records only after `stream_handler` returns, and by then the client may already
-    # have the bytes -- that early write is the behavior under test. So the last record can still
-    # be on its way when the client gets here; wait for it rather than race it (#480). `closed` was
-    # still read the moment `stream_handler` returned, so the claim is not weakened.
-    @test timedwait(10.0) do
-        lock(() -> length(closed_on_return), seen_lock) == length(responses)
-    end === :ok
-    snapshot = lock(() -> copy(closed_on_return), seen_lock)
-    @test length(snapshot) == length(responses)
-    @test all(snapshot)
-    # All six on ONE connection. Closing writes early must not make HTTP's `startwrite` decide
-    # the connection is done; if it did, the client would quietly reconnect and every status
-    # above would still pass.
-    @test length(unique(lock(() -> copy(connections), seen_lock))) == 1
-    @test !any(r -> HTTP.hasheader(r, "Connection", "close"), responses)
-finally
-    close(client)
-    terminate(ctx)
 end
 
 end

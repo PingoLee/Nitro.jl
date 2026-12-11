@@ -17,7 +17,7 @@ using ..Errors: ValidationError, StoreInterfaceError, ValidatorFault, SessionSto
     implements_contract_method, store_contract_error, is_unrecoverable, loggable, LoggedException
 using ..Crypto: SecretString, CookieKey, _cookie_secret
 
-export Server, Nullable, Context,
+export Nullable, Context,
     LifecycleMiddleware, startup, shutdown, stopped, require_fixed_period,
     Param, isrequired, LazyRequest, headers, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
     CookieConfig, Cookie, Session, SessionPayload,
@@ -27,13 +27,12 @@ export Server, Nullable, Context,
     RouteDefinition, Principal
 
 const Nullable{T} = Union{T, Nothing}
-const Server = HTTP.Server
 
 # The supertype of Nitro's own HTTP/1.1 server, `H1Server{P}` (src/core/h1server.jl, #1021). Here,
 # not beside the server, because `AppContext` (src/context.jl) is included before `src/core/` and
-# its `ServerHandle` must name both servers: `Union{Server, AbstractH1Server}`. Internal, not
-# exported; the one subtype is `H1Server`, and the handle's calls on it go through the trimmed
-# build's shims as `HTTP.Server`'s do (docs/design/juliac-trim.md §3.3).
+# its `ServerHandle` must name it. Internal, not exported; the one subtype is `H1Server`, the server
+# `serve` runs since #1021 step 9, and the handle's calls on it go through the trimmed build's shims
+# (docs/design/juliac-trim.md §3.3). (`Types.Server`, an alias of `HTTP.Server`, went with step 9.)
 abstract type AbstractH1Server end
 
 # The supertype of Nitro's own HTTP/1.1 connection, `H1Conn` (src/core/h1conn.jl), for the same
@@ -51,8 +50,8 @@ include("routetree.jl")
 # its body type, so a field typed `HTTP.Response` was abstract, and it admitted a single-use body.
 # These are the three bodies HTTP.jl keeps as given and calls stateless, safe to send any number of
 # times (`_response_body_arg`, HTTP.jl 2.9 src/http_core.jl, JuliaWeb/HTTP.jl#1333). Every miss
-# answers with this one value, and the copy the transport hands HTTP.jl SHARES its body
-# (`_handoff_copy`), so a cursor body such as
+# answers with this one value, and every send reads the same body (the loop's write never mutates
+# what it sends, nitro-core §4), so a cursor body such as
 # `HTTP.BytesBody`, or a streaming one, would be drained by the first miss and every later one
 # would send nothing against the stored `content_length`. A three-member union is split by
 # inference, so the miss path stays resolvable (docs/design/juliac-trim.md §3.1).
@@ -2194,6 +2193,16 @@ the route wins. Read once by the WebSocket upgrade's Origin check, and consulted
 same-origin rule has said no. Internal — absent means same-origin only.
 """
 const REQUEST_WS_ORIGINS_KEY = :__nitro_ws_origins
+
+"""
+    REQUEST_WS_TAKEN_KEY
+
+`req.context` key set to `true` once a WebSocket upgrade has taken the request's connection (its
+handshake answer, `101` or a refusal, is on the wire). The handler's return value then reaches no
+client, so the serializer's check that a middleware returned a response (`_not_a_response`) lets it
+pass without logging, as `serve` did when it read the started stream (#1021 step 9). Internal.
+"""
+const REQUEST_WS_TAKEN_KEY = :__nitro_ws_taken
 
 """
     WebSocketOriginPolicy(origins)

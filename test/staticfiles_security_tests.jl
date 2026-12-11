@@ -1561,9 +1561,9 @@ end
 end
 
 @testset "a streamed body is released even when it is never written (#41)" begin
-    # `_write_response_body!` closes what it drains, but a 304, a HEAD, or a response a middleware
-    # discards never reaches it. Those are the CHEAP requests a warm client makes constantly, so a
-    # leak there accumulates fastest. `stream_handler`'s `finally` is the net -- the same place Go
+    # The write closes what it drains, but a 304, a HEAD, or a response a middleware discards never
+    # reaches it. Those are the CHEAP requests a warm client makes constantly, so a leak there
+    # accumulates fastest. The server's write `finally` (`_h1_send!`) is the net -- the same place Go
     # (`defer f.Close()`) and Express (`onFinished(res, cleanup)`) put it.
     #
     # On Windows an open handle blocks deletion, which is what makes this observable without
@@ -1591,7 +1591,7 @@ end
         resp = HTTP.servecontent(HTTP.Request("GET", "/x"), io; name = "big.bin")
         Nitro.Res.adopt_stream_io!(resp, io)
         @test isopen(io)
-        release(resp.body)                   # what `stream_handler`'s `finally` does
+        release(resp.body)                   # what the server's write `finally` does
         @test HTTP.body_closed(resp.body)
         @test !isopen(io)
         # Idempotent: the write path usually closes first, and the net runs anyway.

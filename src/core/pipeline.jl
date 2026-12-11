@@ -196,9 +196,9 @@ function _route_unresolved(r::Types.NitroRouter, misses::Types.MissResponses, re
     return _route_call(req, handler, route, params, fmt)
 end
 
-# A miss is answered with the app's value itself, shared by every request it answers: the transport
-# hands HTTP.jl a copy (`_handoff_copy`, #628), so HTTP's in-place writes never reach it. Until
-# then each miss copied it here (#625). The body is shared either way, which is why `App` holds
+# A miss is answered with the app's value itself, shared by every request it answers: the loop's
+# write never mutates what it sends (nitro-core §4; HTTP.jl's server needed a copy, #628). Until
+# #628 each miss copied it here (#625). The body is shared either way, which is why `App` holds
 # only the resendable ones (`Types.MissResponse`).
 #
 # `gethandler` found no leaf: `nothing` is a miss, `missing` a method mismatch. See

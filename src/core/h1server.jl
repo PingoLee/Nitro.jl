@@ -2,11 +2,11 @@
 # Included into `module Core` by src/core.jl, after h1write.jl.
 #
 # `_listen_h1(pipeline, host, port; …)` serves a pipeline `setupmiddleware` built (the one `serve`
-# builds: `_pipeline_for`) on Reseau, with Nitro's parser and write path. **It is reachable only
-# from tests and bench/, never from `serve`**, until #1021 step 9 switches `serve` over; that is not
-# an opt-in keyword, since no application can select it.
+# builds: `_pipeline_for`) on Reseau, with Nitro's parser and write path. It is the server `serve`
+# runs since #1021 step 9, in place of HTTP.jl's (#964, #967): replaced outright, with no keyword
+# that selects either.
 #
-# The tasks are the spike's (bench/spike_server/), each body a named struct that subtypes
+# The tasks are the #1017 spike's, each body a named struct that subtypes
 # `Function`: `precompile` can name it, and `juliac --trim` compiles what `Task(f)` calls only when
 # `f` is a `Function` (a plain struct left the spike's tasks out of the image, and the executable
 # never listened, while the verifier's count FELL). Placement is HTTP.jl's and Nitro's
@@ -19,9 +19,9 @@
 # shutdown signal, the disconnect probe behind `cancel_reason(req)` (row 9, on the connection's
 # socket), and the bounded drain `terminate` runs (`_shutdown_server`, through `_graceful_close` and
 # `_force_close` below, ported from HTTP.jl 2.16's `close` and `forceclose`). The server takes the
-# listener's slot in `serve`'s start-up order through `_serve_h1` (src/methods.jl), with
+# listener's slot in `serve`'s start-up order (`_listener_start`, src/core/lifecycle.jl), with
 # `app.service.server[]` holding it, so the start-up hooks, the banner, `terminate` and the drain are
-# the ones `serve` runs. Still only from tests and bench/.
+# the ones `serve` has always run.
 
 """
     H1Server{P}
@@ -29,7 +29,7 @@
 A running `_listen_h1` server, serving pipeline type `P`. `close` drains it, as `HTTP.close` drains
 HTTP.jl's server: it stops accepting, closes its idle connections and waits for the active ones to
 finish. `port` is the port it bound. `in_flight` and `upgraded` are the two admission counts
-(`stream_handler`'s, #298 and #376).
+(#298 and #376).
 """
 mutable struct H1Server{P} <: Types.AbstractH1Server
     const listener::Reseau.TCP.Listener
@@ -44,8 +44,8 @@ mutable struct H1Server{P} <: Types.AbstractH1Server
     @atomic closing::Bool
 end
 
-# The port and the state only: the pipeline captures the app's secrets (the rule `App`'s and the
-# `HTTP.Server`'s `show` follow).
+# The port and the state only: the pipeline captures the app's secrets (the rule `App`'s `show`
+# follows). So displaying the handle `serve(async = true)` returns never prints them.
 Base.show(io::IO, s::H1Server) = print(io, "H1Server(port = ", s.port, ", closing = ", (@atomic s.closing), ")")
 Base.show(io::IO, ::MIME"text/plain", s::H1Server) = show(io, s)
 
@@ -56,9 +56,9 @@ Base.isopen(s::H1Server)::Bool = !(@atomic s.closing)
 # `TaskFailedException`, which `_shutdown_server` treats as expected).
 Base.wait(s::H1Server)::Nothing = (wait(s.accept_task[]); nothing)
 
-# The disconnect probe (#466, row 9) on Nitro's own connection: the same `MSG_PEEK` on Reseau's
-# socket that `serve`'s probe reaches through `HTTP.Stream`. The request's token holds the socket
-# itself (`CancelToken.peer`), so this is for a caller that holds the connection.
+# The disconnect probe (#466, row 9) on Nitro's own connection: the `MSG_PEEK` on Reseau's socket.
+# The request's token holds the socket itself (`CancelToken.peer`), so this is for a caller that
+# holds the connection.
 _peer_gone(c::H1Conn)::Bool = _peer_gone(c.tcp)
 
 # `Threads.@spawn`'s steps, for a callable that is not a closure.
@@ -128,9 +128,8 @@ end
                max_concurrent_requests, max_upgraded_connections, handler_timeout_ns,
                shutting_down, reuseaddr, backlog) -> H1Server
 
-Bind `host:port` (`0` for an ephemeral port) and serve `pipeline` on it. Internal: tests and bench/
-only (see the top of this file); `_serve_h1` (src/methods.jl) is the form that runs `serve`'s
-lifecycle around it. The keywords and their defaults are `serve`'s: `H1Timeouts()`, the parser's
+Bind `host:port` (`0` for an ephemeral port) and serve `pipeline` on it. Internal; `serve` is the
+form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl). The keywords and their defaults are `serve`'s: `H1Timeouts()`, the parser's
 `HTTP1Limits()`, `DEFAULT_MAX_BODY_BYTES` (`0` for no cap), no rejection headers, no request cap,
 no WebSocket budget, no handler deadline (`0` each), a shutdown signal that never fires,
 `reuseaddr` off on Windows, HTTP.jl's backlog of 128.
@@ -153,10 +152,26 @@ function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
     return _h1_start(pipeline, String(host), Int(port), opts, reuseaddr, Int(backlog))
 end
 
+# Whether a listen failed because the address is taken: EADDRINUSE from the bind, bare or wrapped in
+# Reseau's `HostResolvers.OpError`, the one errno HTTP.jl's `_is_address_in_use_systemerror` checks.
+function _h1_address_in_use(@nospecialize(err))::Bool
+    inner = err isa Reseau.HostResolvers.OpError ? err.err : err
+    return inner isa Base.SystemError && Int(inner.errnum) == Int(Base.Libc.EADDRINUSE)
+end
+
 # The positional form, for a caller that wants no keyword call (a trimmed entry point).
 function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reuseaddr::Bool, backlog::Int) where {P}
     address = occursin(':', host) && !startswith(host, '[') ? string('[', host, "]:", port) : string(host, ':', port)
-    listener = _H1_TCP.listen("tcp", address; backlog, reuseaddr)
+    listener = try
+        _H1_TCP.listen("tcp", address; backlog, reuseaddr)
+    catch err
+        # A port already in use is HTTP.jl's public `AddressInUseError`, as HTTP.jl's server raised it
+        # (`_wrap_server_listen_error`), so an app that catches it by type keeps working (#1021 step 9).
+        # Reseau reports it as an `OpError` around the bind's `SystemError` (pinned in
+        # test/http_internals_contract_tests.jl). Anything else propagates as Reseau raised it.
+        _h1_address_in_use(err) && throw(HTTP.AddressInUseError(address))
+        rethrow()
+    end
     # Narrowed to the concrete address types: `addr` is declared to return the abstract `SocketAddr`,
     # whose `port` a trimmed image cannot read.
     bound = _H1_TCP.addr(listener)
@@ -415,9 +430,9 @@ end
 """
     _h1_request!(server, conn, head) -> Bool
 
-One accepted head, as `stream_handler` serves it once HTTP.jl has parsed one:
+One accepted head, as the HTTP.jl-era `stream_handler` served it:
 
-1. the handler's clock starts (`handler_timeout`, #661), before the body read, as `stream_handler`'s
+1. the handler's clock starts (`handler_timeout`, #661), before the body read, as the HTTP.jl-era `stream_handler`'s
    does, so a trickled body cannot push the deadline out;
 2. the request slot (`max_concurrent_requests`, #298), taken BEFORE the body is read, which is what
    bounds the bodies held at once; over the cap the request is answered `503` and the connection
@@ -449,8 +464,8 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
     try
         _h1_body_deadline!(c, opts.timeouts)
         # Every refusal below gives the slot back BEFORE it writes: the answer and the lingering close
-        # after it (up to `Constants.H1_LINGER_NS`, #1027) hold no body, and under `serve` the slot
-        # is already free when HTTP.jl writes its 400 or 408 (`stream_handler`'s `finally` runs
+        # after it (up to `Constants.H1_LINGER_NS`, #1027) hold no body, and under HTTP.jl's server (before #1021 step 9) the slot
+        # is already free when HTTP.jl writes its 400 or 408 (the HTTP.jl-era `stream_handler`'s `finally` runs
         # first), as it is before a 413's swallow (#894).
         body = try
             _h1_read_body!(c, head, opts)
@@ -493,7 +508,7 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
     end
 end
 
-# The request on a task of its own (`:default`), as `parallel_stream_handler` runs it, and the
+# The request on a task of its own (`:default`), as HTTP.jl-era `parallel_stream_handler` runs it, and the
 # connection waits for it: requests on one connection are answered in order.
 function _h1_run_request!(s::H1Server{P}, c::H1Conn, req::Q, rq::_H1Request, life::_H1Lifecycle)::Bool where {P, Q}
     task = _h1_spawn(H1RequestTask{P, Q}(s, c, req, rq, life), :default)
@@ -504,13 +519,13 @@ end
     _h1_handle(pipeline, conn, req, rq, opts, life) -> Bool
 
 The request's task: the pipeline, then the write, on this task (#453). A pipeline that throws
-(no error boundary: `serve(catch_errors = false)`) is logged as `stream_handler`'s
+(no error boundary: `serve(catch_errors = false)`) is logged as the HTTP.jl-era `stream_handler`'s
 `_report_escaped!` logs it and answered `500` (`400` for an `HTTP.ParseError`, the status
 HTTP.jl derives for it), and the connection closes. A write that fails because the peer left
 ends the connection quietly.
 
 Under `handler_timeout` the deadline is disarmed when the pipeline returns, and a late return is
-still answered with what it produced (#661), as `stream_handler` does. Under a request cap, a
+still answered with what it produced (#661), as the HTTP.jl-era `stream_handler` did. Under a request cap, a
 streaming body with no declared length hands its slot back before its write
 (`_releases_slot_early`, #298).
 """
@@ -527,9 +542,9 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
             pipeline(req)
         catch err
             err isa InterruptException && rethrow()
-            # A WebSocket's close is not logged, as under `serve` (`_report_escaped!`).
+            # A WebSocket's close is not logged, as under HTTP.jl's server (before #1021 step 9) (`_report_escaped!`).
             err isa WebSockets.WebSocketError || _h1_report_escaped(err)
-            # The slot first, as under `serve`, where it is free before HTTP.jl writes the 500.
+            # The slot first, as under HTTP.jl's server (before #1021 step 9), where it is free before HTTP.jl writes the 500.
             adm === nothing || _release_request_slot!(adm)
             # A connection a WebSocket took gets nothing more written on it.
             c.upgraded || _h1_write_error!(c, err isa HTTP.ParseError ? 400 : 500)
@@ -565,7 +580,7 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         # `write_closed` would say so, and its peer's `ended` does instead (`_ended`).
         # One made after it, by a task that asks only then, is born ended for the same reason: the
         # socket the probe would ask is the connection's, which carries the next request now, and
-        # under `serve` such a token reads its stream's `write_closed`. No `req.context` lookup or
+        # under HTTP.jl's server (before #1021 step 9) such a token reads its stream's `write_closed`. No `req.context` lookup or
         # write here: a release store on the request's own peer.
         @atomic :release life.peer.ended = true
     end
@@ -574,10 +589,10 @@ end
 # ── A WebSocket on Nitro's loop (#1021 step 5) ─────────────────────────────────────────────────
 #
 # `_upgrade_websocket!` (src/core/transport.jl) takes the connection through these, as it takes an
-# `HTTP.Stream` under `serve`. They run on the request's task while the connection's task waits for
+# `HTTP.Stream` under HTTP.jl's server (before #1021 step 9). They run on the request's task while the connection's task waits for
 # it, so the connection is the handler's alone.
 
-# The head as the client sent it: a copy, as `serve`'s `stream.message` is the head HTTP.jl parsed.
+# The head as the client sent it: a copy, as HTTP.jl's `stream.message` was the head it parsed.
 _ws_snapshot(req::HTTP.Request)::Types.EmptyRequest =
     _transport_request(req.method, req.target, copy(req.headers), HTTP.Headers(), UInt8[], req.host,
                        0x01, 0x01, false, HTTP.RequestContext())::Types.EmptyRequest
@@ -625,7 +640,7 @@ end
 # The write under a request cap: a streaming body with no declared length (an `SSEStream`) gives its
 # slot back before a write that can last as long as the client stays connected (#298,
 # `_send_response!`'s rule, and only for a response that carries a body). A streamed file declares
-# its length and keeps its slot until its last chunk is written, as under `serve` (#1021 step 4).
+# its length and keeps its slot until its last chunk is written, as under HTTP.jl's server (before #1021 step 9) (#1021 step 4).
 function _h1_send_admitted!(produced::HTTP.Response, c::H1Conn, rq::_H1Request, opts::H1Options,
                             adm::_Admission)::Bool
     !rq.is_head && _h1_body_allowed(produced.status) && _releases_slot_early(produced) &&
