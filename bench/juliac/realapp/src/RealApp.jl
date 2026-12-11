@@ -51,9 +51,9 @@ The worker hook then never runs, so nothing is submitted to a queue in that form
 submits one anyway.
 """
 #
-# `serve_fn` is the `serve` it calls: `Nitro.serve` (HTTP.jl's server), or `Nitro._serve_h1`, which
-# `main_spike.jl` passes to serve the same app on Nitro's own HTTP/1.1 server through the same
-# lifecycle (#1021 step 3). A type parameter, so the call stays static either way.
+# `serve_fn` is the `serve` it calls: `Nitro.serve`, Nitro's own HTTP/1.1 server since #1021 step 9
+# (until then HTTP.jl's, with `main_spike.jl` passing `Nitro._serve_h1` for the loop). A type
+# parameter, so the call stays static either way.
 function main(; middleware_form::Val = Val(:vector), serve_fn::F = serve, kwargs...) where {F}
     # PormG reads db/connection.yml, from any working directory, in the environment
     # `PORMG_ENV` names, else `NITRO_ENV` (or `GENIE_ENV`), else "dev"

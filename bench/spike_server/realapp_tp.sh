@@ -8,7 +8,9 @@
 #
 # Env: SECRETS / AUTH_HEADER as for bench/juliac/realapp/measure.sh (outside the repository; never
 #      printed), PORT (18745), CONCS ("50 500"), CONFIGS (default "main@8,1 main_spike@8,1 main@8,0
-#      main_spike@8,0"), SERVER_CPUS / CLIENT_CPUS (run.sh's), JULIA (julia +1.13),
+#      main_spike@8,0"; since #1021 step 9 both entries serve Nitro's own loop, and a `base:` prefix,
+#      `base:main@8,1`, serves the entry from BASE_ROOT's tree and env, a parent commit's `serve`),
+#      BASE_ROOT, SERVER_CPUS / CLIENT_CPUS (run.sh's), JULIA (julia +1.13),
 #      ROUTE_NAMES (default every route below; e.g. "health by_id bearer"), KEEP_JSON=1 (keep every
 #      measured oha JSON report, which carries p99.9 and the latency histogram, under
 #      bench/results/realapp-tp-<stamp>-raw/, as run.sh's KEEP_JSON does), RATE (oha's `-q`, requests
@@ -89,12 +91,19 @@ for round in $(seq 1 "$ROUNDS"); do
   for k in $(seq 0 $((n - 1))); do
     cfg="${CFG[$(( (k + round - 1) % n ))]}"
     side="${cfg%@*}"; threads="${cfg#*@}"
+    # `base:<entry>` serves `<entry>` from BASE_ROOT's realapp, in its own env (#1021 step 9's parent
+    # commit); the side keeps the prefix in every output, as `base_<entry>`.
+    app="$APP"; entry="$side"
+    if [ "${side#base:}" != "$side" ]; then
+      [ -n "${BASE_ROOT:-}" ] || { echo "realapp_tp: $side needs BASE_ROOT" >&2; exit 1; }
+      app="$BASE_ROOT/bench/juliac/realapp"; entry="${side#base:}"; side="base_$entry"
+    fi
     log="$OUT/realapp-tp-$STAMP-r$round-$side-$threads.log"
     [ -n "$(ss -Hltn "sport = :$PORT")" ] && { echo "realapp_tp: port $PORT busy" >&2; exit 1; }
     [ "$GC_PROBE" = 1 ] && [ -n "$(ss -Hltn "sport = :$GC_PROBE_PORT")" ] && { echo "realapp_tp: port $GC_PROBE_PORT busy" >&2; exit 1; }
     ( set -a; . "$SECRETS"; set +a
-      cd "$ROOT"; export REALAPP_ROOT="$APP" PORT GC_PROBE_PORT
-      exec taskset -c "$SERVER_CPUS" "$JULIA_BIN" --startup-file=no --project="$APP" --threads="$threads" "${PROBE_ARGS[@]}" "$APP/$side.jl" ) >"$log" 2>&1 &
+      cd "$ROOT"; export REALAPP_ROOT="$app" PORT GC_PROBE_PORT
+      exec taskset -c "$SERVER_CPUS" "$JULIA_BIN" --startup-file=no --project="$app" --threads="$threads" "${PROBE_ARGS[@]}" "$app/$entry.jl" ) >"$log" 2>&1 &
     pid=$!
     for _ in $(seq 1 3000); do
       [ -n "$(ss -Hltn "sport = :$PORT")" ] && break

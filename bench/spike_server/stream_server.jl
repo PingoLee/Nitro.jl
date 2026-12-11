@@ -1,5 +1,6 @@
-# The two bodies the spike answered 500, served by `serve` (HTTP.jl) or by Nitro's own HTTP/1.1 loop
-# (`Nitro._serve_h1`), for bench/spike_server/stream_bench.sh (#1021 step 4).
+# The two bodies the spike answered 500, for bench/spike_server/stream_bench.sh (#1021 step 4), served
+# by `serve`. Since #1021 step 9 `serve` is Nitro's own HTTP/1.1 loop and `MODE=h1` is the same server;
+# on a checkout before it, `serve` is HTTP.jl's and `h1` the loop (`_serve_h1`).
 #
 #   MODE=serve|h1 PORT=18750 FILES=<dir> julia --project=bench --threads=8,1 bench/spike_server/stream_server.jl
 #
@@ -41,7 +42,7 @@ urlpatterns(app, "",
     path("/plaintext", req -> Res.send("Hello, World!"); method = "GET"))
 staticfiles(app, FILES, "files"; stream_threshold = 1024 * 1024)
 
-serve_fn = MODE == "h1" ? Nitro._serve_h1 : serve
+serve_fn = MODE == "h1" && isdefined(Nitro, :_serve_h1) ? getfield(Nitro, :_serve_h1) : serve
 serve_fn(app; host = "127.0.0.1", port = PORT, async = true, show_banner = false, access_log = nothing)
 @info "stream_server ready" mode = MODE port = PORT threads = (Threads.nthreads(:default), Threads.nthreads(:interactive))
 wait(Timer(typemax(Int32)))

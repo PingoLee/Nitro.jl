@@ -1,6 +1,8 @@
-# A WebSocket echo server for bench/spike_server/ws_bench.sh (#1021 step 5): `MODE=serve` runs
-# `serve` (HTTP.jl's listener), `MODE=h1` Nitro's own HTTP/1.1 loop (`Nitro._serve_h1`). Both hand
-# the handler a `Nitro.WebSocket`. Stops on SIGTERM.
+# A WebSocket echo server for bench/spike_server/ws_bench.sh (#1021 step 5). `MODE=serve` and
+# `MODE=h1` both run `serve`, which is Nitro's own HTTP/1.1 loop since #1021 step 9 (until then
+# `serve` was HTTP.jl's listener and `h1` the loop); `h1` stays so the harness keeps its sides.
+# Against HTTP.jl, serve this script from a checkout before step 9 (ws_bench.sh's `BASE_ROOT`).
+# The handler gets a `Nitro.WebSocket`. Stops on SIGTERM.
 using Nitro
 
 const MODE = get(ENV, "MODE", "serve")
@@ -19,5 +21,5 @@ end
 
 app = App()
 urlpatterns(app, "", path("/ws", echo; method = "WEBSOCKET"), path("/plaintext", req -> "ok"; method = "GET"))
-start = MODE == "h1" ? Nitro._serve_h1 : MODE == "serve" ? Nitro.serve : error("MODE=$MODE")
+start = MODE == "h1" ? Nitro.serve : MODE == "serve" ? Nitro.serve : error("MODE=$MODE")
 start(app; host = "127.0.0.1", port = PORT, show_banner = false, access_log = nothing, show_errors = false)
