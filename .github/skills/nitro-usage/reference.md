@@ -416,7 +416,7 @@ call above takes; several can coexist, and each test builds its own.
 requests get up to `timeout` seconds (default 10, or `serve(shutdown_timeout=…)`), then whatever is
 left is force-closed. From the moment `terminate` is entered, before any shutdown hook runs, every
 in-flight request reads `cancel_reason(req) === :shutdown` (#466), so a handler that polls it can
-finish inside the drain. Long-lived WebSocket/SSE/STREAM handlers hold their connection for their
+finish inside the drain. Long-lived WebSocket/SSE/`Res.stream` handlers hold their connection for their
 whole lifetime and are therefore always cut at the timeout unless they stop themselves: poll
 `cancel_requested(req)` where `req` is in hand, or notify them from a `LifecycleMiddleware`'s
 `on_shutdown`, which runs before the drain. A `LifecycleMiddleware`'s `on_stopped` runs after it,

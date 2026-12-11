@@ -722,8 +722,8 @@ Three changes, plus the app-context field §3.6 left:
 
 - **The contract boundary.** `compose` returns `ResponseBoundary(chain)` (src/routerhof.jl). Its
   call returns `chain(req)` if that is an `HTTP.Response`. Otherwise it answers: whatever a
-  handler returns once it has written on the stream (a `STREAM` or WebSocket route under
-  `serialize = false`) becomes a placeholder `200`, which the transport never writes. Anything else
+  handler returns once it has taken the connection (a WebSocket route under
+  `serialize = false`; a `STREAM` route too, until #1021 step 6 removed them) becomes a placeholder `200`, which the transport never writes. Anything else
   is a `500`, logged with the value's type and the route pattern, never the value (#613). The whole
   pipeline `setupmiddleware` builds now infers `HTTP.Response`, for both values of `serialize`.
 - **The body dispatch.** `Types.with_response(f, resp, args...)` (src/routeendpoint.jl) is a
@@ -757,8 +757,9 @@ Three changes, plus the app-context field §3.6 left:
 | `HTTP.EmptyBody` | `HTTP.Response(status)`, the default `404`/`405` |
 | `HTTP.BytesBody{Vector{UInt8}}` | `Res.file(req, path)` |
 | `HTTP.BytesBody{SubArray{…}}` | `Res.file(req, path)` answering a `Range` request (`206`) |
-| `HTTP._SeekableResponseBody{IOStream}` | `Res.file(req, path; stream = true)`, a file over 8 MiB, a mount's file over its threshold. A private HTTP.jl type, canaried in `test/http_internals_contract_tests.jl` |
+| `Nitro.Res.SeekableFileBody{IOStream}` | `Res.file(req, path; stream = true)`, a file over 8 MiB, a mount's file over its threshold (Nitro's own since #1021 step 4) |
 | `HTTP.SSEStream` | `Res.sse` |
+| `Nitro.Res.ByteStream` | `Res.stream` (#1021 step 6) |
 
 **Where the boundary sits, and the candidates measured.**
 

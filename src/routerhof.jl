@@ -696,8 +696,8 @@ once here, they see `HTTP.Response` rather than `Any`, which is what lets `julia
 JIT resolve their calls (docs/design/juliac-trim.md §3.7).
 
 What breaks the contract is answered here, not passed on:
-- Whatever a handler returns once it has written its response on the stream (a `STREAM` or
-  WebSocket route under `serialize = false`: usually `nothing`, or what its last `write`
+- Whatever a handler returns once it has taken the connection (a WebSocket route under
+  `serialize = false`: usually `nothing`, or what its last `write`
   returned) becomes a placeholder `200`, the response the serializer would have made of it. The
   transport writes nothing for a started response, so the client never sees it.
 - Anything else is a `500`, logged with the value's type and the route, never the value (#613).

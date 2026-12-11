@@ -11,7 +11,7 @@ using Sockets
 using Suppressor
 
 import Nitro: PACKAGE_DIR, App, Nullable, HOFRouter
-import Nitro: GET, POST, PUT, DELETE, PATCH, STREAM, WEBSOCKET
+import Nitro: GET, POST, PUT, DELETE, PATCH, WEBSOCKET
 
 export HOST
 export values_present, value_absent, value_count, has_property

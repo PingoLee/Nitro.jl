@@ -477,7 +477,7 @@ traversal = HTTP.Request("GET", "/../etc/passwd")
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/swap", () -> "ok"))
-urlpatterns(app, "", path("/swap", (stream::HTTP.Stream) -> nothing; method = "STREAM"))
+urlpatterns(app, "", path("/swap", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"))
 head = HTTP.Request("HEAD", "/swap")
 @test internalrequest(app, head).status == 405
 @test route_missed(head)                     # (unpatched: false -- a leaf answered)

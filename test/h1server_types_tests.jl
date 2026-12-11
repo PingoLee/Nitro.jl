@@ -48,7 +48,7 @@ C, R, O = NC.H1Conn, NC._H1Request, NC.H1Options
 # that is not a response. A streamed file (Nitro's `SeekableFileBody`) and an SSE stream are written
 # over the connection since #1021 step 4 (`_h1_send_streamed!`), still with no dynamic call.
 for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
-          T.StreamedFileBody, HTTP.SSEStream)
+          T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
     @test (B, dynamic_calls(NC._h1_send!, (HTTP.Response{B}, C, R, O))) == (B, String[])
 end
 @test isempty(dynamic_calls(NC._h1_send!, (Nothing, C, R, O)))
@@ -60,13 +60,13 @@ end
 # each behind the check that a method compiles for the signature (a drifted one fails, not passes).
 compiles(f, types) = length(code_typed(f, types)) == 1
 @test T.StreamedFileBody === NC.Res.SeekableFileBody{IOStream}
-for B in (T.StreamedFileBody, HTTP.SSEStream)
+for B in (T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
     @test compiles(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))
     @test (B, dynamic_calls(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))) == (B, String[])
     @test compiles(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))
     @test (B, dynamic_calls(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))) == (B, String[])
 end
-for B in (String, T.StreamedFileBody, HTTP.SSEStream)
+for B in (String, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
     @test compiles(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))
     @test (B, dynamic_calls(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))) == (B, String[])
 end
@@ -113,7 +113,7 @@ for Q in (T.EmptyRequest, T.BytesRequest)
     @test (Q, dynamic_calls(NC._h1_run_request!, (S, C, Q, R, L))) == (Q, String[])
 end
 for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
-          T.StreamedFileBody, HTTP.SSEStream)
+          T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
     @test (B, dynamic_calls(NC._h1_send_admitted!, (HTTP.Response{B}, C, R, O, NC._Admission))) == (B, String[])
 end
 # The request's admission, body and hand-off, and the two refusals before the middleware chain.

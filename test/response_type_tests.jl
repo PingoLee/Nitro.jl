@@ -124,27 +124,6 @@ end
         end
     end
 end
-
-@testset "serialize = false: what a STREAM handler returns after writing is not an error" begin
-    # The handler writes its own response and returns `nothing`, or what its last `write`
-    # returned. Under the access log (on by default) that value used to reach `response.status`:
-    # the client lost the connection mid-response and the server logged an error.
-    raw(ret) = function (stream::HTTP.Stream)
-        HTTP.setheader(stream, "Content-Type" => "text/plain")
-        HTTP.startwrite(stream)
-        n = write(stream, "chunk")
-        return ret ? n : nothing
-    end
-    for access_log in (true, false), ret in (false, true)
-        app = App()
-        urlpatterns(app, "", path("/x", raw(ret); method = "STREAM"))
-        serving(app; serialize = false, access_log) do r, logs
-            @test r.status == 200
-            @test String(r.body) == "chunk"
-            @test isempty(logs)
-        end
-    end
-end
 end
 
 @testitem "Types.with_response — every body Nitro builds takes a static branch" tags=[:core, :middleware] setup=[NitroCommon] begin
@@ -160,7 +139,7 @@ using Nitro
 
 const T = Nitro.Core.Types
 const LISTED = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream)
+                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
 
 # Whether `with_response(f, ::HTTP.Response{B})` compiles to the fallback's call.
 function reaches_fallback(f, B)
@@ -194,7 +173,7 @@ end
     built = Any[
         Res.send("x"), Res.json(Dict("a" => 1)), Res.json(UInt8[0x7b, 0x7d]), Res.html("<p>"),
         Res.status(204), Res.redirect("/"), Res.file(file), Res.file(req, file), Res.file(ranged, file),
-        Res.file(req, file; stream = true), Res.file(ranged, file; stream = true), Res.sse(),
+        Res.file(req, file; stream = true), Res.file(ranged, file; stream = true), Res.sse(), Res.stream(),
         Nitro.Core.format_response("x"), Nitro.Core.format_response(Dict("a" => 1)),
         HTTP.Response(404), HTTP.Response(200, "x"),
         # A `loadfile` that returns some other byte array or string (#741's review).
@@ -211,7 +190,7 @@ end
         end
     finally
         for r in built
-            r.body isa Union{T.StreamedFileBody, HTTP.SSEStream} && HTTP.body_close!(r.body)
+            r.body isa Union{T.StreamedFileBody, HTTP.SSEStream, T.StreamBody} && HTTP.body_close!(r.body)
         end
     end
 end
@@ -273,7 +252,7 @@ const T = Nitro.Core.Types
 const S = HTTP.Stream{false, HTTP.Request{HTTP.EmptyBody}}
 const A = T.Nullable{Nitro.Core._Admission}
 for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-          HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream)
+          HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
     @test isempty(dynamic_calls(Nitro.Core._send_response!, (HTTP.Response{B}, S, HTTP.Request{HTTP.EmptyBody}, A)))
 end
 # A pipeline value that is not a response (the transport answers it with an empty `200`).
@@ -296,7 +275,7 @@ const M = Nitro.Core.Middleware
 const T = Nitro.Core.Types
 const R = HTTP.Request{HTTP.EmptyBody}
 const LISTED = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream)
+                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
 
 @testset "no dynamic call on the typed paths" begin
     cors = Cors(allowed_origins = ["https://a.example"])(req -> Res.send("x"))

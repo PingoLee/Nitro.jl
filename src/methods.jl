@@ -183,8 +183,8 @@ is explicit introspection, not accidental disclosure.)
   live. A request holds its slot while its body is read, its handler runs, and its response is
   written to the socket — including a streamed `Res.file`, which is sent in chunks but holds its
   slot until the last one is written. A response with no length (`Res.sse`) gives the slot back
-  once it starts streaming. A `STREAM` handler holds its slot for its whole lifetime, and so does
-  a WebSocket unless `max_upgraded_connections` is set. A request refused **413** over
+  once it starts streaming, as does a `Res.stream` response. A WebSocket holds its slot for its
+  whole lifetime unless `max_upgraded_connections` is set. A request refused **413** over
   `max_body_bytes` gives its slot back as soon as it is refused, before Nitro reads and discards
   any of the rest of its body (up to 2 MiB, none when it declares more than about 3 MiB) and
   writes the `413`.
@@ -205,8 +205,8 @@ is explicit introspection, not accidental disclosure.)
   the route's handler, that refusal comes after the middleware chain: it gets an access-log line,
   and a request auth refuses never takes a slot. The budget also bounds the per-socket reader
   tasks HTTP.jl starts; it bounds how many sockets are open, not the memory each one holds. A
-  `STREAM` handler is not a WebSocket and keeps its request slot, and so does a handshake that
-  carried a request body, which stays reachable for the socket's life. Throws with a custom
+  handshake that carried a request body keeps its request slot, since the body stays reachable for
+  the socket's life. Throws with a custom
   `handler`.
 - `handler_timeout=nothing`: seconds a request's handler may run before `cancel_reason(req)` reads
   **`:timeout`** (#661). `nothing` means no deadline, and then nothing about it runs per request:
@@ -936,7 +936,7 @@ per pool for leased connections, and `AccessLog`'s up to 5 seconds for its write
 buffered records, the drain's included, to its sink. All three are consecutive, so size them
 together against a container's stop grace period.
 
-**Long-lived connections are always cut at the timeout.** A WebSocket, SSE, or STREAM handler
+**Long-lived connections are always cut at the timeout.** A WebSocket, SSE, or `Res.stream` handler
 holds its connection for its whole lifetime, so the drain can never wait it out. If such a
 handler has to finish cleanly, give it a shutdown signal of its own — an `Event` or `Channel`
 notified from a `LifecycleMiddleware`'s `on_shutdown`, which runs *before* the drain begins.

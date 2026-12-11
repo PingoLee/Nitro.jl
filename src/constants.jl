@@ -7,7 +7,7 @@ using Base.ScopedValues: ScopedValue
 export PACKAGE_DIR,
     GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS, CONNECT, TRACE,
     HTTP_METHODS,
-    WEBSOCKET, STREAM,
+    WEBSOCKET,
     SPECIAL_METHODS, METHOD_ALIASES, TYPE_ALIASES,
     SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_READ_HEADER_TIMEOUT_SECONDS, DEFAULT_IDLE_TIMEOUT_SECONDS,
@@ -32,19 +32,16 @@ const HTTP_METHODS :: Set{String} = Set([GET, POST, PUT, DELETE, PATCH, HEAD, OP
 
 # Special Methods
 const WEBSOCKET :: String = "WEBSOCKET"
-const STREAM    :: String = "STREAM"
 
-const SPECIAL_METHODS :: Set{String} = Set([WEBSOCKET, STREAM])
+const SPECIAL_METHODS :: Set{String} = Set([WEBSOCKET])
 
 # Sepcial Method Aliases
 const METHOD_ALIASES :: Dict{String,String} = Dict(
-    WEBSOCKET   => GET,
-    STREAM      => GET
+    WEBSOCKET   => GET
 )
 
 const TYPE_ALIASES :: Dict{String, Type} = Dict(
-    WEBSOCKET   => WebSocket,
-    STREAM      => HTTP.Stream
+    WEBSOCKET   => WebSocket
 )
 
 """

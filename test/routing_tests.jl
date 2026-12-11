@@ -851,22 +851,18 @@ end
     )
 end
 
-@testset "STREAM and WEBSOCKET routes get no HEAD" begin
+@testset "WEBSOCKET routes get no HEAD" begin
     ctx = App()
     urlpatterns(ctx, "",
-        path("/stream", (stream::HTTP.Stream) -> nothing; method = "STREAM"),
         path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"),
     )
-    @test leaf(ctx, "GET", "/stream") isa Function
-    @test leaf(ctx, "HEAD", "/stream") === missing
     @test leaf(ctx, "HEAD", "/ws") === missing
     # And a GET that does not ask to upgrade is a 426, not the handler's old `200 "false"` (#384).
     @test internalrequest(ctx, HTTP.Request("GET", "/ws")).status == 426
 
-    # Re-registering a GET path as STREAM or WEBSOCKET (Revise, a re-run `urlpatterns`) replaces
-    # the GET leaf. The auto-HEAD it left behind must not keep serving the old GET handler.
-    for (method, handler) in (("STREAM", (stream::HTTP.Stream) -> nothing),
-                              ("WEBSOCKET", (ws::Nitro.WebSocket) -> nothing))
+    # Re-registering a GET path as WEBSOCKET (Revise, a re-run `urlpatterns`) replaces the GET
+    # leaf. The auto-HEAD it left behind must not keep serving the old GET handler.
+    for (method, handler) in (("WEBSOCKET", (ws::Nitro.WebSocket) -> nothing),)
         ctx = App()
         urlpatterns(ctx, "", path("/swap", seen_method))
         @test head(ctx, "/swap").status == 200
@@ -983,25 +979,17 @@ end
     @test allow(send(ctx, "GET", "/dav")) == "PROPFIND"
 end
 
-@testset "a STREAM route lists GET and POST, and no HEAD" begin
-    ctx = App()
-    urlpatterns(ctx, "", path("/stream", (stream::HTTP.Stream) -> nothing; method = "STREAM"))
-    r = send(ctx, "PUT", "/stream")
-    @test r.status == 405
-    @test allow(r) == "GET, POST"
-end
-
 @testset "a retired auto-HEAD answers 405 with Allow, and is not in it" begin
-    # A STREAM route replacing a GET leaves a HEAD leaf behind that refuses HEAD (#277). The router
-    # resolves HEAD to that leaf, so HEAD must be left out of the list by hand.
+    # A WEBSOCKET route replacing a GET leaves a HEAD leaf behind that refuses HEAD (#277). The
+    # router resolves HEAD to that leaf, so HEAD must be left out of the list by hand.
     ctx = App()
     urlpatterns(ctx, "", path("/swap", ok))
-    urlpatterns(ctx, "", path("/swap", (stream::HTTP.Stream) -> nothing; method = "STREAM"))
+    urlpatterns(ctx, "", path("/swap", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"))
     @test leaf(ctx, "HEAD", "/swap") isa RetiredHeadHandler
     r = send(ctx, "HEAD", "/swap")
     @test r.status == 405
-    @test allow(r) == "GET, POST"
-    @test allow(send(ctx, "PUT", "/swap")) == "GET, POST"
+    @test allow(r) == "GET"
+    @test allow(send(ctx, "PUT", "/swap")) == "GET"
 end
 
 @testset "a path matched by an exact and a variable route lists both" begin
@@ -1082,12 +1070,12 @@ end
 @testset "a retired auto-HEAD answers with the app's own method_not_allowed" begin
     ctx = App(method_not_allowed = HTTP.Response(405, "custom 405"))
     urlpatterns(ctx, "", path("/swap", ok))
-    urlpatterns(ctx, "", path("/swap", (stream::HTTP.Stream) -> nothing; method = "STREAM"))
+    urlpatterns(ctx, "", path("/swap", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"))
     @test leaf(ctx, "HEAD", "/swap") isa RetiredHeadHandler
     r = send(ctx, "HEAD", "/swap")
     @test r.status == 405
     @test text(r) == "custom 405"
-    @test allow(r) == "GET, POST"
+    @test allow(r) == "GET"
 end
 
 @testset "a custom not_found answers every true miss, and the defaults are bare (#625)" begin

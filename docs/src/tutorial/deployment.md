@@ -567,9 +567,9 @@ before its body is read, and its connection is then closed. A request holds its 
 body is read, its handler runs and its response is written to the socket. That includes a streamed
 `Res.file`: it is sent in 64 KiB chunks, so it holds one chunk of memory rather than the file, but
 it keeps its slot until the last chunk is written — a slow client downloading a large file holds a
-slot for the whole transfer. Only a response with no length — `Res.sse` — gives its slot back once
-it starts streaming, because it has no end the server controls and can stay open for hours. A
-`STREAM` handler holds its slot for its whole lifetime, so leave room for those in the number.
+slot for the whole transfer. Only a response with no length — `Res.sse` and `Res.stream` — gives its
+slot back once it starts streaming, because it has no end the server controls and can stay open for
+hours.
 
 A request whose body is over `max_body_bytes` gives its slot back as soon as it is refused, so it
 holds no slot while Nitro discards the rest of its body. Before answering `413`, Nitro
@@ -596,9 +596,7 @@ and gives its request slot back once the `101` is sent — the split ASP.NET Cor
 between `MaxConcurrentConnections` and `MaxConcurrentUpgradedConnections`. When the budget is full
 the upgrade is answered `503` with `Retry-After: 1`, and no `101`. That refusal comes from the
 route's handler, after your middleware, so it appears in the access log and a request your auth
-refuses never takes a slot. A `STREAM` handler is not an upgrade and stays on the request cap: it
-has no moment at which it turns from a request into a long-lived connection. Nor does a handshake
-that carried a request body: the body stays reachable from the handler for the socket's life, so
+refuses never takes a slot. A handshake that carried a request body is the exception: the body stays reachable from the handler for the socket's life, so
 that socket keeps its request slot as well.
 
 The budget bounds how many sockets are open, not what each one holds. An idle socket costs little,

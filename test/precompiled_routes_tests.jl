@@ -49,7 +49,7 @@ using Test
 using Nitro
 using Nitro: App
 
-# GET (with its auto-HEAD), a STREAM route that replaces a GET (leaving a retired HEAD), a "*"
+# GET (with its auto-HEAD), a WEBSOCKET route that replaces a GET (leaving a retired HEAD), a "*"
 # route, a route with middleware, a converter route and a static mount: every one is a
 # signature that applies, so the answer is `true`, and nothing is called.
 calls = Ref(0)
@@ -63,7 +63,7 @@ urlpatterns(app, "",
     path("/items/<int:id>", (req, id::Int) -> (calls[] += 1; "item"); method = "GET"))
 urlpatterns(app, "", path("/live", req -> (calls[] += 1; "get first"); method = "GET"))
 Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do        # the replacement warns
-    urlpatterns(app, "", path("/live", (req) -> (calls[] += 1; nothing); method = "STREAM"))
+    urlpatterns(app, "", path("/live", (ws) -> (calls[] += 1; nothing); method = "WEBSOCKET"))
 end
 staticfiles(app, dir, "static")
 @test Nitro.precompile_routes(app) === true

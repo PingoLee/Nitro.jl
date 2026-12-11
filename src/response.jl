@@ -673,13 +673,11 @@ A response that carries no body — a `HEAD` request, or a `status` of 1xx, 204 
 head only. Nitro closes the stream without reading it, so a producer that checks `isopen(events)`
 stops at its next check.
 
-# Why this is a `Res` builder and not a `STREAM` route
+# A real response
 
-A `method = "STREAM"` handler writes on the raw `HTTP.Stream`, which sets `response_started` — so
-Nitro's stream handler discards whatever the middleware chain returned, and `Cors`,
-`SecurityHeaders` and a session `Set-Cookie` are all silently dropped. `Res.sse` returns an
-ordinary `HTTP.Response`, so the whole chain applies to an event stream exactly as it does to JSON.
-Prefer this; reach for `STREAM` only when you need to control the response head yourself.
+`Res.sse` returns an ordinary `HTTP.Response`, so the whole middleware chain applies to an event
+stream exactly as it does to JSON: `Cors`, `SecurityHeaders` and a session `Set-Cookie` are all
+there. For a byte stream without the event framing, use [`stream`](@ref).
 
 # Pacing, and what `max_len` does not cover
 
@@ -754,10 +752,164 @@ function sse(producer::Function; status::Int=200, headers::Vector=NO_HEADERS,
     return response
 end
 
-"""
-    pause(events::HTTP.SSEStream, seconds::Real) -> Bool
+# ── Res.stream: a response whose body a producer writes (#1021 step 6) ──────────────────────────
 
-Wait between two events of an [`sse`](@ref) stream. Parks until `seconds` pass or the server run
+"""
+    STREAM_MAX_WRITE_BYTES
+
+The default `max_len` of [`stream`](@ref): the most one `write` to its body may carry, 16 MiB.
+"""
+const STREAM_MAX_WRITE_BYTES = 16 * 1024 * 1024
+
+"""
+    Res.ByteStream
+
+The body of a [`stream`](@ref) response: what its producer writes to. `write(body, bytes)` (or a
+string) queues bytes for the client, `isopen(body)` says whether the client can still receive them,
+and `close(body)` ends the response. Its fields are not API.
+
+Like `Res.sse`'s `SSEStream`, without the event framing. The bytes the client has not read yet are
+bounded: past four times `max_len`, and never under 16 MiB, the next `write` closes the body and
+throws `IOError`, as it does once the client has gone.
+"""
+mutable struct ByteStream <: HTTP.AbstractBody
+    const buffer::Base.BufferStream
+    const lock::ReentrantLock
+    const max_len::Int
+end
+
+function ByteStream(; max_len::Integer = STREAM_MAX_WRITE_BYTES)
+    max_len > 0 || throw(ArgumentError("max_len must be > 0"))
+    return ByteStream(Base.BufferStream(), ReentrantLock(), Int(max_len))
+end
+
+Base.isopen(body::ByteStream)::Bool = isopen(body.buffer)
+Base.close(body::ByteStream) = (close(body.buffer); nothing)
+Base.flush(::ByteStream) = nothing
+HTTP.body_closed(body::ByteStream)::Bool = !isopen(body)
+HTTP.body_close!(body::ByteStream) = (close(body); nothing)
+
+# As `SSEStream`'s: return as soon as any bytes are queued, so a write reaches the client at once,
+# and `0` once the body is closed and drained, which ends the response.
+function HTTP.body_read!(body::ByteStream, dst::Vector{UInt8})::Int
+    isempty(dst) && return 0
+    buf = body.buffer
+    eof(buf) && return 0
+    return readbytes!(buf, dst, min(bytesavailable(buf), length(dst)))
+end
+
+function Base.write(body::ByteStream, bytes::AbstractVector{UInt8})::Int
+    n = length(bytes)
+    n <= body.max_len || throw(ArgumentError("Res.stream: one write of $(n) bytes exceeds max_len"))
+    return lock(body.lock) do
+        isopen(body.buffer) || throw(Base.IOError("Res.stream: the stream is closed", 0))
+        # A client that stops reading must not make the server keep every write.
+        waiting = bytesavailable(body.buffer)
+        cap = body.max_len > typemax(Int) ÷ 4 ? typemax(Int) : 4 * body.max_len
+        if waiting + n > max(cap, STREAM_MAX_WRITE_BYTES)
+            close(body.buffer)
+            throw(Base.IOError("Res.stream client is not reading: $(waiting) bytes are waiting", 0))
+        end
+        write(body.buffer, bytes)
+    end
+end
+Base.write(body::ByteStream, s::Union{String, SubString{String}})::Int = write(body, codeunits(s))
+Base.write(body::ByteStream, b::UInt8)::Int = write(body, UInt8[b])
+
+# Run a `Res.stream` producer on its own task and close the body when it finishes: closing is what
+# ends the response, as for `Res.sse` (`_run_sse_producer`, whose reasoning this follows line for
+# line: a producer woken by the process's exit and a write that failed because the stream was
+# closed are not failures; anything else is logged once, without the bytes).
+function _run_stream_producer(producer::Function, body::ByteStream)
+    try
+        producer(body)
+    catch err
+        err isa InterruptException && rethrow()
+        process_exiting() && return nothing
+        if !isopen(body) && _is_closed_stream_error(err)
+            @debug "Nitro.Res.stream: producer stopped because the stream was closed" exception=loggable(err)
+            return nothing
+        end
+        @error "Nitro.Res.stream: the producer failed" exception=(loggable(err), catch_backtrace())
+    finally
+        HTTP.body_close!(body)
+    end
+    return nothing
+end
+
+"""
+    stream(producer; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> HTTP.Response
+    stream(; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> HTTP.Response
+
+A response whose body a producer writes as it goes: `Res.sse` without the event framing, for any
+byte stream (a large export written row by row, a log tail, a custom framing). The producer runs on
+a task of its own with the body, a [`ByteStream`](@ref), and the response ends when it returns:
+
+```julia
+function export_rows(req)
+    return Res.stream(; headers = ["Content-Type" => "text/csv"]) do body
+        write(body, "id,name\n")
+        for row in rows()
+            isopen(body) || break                 # the client left
+            write(body, string(row.id, ',', row.name, '\n'))
+        end
+    end
+end
+
+path("/export.csv", export_rows; method = "GET")
+```
+
+**It is an ordinary `HTTP.Response`**, so the whole middleware chain applies to it as to JSON:
+`Cors`, `SecurityHeaders`, a session's `Set-Cookie` and the access log all see it. This is what
+replaced `method = "STREAM"` routes, whose handlers wrote on the raw connection and lost every
+header the chain adds.
+
+- **Headers:** `Content-Type` defaults to `application/octet-stream` and `Cache-Control` to
+  `no-cache`, and `X-Accel-Buffering: no` asks nginx not to buffer it. Caller `headers` apply last.
+- **Framing:** chunked over HTTP/1.1, one chunk per read of what the producer has written; to an
+  HTTP/1.0 client, the bytes as they come, and the connection closes at the end.
+- **`write_timeout`:** `serve(write_timeout = …)` bounds each socket write, so a client that stops
+  reading is cut, and the producer's next `write` throws `IOError`.
+- **A client that leaves** closes the body: `isopen(body)` turns `false`, and the next `write`
+  throws `IOError`, which ends the producer quietly. A producer that is idle (parked in `sleep`)
+  notices only at its next write or check; wait with [`Res.pause`](@ref pause) instead.
+- **Shutdown:** a live stream is cut at `serve(shutdown_timeout = …)`. `Res.pause(body, s)` wakes
+  at once when `terminate` begins, so a paced producer ends with the server run.
+- **A producer that throws** closes the body, which ends the response where it stands: the head
+  and whatever it wrote (as for `Res.sse`). The failure is logged once, without the bytes. To
+  answer an error status, decide it in the handler, before returning `Res.stream`.
+- **`max_len`** caps one `write`; the bytes the client has not read are bounded at four times
+  that, and never under 16 MiB.
+- A `HEAD` request, or a `status` of 1xx, 204 or 304, sends the head only, and the body is closed
+  without being read.
+
+The argument-less form returns the response with the body open, for a caller that owns the
+producing task itself; closing the body is then **your** responsibility.
+"""
+function stream(; status::Int = 200, headers::Vector = NO_HEADERS, max_len::Integer = STREAM_MAX_WRITE_BYTES)
+    h = HTTP.Headers()
+    HTTP.setheader(h, "Content-Type" => "application/octet-stream")
+    HTTP.setheader(h, "Cache-Control" => "no-cache")
+    HTTP.setheader(h, "X-Accel-Buffering" => "no")
+    apply_headers!(h, headers)
+    response = HTTP.Response(status, ByteStream(; max_len = max_len); headers = h, content_length = Int64(-1))
+    return response
+end
+
+function stream(producer::Function; status::Int = 200, headers::Vector = NO_HEADERS,
+                max_len::Integer = STREAM_MAX_WRITE_BYTES)
+    response = stream(; status = status, headers = headers, max_len = max_len)
+    body = response.body::ByteStream
+    # Spawned, not sticky, as `Res.sse`'s producer is.
+    errormonitor(Threads.@spawn _run_stream_producer(producer, body))
+    return response
+end
+
+"""
+    pause(events, seconds::Real) -> Bool
+
+Wait between two writes of an [`sse`](@ref) or a [`stream`](@ref) producer (`events` is its
+`SSEStream` or its `ByteStream`). Parks until `seconds` pass or the server run
 that served the request starts shutting down, whichever comes first. It returns `true` if the
 producer should go on, and `false` if the stream is closed or `terminate` has begun. A producer loop
 is therefore one line:
@@ -789,7 +941,7 @@ around it.
 `seconds` must be finite and non-negative; anything else is an `ArgumentError`. `0` returns at once
 with the same answer.
 """
-function pause(events::HTTP.SSEStream, seconds::Real)::Bool
+function pause(events::Union{HTTP.SSEStream, ByteStream}, seconds::Real)::Bool
     s = Float64(seconds)
     (isfinite(s) && s >= 0) ||
         throw(ArgumentError("Res.pause: `seconds` must be finite and non-negative, got $(seconds)"))

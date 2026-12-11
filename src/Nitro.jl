@@ -43,13 +43,11 @@ using .Auth
 include("Workers.jl")
 using .Workers
 
-import HTTP: Request, Response, Stream, queryparams
-# HTTP.jl v2 no longer exports the stream write primitives (`startwrite`/`closewrite`) at
-# the top level the way v1 did; re-export them (with the read side) so Nitro STREAM/SSE
-# handlers can call them unqualified, as before.
-import HTTP: startread, startwrite, closeread, closewrite
+import HTTP: Request, Response, queryparams
+# `HTTP.Stream` and its write primitives (`startwrite`/`closewrite` and the read side) are no longer
+# re-exported: they were for `method = "STREAM"` handlers, which `Res.stream` replaced (#1021 step 6).
 # `SSEEvent` is the value `Res.sse`'s producer writes, so it has to be reachable without
-# qualifying HTTP — same reasoning as `Request`/`Response`/`Stream` above. `SSEStream` and
+# qualifying HTTP — same reasoning as `Request`/`Response` above. `SSEStream` and
 # `sse_stream` are NOT re-exported: the stream arrives as an argument to the producer, and
 # building the response is `Res.sse`'s job.
 import HTTP: SSEEvent
@@ -108,10 +106,9 @@ export  # The application handle
         # Auth module
         Auth,
         # Common HTTP Types
-        Request, Response, Stream, WebSocket, WebSocketError, queryparams,
-        # Streaming primitives (re-exported from HTTP for STREAM/SSE handlers).
+        Request, Response, WebSocket, WebSocketError, queryparams,
         # `SSEEvent` is what a `Res.sse` producer writes; the builder itself is `Res.sse`.
-        startread, startwrite, closeread, closewrite, SSEEvent,
+        SSEEvent,
         # Context Types and methods
         Context,
         # Django-style Routing (THE routing API)
