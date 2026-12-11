@@ -99,9 +99,9 @@ is explicit introspection, not accidental disclosure.)
 - `host="127.0.0.1"`, `port=8080`: listen address. Keep `host` on loopback when a
   reverse proxy terminates TLS in front of Nitro. The listener is plaintext **HTTP/1.x only**
   (#375): a client that opens with the cleartext HTTP/2 (h2c) preface is answered
-  `505 HTTP Version Not Supported` and disconnected, and `allow_h2c = true` is refused with an
-  `ArgumentError` (`allow_h2c = false` is accepted, and changes nothing). Put HTTP/2 and TLS at
-  the proxy, and have it speak HTTP/1.1 upstream.
+  `505 HTTP Version Not Supported` and disconnected. There is no keyword to change that:
+  HTTP.jl's `allow_h2c` is refused with an `ArgumentError`, whatever its value (#1037). Put
+  HTTP/2 and TLS at the proxy, and have it speak HTTP/1.1 upstream.
 - `async=false`: when `true`, return the running server instead of blocking.
 - Every request runs on its own `Threads.@spawn` task in Julia's default thread pool; there is
   no option to turn it off (#525). This is what lets `--threads` reach your handlers: Nitro's

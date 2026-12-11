@@ -96,18 +96,26 @@ end
     @test isnothing(ctx.service.server[])
 end
 
-@testset "`allow_h2c = true` is refused at the call, before anything starts" begin
-    # `allow_h2c = true` asks for HTTP/2, which Nitro does not serve; `false` is accepted and
-    # changes nothing.
+@testset "`allow_h2c` is refused at the call, whatever its value, before anything starts (#1037)" begin
+    # It was HTTP.jl's keyword (#375). Nitro's loop never speaks h2c, so `true` asked for something
+    # Nitro does not do and `false` changed nothing; both are refused by name.
     ctx = _h2c_context()
-    @test_throws "allow_h2c" _serve(ctx, get_free_port(); allow_h2c = true)
-    @test isnothing(ctx.service.server[])
-    @test_throws "allow_h2c" _serve(ctx, get_free_port(); allow_h2c = 1)
-    @test isnothing(ctx.service.server[])
+    for v in (true, false, 1)
+        err = try
+            _serve(ctx, get_free_port(); allow_h2c = v)
+            nothing
+        catch e
+            e
+        end
+        isnothing(err) && Nitro.Core.terminate(ctx)   # a regression: stop what it started
+        @test err isa ArgumentError
+        @test occursin("no longer takes `allow_h2c`", sprint(showerror, err))
+        @test isnothing(ctx.service.server[])
+    end
 
-    # `false` says what Nitro does anyway, so it is accepted, and the server still refuses h2c.
+    # Without it, the server refuses h2c as before.
     port = get_free_port()
-    srv = _serve(ctx, port; allow_h2c = false)
+    srv = _serve(ctx, port)
     try
         @test srv isa Nitro.Core.H1Server
         @test startswith(raw_exchange(port, [H2_PREFACE]; limit = 10.0), "HTTP/1.1 505")

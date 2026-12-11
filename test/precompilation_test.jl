@@ -97,8 +97,13 @@ app = App()
 for refused in (:invokelatest, :queuesize, :readtimeout, :made_up_option, :handler)
     @test_throws "`$refused`" Nitro.precompile_server(app; NamedTuple{(refused,)}((true,))...)
 end
+# `allow_h2c` too, by name and whatever its value (#1037): `false` was accepted until then.
+for v in (false, true)
+    @test_throws ArgumentError Nitro.precompile_server(app; allow_h2c = v)
+    @test_throws "no longer takes `allow_h2c`" Nitro.precompile_server(app; allow_h2c = v)
+end
 @test Nitro.precompile_server(app; reuseaddr = true, read_header_timeout = 1, read_timeout = 2,
-                              idle_timeout = 3, write_timeout_ns = 4, allow_h2c = false) === true
+                              idle_timeout = 3, write_timeout_ns = 4) === true
 @test Base.ispublic(Nitro, :precompile_server)
 @test !Base.isexported(Nitro, :precompile_server)
 end
