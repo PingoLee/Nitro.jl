@@ -160,9 +160,11 @@ loop in the precompile workload (by signature, and a live loopback round trip ga
 1.13.4 and JuliaC 0.3.12: a workload adds code to the package image, never a call the verifier walks
 from an entry point. `app_spike.jl`, the same app on that loop, stayed at 6 too, and both trimmed
 apps answer 200, a keep-alive pair, 404 and a `Connection: close` request (closed after it).
-#1021 step 9 makes `serve` run that loop, so `app.jl` and `app_spike.jl` now build the same server;
-its recount is in step 9's PR and moves this paragraph if it differs (HTTP.jl's `_call_handler` row
-above has no code left to reach).
+#1021 step 9 makes `serve` run that loop, so `app.jl` and `app_spike.jl` now build the same server,
+and HTTP.jl's `_call_handler` wall above has no code left to reach. Rebuilt 2026-12-11 (Julia 1.13.4,
+JuliaC 0.3.12): the app is still 6 (4 rows in `_broadcast_lifecycle`, 2 in the pipeline's
+`ScopedValue` seed, the rows `app_spike` always had) and the probe 15, with the probe's answers
+unchanged and the trimmed app answering the same four requests as above.
 A change that moves either total updates this paragraph in the same PR. The weekly `Trim count`
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured
