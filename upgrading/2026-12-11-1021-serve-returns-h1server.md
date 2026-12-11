@@ -27,12 +27,13 @@ What keeps working on the handle:
 
 What does not: HTTP.jl's `Server` fields (`server.listener`, `server.handler`, `server.bound_address`,
 `server.conns`, …), `HTTP.forceclose(server)` (use `terminate(app)`, which force-closes what is left
-once `shutdown_timeout` passes), and dispatch on `::HTTP.Server`.
+once `shutdown_timeout` passes), and dispatch on `::HTTP.Server`. `Nitro.Server`, an alias of
+`HTTP.Server` that `Nitro.Core` exported (`Nitro` itself never did), is gone with it.
 
 ### How to find the calls to migrate
 
 ```bash
-rg -n 'HTTP\.(Server|forceclose)|\.(listener|bound_address|handler)\b' <app>/src <app>/test
+rg -n '(HTTP|Nitro|Core)\.(Server|forceclose)\b|\.(listener|bound_address|handler)\b' <app>/src <app>/test
 rg -n 'serve\(.*async *= *true' <app>/src <app>/test
 ```
 
