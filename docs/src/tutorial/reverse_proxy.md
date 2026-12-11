@@ -93,15 +93,16 @@ timeout if you lower it.
 measurable since Reseau 1.7. On a route that does no work, about 10% of throughput at the default
 thread layout.
 
-With both timeouts on, HTTP.jl re-arms a keep-alive connection's read deadline about three times
-per request. In Reseau 1.6, HTTP.jl's transport, each re-arm took the one lock of the poller
+With both timeouts on, the server re-arms a keep-alive connection's read deadline for each request
+(HTTP.jl's server, which `serve` ran until #1021, did it about three times per request). In Reseau
+1.6, the transport under both servers, each re-arm took the one lock of the poller
 thread that every socket in the process waits through, the database driver's included. With
 several threads busy that lock was contended, and every socket wait in the process got slower.
 Reseau 1.7, the version Nitro pins, gives the deadlines' time heap a lock of its own
 ([JuliaServices/Reseau.jl#238](https://github.com/JuliaServices/Reseau.jl/pull/238)).
 
 [#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6976393933) measured a
-Nitro server on 6 CPUs at `--threads=8,1`, with 50 clients and PormG on its Postgres.jl driver,
+Nitro server, then on HTTP.jl's server, on 6 CPUs at `--threads=8,1`, with 50 clients and PormG on its Postgres.jl driver,
 on both Reseau versions in one block. On a route making 20 queries, with Reseau 1.7.0, it served
 1,677 requests per second with both timeouts at their defaults and 1,676 with both set to 0. With
 Reseau 1.6.6 it served 1,467 against 1,686: the timeouts cost 13% there, and 10% for HTTP.jl
