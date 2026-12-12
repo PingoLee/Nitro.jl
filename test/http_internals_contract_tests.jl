@@ -25,6 +25,8 @@ import Sockets
 #       `TCP._write_rooted!` (#1021 step 2), and its bodyless-status rule, ported from HTTP.jl.
 #   • src/core/h1server.jl — `_h1_address_in_use` reads Reseau's `HostResolvers.OpError` around a
 #       bind's EADDRINUSE, so a taken port is HTTP.jl's public `AddressInUseError` (#1021 step 9).
+#   • test/h1server_tests.jl (test-only) — reads `SO_REUSEADDR` back from the loop's listening
+#       socket through Reseau's `TCP.Listener` fields and `SocketOps.get_sockopt_int` (#1040).
 #   • src/response.jl — `Res._new_response` (#446) builds every `Res` and `format_response`
 #       response through `HTTP.Response`'s positional FIELD constructor, skipping the keyword
 #       form's header normalize-and-copy. It depends on the field order and on storing what
@@ -430,6 +432,19 @@ end
     @test hasmethod(R.SocketOps.recv_from!,
                     Tuple{fieldtype(R.IOPoll.FD, :sysfd), Ptr{UInt8}, Csize_t, Cint})
     @test hasmethod(R.SocketOps.last_error, Tuple{})
+end
+
+@testset "the listening socket's options, read back (test/h1server_tests.jl, #1040)" begin
+    # Test-only: `src/` does not read a socket option. test/h1server_tests.jl reads `SO_REUSEADDR`
+    # back from the socket `serve` listens on, to show `serve(reuseaddr = …)` reaches it, through
+    # Reseau internals no release covers: the handle's listener, its poll FD's socket, and Reseau's
+    # `getsockopt` wrapper. A rename fails here, naming the link, rather than as a wrong reading.
+    R = Nitro.Core.Reseau
+    @test fieldtype(Nitro.Core.H1Server{Nothing}, :listener) === R.TCP.Listener
+    @test fieldtype(fieldtype(R.TCP.Listener, :fd), :pfd) === R.IOPoll.FD
+    @test hasmethod(R.SocketOps.get_sockopt_int, Tuple{fieldtype(R.IOPoll.FD, :sysfd), Cint, Cint})
+    @test R.SocketOps.SOL_SOCKET isa Cint
+    @test R.SocketOps.SO_REUSEADDR isa Cint
 end
 
 # Stand-ins for what `HTTP.peeraddr` returns — Reseau's `SocketAddrV4`/`SocketAddrV6`, whose
