@@ -8,7 +8,7 @@ iteration.
 
 The handshake answer is written by Nitro (`_upgrade_websocket!`, `src/core/transport.jl`); this
 module owns what follows it: the frame codec (masking, fragmentation, control frames, the close
-handshake, UTF-8 validation of text, the frame and fragmentation caps), the read task with its
+handshake, UTF-8 validation of text, the frame and message caps), the read task with its
 optional idle deadline, and the message API.
 
 Ported from HTTP.jl 2.16's `src/http_websocket_codec.jl` and `src/http_websockets.jl` (MIT, notice
@@ -19,7 +19,10 @@ HTTP.jl's codec stays the oracle: `test/websocket_codec_tests.jl` feeds both the
 Departures from HTTP.jl, all internal: the read task runs on `:default` and is not sticky (HTTP.jl
 pins it with `@async`; Nitro never starts a sticky task on a request's behalf, see
 .github/instructions/concurrency.instructions.md §3), the transport is always a plain
-`Reseau.TCP.Conn` (Nitro serves no TLS), and the state flags are atomics.
+`Reseau.TCP.Conn` (Nitro serves no TLS), and the state flags are atomics. One is visible to
+clients (#1042): a fragmented message is capped by its total size (`DEFAULT_MAX_MESSAGE_SIZE`), not,
+as in HTTP.jl, by its number of fragments (1024), which refused a small message sent in many small
+fragments.
 """
 module WebSockets
 
@@ -32,10 +35,15 @@ public send, receive, ping, pong, isclosed, isok
 
 const _TCP = Reseau.TCP
 
-# ── Limits (HTTP.jl 2.16's defaults) ────────────────────────────────────────────────────────────
+# ── Limits ──────────────────────────────────────────────────────────────────────────────────────
 
+# A frame over the frame cap (HTTP.jl 2.16's default) closes with 1009 "frame too large". A message
+# whose assembled bytes would pass the message cap closes with 1009 "message too large", checked
+# before each fragment is appended, so the assembly buffer never passes it (#1042). The message cap
+# replaces HTTP.jl's cap on the number of fragments (1024), which let a fragmented message grow to
+# 1024 frames' worth while refusing a small message in many small fragments.
 const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024
-const DEFAULT_MAX_FRAG = 1024
+const DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 const DEFAULT_READ_BUFFER_BYTES = 16 * 1024
 
 const WS_MAX_PAYLOAD_LENGTH = UInt64(typemax(Int))
@@ -267,24 +275,40 @@ function _ws_decoder_reset!(dec::WsDecoder)::Nothing
     return nothing
 end
 
-# The header guard of the configured maximum (`_WsMaxLengthGuard` in HTTP.jl): a data message's
-# running total and each control frame are held to it as soon as a frame's length is known, before
-# any of its payload is buffered.
+# The two refusals of a size, told apart by `_close_body_for` ("frame too large" before "message
+# too large", since a frame over both caps is reported as the frame).
+const _WS_FRAME_TOO_LARGE = "incoming websocket frame exceeds configured maximum"
+const _WS_MESSAGE_TOO_LARGE = "incoming websocket message exceeds configured maximum"
+
+# The header guard of the configured maxima (`_WsMaxLengthGuard` in HTTP.jl): each frame is held to
+# the frame cap, and a data message's running total to the message cap (#1042; HTTP.jl held both to
+# one maximum), as soon as a frame's length is known, before any of its payload is buffered.
 mutable struct _WsMaxLengthGuard
-    const max::UInt64
+    const max_frame::UInt64
+    const max_message::UInt64
     running_total::UInt64
 end
 
 function _guard!(g::_WsMaxLengthGuard, opcode::UInt8, fin::Bool, payload_length::UInt64)::Nothing
+    payload_length > g.max_frame && _ws_throw_protocol_error(_WS_FRAME_TOO_LARGE)
     if _is_data_frame(opcode)
         running_total = opcode == OP_CONTINUATION ? g.running_total : UInt64(0)
-        if running_total > g.max || payload_length > (g.max - running_total)
-            _ws_throw_protocol_error("incoming websocket payload exceeds configured maximum")
+        if running_total > g.max_message || payload_length > (g.max_message - running_total)
+            _ws_throw_protocol_error(_WS_MESSAGE_TOO_LARGE)
         end
         g.running_total = fin ? UInt64(0) : running_total + payload_length
-    else
-        payload_length > g.max && _ws_throw_protocol_error("incoming websocket control frame exceeds configured maximum")
     end
+    return nothing
+end
+
+# A text fragment joins the bytes kept for the message's UTF-8 check only within the message cap,
+# checked before the append (#1042). The guard above refuses first in every case but one: it is
+# rebuilt per read from the frames completed so far, so a frame whose header came in an earlier
+# read is not yet counted when the next header is checked.
+@inline function _ws_append_text!(dec::WsDecoder, max_message::UInt64)::Nothing
+    UInt64(length(dec.text_fragment_payload)) + UInt64(length(dec.payload_buf)) > max_message &&
+        _ws_throw_protocol_error(_WS_MESSAGE_TOO_LARGE)
+    append!(dec.text_fragment_payload, dec.payload_buf)
     return nothing
 end
 
@@ -398,11 +422,11 @@ function _ws_decode!(sink::F, dec::WsDecoder, guard::_WsMaxLengthGuard, data::Ve
                 if dec.fin
                     isvalid(String, dec.payload_buf) || _ws_throw_invalid_payload("invalid UTF-8 text frame payload")
                 else
-                    append!(dec.text_fragment_payload, dec.payload_buf)
+                    _ws_append_text!(dec, guard.max_message)
                 end
             elseif dec.opcode == OP_CONTINUATION
                 if dec.fragment_opcode == OP_TEXT
-                    append!(dec.text_fragment_payload, dec.payload_buf)
+                    _ws_append_text!(dec, guard.max_message)
                     if dec.fin
                         if !isvalid(String, dec.text_fragment_payload)
                             dec.expecting_continuation = false
@@ -443,12 +467,13 @@ mutable struct _Codec
     const out_lock::ReentrantLock
     outgoing::Vector{UInt8}
     outgoing_spare::Vector{UInt8}
-    const max_incoming_payload_length::UInt64
+    const max_frame::UInt64
+    const max_message::UInt64
     incoming_message_payload_total::UInt64
 end
 
-_Codec(max_incoming::UInt64) = _Codec(true, false, false, WsDecoder(), ReentrantLock(), UInt8[], UInt8[],
-                                      max_incoming, UInt64(0))
+_Codec(max_frame::UInt64, max_message::UInt64) =
+    _Codec(true, false, false, WsDecoder(), ReentrantLock(), UInt8[], UInt8[], max_frame, max_message, UInt64(0))
 
 function _ws_send_frame!(c::_Codec, opcode::UInt8, payload::AbstractVector{UInt8}; fin::Bool = true)::Nothing
     c.is_open || throw(ArgumentError("websocket connection is closed"))
@@ -474,19 +499,16 @@ end
 # the close echo. As in HTTP.jl, `sink` sees every frame the chunk completes (it runs inside the
 # decoder), and the answers are queued after the chunk is decoded.
 function _ws_on_incoming_data!(sink::F, c::_Codec, data::Vector{UInt8}, datalen::Int)::Nothing where {F}
-    guard = _WsMaxLengthGuard(c.max_incoming_payload_length, c.incoming_message_payload_total)
+    guard = _WsMaxLengthGuard(c.max_frame, c.max_message, c.incoming_message_payload_total)
     frames = _ws_decode!(sink, c.decoder, guard, data, datalen)
     for frame in frames
+        frame.payload_length > c.max_frame && _ws_throw_protocol_error(_WS_FRAME_TOO_LARGE)
         if _is_data_frame(frame.opcode)
             running_total = frame.opcode == OP_CONTINUATION ? c.incoming_message_payload_total : UInt64(0)
-            if running_total > c.max_incoming_payload_length ||
-               frame.payload_length > (c.max_incoming_payload_length - running_total)
-                _ws_throw_protocol_error("incoming websocket payload exceeds configured maximum")
+            if running_total > c.max_message || frame.payload_length > (c.max_message - running_total)
+                _ws_throw_protocol_error(_WS_MESSAGE_TOO_LARGE)
             end
             c.incoming_message_payload_total = running_total + frame.payload_length
-        else
-            frame.payload_length > c.max_incoming_payload_length &&
-                _ws_throw_protocol_error("incoming websocket control frame exceeds configured maximum")
         end
         frame.opcode == OP_PING && _ws_send_frame!(c, OP_PONG, frame.payload)
         if frame.opcode == OP_CLOSE
@@ -552,7 +574,7 @@ mutable struct WebSocket
     const tcp::_TCP.Conn
     const codec::_Codec
     const maxframesize::Int
-    const maxfragmentation::Int
+    const maxmessagesize::Int
     const readchannel::Channel{Union{String, Vector{UInt8}}}
     readtask::Union{Nothing, Task}
     @atomic readclosed::Bool
@@ -562,7 +584,6 @@ mutable struct WebSocket
     # The open fragmented message, `0x00` for none.
     fragment_opcode::UInt8
     fragment_payload::Vector{UInt8}
-    fragment_count::Int
     closebody::Union{Nothing, CloseFrameBody}
     const read_idle_timeout_ns::Int64
     # Bytes of received messages waiting in `readchannel` (`_enqueue_message!`).
@@ -570,12 +591,12 @@ mutable struct WebSocket
 end
 
 function WebSocket(tcp::_TCP.Conn; maxframesize::Integer = DEFAULT_MAX_FRAME_SIZE,
-                   maxfragmentation::Integer = DEFAULT_MAX_FRAG, read_idle_timeout_ns::Integer = 0)
+                   maxmessagesize::Integer = DEFAULT_MAX_MESSAGE_SIZE, read_idle_timeout_ns::Integer = 0)
     maxframesize > 0 || throw(ArgumentError("maxframesize must be > 0"))
-    maxfragmentation > 0 || throw(ArgumentError("maxfragmentation must be > 0"))
-    return WebSocket(tcp, _Codec(UInt64(maxframesize)), Int(maxframesize), Int(maxfragmentation),
-                     Channel{Union{String, Vector{UInt8}}}(Inf), nothing, false, false, ReentrantLock(),
-                     ReentrantLock(), 0x00, UInt8[], 0, nothing, Int64(read_idle_timeout_ns), 0)
+    maxmessagesize > 0 || throw(ArgumentError("maxmessagesize must be > 0"))
+    return WebSocket(tcp, _Codec(UInt64(maxframesize), UInt64(maxmessagesize)), Int(maxframesize),
+                     Int(maxmessagesize), Channel{Union{String, Vector{UInt8}}}(Inf), nothing, false, false,
+                     ReentrantLock(), ReentrantLock(), 0x00, UInt8[], nothing, Int64(read_idle_timeout_ns), 0)
 end
 
 # Never print the socket or the messages.
@@ -656,6 +677,9 @@ function _process_incoming_data!(ws::WebSocket, data::Vector{UInt8}, datalen::In
 end
 
 function _process_incoming_frame!(ws::WebSocket, frame::WsFrame)::Nothing
+    # Once a close is queued, the frames after it in the same read are not processed (RFC 6455
+    # §5.5.1): a client close behind a refused message would otherwise replace its 1009 (#1042).
+    (@atomic ws.readclosed) && return nothing
     if frame.payload_length > ws.maxframesize
         _queue_close!(ws, CloseFrameBody(1009, "frame too large"))
         return nothing
@@ -683,8 +707,8 @@ function _process_incoming_frame!(ws::WebSocket, frame::WsFrame)::Nothing
             _queue_close!(ws, CloseFrameBody(1002, "unexpected continuation"))
             return nothing
         end
-        ws.fragment_count += 1
-        if ws.fragment_count > ws.maxfragmentation
+        # Before the append, so the assembly buffer never passes the message cap (#1042).
+        if length(ws.fragment_payload) + length(payload) > ws.maxmessagesize
             _queue_close!(ws, CloseFrameBody(1009, "message too large"))
             return nothing
         end
@@ -694,7 +718,6 @@ function _process_incoming_frame!(ws::WebSocket, frame::WsFrame)::Nothing
             data = copy(ws.fragment_payload)
             ws.fragment_opcode = 0x00
             empty!(ws.fragment_payload)
-            ws.fragment_count = 0
             _deliver_data_message!(ws, msg_opcode, data)
         end
         return nothing
@@ -706,12 +729,12 @@ function _process_incoming_frame!(ws::WebSocket, frame::WsFrame)::Nothing
         end
         if frame.fin
             _deliver_data_message!(ws, op, payload)
-            ws.fragment_count = 0
+        elseif length(payload) > ws.maxmessagesize
+            # A first fragment counts toward the message cap too (#1042).
+            _queue_close!(ws, CloseFrameBody(1009, "message too large"))
         else
             ws.fragment_opcode = op
             ws.fragment_payload = payload
-            ws.fragment_count = 1
-            ws.fragment_count > ws.maxfragmentation && _queue_close!(ws, CloseFrameBody(1009, "message too large"))
         end
     end
     return nothing
@@ -735,7 +758,8 @@ function _close_body_for(@nospecialize(err))::CloseFrameBody
     err isa Reseau.IOPoll.DeadlineExceededError && return CloseFrameBody(1006, "websocket read idle timeout")
     err isa WebSocketInvalidPayloadError && return CloseFrameBody(1007, "invalid websocket payload")
     if err isa WebSocketProtocolError
-        occursin("exceeds configured maximum", err.message) && return CloseFrameBody(1009, "message too large")
+        err.message == _WS_FRAME_TOO_LARGE && return CloseFrameBody(1009, "frame too large")
+        err.message == _WS_MESSAGE_TOO_LARGE && return CloseFrameBody(1009, "message too large")
         return CloseFrameBody(1002, "websocket protocol error")
     end
     err isa _WebSocketQueueFullError && return CloseFrameBody(1008, "too many unread messages")
