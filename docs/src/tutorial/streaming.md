@@ -251,9 +251,10 @@ urlpatterns("", path("/ws", chat, method = "WEBSOCKET"))
 - `Nitro.WebSockets.ping(ws)` and `pong(ws)` send control frames; a client's ping is answered for
   you. `close(ws)` sends a close frame and waits up to 5 seconds for the client's.
 - When the handler returns, the connection is closed with 1000; when it throws, with 1011.
-- A message larger than 16 MiB, or split into more than 1024 fragments, closes the connection with
-  1009, and a client that sends faster than the handler receives is closed with 1008 once its
-  unread messages pass 64 MiB.
+- A message larger than 16 MiB closes the connection with 1009, whether it arrives in one frame or
+  in fragments: a fragmented message is refused before its assembled bytes pass 16 MiB, however
+  many fragments it uses. A client that sends faster than the handler receives is closed with 1008
+  once its unread messages pass 64 MiB.
 - permessage-deflate is not negotiated.
 
 A test or a script that needs a *client* uses HTTP.jl's: `HTTP.WebSockets.open(url) do ws … end`.

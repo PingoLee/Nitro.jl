@@ -603,10 +603,10 @@ refuses never takes a slot. A handshake that carried a request body is the excep
 that socket keeps its request slot as well.
 
 The budget bounds how many sockets are open, not what each one holds. An idle socket costs little,
-but a message a client sends is buffered whole, up to the WebSocket's frame and fragment limits
-(16 MiB and 1,024 fragments, HTTP.jl's defaults, kept when Nitro ported its WebSocket), which Nitro
-does not currently lower — and messages your handler has not read yet queue without a limit,
-so a handler that falls behind a fast client lets that one socket grow.
+but a message a client sends is buffered whole, up to 16 MiB per message, however many fragments
+it arrives in (a larger one closes the socket with 1009), which Nitro does not currently lower. The
+messages your handler has not read yet queue up to 64 MiB before the socket is closed with 1008, so
+a handler that falls behind a fast client lets that one socket grow to that size.
 
 The cap bounds how many requests are held, not for how long. With `read_timeout` off (the default),
 a client that sends a head and then trickles its body holds a slot as long as it likes, and without
