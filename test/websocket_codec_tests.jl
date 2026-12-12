@@ -298,10 +298,14 @@ end
 # Intended differences from HTTP.jl, each with the case that shows it; HTTP.jl stays the oracle for
 # every case above. On a server of their own, so the comparison below is unchanged.
 # - #1042: Nitro caps a fragmented message by its assembled bytes (16 MiB), not by its number of
-#   fragments. HTTP.jl refuses a message in more than 1024 fragments, however small: it queues a 1009
-#   on the 1025th, but the client's close, in the same read here, is answered first, so the message
-#   is dropped and both sides close with 1000. Nitro delivers it. (Over 16 MiB in total, Nitro
-#   closes with 1009: test/websocket_message_cap_tests.jl.)
+#   fragments. HTTP.jl refuses a message in more than 1024 fragments, however small: it drops the
+#   message and queues a 1009 on the 1025th. Which close code it ends with is a race: when the
+#   client's close arrives in the same read as that fragment, it replaces the queued 1009 and both
+#   sides close with 1000; when the reads split between them, the 1009 goes out first. How the reads
+#   split is the kernel's choice, and the sliced pass (seven bytes a write) makes a split likely: on
+#   Windows CI it closed with 1009, on Linux with 1000. So HTTP.jl's half asserts only what holds
+#   either way: no message, and a close code of 1000 or 1009. Nitro delivers the message. (Over
+#   16 MiB in total, Nitro closes with 1009: test/websocket_message_cap_tests.jl.)
 const MANY_FRAGMENTS = 1100
 many_payload = UInt8[UInt8(p % 251) for p in 1:MANY_FRAGMENTS]
 many_fragments = UInt8[]
@@ -318,7 +322,10 @@ Nitro.serve(diff_app; host = HOST, port = diff_port, async = true, show_banner =
 try
     for sliced in (false, true)
         client_code = sliced ? :client_code_not_compared : 1000
-        @test run_case(http_port, http_log, many_fragments; sliced) == ((Any[], 1000), client_code)
+        (http_messages, http_code), http_client_code = run_case(http_port, http_log, many_fragments; sliced)
+        @test isempty(http_messages)
+        @test http_code in (1000, 1009)
+        @test sliced ? http_client_code === :client_code_not_compared : http_client_code in (1000, 1009)
         @test run_case(diff_port, diff_log, many_fragments; sliced) ==
               ((Any[(:binary, many_payload)], 1000), client_code)
     end
