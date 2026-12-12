@@ -388,7 +388,7 @@ function _serve_with(ctx::App;
     # the allowlist (`reuseaddr` and the timeouts) reaches the listener. A keyword off it used to ride
     # through to HTTP.jl's `listen!`, so every HTTP.jl minor could widen `serve`'s surface. On the key
     # names alone, which are part of the type, so the check folds away for a valid call. `handler`
-    # (removed at #1021 step 9) gets a refusal of its own, which says what replaced it.
+    # (removed at #1021 step 9) and `allow_h2c` (#1037) get refusals of their own, which say why.
     _refuse_unforwarded(kwargs)
 
     # Before any mutation (#401): the hook runs on every logged request, so a wrong shape -- a
@@ -482,7 +482,6 @@ function _serve_with(ctx::App;
     # Same reasoning as the checks above (#316): the listener only sees these when it starts, after
     # the App has been mutated, so a typo'd timeout would otherwise fail half-way through.
     _validate_server_timeouts(kwargs)
-    _validate_allow_h2c(kwargs)
 
     # Before any mutation, like the checks above (#315). A malformed prefix is refused here
     # rather than served as a listener that answers 404 to every request.
@@ -1299,7 +1298,7 @@ function preprocesskwargs(kwargs::Base.Pairs)
     # preface is refused by Nitro's parser at the request line, and the connection closed. No
     # browser speaks h2c, and `serve` binds plaintext only, so HTTP/2 belongs at the TLS-terminating
     # proxy. (HTTP.jl's `allow_h2c` and `invokelatest`, which this function used to set, went with
-    # HTTP.jl's server at #1021 step 9.)
+    # HTTP.jl's server at #1021 step 9; `serve` refuses both by name, #1037.)
     return kw
 end
 
@@ -1311,16 +1310,6 @@ end
     return merge(NamedTuple{(name,)}((default,)), kw)
 end
 
-# Refuse `serve(allow_h2c = true)` at the call (#375). `allow_h2c = false` was HTTP.jl's keyword, and
-# still says what Nitro does, so it is accepted and ignored; `true` asks for HTTP/2, which Nitro does
-# not serve.
-function _validate_allow_h2c(kwargs)
-    Base.get(kwargs, :allow_h2c, false) === false || throw(ArgumentError(
-        "`allow_h2c` must be `false`: Nitro serves HTTP/1.1 only on its plaintext listener " *
-        "(#375). Terminate HTTP/2 at a TLS proxy in front of Nitro instead."))
-    return nothing
-end
-
 # The server timeouts `serve` takes, in their seconds spelling (#316), the names HTTP.jl's `listen!`
 # gave them. HTTP.jl's deprecated `readtimeout` alias is not one of them: `serve` refuses it in
 # favor of `read_timeout` (#963).
@@ -1330,7 +1319,7 @@ const _SERVER_TIMEOUT_NS_KWARGS = (:read_header_timeout_ns, :read_timeout_ns, :i
 
 # The socket keywords `serve` takes for its listener (#963), and nothing else. They were forwarded to
 # HTTP.jl's `listen!` until #1021 step 9, and keep their names and meanings on Nitro's loop
-# (`_h1_timeouts`). `allow_h2c = false`, which `_validate_allow_h2c` admits, is accepted beside them.
+# (`_h1_timeouts`).
 const _LISTEN_KWARGS = (:reuseaddr, _SERVER_TIMEOUT_KWARGS..., _SERVER_TIMEOUT_NS_KWARGS...)
 
 # `serve`'s own keywords that do not shape the server's type, which `precompile_server` accepts and
@@ -1343,12 +1332,12 @@ const _SERVE_OWN_KWARGS = (:host, :port, :async, :show_banner, :external_url, :p
                            :max_body_bytes, :max_fields, :max_concurrent_requests,
                            :max_upgraded_connections, :handler_timeout)
 
-# Refuse every keyword in `kwargs` that is neither a socket keyword nor `allow_h2c` (#963). On the key
+# Refuse every keyword in `kwargs` that is not a socket keyword (#963). On the key
 # names alone, which are part of the `NamedTuple`'s type: `structdiff` is computed from the type,
 # so for a valid call `rest` is an empty `NamedTuple`, the branch folds, and nothing is left at run
 # time; `@inferred preprocesskwargs(...)` in test/server_lifecycle_tests.jl shows it.
 @inline function _refuse_unforwarded(kwargs)
-    rest = Base.structdiff(values(kwargs), NamedTuple{(_LISTEN_KWARGS..., :allow_h2c)})
+    rest = Base.structdiff(values(kwargs), NamedTuple{_LISTEN_KWARGS})
     isempty(rest) || throw(_unforwarded_error(first(keys(rest))))
     return nothing
 end
@@ -1364,6 +1353,12 @@ end
         "`serve` no longer takes `handler` (#1021 step 9): Nitro serves through its own HTTP/1.1 " *
         "loop, and an HTTP.jl stream handler cannot run on it. Use `middleware` to wrap requests, " *
         "`Res.stream` for a streamed body, and a `WEBSOCKET` route for a raw connection.")
+    # `allow_h2c` too (#1037): it was HTTP.jl's keyword, and Nitro's loop never speaks h2c, whatever
+    # the value. Refused rather than ignored, so an app that passes it learns why.
+    name === :allow_h2c && return ArgumentError(
+        "`serve` no longer takes `allow_h2c` (#1037): Nitro's server speaks HTTP/1.1 only, and a " *
+        "client that opens with the h2c preface is answered `505`, whatever the keyword says. " *
+        "Remove it, and put HTTP/2 at a TLS-terminating proxy in front of Nitro.")
     hint = if name === :invokelatest
         " Code that changes while the server runs is `serve(revise = :lazy)` or `:eager`'s job " *
         "(development only, with Revise loaded); a `juliac --trim` build cannot use either."

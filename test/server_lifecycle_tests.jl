@@ -663,7 +663,7 @@ end
     for kw in (pairs((;)), pairs((; idle_timeout_ns = 5)),
                pairs((; reuseaddr = false, read_header_timeout = 0, read_timeout = 2.5)),
                pairs((; reuseaddr = true, read_header_timeout = 1, read_timeout = 2,
-                        idle_timeout = 3, write_timeout = 4, allow_h2c = false)),
+                        idle_timeout = 3, write_timeout = 4)),
                pairs((; read_header_timeout_ns = 1, read_timeout_ns = 2, idle_timeout_ns = 3,
                         write_timeout_ns = 4)))
         @test isconcretetype(only(Base.return_types(Nitro.Core.preprocesskwargs, (typeof(kw),))))
@@ -676,6 +676,10 @@ end
     @test !haskey(got, :allow_h2c) && !haskey(got, :invokelatest)   # HTTP.jl's, gone at #1021 step 9
     # A keyword off the list never reaches the listener, even through this function on its own.
     @test_throws ArgumentError Nitro.Core.preprocesskwargs(pairs((; parallel = true)))
+    # `allow_h2c` is refused by name whatever its value (#1037), here as at `serve`.
+    for v in (false, true)
+        @test_throws "no longer takes `allow_h2c`" Nitro.Core.preprocesskwargs(pairs((; allow_h2c = v)))
+    end
 end
 
 @testset "serve refuses a keyword it does not own, before anything starts (#963)" begin
