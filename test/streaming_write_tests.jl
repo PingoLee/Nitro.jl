@@ -237,10 +237,10 @@ function one_shot(port, target)
 end
 
 # Uncapped, and under `max_concurrent_requests`: the capped path calls `closewrite` itself while
-# the slot is held (#298), so both have to agree on a streamed body's last write. On both servers
-# (#1021 step 4): `serve`, and Nitro's own loop (`_h1_send_streamed!`), which must put the same
-# bytes on the wire at the same moments, and log the same records.
-for kind in SERVER_KINDS, cap in (nothing, 4)
+# the slot is held (#298), so both have to agree on a streamed body's last write. On `serve`,
+# Nitro's own loop since #1021 step 9 (`_h1_send_streamed!`), which must put the bytes on the wire
+# at the right moments, and log the records.
+for cap in (nothing, 4)
     release = Base.Event()
     ctx = streaming_app(release)
     port = get_free_port()
@@ -248,12 +248,12 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
     # logs can be asserted -- and does not clutter the suite's output.
     logger = Test.TestLogger(min_level = Base.CoreLogging.Warn)
     Base.CoreLogging.with_logger(logger) do
-        core_serve_fn(kind)(ctx; host = HOST, port = port, async = true, show_banner = false,
-                            show_errors = false, access_log = nothing, max_concurrent_requests = cap)
+        Nitro.Core.serve(ctx; host = HOST, port = port, async = true, show_banner = false,
+                         show_errors = false, access_log = nothing, max_concurrent_requests = cap)
     end
     @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
     try
-        @testset "$kind cap=$cap: the head and first chunk arrive while the body is still being read" begin
+        @testset "cap=$cap: the head and first chunk arrive while the body is still being read" begin
             # The core pin. Against the buffered writer NOTHING reaches the client until the body
             # is exhausted, so waiting for the first chunk before `release` times out. The window
             # is generous because this is the first request to a fresh server, and pays the
@@ -279,7 +279,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             end
         end
 
-        @testset "$kind cap=$cap: a streamed Res.file is byte-exact and the connection stays reusable" begin
+        @testset "cap=$cap: a streamed Res.file is byte-exact and the connection stays reusable" begin
             # Four responses on ONE keep-alive connection. Any bookkeeping the live writer left
             # wrong -- a second head, an unflushed buffer, a miscounted length -- desynchronises
             # the framing of the next response on the same socket.
@@ -317,7 +317,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             end
         end
 
-        @testset "$kind cap=$cap: a body that fails after its head closes the connection, with no second status" begin
+        @testset "cap=$cap: a body that fails after its head closes the connection, with no second status" begin
             # Once the head is on the wire the status cannot change, so a failing producer
             # truncates the body and closes the connection -- Go's `net/http` semantics. What must
             # never happen is a `500` appended after the partial body.
@@ -340,7 +340,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             end
         end
 
-        @testset "$kind cap=$cap: a body that does not match its Content-Length ends the connection" begin
+        @testset "cap=$cap: a body that does not match its Content-Length ends the connection" begin
             # The length is enforced on the live path too. A short body must not leave the
             # connection reusable -- the client would wait forever for the missing bytes -- and a
             # long one must not put the surplus on the wire, where it would be read as the start
@@ -370,7 +370,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             end
         end
 
-        @testset "$kind cap=$cap: a body known to be wrong before its head gets a clean 500" begin
+        @testset "cap=$cap: a body known to be wrong before its head gets a clean 500" begin
             # Refused before a byte is sent, so the status can still say so: a source that fails on
             # its first read, a first chunk already past the length, a body with none of the bytes
             # it declared. A 500, not HTTP's 400 for a `ProtocolError` -- the wrong length is the
@@ -388,7 +388,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             end
         end
 
-        @testset "$kind cap=$cap: a chunked response that also names a Content-Length is sent whole (#529)" begin
+        @testset "cap=$cap: a chunked response that also names a Content-Length is sent whole (#529)" begin
             # The FIXED writer is chosen by the framing HTTP picked, not by the header: holding a
             # CHUNKED body to `content_length` (unset, -1) refused it on its first chunk.
             lock(() -> empty!(logger.logs), logger.lock)
@@ -413,7 +413,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             @test isempty(warnings(logger))
         end
 
-        @testset "$kind cap=$cap: a small body that fails after its first chunk still gets a clean 500 (#529)" begin
+        @testset "cap=$cap: a small body that fails after its first chunk still gets a clean 500 (#529)" begin
             # HTTP.jl holds a FIXED body of 4 KiB or less to send it with its head in one write, so
             # when one turns out short or its producer throws, nothing is on the wire yet: HTTP's
             # loop answers 500 and drops what it held (JuliaWeb/HTTP.jl#1303). Before #529 Nitro's
@@ -440,7 +440,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             end
         end
 
-        @testset "$kind cap=$cap: a failed body's warning never carries the value it threw over (#648)" begin
+        @testset "cap=$cap: a failed body's warning never carries the value it threw over (#648)" begin
             # A sink that `show`s the record printed a `MethodError`'s arguments: here the
             # application's own value, as a handler's would be (#613). The warning carries the
             # console's text instead, which names the argument's type only.
@@ -463,7 +463,7 @@ for kind in SERVER_KINDS, cap in (nothing, 4)
             @test !any(r -> occursin(QUERY_SENTINEL, rendered(r)), records(logger))
         end
 
-        @testset "$kind cap=$cap: a failure no write path reports is logged once, by Nitro (HTTP 2.11)" begin
+        @testset "cap=$cap: a failure no write path reports is logged once, by Nitro (HTTP 2.11)" begin
             # A chunked body that throws after its head: nothing in the write path logs it, so it
             # leaves the request's task unreported. `_report_escaped!` logs it as a
             # `LoggedException`, without the target, and marks it so HTTP does not log it again.
@@ -591,11 +591,11 @@ function make_app()
 end
 H = "Host: localhost\r\n"
 
-@testset "write_timeout per chunk and per event ($kind)" for kind in SERVER_KINDS
+@testset "write_timeout per chunk and per event" begin
     app = make_app()
     port = get_free_port()
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
-                   write_timeout = 0.5, idle_timeout = 0)
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                write_timeout = 0.5, idle_timeout = 0)
     try
         @testset "a client that stops reading a streamed file is cut at the deadline" begin
             sock = Sockets.connect(HOST, port)
@@ -622,11 +622,11 @@ H = "Host: localhost\r\n"
             @test curl !== nothing
             app2 = make_app()
             port2 = get_free_port()
-            serve_fn(kind)(app2; host = HOST, port = port2, async = true, show_banner = false,
-                           access_log = nothing, write_timeout = 2, idle_timeout = 0)
+            Nitro.serve(app2; host = HOST, port = port2, async = true, show_banner = false,
+                        access_log = nothing, write_timeout = 2, idle_timeout = 0)
             try
                 if curl !== nothing
-                    out = joinpath(dir, "medium-$(kind).out")
+                    out = joinpath(dir, "medium.out")
                     t0 = time()
                     p = run(ignorestatus(`$curl -s --limit-rate 4M -o $out http://$(HOST):$(port2)/medium`))
                     elapsed = time() - t0
@@ -671,7 +671,7 @@ H = "Host: localhost\r\n"
     end
 end
 
-@testset "the drain with a live SSE stream ($kind)" for kind in SERVER_KINDS
+@testset "the drain with a live SSE stream" begin
     pausing_stopped = Threads.Atomic{Int}(0)
     sleeping_stopped = Threads.Atomic{Int}(0)
     function pausing(req)
@@ -723,8 +723,8 @@ end
         app = App()
         urlpatterns(app, "", path("/p", pausing; method = "GET"))
         port = get_free_port()
-        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
-                       shutdown_timeout = 10)
+        Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                    shutdown_timeout = 10)
         sock, seen, reader = stream_one(port, "/p")
         try
             @test wait_for(() -> occursin("data: hello", String(copy(seen.data[1:seen.size]))))   # live
@@ -746,8 +746,8 @@ end
         app = App()
         urlpatterns(app, "", path("/s", sleeping; method = "GET"))
         port = get_free_port()
-        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
-                       shutdown_timeout = 1)
+        Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                    shutdown_timeout = 1)
         sock, seen, reader = stream_one(port, "/s")
         try
             @test wait_for(() -> occursin("data: tick", String(copy(seen.data[1:seen.size]))))

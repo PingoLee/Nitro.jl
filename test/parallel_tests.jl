@@ -5,9 +5,9 @@ using HTTP
 using Suppressor
 using Nitro
 
-# On an explicit `App`, against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's
-# own HTTP/1.1 loop in its slot. Each spawns one task per request onto `:default`.
-@testset "parallel tests ($kind)" for kind in SERVER_KINDS
+# On an explicit `App`, against `serve`: Nitro's own HTTP/1.1 loop since #1021 step 9, which spawns one
+# task per request onto `:default`.
+@testset "parallel tests" begin
 
     port = get_free_port()
     localhost = "http://$HOST:$port"
@@ -45,12 +45,11 @@ using Nitro
             processtring(3)
         end, method="GET"),
     )
-    serve_kind = serve_fn(kind)
 
     if Threads.nthreads() <= 1
         # the service should work even when we only have a single thread available (not ideal)
         try
-            serve_kind(app; host=HOST, port=port, show_errors=false, show_banner=false, async=true)
+            Nitro.serve(app; host=HOST, port=port, show_errors=false, show_banner=false, async=true)
             @test timedwait(() -> isopen(app.service), 10.0) === :ok
             r = HTTP.get("$localhost/get")
             @test r.status == 200
@@ -62,7 +61,7 @@ using Nitro
     # only run these tests if we have more than one thread to work with
     if Threads.nthreads() > 1
         try
-            serve_kind(app; host=HOST, port=port, show_errors=true, async=true, show_banner=false)
+            Nitro.serve(app; host=HOST, port=port, show_errors=true, async=true, show_banner=false)
             @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
             r = HTTP.get("$localhost/get")
@@ -89,7 +88,7 @@ using Nitro
         end
 
         try
-            serve_kind(app; host=HOST, port=port, middleware=[handler1, handler2, handler3],
+            Nitro.serve(app; host=HOST, port=port, middleware=[handler1, handler2, handler3],
                        show_errors=true, async=true, show_banner=false)
             @test timedwait(() -> isopen(app.service), 10.0) === :ok
 

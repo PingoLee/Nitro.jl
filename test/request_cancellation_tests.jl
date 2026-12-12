@@ -169,12 +169,11 @@ function send_get(target; at = port)
 end
 
 # On the server `serve` runs, Nitro's own HTTP/1.1 loop since #1021 step 9, whose probe asks the
-# connection's socket (HTTP.jl's `HTTP.Stream` until then; `SERVER_KINDS` held both servers).
-@testset "$kind" for kind in SERVER_KINDS
+# connection's socket (HTTP.jl's `HTTP.Stream` until then, when these ran against both servers).
+@testset "serve" begin
 global port = get_free_port()
-serve_kind = serve_fn(kind)
 try
-    serve_kind(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
           shutdown_timeout = 30)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
@@ -249,7 +248,7 @@ try
     # of the two halves.
     @testset "a serve during a drain is refused; the next run starts clean (#812)" begin
         port2 = get_free_port()
-        serve_kind(app; host = HOST, port = port2, async = true, show_banner = false,
+        Nitro.serve(app; host = HOST, port = port2, async = true, show_banner = false,
               access_log = nothing, shutdown_timeout = 30)
         @test timedwait(() -> isopen(app.service), 10.0) === :ok
         sock = send_get("/stubborn"; at = port2)
@@ -260,7 +259,7 @@ try
             reason, _ = take_within(reported, 10.0, NO_REPORT)
             @test reason === :shutdown                       # the draining run's handler
             @test timedwait(() -> !isopen(app.service), 10.0) === :ok
-            @test_throws ArgumentError serve_kind(app; host = HOST, port = get_free_port(),
+            @test_throws ArgumentError Nitro.serve(app; host = HOST, port = get_free_port(),
                                              async = true, show_banner = false,
                                              access_log = nothing)
             @test !istaskdone(stopping)                      # still inside the drain
@@ -270,7 +269,7 @@ try
             close(sock)
         end
         port3 = get_free_port()
-        serve_kind(app; host = HOST, port = port3, async = true, show_banner = false,
+        Nitro.serve(app; host = HOST, port = port3, async = true, show_banner = false,
               access_log = nothing)
         @test timedwait(() -> isopen(app.service), 10.0) === :ok
         asked[] = nothing
@@ -530,13 +529,13 @@ function send_get(target, port)
     return sock
 end
 
-# Against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own HTTP/1.1 loop.
-@testset "without handler_timeout nothing is written to the request ($kind)" for kind in SERVER_KINDS
+# Against `serve`, Nitro's own HTTP/1.1 loop since #1021 step 9.
+@testset "without handler_timeout nothing is written to the request" begin
     app = App()
     urlpatterns(app, "", routes...)
     port = get_free_port()
     try
-        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+        Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
         @test timedwait(() -> isopen(app.service), 10.0) === :ok
         @test HTTP.get("http://$HOST:$port/peek"; status_exception = false).status == 200
         @test take_within(armed, 10.0) == (false, zero(UInt64))
@@ -588,7 +587,7 @@ function ws_until_closed(ws::Nitro.WebSocket; request)
     return nothing
 end
 
-@testset "a WebSocket: no deadline, no :completed while open, :shutdown at terminate ($kind)" for kind in SERVER_KINDS
+@testset "a WebSocket: no deadline, no :completed while open, :shutdown at terminate" begin
     wsapp = App()
     urlpatterns(wsapp, "", path("/ws", ws_handler, method = "WEBSOCKET"),
                 path("/ws/closes", ws_until_closed, method = "WEBSOCKET"))
@@ -596,7 +595,7 @@ end
     client = nothing
     stopping = nothing
     try
-        serve_fn(kind)(wsapp; host = HOST, port = wsport, async = true, show_banner = false,
+        Nitro.serve(wsapp; host = HOST, port = wsport, async = true, show_banner = false,
               access_log = nothing, handler_timeout = TIMEOUT_S, shutdown_timeout = 30)
         @test timedwait(() -> isopen(wsapp.service), 10.0) === :ok
 
@@ -628,13 +627,13 @@ end
     end
 end
 
-# The deadline against both servers (#1021 step 3).
-@testset "with handler_timeout ($kind)" for kind in SERVER_KINDS
+# The deadline against `serve`, Nitro's own HTTP/1.1 loop since #1021 step 9.
+@testset "with handler_timeout" begin
 app = App()
 urlpatterns(app, "", routes...)
 port = get_free_port()
 try
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
           handler_timeout = TIMEOUT_S, shutdown_timeout = 30)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
@@ -751,9 +750,9 @@ function show_probe(req)
     return Res.send("ok")
 end
 
-# Against both servers (#1021 step 3). Fresh channels per run: the `finally` below may leave a
-# `release` the previous run's task never took.
-@testset "$kind" for kind in SERVER_KINDS
+# Against `serve`, Nitro's own HTTP/1.1 loop since #1021 step 9. Fresh channels per run: the `finally`
+# below may leave a `release` a previous run's task never took.
+@testset "serve" begin
 global release = Channel{Nothing}(1)
 global infos = Channel{TaskInfo}(1)
 global seen = Channel{Tuple{Nitro.CancelToken, TaskInfo}}(1)
@@ -761,7 +760,7 @@ app = App()
 urlpatterns(app, "", path("/show", show_probe))
 port = get_free_port()
 try
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
     resp = HTTP.get("http://$HOST:$port/show?api_key=$QUERY",
                     ["Cookie" => "sid=$COOKIE", "Authorization" => "Bearer $BEARER"];

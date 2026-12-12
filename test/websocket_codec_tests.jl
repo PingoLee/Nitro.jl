@@ -176,7 +176,7 @@ http_server = HTTP.WebSockets.listen!("127.0.0.1", http_port) do ws
     put!(http_log, (got, cb === nothing ? nothing : cb.code))
 end
 
-logs = Dict(kind => Channel{Any}(Inf) for kind in SERVER_KINDS)
+nitro_log = Channel{Any}(Inf)
 function nitro_record(log)
     return function (ws::Nitro.WebSocket)
         got = Any[]
@@ -192,17 +192,11 @@ function nitro_record(log)
         end
     end
 end
-apps = Dict{Symbol, Any}()
-ports = Dict{Symbol, Int}()
-for kind in SERVER_KINDS
-    app = App()
-    urlpatterns(app, "", path("/ws", nitro_record(logs[kind]); method = "WEBSOCKET"))
-    port = get_free_port()
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, show_errors = false,
-                   access_log = nothing)
-    apps[kind] = app
-    ports[kind] = port
-end
+nitro_app = App()
+urlpatterns(nitro_app, "", path("/ws", nitro_record(nitro_log); method = "WEBSOCKET"))
+nitro_port = get_free_port()
+Nitro.serve(nitro_app; host = HOST, port = nitro_port, async = true, show_banner = false,
+            show_errors = false, access_log = nothing)
 
 utf8(s) = Vector{UInt8}(codeunits(s))
 
@@ -298,15 +292,11 @@ end
 try
     for (name, bytes) in cases, sliced in (false, true)
         expected = run_case(http_port, http_log, bytes; sliced)
-        for kind in SERVER_KINDS
-            got = run_case(ports[kind], logs[kind], bytes; sliced)
-            @test (name, sliced, kind, got) == (name, sliced, kind, expected)
-        end
+        got = run_case(nitro_port, nitro_log, bytes; sliced)
+        @test (name, sliced, got) == (name, sliced, expected)
     end
 finally
-    for kind in SERVER_KINDS
-        terminate(apps[kind])
-    end
+    terminate(nitro_app)
     close(http_server)
 end
 end

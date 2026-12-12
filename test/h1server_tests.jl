@@ -547,7 +547,7 @@ function start_sender(sock, chunk; stop::Threads.Atomic{Bool}, pause::Real = 0.0
     end
 end
 
-@testset "pipelined after Connection: close: the first response, then EOF ($kind)" for kind in SERVER_KINDS
+@testset "pipelined after Connection: close: the first response, then EOF" begin
     # Two shapes. In one write, both requests reach the server's own read buffer with the first
     # read, so the kernel holds nothing unread when it closes. Written while the first is still
     # being served, the second waits in the kernel's receive buffer, which is the close that resets.
@@ -560,7 +560,7 @@ end
         app = linger_app(hits)
         port = free_port()
         try
-            serve_fn(kind)(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing)
+            Nitro.serve(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing)
             sock = Sockets.connect(Sockets.localhost, port)
             try
                 reader, _ = start_reader(sock)
@@ -671,7 +671,7 @@ end
     end
 end
 
-@testset "a 413 over the swallow budget still reaches the client ($kind)" for kind in SERVER_KINDS
+@testset "a 413 over the swallow budget still reaches the client" begin
     # A declared body past `_MAX_SWALLOW_BYTES` is not swallowed: the refusal is written at once,
     # while the client is still sending. Both servers then half-close and drain (HTTP.jl's
     # `_drain_before_close!` for an unread body; the loop's lingering close).
@@ -680,8 +680,8 @@ end
     port = free_port()
     stop = Threads.Atomic{Bool}(false)
     try
-        serve_fn(kind)(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing,
-                       max_body_bytes = 1024)
+        Nitro.serve(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing,
+                    max_body_bytes = 1024)
         sock = Sockets.connect(Sockets.localhost, port)
         try
             reader, _ = start_reader(sock)
