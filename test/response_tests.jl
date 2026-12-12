@@ -741,12 +741,12 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/h/empty-post", (req::HTTP.Request) -> Res.status(201); method = "POST"),
 ])
 
-# On both servers (#1021 step 4): `serve`, and Nitro's own HTTP/1.1 loop, which writes the streamed
-# files (`/stream`, `/large`, `/h/file`) over its own connection.
-@testset "on the wire ($kind)" for kind in SERVER_KINDS
+# On `serve`, Nitro's own HTTP/1.1 loop since #1021 step 9, which writes the streamed files
+# (`/stream`, `/large`, `/h/file`) over its own connection.
+@testset "on the wire" begin
     port = get_free_port()
-    core_serve_fn(kind)(ctx; host = HOST, port = port, async = true,
-                        show_banner = false, show_errors = false, access_log = nothing)
+    Nitro.Core.serve(ctx; host = HOST, port = port, async = true,
+                     show_banner = false, show_errors = false, access_log = nothing)
     @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
 
     try

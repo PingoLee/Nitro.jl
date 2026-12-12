@@ -1,6 +1,5 @@
 # The drain `terminate` runs (#1021 step 3), on the server `serve` runs: Nitro's own HTTP/1.1 loop
-# since #1021 step 9. Written `for kind in SERVER_KINDS` when it ran against HTTP.jl's listener too;
-# one kind is left (`:serve`), so each body runs once.
+# since #1021 step 9 (HTTP.jl's listener ran these bodies too until then).
 #
 # Every wait asserts what it waits for, and waits for the state to be REACHED before it waits for
 # it to end: a count read before a connection registered once passed a test for the wrong reason
@@ -101,8 +100,8 @@ using Test
 using Nitro
 using Sockets
 
-serve_with(kind, app, port; kw...) =
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing, kw...)
+serve_with(app, port; kw...) =
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing, kw...)
 
 # The terminate, on a task of its own, under a logger that keeps its warnings.
 function terminate_logged(app; kw...)
@@ -111,14 +110,14 @@ function terminate_logged(app; kw...)
     return task, logger
 end
 
-@testset "an in-flight request finishes during terminate ($kind)" for kind in SERVER_KINDS
+@testset "an in-flight request finishes during terminate" begin
     entered, release = Base.Event(), Base.Event()
     app = hold_app(entered, release)
     port = get_free_port()
     sock = nothing
     stopping = nothing
     try
-        serve_with(kind, app, port; shutdown_timeout = 30)
+        serve_with(app, port; shutdown_timeout = 30)
         sock = Sockets.connect(HOST, port)
         reader = start_reader(sock)
         write(sock, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -147,13 +146,13 @@ end
     end
 end
 
-@testset "an idle keep-alive connection is closed at once ($kind)" for kind in SERVER_KINDS
+@testset "an idle keep-alive connection is closed at once" begin
     entered, release = Base.Event(), Base.Event()
     app = hold_app(entered, release)
     port = get_free_port()
     sock = nothing
     try
-        serve_with(kind, app, port; shutdown_timeout = 30)
+        serve_with(app, port; shutdown_timeout = 30)
         sock = Sockets.connect(HOST, port)
         write(sock, "GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
         reply = read_all(sock, "\r\n\r\nok")
@@ -176,13 +175,13 @@ end
     end
 end
 
-@testset "a request that outlives shutdown_timeout is force-closed ($kind)" for kind in SERVER_KINDS
+@testset "a request that outlives shutdown_timeout is force-closed" begin
     entered, release = Base.Event(), Base.Event()
     app = hold_app(entered, release)
     port = get_free_port()
     sock = nothing
     try
-        serve_with(kind, app, port; shutdown_timeout = 30)
+        serve_with(app, port; shutdown_timeout = 30)
         sock = Sockets.connect(HOST, port)
         reader = start_reader(sock)
         write(sock, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -205,7 +204,7 @@ end
     end
 end
 
-@testset "a request that arrives mid-drain is answered as serve answers it ($kind)" for kind in SERVER_KINDS
+@testset "a request that arrives mid-drain is answered as serve answers it" begin
     entered, release = Base.Event(), Base.Event()
     ok_hits = Threads.Atomic{Int}(0)
     app = hold_app(entered, release; ok_hits)
@@ -213,7 +212,7 @@ end
     sock = nothing
     stopping = nothing
     try
-        serve_with(kind, app, port; shutdown_timeout = 30)
+        serve_with(app, port; shutdown_timeout = 30)
         sock = Sockets.connect(HOST, port)
         reader = start_reader(sock)
         write(sock, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -261,12 +260,12 @@ using Nitro: HTTP
 # would ask now carries the connection's next request.
 kept = Ref{Any}(nothing)
 keep(req) = (kept[] = req; Res.send("kept"))
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
     app = App()
     urlpatterns(app, "", path("/keep", keep; method = "GET"))
     port = get_free_port()
     try
-        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+        Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
         kept[] = nothing
         @test HTTP.get("http://$HOST:$port/keep"; status_exception = false).status == 200
         @test kept[] isa HTTP.Request
@@ -361,7 +360,7 @@ function hold(ws::Nitro.WebSocket)
         Threads.atomic_add!(returned, 1)
     end
 end
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
     entered[] = 0
     returned[] = 0
     app = App()
@@ -369,8 +368,8 @@ end
     port = get_free_port()
     client = nothing
     try
-        serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
-                       show_errors = false, shutdown_timeout = 1)
+        Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing,
+                    show_errors = false, shutdown_timeout = 1)
         client = Threads.@spawn try
             HTTP.WebSockets.open("ws://$HOST:$port/ws") do ws
                 HTTP.WebSockets.send(ws, "hi")

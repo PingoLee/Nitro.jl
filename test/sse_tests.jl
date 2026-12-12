@@ -132,9 +132,9 @@ const PROBES = Dict(route => (wrote = Threads.Atomic{Int}(0), stopped = Threads.
                     for route in ("/events/head", "/events/head-auto", "/events/status/204",
                                   "/events/status/304", "/events/pin"))
 
-# Producers of `paced_probe` still running. The item runs once per server (`SERVER_KINDS`), and a
-# GET follow-up's producer outlives its testset until it notices the client left: the next server's
-# run waits for this to reach 0 first, so no producer of the previous run writes into its counters.
+# Producers of `paced_probe` still running. A GET follow-up's producer outlives its testset until it
+# notices the client left, so a run waits for this to reach 0 first, and no producer of a previous
+# run writes into its counters. (The item ran once per server until #1021 step 9.)
 const PROBE_LIVE = Threads.Atomic{Int}(0)
 
 function paced_probe(route::String; status::Int = 200, n::Int = HEAD_EVENTS)
@@ -170,9 +170,9 @@ status_304(req::HTTP.Request) = paced_probe("/events/status/304"; status = 304)
 health(req::HTTP.Request) = Res.send("alive")
 
 # The same app and the same testsets on the server `serve` runs: Nitro's own HTTP/1.1 loop since
-# #1021 step 9, which writes an `SSEStream` over its own connection (`SERVER_KINDS` held HTTP.jl's
-# server too until then).
-@testset "SSE ($kind)" for kind in SERVER_KINDS
+# #1021 step 9, which writes an `SSEStream` over its own connection (HTTP.jl's server ran them too
+# until then).
+@testset "SSE" begin
     ctx = App()
 
     urlpatterns(ctx, "", Nitro.RouteDefinition[
@@ -195,9 +195,9 @@ health(req::HTTP.Request) = Res.send("alive")
     # `Cors` and `SecurityHeaders` are the whole point of the middleware testset below: they add
     # headers to the response the chain returns, which is exactly what a `method="STREAM"` handler
     # throws away.
-    serve_fn(kind)(ctx; host = HOST, port = port, async = true, show_banner = false, show_errors = false,
-                   access_log = nothing,
-                   middleware = [Cors(allowed_origins = ["https://app.example"]), SecurityHeaders()])
+    Nitro.serve(ctx; host = HOST, port = port, async = true, show_banner = false, show_errors = false,
+                access_log = nothing,
+                middleware = [Cors(allowed_origins = ["https://app.example"]), SecurityHeaders()])
     @test timedwait(() -> Base.isopen(ctx.service), 10.0) === :ok
 
     try
@@ -379,14 +379,14 @@ end
 # still running when they expire, yet a regression is a slow failure, never a hang.
 pin_probe(req::HTTP.Request) = paced_probe("/events/pin"; status = 204, n = 3000)
 
-@testset "a bodyless SSE response leaves terminate a graceful drain (#671) ($kind)" for kind in SERVER_KINDS
+@testset "a bodyless SSE response leaves terminate a graceful drain (#671)" begin
     probe = PROBES["/events/pin"]
     probe.stopped[] = false
     pin_app = App()
     urlpatterns(pin_app, "", Nitro.RouteDefinition[path("/events/pin", pin_probe)])
     pin_port = get_free_port()
-    serve_fn(kind)(pin_app; host = HOST, port = pin_port, async = true, show_banner = false,
-                   show_errors = false, access_log = nothing, shutdown_timeout = 5)
+    Nitro.serve(pin_app; host = HOST, port = pin_port, async = true, show_banner = false,
+                show_errors = false, access_log = nothing, shutdown_timeout = 5)
     @test timedwait(() -> Base.isopen(pin_app.service), 10.0) === :ok
 
     stopping = nothing
@@ -576,16 +576,16 @@ end
         return task
     end
 
-    function start(app, kind)
+    function start(app)
         port = get_free_port()
-        serve_fn(kind)(app; host = HOST, port = port, async = true, show_banner = false,
-                       show_errors = false, access_log = nothing, shutdown_timeout = 5)
+        Nitro.serve(app; host = HOST, port = port, async = true, show_banner = false,
+                    show_errors = false, access_log = nothing, shutdown_timeout = 5)
         @test timedwait(() -> Base.isopen(app.service), 10.0) === :ok
         return "http://$HOST:$port"
     end
 
-    # On both servers (#1021 step 4): the counters start over for each.
-    @testset "terminate wakes Res.pause ($kind)" for kind in SERVER_KINDS
+    # On `serve` (both servers until #1021 step 9): the counters start over for the run.
+    @testset "terminate wakes Res.pause" begin
         for st in values(STATE)
             st.started[] = 0
             st.stopped[] = 0
@@ -593,8 +593,8 @@ end
         app_a, app_b = App(), App()
         urlpatterns(app_a, "", Nitro.RouteDefinition[path("/a", pause_a)])
         urlpatterns(app_b, "", Nitro.RouteDefinition[path("/b", pause_b)])
-        url_a = start(app_a, kind)
-        url_b = start(app_b, kind)
+        url_a = start(app_a)
+        url_b = start(app_b)
         try
             client_a = listen_sse("$url_a/a")
             client_b = listen_sse("$url_b/b")
@@ -617,7 +617,7 @@ end
             end
 
             @testset "the next run of the same app starts its producers clean" begin
-                url_a2 = start(app_a, kind)
+                url_a2 = start(app_a)
                 client_a2 = listen_sse("$url_a2/a")
                 @test timedwait(() -> STATE["a"].started[] == 2, 15.0) === :ok
                 # A pause on the previous run's (set) signal would return false at once.

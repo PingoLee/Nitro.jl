@@ -6197,7 +6197,7 @@ end
 
 # Against both servers (#1021 step 3): `serve`'s HTTP.jl listener, and Nitro's own HTTP/1.1 loop,
 # whose token's disconnect probe asks the connection's socket. Fresh probes and runtime per run.
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
 global rt = WorkerRuntime(InMemoryWorkerStore())
 global linked, unlinked = LinkProbe(), LinkProbe()
 global ids = Channel{Tuple{String, String}}(1)
@@ -6213,7 +6213,7 @@ port = get_free_port()
 # `:completed`, for a reason that is the test client's (the #453 item has the same note).
 client = HTTP.Client()
 try
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
     sock = Sockets.connect(HOST, port)
     write(sock, "GET /report HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -6352,7 +6352,7 @@ function block!(tag, gate)
 end
 
 # Against both servers (#1021 step 3), with fresh probes, channels and runtime per run.
-@testset "$kind" for kind in SERVER_KINDS
+@testset "serve" begin
 global rt = WorkerRuntime(InMemoryWorkerStore(); queues = ["q"])
 global probe = LinkProbe()
 global running_id = Channel{String}(1)
@@ -6371,7 +6371,7 @@ port = get_free_port()
 # `:completed`, for a reason that is the test client's (the #453 item has the same note).
 client = HTTP.Client()
 try
-    serve_fn(kind)(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
+    Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
     @test timedwait(() -> isopen(app.service), 10.0) === :ok
 
     # -- 1. running
