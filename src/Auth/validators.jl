@@ -122,6 +122,24 @@ JWT and returns the authenticated principal.
 Safe by default: every token is signature-verified and time-bounded (`exp`, or `iat` +
 `exp_timeout` fallback). Hardening is opt-in on top — never the other way around.
 
+# Token age
+
+- **`exp_timeout` applies only to a token without `exp`.** Such a token is accepted until
+  `iat + exp_timeout` (900 seconds by default). A token whose issuer set `exp` lives until that
+  `exp`, however far it is: `exp_timeout` does not shorten it.
+- **`max_lifetime` is the server-side cap on any token's age**, in seconds, whatever its `exp`
+  says. Set, a token older than `max_lifetime` from its `iat` is refused (within `iat_skew`), a
+  token without `iat` is refused, and the `exp` check still applies, so the earlier bound wins.
+  The default, `nothing`, sets no cap. Anything but a positive `Int` is an `ArgumentError` at
+  construction.
+
+Both are [`decode_jwt`](@ref) keywords passed through `kwargs...`. Cap the tokens another service
+mints for you, whatever lifetime its issuer chose:
+
+```julia
+jwt_validator(keyset; max_lifetime = 300)   # no token older than 5 minutes, whatever its exp
+```
+
 **A refresh token is never a bearer credential.** A token whose `token_use` claim is
 `"refresh"` (what [`issue_refresh_token`](@ref) mints) is refused, so `BearerAuth` and
 `CookieAuthMiddleware` answer it with a `401` on every route. A refresh token has no use at a
@@ -237,6 +255,12 @@ function jwt_validator(secret_or_keyset;
     # offline-inspection case, but not via an auth validator.
     haskey(kwargs, :verify) &&
         throw(ArgumentError("verify cannot be disabled on a jwt_validator; it always verifies signatures"))
+    # At construction, which is app startup (#1033). `decode_jwt` types the keyword
+    # `Union{Int, Nothing}`, so a `300.0` would otherwise be a `MethodError` on every request,
+    # and `0` would refuse every token.
+    max_lifetime = get(kwargs, :max_lifetime, nothing)
+    (max_lifetime === nothing || (max_lifetime isa Int && max_lifetime > 0)) ||
+        throw(ArgumentError("jwt_validator: max_lifetime must be a positive Int number of seconds, or nothing; got $(repr(max_lifetime))"))
 
     # Lift a Dict ONCE, here, so every keyset check runs at app startup and the closure
     # holds a snapshot: mutating the caller's Dict afterwards no longer changes which keys

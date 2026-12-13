@@ -156,7 +156,34 @@ end
     return any(item in actual for item in expected)
 end
 
-function validate_claims(claims::AbstractDict; exp_timeout::Union{Int, Nothing}=DEFAULT_JWT_MAX_AGE_SECONDS, iat_skew::Int=30, issuer=nothing, audience=nothing, require_exp::Bool=false, required_claims::Union{AbstractVector{<:AbstractString}, Nothing}=nothing, now_ts::Int=_current_timestamp())
+"""
+    validate_claims(claims; exp_timeout=900, max_lifetime=nothing, iat_skew=30, issuer=nothing,
+                    audience=nothing, require_exp=false, required_claims=nothing, now_ts=now)
+
+Check the time bounds and the configured claims of a JWT's claims set, and return `claims`, or
+throw an `AuthError` that names the reason. [`decode_jwt`](@ref) calls
+it once the signature has verified; call it directly only on claims you have verified yourself.
+
+- `exp`: the token is refused once `now_ts > exp + iat_skew`.
+- **`exp_timeout` applies only to a token without `exp`.** Such a token is accepted as a
+  short-lived one, refused once `now_ts > iat + exp_timeout + iat_skew`; it must carry `iat`. With
+  `exp_timeout = nothing` a token without `exp` is refused, as it is with `require_exp = true`. A
+  token that carries `exp` is never checked against `exp_timeout`, however far its `exp` is.
+- **`max_lifetime` is the server-side cap on any token's age**, in seconds, whatever its `exp`
+  says. When it is set, the token must carry `iat`, and it is refused once
+  `now_ts > iat + max_lifetime + iat_skew`. The `exp` check still applies, so the earlier of the
+  two bounds wins; without `exp`, the earlier of `exp_timeout` and `max_lifetime` does. The
+  default, `nothing`, sets no cap. A value that is not positive is an `ArgumentError`.
+- `nbf` and `iat`: a token not yet valid, or issued in the future, is refused (within `iat_skew`).
+- `issuer`, `audience`: checked against `iss` and `aud` when configured.
+- `required_claims`: each named claim must be present.
+
+The messages name the check that failed, never a claim's value.
+"""
+function validate_claims(claims::AbstractDict; exp_timeout::Union{Int, Nothing}=DEFAULT_JWT_MAX_AGE_SECONDS, max_lifetime::Union{Int, Nothing}=nothing, iat_skew::Int=30, issuer=nothing, audience=nothing, require_exp::Bool=false, required_claims::Union{AbstractVector{<:AbstractString}, Nothing}=nothing, now_ts::Int=_current_timestamp())
+    # Before any claim is read: a non-positive cap is a configuration error, not a token's.
+    max_lifetime === nothing || max_lifetime > 0 ||
+        throw(ArgumentError("max_lifetime must be a positive number of seconds, got $max_lifetime"))
     exp = _claim_value(claims, "exp", nothing)
     if exp === nothing
         if require_exp
@@ -176,10 +203,19 @@ function validate_claims(claims::AbstractDict; exp_timeout::Union{Int, Nothing}=
     end
 
     iat = _claim_value(claims, "iat", nothing)
+    # `max_lifetime` bounds the age itself, so a token that does not say when it was issued has
+    # no age to bound (#1033).
+    max_lifetime !== nothing && iat === nothing &&
+        throw(AuthError("JWT missing iat claim, which max_lifetime requires"))
     if iat !== nothing
         issued_at = _claim_int(iat, "iat")
         if now_ts + iat_skew < issued_at
             throw(AuthError("JWT issued in the future"))
+        end
+        # Whatever `exp` says: an issuer's `exp` is the issuer's choice, and this cap is the
+        # server's. The `exp` check above still ran, so the earlier bound wins (#1033).
+        if max_lifetime !== nothing && now_ts > issued_at + max_lifetime + iat_skew
+            throw(AuthError("JWT too old for max_lifetime"))
         end
     end
 

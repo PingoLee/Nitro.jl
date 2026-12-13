@@ -20,6 +20,8 @@ kid_required
 
 ```@docs
 Nitro.Auth.jwt_validator
+Nitro.Auth.decode_jwt
+Nitro.Auth.validate_claims
 Nitro.Auth.session_user_validator
 Nitro.Auth.JWTKeyset
 Nitro.Auth.set_auth_cookie!

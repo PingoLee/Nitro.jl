@@ -1966,3 +1966,134 @@ finally
 end
 
 end
+
+# ── #1033 ───────────────────────────────────────────────────────────────────────────────────
+#
+# `exp_timeout` bounds only a token WITHOUT `exp`: an issuer that stamps `exp = iat + 30 days`
+# gets 30 days, whatever the server's fallback says. `max_lifetime` is the opt-in server-side cap
+# on any token's age, measured from `iat`, applied whether or not the token has `exp`.
+@testitem "JWT max_lifetime (#1033)" tags=[:auth, :core] setup=[NitroCommon] begin
+
+using Test
+using HTTP
+using Nitro
+import Nitro.Auth: AuthError, validate_claims, decode_jwt, encode_jwt, jwt_validator
+
+const NOW = 1_800_000_000
+const MONTH = 30 * 24 * 3600
+key = jwtkey("max-lifetime")
+
+# The `AuthError` a call throws, so a test can say WHICH bound refused the token.
+refusal(f) = try
+    f()
+    nothing
+catch e
+    e isa AuthError || rethrow()
+    e.msg
+end
+
+@testset "a far exp does not outlive max_lifetime" begin
+    # Issued past the window (300 + the default 30 s of skew + 1), with an exp a month away.
+    old = Dict{String, Any}("sub" => "1", "iat" => NOW - 331, "exp" => NOW + MONTH)
+    @test refusal(() -> validate_claims(old; max_lifetime = 300, now_ts = NOW)) == "JWT too old for max_lifetime"
+
+    # Without `max_lifetime`, today's behaviour is pinned: the issuer's `exp` decides alone.
+    @test validate_claims(old; now_ts = NOW) === old
+    @test validate_claims(old; exp_timeout = 60, now_ts = NOW) === old
+
+    # The same through `decode_jwt`, on a real signed token and the real clock.
+    now_ts = trunc(Int, time())
+    token = encode_jwt(Dict("sub" => "1", "iat" => now_ts - 3600, "exp" => now_ts + MONTH), key)
+    @test decode_jwt(token, key)["sub"] == "1"
+    @test refusal(() -> decode_jwt(token, key; max_lifetime = 300)) == "JWT too old for max_lifetime"
+    @test decode_jwt(token, key; max_lifetime = 7200)["sub"] == "1"
+end
+
+@testset "the window, its skew edge, and one second past" begin
+    claims(age) = Dict{String, Any}("iat" => NOW - age, "exp" => NOW + MONTH)
+    @test validate_claims(claims(0); max_lifetime = 300, now_ts = NOW) isa AbstractDict
+    @test validate_claims(claims(299); max_lifetime = 300, now_ts = NOW) isa AbstractDict
+    # `iat_skew` widens the window: at exactly max_lifetime + iat_skew it is still accepted.
+    @test validate_claims(claims(330); max_lifetime = 300, now_ts = NOW) isa AbstractDict
+    @test refusal(() -> validate_claims(claims(331); max_lifetime = 300, now_ts = NOW)) == "JWT too old for max_lifetime"
+    @test validate_claims(claims(300); max_lifetime = 300, iat_skew = 0, now_ts = NOW) isa AbstractDict
+    @test refusal(() -> validate_claims(claims(301); max_lifetime = 300, iat_skew = 0, now_ts = NOW)) == "JWT too old for max_lifetime"
+    @test validate_claims(claims(310); max_lifetime = 300, iat_skew = 10, now_ts = NOW) isa AbstractDict
+    @test refusal(() -> validate_claims(claims(311); max_lifetime = 300, iat_skew = 10, now_ts = NOW)) == "JWT too old for max_lifetime"
+end
+
+@testset "max_lifetime requires iat" begin
+    no_iat = Dict{String, Any}("sub" => "1", "exp" => NOW + 60)
+    @test validate_claims(no_iat; now_ts = NOW) === no_iat
+    msg = refusal(() -> validate_claims(no_iat; max_lifetime = 300, now_ts = NOW))
+    @test msg == "JWT missing iat claim, which max_lifetime requires"
+end
+
+@testset "without exp, the earlier of exp_timeout and max_lifetime wins" begin
+    aged(age) = Dict{String, Any}("sub" => "1", "iat" => NOW - age)
+    # max_lifetime is the earlier bound.
+    @test refusal(() -> validate_claims(aged(400); exp_timeout = 600, max_lifetime = 300, iat_skew = 0, now_ts = NOW)) ==
+        "JWT too old for max_lifetime"
+    # exp_timeout is the earlier bound.
+    @test refusal(() -> validate_claims(aged(400); exp_timeout = 300, max_lifetime = 600, iat_skew = 0, now_ts = NOW)) ==
+        "JWT expired (iat too old)"
+    @test validate_claims(aged(200); exp_timeout = 300, max_lifetime = 600, iat_skew = 0, now_ts = NOW) isa AbstractDict
+    @test validate_claims(aged(200); exp_timeout = 600, max_lifetime = 300, iat_skew = 0, now_ts = NOW) isa AbstractDict
+end
+
+@testset "with exp, the earlier of exp and max_lifetime wins" begin
+    # A young token past its own exp is refused by exp, not by the cap.
+    expired = Dict{String, Any}("iat" => NOW - 100, "exp" => NOW - 60)
+    @test refusal(() -> validate_claims(expired; max_lifetime = 300, now_ts = NOW)) == "JWT expired"
+end
+
+@testset "a max_lifetime that is not positive is refused at construction" begin
+    # The ArgumentError is the max_lifetime check's, not some other construction check's. A Float
+    # is refused too: typed `Union{Int, Nothing}` downstream, it would fail on every request.
+    construction_error(value) = try
+        jwt_validator(key; max_lifetime = value)
+        nothing
+    catch e
+        e isa ArgumentError || rethrow()
+        e.msg
+    end
+    for value in (0, -1, 300.0)
+        msg = construction_error(value)
+        @test msg !== nothing && occursin("max_lifetime must be a positive Int", msg)
+    end
+    @test jwt_validator(key; max_lifetime = 300) isa Function
+    @test jwt_validator(key; max_lifetime = nothing) isa Function
+    # The direct entry points refuse it too, rather than refusing every token.
+    @test_throws ArgumentError validate_claims(Dict{String, Any}("iat" => NOW); max_lifetime = 0, now_ts = NOW)
+    @test_throws ArgumentError decode_jwt(encode_jwt(Dict("sub" => "1"), key), key; max_lifetime = -1)
+    # The messages carry the configured number, never a token or a secret.
+    msg = try jwt_validator(key; max_lifetime = 0); "" catch e; e.msg end
+    @test occursin("max_lifetime", msg) && !occursin(key, msg)
+end
+
+@testset "the refusal reaches a request through the auth middleware" begin
+    now_ts = trunc(Int, time())
+    old = encode_jwt(Dict("sub" => "1", "iat" => now_ts - 3600, "exp" => now_ts + MONTH), key)
+    fresh = encode_jwt(Dict("sub" => "1", "iat" => now_ts, "exp" => now_ts + MONTH), key)
+
+    bearer_app = App(mod = @__MODULE__)
+    urlpatterns(bearer_app, "", path("/me", req -> "me";
+        middleware = [BearerAuth(jwt_validator(key; max_lifetime = 300))]))
+    via_bearer(tok) = internalrequest(bearer_app, HTTP.Request("GET", "/me", ["Authorization" => "Bearer " * tok])).status
+    @test via_bearer(fresh) == 200
+    @test via_bearer(old) == 401
+
+    cookie_app = App(mod = @__MODULE__)
+    urlpatterns(cookie_app, "", path("/me", req -> "me";
+        middleware = [CookieAuthMiddleware(jwt_validator(key; max_lifetime = 300))]))
+    via_cookie(tok) = internalrequest(cookie_app, HTTP.Request("GET", "/me", ["Cookie" => "auth_token=" * tok])).status
+    @test via_cookie(fresh) == 200
+    @test via_cookie(old) == 401
+
+    # Without the cap, the same old token authenticates: its exp is a month away.
+    open_app = App(mod = @__MODULE__)
+    urlpatterns(open_app, "", path("/me", req -> "me"; middleware = [BearerAuth(jwt_validator(key))]))
+    @test internalrequest(open_app, HTTP.Request("GET", "/me", ["Authorization" => "Bearer " * old])).status == 200
+end
+
+end
