@@ -792,13 +792,14 @@ end
 # from the same buffered bytes. A chunked read ends with `_h1_take_trailers!`, which the loop calls
 # after every chunked body, so each call starts from a fresh decoder.
 #
-# A fixed-length read allocates the body once: its bound is the body, plus the read's own overhead,
-# plus half a body of margin. A chunked read allocates more, about 3.2 bodies at this size: the body
-# grows by `append!` from an empty vector, chunk by chunk, and every chunked body gets a fresh
-# decoder. Its bound is that measured cost plus half a body. Either way one more copy of the body
-# (12 KiB) breaks the bound, and the positive controls below show it does. Calibrated at `-O0` (as
-# CI runs) and at the default, under `--check-bounds=yes` (as `Pkg.test` forces): 12,408 and 39,720
-# bytes at both.
+# Each read allocates the body once: its bound is the body, plus the read's own overhead, plus half a
+# body of margin. A chunked read sizes its body by the bytes already received before it decodes into
+# it (`_h1_read_chunked_body!`), so a body that arrived whole costs one allocation, plus the fresh
+# decoder every chunked body gets and its trailer vector. It used to grow by `append!` from empty,
+# three buffers at this size (4,096, 10,752 and 24,384 bytes), about 3.2 bodies. One more copy of
+# the body (12 KiB) breaks either bound, and the positive controls below show it does. Calibrated at
+# `-O0` (as CI runs) and at the default, under `--check-bounds=yes` (as `Pkg.test` forces): 12,408
+# bytes (fixed) and 12,760 (chunked) at both; the chunked read measured 39,720 before.
 using Test
 using Nitro
 import Sockets
@@ -809,7 +810,7 @@ const R = NC.Reseau
 const BODY = 12 * 1024          # head and body fit the 16 KiB read buffer (`_H1_READ_BUFFER_BYTES`)
 const CHUNK = 4 * 1024
 const FIXED_CEILING = BODY + 512 + BODY ÷ 2
-const CHUNKED_CEILING = 40 * 1024 + BODY ÷ 2
+const CHUNKED_CEILING = BODY + 512 + BODY ÷ 2
 const payload = UInt8[UInt8('a' + i % 26) for i in 0:BODY-1]
 const fixed = Vector{UInt8}(codeunits("POST /f HTTP/1.1\r\nHost: x\r\nContent-Length: $BODY\r\n\r\n"))
 append!(fixed, payload)
