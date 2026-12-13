@@ -173,7 +173,7 @@ this table. Treat *When to read* as a hard prerequisite: the non-consuming respo
 | Config & bootstrap | [`nitro-config.instructions.md`](.github/instructions/nitro-config.instructions.md) | App config or `serve()` design |
 | Documentation | [`nitro-docs.instructions.md`](.github/instructions/nitro-docs.instructions.md) | `docs/**/*.md` edits |
 | Workers + PormG ext | [`workers.instructions.md`](.github/instructions/workers.instructions.md) | `src/Workers/`, `ext/`, worker tests |
-| Concurrency & task model | [`concurrency.instructions.md`](.github/instructions/concurrency.instructions.md) | Spawning, parking or stopping a task; background loops; interrupts; work on HTTP.jl's connection task |
+| Concurrency & task model | [`concurrency.instructions.md`](.github/instructions/concurrency.instructions.md) | Spawning, parking or stopping a task; background loops; interrupts; work on the server's connection task |
 
 `.github/scripts/docs_lint.jl` (run in CI) keeps this page, `AGENTS.md`, the area rule files and
 the public skills honest: every backtick path and local link must resolve, every `§` pointer must
