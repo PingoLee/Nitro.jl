@@ -819,6 +819,38 @@ Two more remedies, in order of effort:
 Either way, measure the first request on the target machine; a laptop with a warm package cache
 says little about a fresh container.
 
+## SIGPIPE must be ignored
+
+A Nitro server needs the process to ignore `SIGPIPE`. The socket layer writes with plain
+`write(2)`, which raises `SIGPIPE` when the client has already reset the connection. When the signal
+is ignored, the write fails with `EPIPE` instead, and Nitro ends that one connection quietly. When it
+is not, the whole process exits (status 141) the first time a client goes away in the middle of a
+response.
+
+You get this for free in the usual setups. `julia` itself and a `juliac --output-exe` executable
+handle signals by default, and Julia's runtime ignores `SIGPIPE` when it does.
+
+It is your job in these setups, where Julia leaves the process's signals alone:
+
+- `julia --handle-signals=no`;
+- a host program that embeds Julia with signal handling off;
+- a library built with `juliac --output-lib`, which JuliaC builds with `handle-signals=no` unless
+  told otherwise.
+
+In each, ignore the signal once at start-up, before `serve`. Do it from the host (`signal(SIGPIPE,
+SIG_IGN);` in C) or from Julia:
+
+```julia
+const SIGPIPE = Cint(13)                               # Linux and macOS; Windows has no SIGPIPE
+ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), SIGPIPE, Ptr{Cvoid}(1))   # 1 is SIG_IGN
+```
+
+For a JuliaC library you can instead build with `--jl-option handle-signals=yes`, if the host can
+let Julia install its own signal handlers. Nitro does not change the process's signal disposition
+itself: it is process-wide, and a library that changes it behind its host's back surprises the host.
+Suppressing the signal per socket, where it belongs, is proposed upstream in
+[Reseau.jl#250](https://github.com/JuliaServices/Reseau.jl/issues/250).
+
 ## Compiling with juliac (experimental)
 
 Julia can compile an application into a standalone executable with `juliac` (on 1.13, the
@@ -826,7 +858,9 @@ Julia can compile an application into a standalone executable with `juliac` (on 
 `--trim` drops every method the program cannot reach. Nitro is working towards `--trim=safe`, but
 it does not build a Nitro app cleanly today. What is left, and how it is measured, is recorded in
 `docs/design/juliac-trim.md` in the repository. This section covers how to build and ship an
-untrimmed executable, and then the rules that hold whatever the build reports.
+untrimmed executable, and then the rules that hold whatever the build reports. An executable
+(`--output-exe`) ignores `SIGPIPE` as `julia` does; a library (`--output-lib`) does not, see
+[SIGPIPE must be ignored](@ref).
 
 ### Deploying an untrimmed executable (`--trim=no`)
 

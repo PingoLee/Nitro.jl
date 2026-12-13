@@ -32,6 +32,11 @@ Read `nitro-config.instructions.md` for config ownership rules before recommendi
       `ErrorException`/`ArgumentError` message verbatim, so no secret is interpolated into one.
       The recipe is in the deployment guide, under *Compiling with juliac*; an app from
       `Nitro.newapp` already has it, as `main.jl`.
+- [ ] **The process ignores `SIGPIPE`.** `julia` and a `juliac --output-exe` executable already
+      do. Under `--handle-signals=no`, an embedding host, or `juliac --output-lib` (JuliaC's
+      default there is `handle-signals=no`), the host ignores it at start-up, or a client that
+      resets mid-response kills the process (exit 141). The recipe is in the deployment guide,
+      under *SIGPIPE must be ignored*.
 - [ ] **A JuliaC executable finds `db/` from `APP_ROOT`** (or is started in the folder that
       holds it): the generated `main.jl` passes `root = get(ENV, "APP_ROOT", pwd())`, because
       in an executable `pkgdir` names the temporary build copy, which is gone. Set it in the
