@@ -26,7 +26,8 @@ import Sockets
 #   • src/core/h1server.jl — `_h1_address_in_use` reads Reseau's `HostResolvers.OpError` around a
 #       bind's EADDRINUSE, so a taken port is HTTP.jl's public `AddressInUseError` (#1021 step 9).
 #   • test/h1server_tests.jl (test-only) — reads `SO_REUSEADDR` back from the loop's listening
-#       socket through Reseau's `TCP.Listener` fields and `SocketOps.get_sockopt_int` (#1040).
+#       socket through Reseau's `TCP.Listener` fields and `SocketOps.get_sockopt_int` (#1040), and
+#       the TCP keepalive options back from an accepted connection's socket the same way.
 #   • src/response.jl — `Res._new_response` (#446) builds every `Res` and `format_response`
 #       response through `HTTP.Response`'s positional FIELD constructor, skipping the keyword
 #       form's header normalize-and-copy. It depends on the field order and on storing what
@@ -445,6 +446,14 @@ end
     @test hasmethod(R.SocketOps.get_sockopt_int, Tuple{fieldtype(R.IOPoll.FD, :sysfd), Cint, Cint})
     @test R.SocketOps.SOL_SOCKET isa Cint
     @test R.SocketOps.SO_REUSEADDR isa Cint
+    # The keepalive item reads an accepted connection's options: `H1Conn.tcp` (pinned above),
+    # `TCP.Conn.fd.pfd`, and the option names, at the levels `TCP.set_keepalive!` sets them.
+    @test fieldtype(fieldtype(R.TCP.Conn, :fd), :pfd) === R.IOPoll.FD
+    @test R.SocketOps.SO_KEEPALIVE isa Cint
+    @test R.SocketOps.IPPROTO_TCP isa Cint
+    @test R.SocketOps.TCP_KEEPIDLE isa Cint
+    @test R.SocketOps.TCP_KEEPINTVL isa Cint
+    @test R.SocketOps.TCP_KEEPCNT isa Cint
 end
 
 # Stand-ins for what `HTTP.peeraddr` returns — Reseau's `SocketAddrV4`/`SocketAddrV6`, whose

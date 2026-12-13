@@ -67,7 +67,7 @@ _h1_any_timeout(t::H1Timeouts)::Bool = t.read_header_ns > 0 || t.read_ns > 0 || 
 """
     H1Options(timeouts, limits, max_body_bytes, rejection_headers,
               max_concurrent_requests = 0, max_upgraded_connections = 0, handler_timeout_ns = 0,
-              shutting_down = NEVER_SHUTTING_DOWN)
+              shutting_down = NEVER_SHUTTING_DOWN, keepalive = (15, 15, 9))
 
 What one `_listen_h1` server applies to every connection: the timeouts, the parser's limits, the
 body cap (`0` = none, as `serve(max_body_bytes = nothing)`), and the headers a refusal written
@@ -77,6 +77,10 @@ Then what `serve` passes for admission and lifecycle (#1021 step 3), with its me
 its `0` = off: the request cap (#298) and the WebSocket budget (#376), the handler's deadline in
 nanoseconds (#661), and the run's shutdown signal, which a request's eager cancellation token
 captures (`serve` passes `app.service.shutting_down[]`).
+
+Last, the TCP keepalive set on every accepted connection, as `(idle_secs, interval_secs, count)`:
+Go's 15 s / 15 s / 9 (`Constants.H1_KEEPALIVE_*`). `serve` always passes those; a test passes others
+to force `set_keepalive!` to fail (`_h1_keepalive!`).
 """
 struct H1Options
     timeouts::H1Timeouts
@@ -87,7 +91,18 @@ struct H1Options
     max_upgraded_connections::Int64
     handler_timeout_ns::Int64
     shutting_down::Constants.ShutdownSignal
+    keepalive::NTuple{3,Int}
 end
+
+const _H1_KEEPALIVE = (Constants.H1_KEEPALIVE_IDLE_S, Constants.H1_KEEPALIVE_INTERVAL_S,
+                       Constants.H1_KEEPALIVE_COUNT)
+
+H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
+          rejection_headers::Vector{Pair{String,String}}, max_concurrent_requests::Int64,
+          max_upgraded_connections::Int64, handler_timeout_ns::Int64,
+          shutting_down::Constants.ShutdownSignal) =
+    H1Options(timeouts, limits, max_body_bytes, rejection_headers, max_concurrent_requests,
+              max_upgraded_connections, handler_timeout_ns, shutting_down, _H1_KEEPALIVE)
 
 H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
           rejection_headers::Vector{Pair{String,String}}) =
