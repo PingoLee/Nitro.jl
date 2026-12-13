@@ -509,7 +509,9 @@ claims["sub"]    # "42"
 by **string** key: `claims["sub"]`, not `claims[:sub]` or `claims.sub`. The values are
 whatever JSON the token carried.
 
-`validate_claims` checks `exp`, `iat`, `nbf`, `iss`, and `aud` when present.
+`validate_claims` checks `exp`, `iat`, `nbf`, `iss`, and `aud` when present, and with
+`max_lifetime` set, the token's age from `iat` (see
+[Capping the age of any token](#Capping-the-age-of-any-token)).
 
 ## Service and Capability Tokens
 
@@ -640,6 +642,25 @@ lifetime so legitimate tokens are not rejected:
 ```julia
 # accept iat-only tokens up to 5 minutes old
 validator = jwt_validator(jwt_secret; exp_timeout=300)
+```
+
+**`exp_timeout` is only the fallback for tokens without `exp`.** A token that carries `exp` is
+never checked against it: an issuer that stamps `exp = iat + 30 days` gets 30 days.
+
+### Capping the age of any token
+
+**`max_lifetime` is the server-side cap on any token's age**, in seconds, whatever its `exp`
+says. Set, a token older than `max_lifetime` from its `iat` is refused (within `iat_skew`), and so
+is a token without `iat`. The `exp` check still applies, so the earlier bound wins; without `exp`,
+the earlier of `exp_timeout` and `max_lifetime` does. The default, `nothing`, sets no cap, and
+anything but a positive `Int` is an `ArgumentError` when the validator is built.
+
+It is the knob for service-to-service tokens, where the caller's issuer — not you — picks the
+`exp`:
+
+```julia
+# no service token older than 5 minutes, whatever its exp says
+validator = jwt_validator(keyset; max_lifetime = 300)
 ```
 
 ### Key rotation with `kid`

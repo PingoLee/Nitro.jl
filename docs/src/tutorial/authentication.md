@@ -329,6 +329,18 @@ honored, and a token without one is accepted only as a short-lived access token 
 `iat + exp_timeout` (15 minutes by default). There is no permissive mode; hardening below is
 opt-in *on top of* these defaults.
 
+**`exp_timeout` is only the fallback for tokens without `exp`.** A token whose issuer set
+`exp = iat + 30 days` is accepted for 30 days, whatever `exp_timeout` says. **`max_lifetime` is
+the server-side cap on any token's age**: set, a token older than `max_lifetime` seconds from its
+`iat` is refused whatever its `exp` says, and a token without `iat` is refused. The `exp` check
+still applies, so the earlier bound wins. It is off by default; turn it on for tokens another
+service mints, whose lifetime its issuer chooses:
+
+```julia
+# Service-to-service tokens: none older than 5 minutes, whatever exp the caller stamped.
+service_auth = BearerAuth(jwt_validator(keyset; max_lifetime = 300))
+```
+
 **HMAC-SHA256 is the only algorithm, and a header that says otherwise is rejected** — not
 ignored. A token whose header advertises anything but `alg: "HS256"` (including `"none"`, or
 no `alg` at all) fails with `AuthError("Unsupported JWT algorithm")` before any key is
@@ -622,10 +634,10 @@ Lower-level pieces (`encode_jwt`, `decode_jwt`, claim validation for
 ### Token lifetime and renewal
 
 A token lives exactly as long as its `exp` says, or — with no `exp` — until
-`iat + exp_timeout` (15 minutes by default). After that the validator throws and the request
-is a 401. **Verifying a token never re-issues one**: a valid signature says nothing about
-whether the subject is still entitled to a new one. Three routes keep a user signed in past
-that point.
+`iat + exp_timeout` (15 minutes by default), unless `max_lifetime` caps it sooner. After that
+the validator throws and the request is a 401. **Verifying a token never re-issues one**: a
+valid signature says nothing about whether the subject is still entitled to a new one. Three
+routes keep a user signed in past that point.
 
 **A browser app: make the session the long-lived thing, not the token.** `SessionMiddleware`
 and a session store are what Nitro ships for this, with `regenerate_session!` /

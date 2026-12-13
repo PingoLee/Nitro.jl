@@ -172,10 +172,35 @@ function encode_jwt(payload::AbstractDict, secret_or_keyset; expires_in::Union{I
     return string(signing_input, ".", signature)
 end
 
-function decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, audience=nothing, exp_timeout::Union{Int, Nothing}=DEFAULT_JWT_MAX_AGE_SECONDS, iat_skew::Int=30, verify::Bool=true, with_kid::Bool=false, require_exp::Bool=false, required_claims::Union{AbstractVector{<:AbstractString}, Nothing}=nothing)
+"""
+    decode_jwt(token, secret_or_keyset; issuer=nothing, audience=nothing, exp_timeout=900,
+               max_lifetime=nothing, iat_skew=30, verify=true, with_kid=false,
+               require_exp=false, required_claims=nothing)
+
+Verify an HS256 `token` against `secret_or_keyset` (a secret string, a
+[`SecretString`](@ref), a [`JWTKeyset`](@ref) or a `Dict` of `kid => secret`), then check its
+claims with [`validate_claims`](@ref), and return the claims as a `Dict{String, Any}`. With
+`with_kid = true` it returns `(claims, kid)`, where `kid` is the key id that verified the token
+(keyset-resolved for a keyset; the unverified header label for a single secret). Every refusal is
+an `AuthError` naming the reason.
+
+The time bounds:
+
+- **`exp_timeout` applies only to a token without `exp`**: such a token is accepted until
+  `iat + exp_timeout` (900 seconds by default). A token that carries `exp` lives until its `exp`,
+  whatever `exp_timeout` is.
+- **`max_lifetime` is the server-side cap on any token's age**, in seconds: set, a token is
+  refused once it is older than `max_lifetime` from its `iat`, whatever its `exp` says, and a
+  token without `iat` is refused. The default, `nothing`, sets no cap.
+
+Both allow `iat_skew` seconds of clock skew. `issuer`, `audience`, `require_exp` and
+`required_claims` are checked as [`validate_claims`](@ref) describes. `verify = false` skips the
+signature, for offline inspection of a token only; [`jwt_validator`](@ref) never allows it.
+"""
+function decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, audience=nothing, exp_timeout::Union{Int, Nothing}=DEFAULT_JWT_MAX_AGE_SECONDS, max_lifetime::Union{Int, Nothing}=nothing, iat_skew::Int=30, verify::Bool=true, with_kid::Bool=false, require_exp::Bool=false, required_claims::Union{AbstractVector{<:AbstractString}, Nothing}=nothing)
     claims, kid = _decode_jwt(token, secret_or_keyset; issuer=issuer, audience=audience,
-        exp_timeout=exp_timeout, iat_skew=iat_skew, verify=verify, require_exp=require_exp,
-        required_claims=required_claims)
+        exp_timeout=exp_timeout, max_lifetime=max_lifetime, iat_skew=iat_skew, verify=verify,
+        require_exp=require_exp, required_claims=required_claims)
     return with_kid ? (claims, kid) : claims
 end
 
@@ -207,7 +232,7 @@ end
 # Bool that is not constant-propagated, so `decode_jwt(...; with_kid=true)` infers a
 # `Union` of its two return shapes; `jwt_validator` calls this instead, and its per-request
 # path sees one concrete tuple shape (#265, nitro-core §7).
-function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, audience=nothing, exp_timeout::Union{Int, Nothing}=DEFAULT_JWT_MAX_AGE_SECONDS, iat_skew::Int=30, verify::Bool=true, require_exp::Bool=false, required_claims::Union{AbstractVector{<:AbstractString}, Nothing}=nothing)
+function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, audience=nothing, exp_timeout::Union{Int, Nothing}=DEFAULT_JWT_MAX_AGE_SECONDS, max_lifetime::Union{Int, Nothing}=nothing, iat_skew::Int=30, verify::Bool=true, require_exp::Bool=false, required_claims::Union{AbstractVector{<:AbstractString}, Nothing}=nothing)
     token_string = String(token)
     segments = _jwt_segments(token_string)
 
@@ -357,7 +382,7 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
     # `validate_claims`: an out-of-policy token is refused whatever its time bounds say.
     scope === nothing || _check_claim_scope(scope, claims, kid)
 
-    validate_claims(claims; exp_timeout=exp_timeout, iat_skew=iat_skew, issuer=issuer, audience=audience, require_exp=require_exp, required_claims=required_claims)
+    validate_claims(claims; exp_timeout=exp_timeout, max_lifetime=max_lifetime, iat_skew=iat_skew, issuer=issuer, audience=audience, require_exp=require_exp, required_claims=required_claims)
     return (claims, kid)
 end
 
