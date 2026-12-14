@@ -403,6 +403,14 @@ function _h1_read_chunked_body!(c::H1Conn, opts::H1Options)::Union{Vector{UInt8}
     body = UInt8[]
     while true
         if c.lo <= c.hi
+            # Sized once, by the bytes already received: a chunked body decodes to no more bytes than
+            # it took on the wire, so this never allocates past what the client sent, whatever a
+            # chunk-size line claims. A body that arrived whole (the common case) is then decoded
+            # into one allocation instead of growing by `append!` from empty, which at 12 KiB in
+            # 4 KiB chunks allocated three buffers, 3.2 bodies (test/h1server_tests.jl). Only while
+            # the body is empty: later reads keep `append!`'s doubling, so a trickled body is not
+            # copied once per read.
+            isempty(body) && sizehint!(body, c.hi - c.lo + 1)
             r = decode_chunked!(d, c.buf, c.lo, c.hi, body, opts.limits)
             r isa HTTP1Refused && return _H1Abort(r.status, false)
             c.lo += r
