@@ -186,6 +186,22 @@ const HTTP1_MAX_TRAILER_BYTES :: Int = 1024 * 1024
 const H1_LINGER_NS :: Int64 = 500_000_000
 const H1_LINGER_BYTES :: Int = 1024 * 1024
 
+# TCP keepalive on every connection the HTTP/1.1 loop accepts (`_h1_keepalive!`, src/core/h1server.jl):
+# the first probe after `H1_KEEPALIVE_IDLE_S` seconds without traffic, then one every
+# `H1_KEEPALIVE_INTERVAL_S`, and the connection dropped after `H1_KEEPALIVE_COUNT` unanswered, so a
+# peer that vanished without a FIN or a reset (a powered-off client, a NAT that forgot the mapping) is
+# noticed after about 150 s. Reseau turns `SO_KEEPALIVE` on but leaves the timing to the kernel, and
+# Linux's is 7200 s / 75 s / 9, about 2 h 11 min. That matters for a WebSocket, which arms no idle
+# deadline by default and would hold its task, socket and message queue that long; an HTTP/1.1
+# keep-alive connection is ended sooner by `idle_timeout`.
+#
+# The values are Go's (`net/tcpsock.go`, `newTCPConn`, and `KeepAliveConfig`'s defaults: 15 s idle,
+# 15 s interval, 9 probes). Set best effort, as Go sets them: a platform without a knob serves the
+# connection anyway. Not `serve` keywords: nobody has asked for one.
+const H1_KEEPALIVE_IDLE_S :: Int = 15
+const H1_KEEPALIVE_INTERVAL_S :: Int = 15
+const H1_KEEPALIVE_COUNT :: Int = 9
+
 # Size above which a file is STREAMED rather than read into memory, by default: a mounted file
 # (#41) and `Res.file(req, path)` (#588) share it, so the two paths follow one rule.
 #

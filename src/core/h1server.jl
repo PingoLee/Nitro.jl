@@ -132,7 +132,8 @@ Bind `host:port` (`0` for an ephemeral port) and serve `pipeline` on it. Interna
 form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl). The keywords and their defaults are `serve`'s: `H1Timeouts()`, the parser's
 `HTTP1Limits()`, `DEFAULT_MAX_BODY_BYTES` (`0` for no cap), no rejection headers, no request cap,
 no WebSocket budget, no handler deadline (`0` each), a shutdown signal that never fires,
-`reuseaddr` off on Windows, HTTP.jl's backlog of 128.
+`reuseaddr` off on Windows, HTTP.jl's backlog of 128. `keepalive`, internal and not a `serve`
+keyword, is the TCP keepalive set on each accepted connection (`H1Options`), Go's by default.
 """
 function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     timeouts::H1Timeouts = H1Timeouts(), limits::HTTP1Limits = HTTP1Limits(),
@@ -141,14 +142,15 @@ function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     max_concurrent_requests::Integer = 0, max_upgraded_connections::Integer = 0,
                     handler_timeout_ns::Integer = 0,
                     shutting_down::Constants.ShutdownSignal = Constants.NEVER_SHUTTING_DOWN,
-                    reuseaddr::Bool = !Sys.iswindows(), backlog::Integer = 128) where {P}
+                    reuseaddr::Bool = !Sys.iswindows(), backlog::Integer = 128,
+                    keepalive::NTuple{3,Int} = _H1_KEEPALIVE) where {P}
     max_body_bytes >= 0 || throw(ArgumentError("max_body_bytes must be >= 0 (0 = no cap)"))
     (max_concurrent_requests >= 0 && max_upgraded_connections >= 0 && handler_timeout_ns >= 0) ||
         throw(ArgumentError("max_concurrent_requests, max_upgraded_connections and " *
                             "handler_timeout_ns must be >= 0 (0 = off)"))
     opts = H1Options(timeouts, limits, Int64(max_body_bytes), rejection_headers,
                      Int64(max_concurrent_requests), Int64(max_upgraded_connections),
-                     Int64(handler_timeout_ns), shutting_down)
+                     Int64(handler_timeout_ns), shutting_down, keepalive)
     return _h1_start(pipeline, String(host), Int(port), opts, reuseaddr, Int(backlog))
 end
 
@@ -314,11 +316,31 @@ function _h1_accept_loop(s::H1Server{P})::Nothing where {P}
     end
 end
 
+@noinline _h1_keepalive_failed(@nospecialize(err))::Nothing =
+    (@debug "Nitro: TCP keepalive could not be set; the connection is served without it" exception = loggable(err) maxlog = 1; nothing)
+
+# The connection's TCP keepalive (`Constants.H1_KEEPALIVE_*`, Go's 15 s / 15 s / 9), best effort as
+# Go's `newTCPConn` sets it: a platform that lacks a knob (Reseau surfaces the kernel's
+# `SystemError`), or a refused value, leaves the connection served on the kernel's timing, and says
+# so once at `@debug`. `true` when it was set. Reseau's `TCP.set_keepalive!` is public API.
+function _h1_keepalive!(tcp::Reseau.TCP.Conn, (idle, interval, count)::NTuple{3,Int})::Bool
+    try
+        _H1_TCP.set_keepalive!(tcp; idle_secs = idle, interval_secs = interval, count = count)
+        return true
+    catch err
+        err isa InterruptException && rethrow()
+        _h1_keepalive_failed(err)
+        return false
+    end
+end
+
 # One connection, from accept to close.
 function _h1_serve_conn(s::H1Server{P}, tcp::Reseau.TCP.Conn)::Nothing where {P}
     registered = false
     conn = nothing
     try
+        # Before the connection is registered, so whoever finds it in `s.conns` finds it set.
+        _h1_keepalive!(tcp, s.opts.keepalive)
         c = H1Conn(tcp)
         conn = c
         lock(s.lock)
@@ -687,6 +709,7 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(_h1_accept_loop, (H1Server{P},))
     ok &= precompile(Tuple{H1ConnTask{P}})
     ok &= precompile(_h1_serve_conn, (H1Server{P}, Reseau.TCP.Conn))
+    ok &= precompile(_h1_keepalive!, (Reseau.TCP.Conn, NTuple{3,Int}))
     ok &= precompile(_h1_conn_loop, (H1Server{P}, H1Conn))
     ok &= precompile(_h1_start, (P, String, Int, H1Options, Bool, Int))
     ok &= precompile(_h1_request!, (H1Server{P}, H1Conn, HTTP1Head))

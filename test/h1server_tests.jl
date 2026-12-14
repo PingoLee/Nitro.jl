@@ -905,3 +905,76 @@ for (kw, expected) in (((; reuseaddr = true), !Sys.iswindows()),
     end
 end
 end
+
+@testitem "HTTP/1.1 server: accepted connections carry Go's TCP keepalive, best effort" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+# Each accepted connection gets `SO_KEEPALIVE` with Go's timing, 15 s idle / 15 s interval / 9 probes
+# (`_h1_keepalive!` in src/core/h1server.jl, `Constants.H1_KEEPALIVE_*`), in place of the kernel's
+# (Linux: 7200 s / 75 s / 9), so a peer that vanishes without a FIN is dropped after about 150 s,
+# not 2 h. Read back from the accepted socket the way the `reuseaddr` item reads the listener's
+# (`SocketOps.get_sockopt_int`, the Reseau internals pinned in test/http_internals_contract_tests.jl).
+# The option names are Reseau's per platform: Darwin spells the idle knob `TCP_KEEPALIVE`, and
+# Windows has the `TCP_KEEP*` names since Windows 10 1709 / Server 2016, readable with `getsockopt`.
+#
+# The keepalive is best effort, as Go's is: a `set_keepalive!` that throws leaves the connection
+# served on the kernel's timing, logged once at `@debug`. `count = 0` forces that failure on every
+# platform (Reseau refuses it before any `setsockopt`), through `_listen_h1`'s internal `keepalive`.
+using Test
+import Sockets
+const SO = NC.Reseau.SocketOps
+
+# The one connection the server holds, once it is registered: the keepalive is set before that.
+function accepted(srv)
+    deadline = time() + 10
+    while time() < deadline
+        c = lock(() -> isempty(srv.conns) ? nothing : first(srv.conns), srv.lock)
+        c === nothing || return c
+        sleep(0.01)
+    end
+    error("no connection was registered")
+end
+tcp_opt(c, level, name) = Int(SO.get_sockopt_int(c.tcp.fd.pfd.sysfd, level, name))
+
+@testset "what `serve` sets, read back from the accepted socket" begin
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
+    srv = Nitro.serve(app; host = HOST, port = 0, async = true, show_banner = false, access_log = nothing)
+    client = Sockets.connect(Sockets.IPv4(127, 0, 0, 1), srv.port)
+    try
+        c = accepted(srv)
+        @test tcp_opt(c, SO.SOL_SOCKET, SO.SO_KEEPALIVE) != 0
+        @test tcp_opt(c, SO.IPPROTO_TCP, SO.TCP_KEEPIDLE) == 15
+        @test tcp_opt(c, SO.IPPROTO_TCP, SO.TCP_KEEPINTVL) == 15
+        @test tcp_opt(c, SO.IPPROTO_TCP, SO.TCP_KEEPCNT) == 9
+        @test (NC.Constants.H1_KEEPALIVE_IDLE_S, NC.Constants.H1_KEEPALIVE_INTERVAL_S,
+               NC.Constants.H1_KEEPALIVE_COUNT) == (15, 15, 9)
+    finally
+        close(client)
+        Nitro.terminate(app)
+    end
+end
+
+@testset "a keepalive that cannot be set leaves the connection served" begin
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
+    logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
+    # The server is started INSIDE the logger, so its accept and connection tasks inherit it.
+    replies = Base.CoreLogging.with_logger(logger) do
+        h1 = NC._listen_h1(NC._pipeline_for(app; access_log = nothing), "127.0.0.1", 0;
+                           keepalive = (15, 15, 0))
+        try
+            [h1_exchange(h1.port, ["GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"])
+             for _ in 1:2]
+        finally
+            stop_h1(h1)
+        end
+    end
+    @test [h1_statuses(r) for r in replies] == [[200], [200]]
+    records = lock(() -> copy(logger.logs), logger.lock)
+    failed = filter(r -> startswith(string(r.message), "Nitro: TCP keepalive could not be set"), records)
+    # Two connections failed; `maxlog = 1` keeps it to one record per logger.
+    @test length(failed) == 1
+    @test only(failed).level == Base.CoreLogging.Debug
+    @test only(failed).kwargs[:exception] isa Nitro.Core.Errors.LoggedException
+    Nitro.Core.terminate(app)
+end
+end

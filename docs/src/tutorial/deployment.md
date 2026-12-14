@@ -608,6 +608,11 @@ it arrives in (a larger one closes the socket with 1009), which Nitro does not c
 messages your handler has not read yet queue up to 64 MiB before the socket is closed with 1008, so
 a handler that falls behind a fast client lets that one socket grow to that size.
 
+A WebSocket has no idle deadline, so a client that vanishes without closing it (powered off, or
+behind a NAT that dropped the mapping) is found by TCP keepalive. Nitro sets Go's timing on every
+connection it accepts, 15 s idle, then a probe every 15 s, dropped after 9 unanswered, so such a
+socket and its slot go after about 150 s instead of the kernel's two hours.
+
 The cap bounds how many requests are held, not for how long. With `read_timeout` off (the default),
 a client that sends a head and then trickles its body holds a slot as long as it likes, and without
 `write_timeout` so does one that stops reading its response; a handful of such clients can hold
