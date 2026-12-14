@@ -5,7 +5,7 @@ description: Nitro.jl task model — where code runs, background tasks, interrup
 # Nitro.jl Concurrency & Task Model
 
 Read this before you spawn, park or stop a task, write a background loop, catch an interrupt, or
-add work to HTTP.jl's connection task. This file indexes the rules. The reasoning behind each one
+add work to the server's connection task. This file indexes the rules. The reasoning behind each one
 lives in the code comment it names, and that comment is canonical.
 
 ## 1. The model
@@ -19,10 +19,14 @@ lives in the code comment it names, and that comment is canonical.
 
 ## 2. Where code runs
 
-- **HTTP.jl 2.x runs the accept loop and every connection task on `:interactive`**, and
-  `julia -t N` gives that pool one thread. `parallel_stream_handler`'s per-request
-  `Threads.@spawn` moves handlers onto `:default`. That is a 2.2× win (#448), so keep it. The
-  reasoning sits at its #39 comment in `src/core/transport.jl`.
+- **Nitro's HTTP/1.1 server runs the accept loop (`H1AcceptTask`) and every connection task
+  (`H1ConnTask`) on `:interactive`** (`_h1_spawn(…, :interactive)` in `src/core/h1server.jl`), and
+  `julia -t N` gives that pool one thread. Each request then runs on a task of its own on
+  `:default` (`_h1_run_request!` spawns an `H1RequestTask`, which runs `_h1_handle`), and the
+  connection task waits for it. That per-request spawn is a 2.2× win (#448, #39), so keep it.
+  Until #1021 step 9 the server was HTTP.jl's, which placed its tasks the same way, and the
+  spawn was `parallel_stream_handler`'s `Threads.@spawn`; the loop kept both. Placement is
+  stated in `src/core/h1server.jl`'s header comment and at `_h1_run_request!`.
 - **With no interactive thread (`-t N,0`) the connection tasks run on `:default`**, spread over
   every thread. The spawn is still a win there: skipping it measured 4–9% slower (#492), so keep
   it in every layout. It is unconditional, and `serve` has no keyword to skip it (#525): do not
@@ -33,13 +37,23 @@ lives in the code comment it names, and that comment is canonical.
   `:default` in every layout, so a CPU-bound handler or Workers job delays other requests just as
   much at `N,1` as at `N,0` (#491). Do not cite the interactive pool as protection from
   CPU-bound handlers or jobs.
-- **The interactive thread is the scarcest resource in the process.** Add nothing to the
-  connection task before the spawn. Since HTTP.jl 2.9, Nitro does no work there: the
-  header-deadline clear it used to run (#316) moved into HTTP.jl (JuliaWeb/HTTP.jl#1382).
-  The response is written on the request task: `stream_handler` calls `closewrite` itself
-  (#453). See #462 for HTTP.jl's own share of that thread.
+- **The interactive thread is the scarcest resource in the process.** Before the spawn, the
+  connection task does only what the loop needs to build the request (`_h1_conn_loop`,
+  `_h1_request!`): the head deadline and the head, the request slot, the body deadline and the
+  body, and the refusals answered there before the middleware chain (`_h1_write_error!`,
+  `_h1_reject_oversized!`, `_h1_reject_over_capacity!`), each followed by a lingering close
+  (#1027). After the request task returns, it clears the deadlines and, when
+  the connection closes, lingers. Add nothing else to it. Those steps mostly wait on the socket,
+  which frees the thread; parsing the head and decoding a chunked body are the only computing
+  there, and both are linear in the bytes received.
+  - The response is written on the request task (`_h1_handle`, #453), not on the connection
+    task, as `stream_handler`'s own `closewrite` wrote it under HTTP.jl.
+  - History: under HTTP.jl 2.9–2.16 Nitro did no work on HTTP.jl's connection task. The
+    header-deadline clear it used to run there (#316) had moved into HTTP.jl
+    (JuliaWeb/HTTP.jl#1382), and #462 measured HTTP.jl's own share of that thread. Since #1021
+    step 9 the head and body reads above are Nitro's, on the same thread.
 - **A consumer process (`Workers.consume!`, #514) is the other layout.** It serves nothing, so
-  HTTP.jl does not hold an interactive thread, and its lease heartbeat runs on one instead (§3).
+  the server does not hold an interactive thread, and its lease heartbeat runs on one instead (§3).
   `consume!` refuses to start with fewer than two (`julia -t k,2`), because **thread 1 must stay
   idle** (#636).
   - Outside a REPL, a SIGINT or a supervisor's SIGTERM exits through `atexit`, where `consume!`
