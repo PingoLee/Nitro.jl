@@ -1,4 +1,5 @@
 using HTTP
+import URIs
 using ..Errors: loggable    # a log record never carries the live exception (#658)
 
 export readfile, mountfolder, mountable_files
@@ -200,7 +201,7 @@ name ([#102](https://github.com/PingoLee/Nitro.jl/issues/102)).
 
 Three properties are load-bearing; changing any of them changes which URLs a mount answers.
 
-**The safe set is [`_is_pchar`](@ref) exactly — not `HTTP.escapeuri`'s.** `URIs.issafe` keeps only
+**The safe set is [`_is_pchar`](@ref) exactly — not `URIs.escapeuri`'s.** `URIs.issafe` keeps only
 `A-Za-z0-9`, `-`, `.` and `_`, so it also encodes `~` and every sub-delim (`!`, `\$`, `&`, `'`, `(`,
 `)`, `*`, `+`, `,`, `;`, `=`) plus `:` and `@`. Those are all legal `pchar`, browsers send them raw,
 and measurement over a socket confirms `report(1).txt`, `a+b.txt`, `v1.2~beta.txt`, `a:b.txt` and
@@ -290,7 +291,7 @@ This goes further than RFC 3986 §6.2.2.2, which only equates escapes of *unrese
 has to: Nitro's decoders also decode sub-delims, so `%21` and `!` already name the same file, and a
 gate that saw them as different was bypassable.
 
-It works on bytes rather than calling `HTTP.unescapeuri`, so a raw byte that is not valid UTF-8 is
+It works on bytes rather than calling `URIs.unescapeuri`, so a raw byte that is not valid UTF-8 is
 encoded like any other rather than making the decode throw. A `.` or `..` result is returned as is;
 refusing it is the caller's job.
 """
@@ -743,7 +744,7 @@ mount_route(segments::AbstractVector{<:AbstractString})::String =
 # Origin-form (`/static/app.js`) is the overwhelmingly common case. Absolute-form targets
 # (`http://host/static/app.js`) are legal in a request line too; their path starts at the first
 # `/` after the authority -- the split HTTP.jl's router makes, so a mount sees the path the
-# router matched. The authority is never parsed: `HTTP.URI` throws on a malformed one
+# router matched. The authority is never parsed: `URIs.URI` throws on a malformed one
 # (`http://h:abc/static/x`), which the router still routes, so the mount answered a 500 with a
 # logged backtrace (#326).
 function _target_path(target::AbstractString)::SubString{String}
@@ -811,7 +812,7 @@ function mount_remainder(target::AbstractString, n_prefix::Int)::Union{String,No
     parts = Vector{String}(undef, length(segments) - n_prefix)
     for i in (n_prefix + 1):length(segments)
         decoded = try
-            HTTP.unescapeuri(String(segments[i]))
+            URIs.unescapeuri(String(segments[i]))
         catch e
             e isa InterruptException && rethrow()
             # The offending segment is deliberately NOT interpolated: `.msg` is app-reachable

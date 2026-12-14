@@ -306,7 +306,7 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
 
     hasBraces = r"({)|(})"
     route_params = Vector{Symbol}()
-    for value in HTTP.URIs.splitpath(route)
+    for value in URIs.splitpath(route)
         if contains(value, hasBraces)
             variable = replace(value, hasBraces => "") |> strip
             push!(route_params, Symbol(variable))

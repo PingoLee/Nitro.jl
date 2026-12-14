@@ -165,4 +165,5 @@ end
 ## API Reference
 
 [`Query`](@ref) and [`getquery`](@ref) are documented in [Requests And Extractors](@ref).
-`queryparams` is `HTTP.queryparams` re-exported unchanged; see the HTTP.jl documentation.
+`queryparams` is URIs.jl's `queryparams` re-exported unchanged (HTTP.jl re-exports the same
+function); see the URIs.jl documentation.

@@ -4,6 +4,8 @@ using Base: @kwdef
 # HTTP.jl v2 newly exports top-level names (`Cookie`, `Form`, `Middleware`, ...) that
 # collide with Nitro's. Import qualified-only and pull in just the bare names we rely on.
 import HTTP
+# The URI helpers (`queryparams`) are URIs.jl's, called there rather than through HTTP (#1049).
+import URIs
 # Only `core/transport.jl` reaches into it: the disconnect probe behind `cancel_reason(req)` (#466).
 import Reseau
 using HTTP: Router

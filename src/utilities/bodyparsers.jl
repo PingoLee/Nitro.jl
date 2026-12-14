@@ -1,6 +1,7 @@
 module BodyParsers
 
 using HTTP
+import URIs
 using JSON
 using Dates: Dates
 using UUIDs: UUID
@@ -776,7 +777,7 @@ function formdata(req::HTTP.Request) :: Dict{String,String}
     # Outside the `try`: too many fields is a refused request (a 400), not "no form" (#327).
     _check_field_count(body, "The form body")
     try
-        return HTTP.queryparams(body)
+        return URIs.queryparams(body)
     catch e
         # An unparseable form is "no form", which is this function's contract. A corrupted
         # process is not (#254) -- see `is_unrecoverable` (src/errors.jl).
@@ -791,7 +792,7 @@ function formdata(res::HTTP.Response) :: Dict{String,String}
         return copy(EMPTY_FORM_DATA)
     end
     try
-        return HTTP.queryparams(body)
+        return URIs.queryparams(body)
     catch e
         # Same narrowing as the `Request` method above (#254).
         is_unrecoverable(e) && rethrow()

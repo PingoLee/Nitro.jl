@@ -43,7 +43,10 @@ using .Auth
 include("Workers.jl")
 using .Workers
 
-import HTTP: Request, Response, queryparams
+import HTTP: Request, Response
+# `queryparams` is URIs.jl's function (HTTP.jl re-exports the same binding), so `Nitro.queryparams`
+# and `HTTP.queryparams` stay one object and `using Nitro, HTTP` does not clash (#1049 step 1).
+import URIs: queryparams
 # `HTTP.Stream` and its write primitives (`startwrite`/`closewrite` and the read side) are no longer
 # re-exported: they were for `method = "STREAM"` handlers, which `Res.stream` replaced (#1021 step 6).
 # `SSEEvent` is the value `Res.sse`'s producer writes, so it has to be reachable without

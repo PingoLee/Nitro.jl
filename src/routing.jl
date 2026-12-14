@@ -29,6 +29,7 @@ urlpatterns(CONTEXT[], "/api/v1",
 """
 
 using HTTP
+import URIs
 using UUIDs: UUID
 
 using ..AppContext: App
@@ -324,7 +325,7 @@ function build_named_route(route::NamedRoute, kwargs)
         # check takes a `String`, as the old `Dict{String,String}` of the keywords made it.
         raw = convert(String, string(kwargs[param_name]))::String
         check_route_value(pattern, param_name, raw, route.type_hints)
-        write(io, HTTP.escapeuri(raw))
+        write(io, URIs.escapeuri(raw))
     end
     write(io, route.literals[end])
 

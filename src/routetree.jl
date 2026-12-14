@@ -121,7 +121,7 @@ nitro_router()::NitroRouter = NitroRouter(RouteNode("*"))
 function _decode_segment(s::SubString{String})::SubString{String}
     occursin('%', s) || return s
     return try
-        SubString(HTTP.unescapeuri(s))
+        SubString(URIs.unescapeuri(s))
     catch e
         e isa InterruptException && rethrow()
         s

@@ -1,4 +1,5 @@
-using HTTP 
+using HTTP
+import URIs
 using JSON
 using Dates
 
@@ -209,7 +210,7 @@ end
 
 **These convert; they never percent-decode.** Decoding happens exactly once, upstream, in the
 `Types.*` accessor that turns the raw request into a map (`Types.pathparams` unescapes, because
-HTTP.jl hands over raw segments; `Types.queryvars` does not, because `HTTP.queryparams` already
+HTTP.jl hands over raw segments; `Types.queryvars` does not, because `URIs.queryparams` already
 did). Every value reaching `parseparam` is therefore already decoded.
 
 This used to carry an `escape=true` keyword, which made the *converter* decide. That default was
@@ -859,7 +860,7 @@ join_url_path(prefix::String, ::Nothing) :: String = prefix
 
 # Strip everything after the path from a request-target, for the access log (#39).
 #
-# The hot path is a slice, not a full `HTTP.URI` parse: parsing per request purely to discard
+# The hot path is a slice, not a full `URIs.URI` parse: parsing per request purely to discard
 # the query is waste, and for the origin-form target that ~every request carries
 # (`/v1/x?k=1`) the prefix before the first '?' *is* the path.
 #
@@ -876,7 +877,7 @@ join_url_path(prefix::String, ::Nothing) :: String = prefix
 #     `startswith(target, '/') && !startswith(target, "//")` rather than the obvious one.
 #   * **Fragments** are not legal in a request-target and browsers never send one, but a
 #     hand-rolled client can, and '#' binds tighter than '?'. Cutting at whichever comes
-#     first keeps this agreeing with `HTTP.URI(...).path`, which drops the fragment.
+#     first keeps this agreeing with `URIs.URI(...).path`, which drops the fragment.
 #
 # Everything that is not origin-form is parsed, and the parse result is logged only if it is
 # a real absolute path. That last test is what makes the fallback safe by construction rather
@@ -893,7 +894,7 @@ function _log_target_path(target::AbstractString)
         return cut === nothing ? SubString(target) : SubString(target, 1, prevind(target, cut))
     end
     parsed = try
-        String(HTTP.URI(target).path)
+        String(URIs.URI(target).path)
     catch e
         e isa InterruptException && rethrow()
         ""
