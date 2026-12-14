@@ -21,6 +21,8 @@ include("utilities/bodyparsers.jl"); @reexport using .BodyParsers
 # deleted `render.jl` could ADD response-building methods to the parser generics rather
 # than shadow them. Response building now lives in `Res`; re-adding it would invite that
 # shadowing bug back. `@reexport using .BodyParsers` above already publishes the names.
+# Content sniffing for `response` in misc.jl (#1049 step 1); not exported.
+include("utilities/sniff.jl");
 include("utilities/misc.jl");
 include("utilities/fileutil.jl");
 

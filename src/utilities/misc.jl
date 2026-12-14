@@ -427,7 +427,7 @@ format_response(resp::HTTP.Response) = resp
 
 function format_response(content::AbstractString)
     # Security: serve raw string returns as text/plain. We must NOT content-sniff
-    # here — `HTTP.sniff` would classify an attacker-influenced string that looks
+    # here — `sniff` would classify an attacker-influenced string that looks
     # like markup as text/html, turning a reflected value into stored/reflected
     # XSS. Handlers that intentionally return HTML/JS/etc. must opt in explicitly
     # via `Res.html(...)` or `Res.send(...; content_type=...)`, which set the type
@@ -808,7 +808,7 @@ OteraEngine extensions render through, and it is a markup sink.
 The `Content-Type` is the first of these that applies, and there is only ever one:
 1. a `Content-Type` already in `headers` — the caller's per-call choice;
 2. `content_type` — the template's `mime_type`;
-3. `HTTP.sniff(content)`, only when `detect` is true.
+3. `sniff(content)` (`src/utilities/sniff.jl`, ported from HTTP.jl's), only when `detect` is true.
 
 **An explicit type is never overridden by sniffing** (#328). It used to be: sniffing replaced the
 caller's header, so a template served as `text/plain` precisely so that unescaped output was safe
@@ -822,7 +822,7 @@ function response(content::String, status=200, headers=Res.NO_HEADERS; content_t
         if !isnothing(content_type)
             HTTP.setheader(h, "Content-Type" => content_type)
         elseif detect
-            HTTP.setheader(h, "Content-Type" => HTTP.sniff(content))
+            HTTP.setheader(h, "Content-Type" => sniff(content))
         end
     end
     HTTP.setheader(h, "Content-Length" => string(sizeof(content)))

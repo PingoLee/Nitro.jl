@@ -93,6 +93,7 @@ const TEST_FILES = [
     "streaming_write_tests.jl",
     "bodyparser_tests.jl",
     "multipart_parser_tests.jl",
+    "sniff_tests.jl",
     "http1_conformance_tests.jl",
     "http1_parser_tests.jl",
     "h1server_tests.jl",
