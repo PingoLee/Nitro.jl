@@ -472,6 +472,43 @@ failed = filter(r -> r.message == "Request failed outside the error handler", re
 @test only(failed).kwargs[:exception][1] isa Nitro.Core.Errors.LoggedException
 end
 
+@testitem "serve's handle is public as Nitro.H1Server, not exported (#1038)" tags=[:core, :network] setup=[NitroCommon] begin
+# `serve(app; async = true)` returns Nitro's own handle (#1021 step 9). It is public at the package
+# root, as `Nitro.CancelToken` is, so an app can name it in a typed field without reaching into
+# `Nitro.Core`, and it is not exported, so `using Nitro` does not bring a protocol-specific name.
+using Test
+@test Base.ispublic(Nitro, :H1Server)
+@test !Base.isexported(Nitro, :H1Server)
+# `names` lists a module's public names, not only its exports (Julia 1.11+), as it lists `CancelToken`:
+# the name is in it, and `using Nitro` still does not bring it in.
+@test :H1Server in names(Nitro)
+# A fresh module's `using Nitro` binds `serve` and not `H1Server`. Read in the latest world: the
+# `using` is evaluated after this item started, and bindings are partitioned by world age.
+let m = Module()
+    Core.eval(m, :(using Nitro))
+    @test Base.invokelatest(isdefined, m, :serve)
+    @test !Base.invokelatest(isdefined, m, :H1Server)
+end
+@test Nitro.H1Server === Nitro.Core.H1Server
+
+# The docs' typed-field example (docs/src/api/app.md): the field holds what `serve` returns.
+mutable struct Running
+    server::Union{Nothing, Nitro.H1Server}
+end
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
+running = Running(nothing)
+try
+    running.server = Nitro.serve(app; host = HOST, port = 0, async = true, show_banner = false,
+                                 access_log = nothing)
+    @test running.server isa Nitro.H1Server
+    @test isopen(running.server) && running.server.port > 0
+finally
+    Nitro.terminate(app)
+end
+@test !isopen(running.server)
+end
+
 @testitem "WEBSOCKET routes answer 501 to an internalrequest, which has no raw connection (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro

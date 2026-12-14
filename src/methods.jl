@@ -72,7 +72,7 @@ Start the Nitro HTTP server with the registered routes. Runs until `terminate()`
 hooks done, and serve in the background.
 
 Nitro serves with its own HTTP/1.1 server, on Reseau's sockets (#1021; HTTP.jl's server
-until #1021 step 9). Returns the running server (`Nitro.Core.H1Server`) in `async=true` mode:
+until #1021 step 9). Returns the running server ([`Nitro.H1Server`](@ref)) in `async=true` mode:
 `close`, `isopen` and `wait` work on it, and `server.port` is the port it bound (useful with
 `port = 0`). In blocking mode it returns `nothing`, since the server has already shut down by
 the time control returns and a shut-down handle is not useful. The returned handle is safe to

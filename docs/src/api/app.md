@@ -19,6 +19,27 @@ Nitro.Core.Constants.DEFAULT_MAX_BODY_BYTES
 Nitro.Core.Constants.DEFAULT_MAX_FIELDS
 ```
 
+## The Server Handle
+
+`serve(app; async = true)` returns the running server, a `Nitro.H1Server`. The name is public but
+not exported, so write it qualified. Most code needs only `terminate(app)` and never names the
+handle. Name it when you keep it in a typed field, for example to read the port a test bound:
+
+```julia
+mutable struct Running
+    app::App
+    server::Union{Nothing, Nitro.H1Server}
+end
+
+running = Running(app, nothing)
+running.server = serve(app; port = 0, async = true)
+port = running.server.port
+```
+
+```@docs
+Nitro.H1Server
+```
+
 ## Warming a Server in a Precompile Workload
 
 A server with its own `middleware` compiles its connection loop on its first request.

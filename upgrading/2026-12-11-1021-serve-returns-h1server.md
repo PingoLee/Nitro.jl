@@ -1,7 +1,8 @@
 ## `serve(async = true)` returns Nitro's own server handle, not an `HTTP.Server`
 
 - **Version**: Unreleased
-- **Nitro ref**: #1021 step 9; `src/core/h1server.jl` (`H1Server`), `src/context.jl` (`ServerHandle`),
+- **Nitro ref**: #1021 step 9, #1038 (`public`, `src/Nitro.jl`); `src/core/h1server.jl` (`H1Server`),
+  `src/context.jl` (`ServerHandle`),
   `src/methods.jl`
 - **Recorded**: 2026-12-11
 - **Severity**: breaking, only for an app that used the returned value as an `HTTP.Server`: its
@@ -11,8 +12,9 @@
 ### What changed
 
 `serve(app; async = true)` returned the running `HTTP.Server`. `serve` now runs Nitro's own HTTP/1.1
-server (#1021), and returns its handle, a `Nitro.Core.H1Server` (not exported; there is no need to
-name it). The blocking form still returns `nothing`.
+server (#1021), and returns its handle, public as `Nitro.H1Server` (not exported: write it
+qualified, as in a typed field `server::Nitro.H1Server`, #1038). The blocking form still returns
+`nothing`.
 
 What keeps working on the handle:
 - **`close(server)`** stops accepting, closes idle connections and waits for active requests to

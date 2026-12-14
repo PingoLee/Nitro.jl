@@ -141,6 +141,13 @@ public precompile_request
 using .Core: CancelToken
 public CancelToken
 
+# Public, not exported (#1038): the handle `serve(app; async = true)` returns, named so an app can
+# hold it in a typed field or dispatch on it (`server::Nitro.H1Server`). Not exported, since the
+# name carries the protocol: if TLS (#1021 step 8) or another server returns a different handle, the
+# shared supertype `AbstractH1Server` (src/types.jl) is the name to make public instead.
+using .Core: H1Server
+public H1Server
+
 # Public, not exported (#1021 step 5): the module of a WebSocket handler's functions, called
 # qualified (`Nitro.WebSockets.send(ws, msg)`), since a bare `send`/`receive` would clash with
 # `Sockets.send` and with HTTP.jl's client functions.

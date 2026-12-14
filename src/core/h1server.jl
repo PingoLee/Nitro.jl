@@ -23,13 +23,26 @@
 # `app.service.server[]` holding it, so the start-up hooks, the banner, `terminate` and the drain are
 # the ones `serve` has always run.
 
+# A running `_listen_h1` server, serving pipeline type `P`. `in_flight` and `upgraded` are the two
+# admission counts (#298 and #376). Public as `Nitro.H1Server` (#1038), not exported; its fields
+# other than `port` are internal.
 """
-    H1Server{P}
+    Nitro.H1Server
 
-A running `_listen_h1` server, serving pipeline type `P`. `close` drains it, as `HTTP.close` drains
-HTTP.jl's server: it stops accepting, closes its idle connections and waits for the active ones to
-finish. `port` is the port it bound. `in_flight` and `upgraded` are the two admission counts
-(#298 and #376).
+The handle `serve(app; async = true)` returns: Nitro's running HTTP/1.1 server. Public, not
+exported; name it qualified, for example in a typed field (`server::Nitro.H1Server`).
+
+- `close(server)` drains it: it stops accepting, closes its idle connections and waits for the
+  active ones to finish. Prefer [`terminate(app)`](@ref Nitro.terminate), which also runs the shutdown hooks and
+  bounds the drain by `shutdown_timeout`.
+- `isopen(server)` is `false` from the moment a shutdown begins.
+- `wait(server)` returns once the server stops accepting.
+- `server.port` is the port it bound, which is how code that serves on port `0` reads the
+  ephemeral port.
+
+Displaying it prints only the port and whether it is closing, never the pipeline and the secrets
+it captures. The type has a parameter, the pipeline's type; `Nitro.H1Server` alone names every
+server.
 """
 mutable struct H1Server{P} <: Types.AbstractH1Server
     const listener::Reseau.TCP.Listener
