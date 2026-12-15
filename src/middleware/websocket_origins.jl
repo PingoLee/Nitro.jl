@@ -1,7 +1,7 @@
 module WebSocketOriginsMiddleware
 
 using HTTP
-using ...Types: WebSocketOriginPolicy, REQUEST_WS_ORIGINS_KEY
+using ...Types: WebSocketOriginPolicy, _state
 
 export WebSocketOrigins
 
@@ -53,7 +53,7 @@ function WebSocketOrigins(origins::AbstractVector{<:AbstractString})
     policy = WebSocketOriginPolicy(origins)
     return function (handle::Function)
         return function (req::HTTP.Request)
-            req.context[REQUEST_WS_ORIGINS_KEY] = policy
+            _state(req).ws_origins = policy
             return handle(req)
         end
     end

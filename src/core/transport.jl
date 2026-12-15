@@ -29,6 +29,9 @@ request has the served type by construction rather than by convention.
 
 Every argument is stored as given — `headers`, `trailers` and `body_bytes` are adopted, not
 copied — so each caller passes vectors that nothing else will mutate.
+
+It also gives the request its `RequestState` (#1049 step 5a), stored in `context`: one allocation,
+made here so a served request never creates it on first use.
 """
 function _transport_request(
     method::String,
@@ -43,6 +46,7 @@ function _transport_request(
     context::HTTP.RequestContext,
 )::Union{Types.EmptyRequest, Types.BytesRequest}
     body = isempty(body_bytes) ? HTTP.EmptyBody() : HTTP.BytesBody(body_bytes)
+    _new_state!(context)
     # Built through HTTP's typed positional `_request_nocopy`, not `Request(method, target; …)`
     # (#856). The keyword call's `NamedTuple` holds two `Union`s, the body and `host`, so its type
     # is abstract and the call was static only while the compiler split or inlined it: Julia 1.13
@@ -306,14 +310,14 @@ scheme matches the server's (`server_secure` for https/wss) and its host (ASCII 
 port equal the request's `Host`, each scheme's default port filled in where one is omitted.
 """
 function _origin_allowed_default(req::HTTP.Request, server_secure::Bool)::Bool
-    origin = HTTP.header(req.headers, "Origin", nothing)
+    origin = Messages.header(req.headers, "Origin", nothing)
     origin === nothing && return true
     parsed = _origin_address(String(origin))
     parsed === nothing && return false
     secure, address = parsed
     # The Origin's scheme must match the server's transport.
     secure == server_secure || return false
-    request_host = req.host === nothing ? HTTP.header(req.headers, "Host", nothing) : req.host
+    request_host = req.host === nothing ? Messages.header(req.headers, "Host", nothing) : req.host
     request_host === nothing && return false
     origin_host, origin_port = Reseau.HostResolvers.split_host_port(address)
     server = _origin_split_host(String(request_host), server_secure ? 443 : 80)
@@ -540,25 +544,25 @@ const _SWALLOW_READ_BYTES = 16 * 1024
 # browser on `https://app` sends `Origin: https://app`, the proxy reaches Nitro over plain TCP, and
 # every upgrade was refused 403 — with the obvious workaround, stripping `Origin` at the proxy,
 # switching off the only defense against cross-site WebSocket hijacking. So a scheme reported by a
-# TRUSTED proxy (`ExtractIP(forwarded_proto = …)`, which alone writes `REQUEST_FORWARDED_PROTO_KEY`)
+# TRUSTED proxy (`ExtractIP(forwarded_proto = …)`, which alone writes the state's `forwarded_proto`)
 # replaces the transport's. With no such report the transport decides, and the comparison itself
 # is HTTP.jl's rule, ported (`_origin_allowed_default`, #1049 step 2).
 #
 # A refused handshake is logged like the 413 and the capacity 503: one first-sighting warning and
 # debug detail, never an application error with a backtrace.
 
-# The connection a WebSocket takes over: the request's `H1Conn` (carried by its `_H1Peer` under
-# `_H1_CONN_KEY`), or `nothing` (an `internalrequest`, which has no socket).
+# The connection a WebSocket takes over: the request's `H1Conn` (carried by its `_H1Peer`, the
+# state's `peer`), or `nothing` (an `internalrequest`, which has no socket).
 function _ws_transport(req::HTTP.Request)
-    peer = get(req.context, _H1_CONN_KEY, nothing)
-    peer isa _H1Peer && return peer.conn::H1Conn
+    peer = _state(req).peer
+    peer === nothing || return peer.conn::H1Conn
     return nothing
 end
 
 # The scheme the Origin is compared against, as HTTP.jl's `server_secure`: a trusted proxy's report,
 # else the transport's. Nitro's loop serves plain TCP only, so the transport's is always `false`.
 function _ws_secure(req::HTTP.Request, transport)::Bool
-    forwarded = get(req.context, Types.REQUEST_FORWARDED_PROTO_KEY, nothing)
+    forwarded = _state(req).forwarded_proto
     forwarded === nothing || return forwarded == "https"
     return false
 end
@@ -603,8 +607,8 @@ function _ws_is_upgrade(req::HTTP.Request)::Bool
     uppercase(req.method) == "GET" || return false
     _ws_has_token(req.headers, "Upgrade", "websocket") || return false
     _ws_has_token(req.headers, "Connection", "upgrade") || return false
-    WebSockets._valid_handshake_key(HTTP.header(req, "Sec-WebSocket-Key", "")) || return false
-    return strip(HTTP.header(req, "Sec-WebSocket-Version", ""), (' ', '\t')) == "13"
+    WebSockets._valid_handshake_key(Messages.header(req, "Sec-WebSocket-Key", "")) || return false
+    return strip(Messages.header(req, "Sec-WebSocket-Version", ""), (' ', '\t')) == "13"
 end
 
 # HTTP.jl 2.16's `_upgrade_response`, ported for the server half: 400 for a malformed handshake, 403
@@ -615,10 +619,10 @@ function _ws_handshake(head::HTTP.Request, origin_allowed::Bool)::Tuple{Int, Vec
     uppercase(head.method) == "GET" || return bad
     _ws_has_token(head.headers, "Upgrade", "websocket") || return bad
     _ws_has_token(head.headers, "Connection", "upgrade") || return bad
-    version = HTTP.header(head, "Sec-WebSocket-Version", nothing)
+    version = Messages.header(head, "Sec-WebSocket-Version", nothing)
     version === nothing && return bad
     strip(version, (' ', '\t')) == "13" || return bad
-    raw_key = HTTP.header(head, "Sec-WebSocket-Key", nothing)
+    raw_key = Messages.header(head, "Sec-WebSocket-Key", nothing)
     raw_key === nothing &&
         return (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\n\r\nmissing websocket key"))
     origin_allowed ||
@@ -650,8 +654,8 @@ function _log_ws_refusal(head::HTTP.Request, secure::Bool, status::Int)
     end
     @debug("WebSocket upgrade refused",
            status = status,
-           origin = Util._log_escape(HTTP.header(head, "Origin", "")),
-           host   = Util._log_escape(HTTP.header(head, "Host", "")),
+           origin = Util._log_escape(Messages.header(head, "Origin", "")),
+           host   = Util._log_escape(Messages.header(head, "Host", "")),
            scheme = status == 403 ? (secure ? "https" : "http") : nothing)
     return nothing
 end
@@ -694,8 +698,8 @@ end
 # Fresh responses, and no `resp.close`, which would make the write replace `Connection: Upgrade` with
 # `close`.
 function _not_an_upgrade(req::HTTP.Request)::HTTP.Response
-    if !(HTTP.headercontains(req, "Upgrade", "websocket") &&
-         HTTP.headercontains(req, "Connection", "upgrade"))
+    if !(Messages.headercontains(req, "Upgrade", "websocket") &&
+         Messages.headercontains(req, "Connection", "upgrade"))
         @warn("Answering requests to WebSocket routes that do not ask to upgrade with 426 (detail " *
               "at debug level). If every WebSocket client gets this, a proxy in front is not " *
               "forwarding `Upgrade` and `Connection: upgrade`.", maxlog = 1)
@@ -703,7 +707,7 @@ function _not_an_upgrade(req::HTTP.Request)::HTTP.Response
         return HTTP.Response(426, ["Upgrade" => "websocket", "Connection" => "Upgrade"],
             "This route only accepts WebSocket upgrades")
     end
-    version = strip(HTTP.header(req, "Sec-WebSocket-Version", ""))
+    version = strip(Messages.header(req, "Sec-WebSocket-Version", ""))
     if uppercase(req.method) == "GET" && !isempty(version) && version != "13"
         @warn("Answering WebSocket handshakes for a version other than 13 with 426 (detail at " *
               "debug level)", maxlog = 1)
@@ -724,9 +728,9 @@ function _log_not_an_upgrade(req::HTTP.Request, status::Int)
     @debug("WebSocket upgrade refused",
            status     = status,
            method     = Util._log_escape(req.method),
-           upgrade    = Util._log_escape(HTTP.header(req, "Upgrade", "")),
-           connection = Util._log_escape(HTTP.header(req, "Connection", "")),
-           version    = Util._log_escape(HTTP.header(req, "Sec-WebSocket-Version", "")))
+           upgrade    = Util._log_escape(Messages.header(req, "Upgrade", "")),
+           connection = Util._log_escape(Messages.header(req, "Connection", "")),
+           version    = Util._log_escape(Messages.header(req, "Sec-WebSocket-Version", "")))
     return nothing
 end
 
@@ -752,7 +756,8 @@ end
 function _upgrade_websocket!(f::F, req::HTTP.Request, transport::T) where {F, T}
     # Present only under `max_upgraded_connections`. Past this check, `adm !== nothing` means this
     # socket holds a slot of that budget.
-    adm = get(req.context, _ADMISSION_KEY, nothing)::Nullable{_Admission}
+    st = _state(req)
+    adm = st.admission
     if adm !== nothing && !_try_acquire_slot!(adm.upgraded, adm.upgraded_limit)
         return _refuse_upgrade_over_capacity(adm.upgraded_limit)
     end
@@ -762,13 +767,13 @@ function _upgrade_websocket!(f::F, req::HTTP.Request, transport::T) where {F, T}
         # The cross-origin pages a `WebSocketOrigins` layer admits (#382) — the one closest to the
         # route, since each layer replaces the key — consulted only after same-origin said no, so an
         # app without the middleware does exactly what it did.
-        listed = get(req.context, Types.REQUEST_WS_ORIGINS_KEY, nothing)::Nullable{Types.WebSocketOriginPolicy}
+        listed = st.ws_origins
         origin_allowed = _origin_allowed_default(head, secure) ||
-            (listed !== nothing && Types._origin_listed(listed, HTTP.header(head, "Origin", "")))
+            (listed !== nothing && Types._origin_listed(listed, Messages.header(head, "Origin", "")))
         status, bytes = _ws_handshake(head, origin_allowed)
         tcp = _ws_commit!(transport, status, bytes)
         # The connection is the WebSocket's now: what the handler returns reaches no client.
-        req.context[Types.REQUEST_WS_TAKEN_KEY] = true
+        st.ws_taken = true
         if status != 101
             try
                 close(tcp)
@@ -807,15 +812,15 @@ function _upgrade_websocket!(f::F, req::HTTP.Request, transport::T) where {F, T}
         # The socket's life is the request's (#662): an upgraded stream's `write_closed` is set
         # before the handler runs, so `_ended` does not read it, and this is where a WebSocket
         # request ends. A token a task the handler spawned still holds reads `:completed` from here.
-        # On the handler's task, so the `req.context` read is the handler's own.
+        # On the handler's task, so the read of the request's state is the handler's own.
         _end_websocket_request!(req)
     end
     return nothing
 end
 
 function _end_websocket_request!(req::HTTP.Request)::Nothing
-    state = get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
-    state isa CancelToken && _mark_ended!(state)
+    state = _state(req).cancel
+    state === nothing || _mark_ended!(state)
     return nothing
 end
 
@@ -839,7 +844,7 @@ _is_streaming_body(_) = false
 # with a length (`BytesBody`, bytes, a string) is not streaming and still reaches HTTP/1.1's socket
 # whole at `closewrite`.
 _releases_slot_early(resp::HTTP.Response)::Bool =
-    _is_streaming_body(resp.body) && resp.content_length < 0 && !HTTP.hasheader(resp, "Content-Length")
+    _is_streaming_body(resp.body) && resp.content_length < 0 && !Messages.hasheader(resp, "Content-Length")
 
 # Take one of `limit` slots, or report that none is free (#298). A compare-and-swap loop, not
 # add-then-undo: `atomic_add!` followed by a compensating `atomic_sub!` briefly counts a request
@@ -855,26 +860,6 @@ function _try_acquire_slot!(in_flight::Threads.Atomic{Int64}, limit::Int64)::Boo
     return false
 end
 
-# One request's standing against the two caps (#298, #376). Allocated only when a cap is
-# configured, so an uncapped server's request path is exactly what it was.
-#
-# `held` is whether this request still holds a `max_concurrent_requests` slot. It is released from
-# up to four places — a refused 413 before its swallow (#894), the early SSE release, a WebSocket's
-# switch to its own budget, and the outer `finally` — and `_release_request_slot!` makes that
-# exactly-once by construction rather than by the order they happen to run in. Nitro's own path
-# runs all of them on one task; the CAS is
-# what keeps a middleware that runs the handler on another task and gives up on it (a timeout
-# pattern) from releasing twice and letting the cap drift upward.
-mutable struct _Admission
-    @atomic held         :: Bool
-    const in_flight      :: Threads.Atomic{Int64}
-    const upgraded       :: Threads.Atomic{Int64}
-    const upgraded_limit :: Int64   # `max_upgraded_connections`; 0 = WebSockets keep their slot
-    # Whether the loop buffered a body for this request (`_h1_request!`). Recorded where the body is
-    # read, not inferred from the `req` the handler later sees, because that one may be a copy a
-    # middleware rebuilt, while the connection still holds the original, and its body, to the end.
-    body_buffered        :: Bool
-end
 
 function _release_request_slot!(adm::_Admission)::Bool
     (@atomicreplace adm.held true => false).success || return false
@@ -882,9 +867,8 @@ function _release_request_slot!(adm::_Admission)::Bool
     return true
 end
 
-# `req.context` key carrying the `_Admission` to the WebSocket branch — set only when
+# The state's `admission` carries the `_Admission` to the WebSocket branch — set only when
 # `max_upgraded_connections` is, so its presence is what "this server has a WebSocket budget" means.
-const _ADMISSION_KEY = :__nitro_admission
 
 # `serve(handler_timeout = …)` (#661): the request's cancellation state, created before the
 # middleware runs so `cancel_reason(req)` and `cancel_token(req)` find the deadline. Nothing else
@@ -895,7 +879,7 @@ const _ADMISSION_KEY = :__nitro_admission
 function _arm_deadline!(req::HTTP.Request, peer::_H1Peer,
                         shutting_down::Constants.ShutdownSignal, deadline_ns::UInt64)::CancelToken
     state = CancelToken(shutting_down, peer, deadline_ns)
-    req.context[REQUEST_CANCEL_STATE_KEY] = state
+    _state(req).cancel = state
     return state
 end
 
@@ -915,7 +899,7 @@ end
 # `reason` is the cause the request had settled, `:none` when the handler never asked: a handler
 # that polled and still returned late reads `:timeout` (or the cause that came first).
 @noinline function _log_late_return(state::CancelToken, req::HTTP.Request, overrun_ns::UInt64)::Nothing
-    route = Base.get(req.context, :route, nothing)
-    @debug "Nitro: handler returned after its deadline; its response is still written" route = (route isa String ? route : "") overrun_ms = Int64(div(overrun_ns, UInt64(1_000_000))) reason = (@atomic state.reason)
+    route = _state(req).route
+    @debug "Nitro: handler returned after its deadline; its response is still written" route = something(route, "") overrun_ms = Int64(div(overrun_ns, UInt64(1_000_000))) reason = (@atomic state.reason)
     return nothing
 end

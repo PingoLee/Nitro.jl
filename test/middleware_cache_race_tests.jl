@@ -2,7 +2,7 @@
 using Test
 using HTTP
 using Nitro
-using Nitro.Core.Types: snapshot, publish!, RouteChainRecord, RouteEndpoint, ROUTE_RESOLUTION_KEY
+using Nitro.Core.Types: snapshot, publish!, RouteChainRecord, RouteEndpoint
 using Nitro.Core.RouterHOF: genkey
 import Nitro: App, path, text
 
@@ -99,7 +99,7 @@ for (label, global_mw) in (("no global middleware", nothing),
         end
         @test fetch(served) == "v2|handler"
         # ...and the stash it ran under names the same generation as the chain.
-        @test req.context[ROUTE_RESOLUTION_KEY].table[key] === v2_entry
+        @test Nitro.Core._state(req).route_resolution.table[key] === v2_entry
     end
 end
 

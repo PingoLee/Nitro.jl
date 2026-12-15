@@ -4,7 +4,7 @@ using HTTP
 using Dates
 using UUIDs
 using ..Types
-using ..Types: _normalize_domain, _store_call, _store_bool, _stored_session, _stored_session_id
+using ..Types: _normalize_domain, _store_call, _store_bool, _stored_session, _stored_session_id, _state
 using ..Errors
 using ..Util: _is_tchar, _ascii_casefold_eq
 
@@ -854,7 +854,7 @@ Regenerate the session ID to prevent session-fixation attacks.
 
 Moves the current session data to a new session ID with the store's atomic
 [`rotate_session!`](@ref), which also removes the old one, and updates
-`req.context[:session_id]` so that `SessionMiddleware` writes the new cookie on the response.
+the request's session id (`getsessionid(req)`), so that `SessionMiddleware` writes the new cookie on the response.
 Works with any `AbstractSessionStore` backend.
 
 Returns the new session ID, or **`nothing` when the session was logged out while this request
@@ -872,19 +872,19 @@ fresh clock from `SessionMiddleware` when it is written back.
 """
 function regenerate_session!(req::HTTP.Request, store::AbstractSessionStore{String, Dict{String,Any}}; ttl::Int=3600)
     # Checked to what `SessionMiddleware` stores, so the store calls below are static.
-    raw_id = get(req.context, :session_id, nothing)
-    old_id = raw_id === nothing ? nothing : _stored_session_id(raw_id)
-    session_data = _stored_session(get(req.context, :session, Dict{String,Any}()))
+    st = _state(req)
+    old_id = st.session_id
+    session_data = _stored_session(something(st.session, Dict{String,Any}()))
 
     new_id = string(secure_uuid4())
 
     if isnothing(old_id)
         # No session at all, so none that a logout could have deleted: create one.
         _store_call(set_session!, store, new_id, session_data; ttl=ttl)
-    elseif get(req.context, :session_new, false) !== true
+    elseif !st.session_new
         # A session this request LOADED. Move it only if it is still there (#361).
         # The contract's `Bool`, checked so a store returning anything else fails here by name,
-        # and inference does not carry `Any` (the arguments come out of `req.context`). Both calls
+        # and inference does not carry `Any` (the arguments come out of the request's state). Both calls
         # are guarded: they are handed the session ids, which are credentials, and the data, and
         # whatever they throw could hold either, so they raise a value-free `SessionStoreFault`
         # instead (#612). Inside this function, so a handler's direct call is covered too.
@@ -896,7 +896,7 @@ function regenerate_session!(req::HTTP.Request, store::AbstractSessionStore{Stri
     # read as a logout, so a first-time visitor's login would never rotate.
 
     # Update the request context so middleware writes the new cookie
-    req.context[:session_id] = new_id
+    st.session_id = new_id
 
     return new_id
 end

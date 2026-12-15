@@ -24,7 +24,7 @@ credential with `CSRFMiddleware` on state-changing routes.
 function extract_auth_token(req::HTTP.Request; header::String="Authorization", scheme::String="Bearer", cookie_name::Union{String, Nothing}=nothing)
     # The parser `BearerAuth` uses (#470), so the helper and the middleware cannot disagree
     # about which spellings of the scheme count.
-    token = _auth_credential(HTTP.header(req, header, ""), scheme)
+    token = _auth_credential(Messages.header(req, header, ""), scheme)
     token === nothing || return String(token)
 
     if cookie_name !== nothing

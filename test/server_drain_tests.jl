@@ -293,7 +293,7 @@ const NC = Nitro.Core
 # test/server_lifecycle_tests.jl's, on both servers).
 seen = Channel{Any}(Inf)
 function admission(req)
-    adm = get(req.context, NC._ADMISSION_KEY, nothing)
+    adm = Nitro.Core._state(req).admission
     put!(seen, adm === nothing ? nothing : (adm.upgraded_limit, adm.body_buffered, (@atomic adm.held)))
     return Res.send("ok")
 end

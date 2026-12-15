@@ -51,7 +51,7 @@ token_handler(req) = (csrf_token!(req); HTTP.Response(200, "ok"))
 function bound_layer(session_id::String; kwargs...)
     csrf = CSRFMiddleware(SECRET; kwargs...)(ok_handler)
     return function (req::HTTP.Request)
-        req.context[:session_id] = session_id
+        Nitro.Core._state(req).session_id = session_id
         return csrf(req)
     end
 end
@@ -141,24 +141,25 @@ end
 @testset "_binding reads the session id, and only a string one" begin
     req = HTTP.Request("GET", "/form")
     @test CSRF._binding(req) === nothing               # no SessionMiddleware ran
-    req.context[:session_id] = SESSION_A
+    Nitro.Core._state(req).session_id = SESSION_A
     @test CSRF._binding(req) == SESSION_A
-    req.context[:session_id] = 42                      # a non-string id is not a binding
-    @test CSRF._binding(req) === nothing
+    # The session id is a typed field since #1049 step 5a: a non-string id cannot be stored.
+    @test_throws MethodError (Nitro.Core._state(req).session_id = 42)
+    @test CSRF._binding(req) == SESSION_A
 
-    # An app's own string type is converted, under the JIT, by `_foreign_binding` (#746), and a
-    # token minted for the session binds to it as to the `String` (#851). The trimmed image's
-    # refusal of the same value is checked in test/trimmed_branches_tests.jl (#858).
-    req.context[:session_id] = Test.GenericString(SESSION_A)
+    # An app's own string type is converted to a `String` where it is stored (it used to be
+    # converted by `_binding`, through `_foreign_binding`, #746), and a token minted for the
+    # session binds to it as to the `String` (#851).
+    Nitro.Core._state(req).session_id = Test.GenericString(SESSION_A)
     @test CSRF._binding(req) == SESSION_A
     @test CSRF._binding(req) isa String
     res = HTTP.Response(200, "ok")
     masked = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     cookies = Dict("__Host-csrf_token" => cookie_value(res, "__Host-csrf_token"))
     post = request("POST", cookies, headers = ["X-CSRF-Token" => masked])
-    post.context[:session_id] = Test.GenericString(SESSION_A)
+    Nitro.Core._state(post).session_id = Test.GenericString(SESSION_A)
     @test validate_csrf_token(post, SECRET)
-    post.context[:session_id] = Test.GenericString(SESSION_B)   # another session's token
+    Nitro.Core._state(post).session_id = Test.GenericString(SESSION_B)   # another session's token
     @test !validate_csrf_token(post, SECRET)
 end
 
@@ -477,7 +478,7 @@ end
 @testset "a handler-minted token keeps its session too (#317)" begin
     minting(req) = begin
         res = HTTP.Response(200, "ok")
-        issue_csrf_token!(res, SECRET; binding = req.context[:session_id])
+        issue_csrf_token!(res, SECRET; binding = Nitro.Core._state(req).session_id)
         res
     end
     layer, store = session_layer(handler = minting)
@@ -633,7 +634,7 @@ end
     # token the handler returned in its body -- every later mutation would 403.
     minting(req) = begin
         res = HTTP.Response(200, "ok")
-        issue_csrf_token!(res, SECRET; binding = req.context[:session_id])
+        issue_csrf_token!(res, SECRET; binding = Nitro.Core._state(req).session_id)
         res
     end
     layer, _ = session_layer(handler = minting)
@@ -664,9 +665,9 @@ end
     @test CSRF._verify_signed_token(SECRET, fresh, session_id) !== nothing
 end
 
-@testset "req.context[:csrf_token] carries the token to the handler, masked (#436)" begin
+@testset "getcsrftoken(req) carries the token to the handler, masked (#436)" begin
     seen = Ref{Any}(:unset)
-    capture(req) = (seen[] = Base.get(req.context, :csrf_token, :missing); HTTP.Response(200, "ok"))
+    capture(req) = (seen[] = getcsrftoken(req); HTTP.Response(200, "ok"))
     store = MemoryStore{String, Dict{String,Any}}()
     layer, _ = session_layer(handler = capture, store = store)
     asking, _ = session_layer(handler = token_handler, store = store)
@@ -737,7 +738,7 @@ end
     @test layer(request("POST", jar; headers = ["X-CSRF-Token" => raw_half(token_cookie)])).status == 200
 end
 
-@testset "after the handler, req.context[:csrf_token] is the value it was handed (#436)" begin
+@testset "after the handler, getcsrftoken(req) is the value it was handed (#436)" begin
     # An outer layer reading the context sees what the handler put in its body, not a re-mask:
     # the middleware re-masks only a token it minted itself after the handler.
     returned = Ref{String}("")
@@ -747,13 +748,13 @@ end
 
     first_visit = HTTP.Request("GET", "/form")          # minted by `csrf_token!` here
     res = layer(first_visit)
-    @test first_visit.context[:csrf_token] == returned[]
+    @test Nitro.Core._state(first_visit).csrf_token == returned[]
     jar = Dict("unit_session" => cookie_value(res, "unit_session"),
                "__Host-csrf_token" => cookie_value(res, "__Host-csrf_token"))
 
     again = request("GET", jar)                          # the client's own token, refreshed
     layer(again)
-    @test again.context[:csrf_token] == returned[]
+    @test Nitro.Core._state(again).csrf_token == returned[]
 
     # Minted by the middleware itself (a written session, nobody asked): masked, and it is the
     # token in the cookie.
@@ -761,8 +762,8 @@ end
     wlayer, _ = session_layer(handler = writes)
     unasked = HTTP.Request("GET", "/form")
     wres = wlayer(unasked)
-    @test unasked.context[:csrf_token] != raw_half(cookie_value(wres, "__Host-csrf_token"))
-    @test unmasked(unasked.context[:csrf_token]) == raw_half(cookie_value(wres, "__Host-csrf_token"))
+    @test Nitro.Core._state(unasked).csrf_token != raw_half(cookie_value(wres, "__Host-csrf_token"))
+    @test unmasked(Nitro.Core._state(unasked).csrf_token) == raw_half(cookie_value(wres, "__Host-csrf_token"))
 end
 
 @testset "a verified cookie of a shape Nitro never mints is not a token (#436)" begin
@@ -984,7 +985,7 @@ end
 
 @testset "a new session marked modified, or rotated, gets a token unasked (#431)" begin
     # The two remaining ways a new session is saved without CSRF's help.
-    flagging(req) = (req.context[:session_modified] = true; HTTP.Response(200, "ok"))
+    flagging(req) = (keep_session!(req); HTTP.Response(200, "ok"))
     layer, store = session_layer(handler = flagging)
     res = layer(HTTP.Request("GET", "/form"))
     @test CSRF._verify_signed_token(SECRET, cookie_value(res, "__Host-csrf_token"),
@@ -1026,7 +1027,7 @@ end
     # No CSRFMiddleware at all: there is no cookie to back the token, so it would never verify.
     # A session id IS present, so only the "middleware did not run" check can refuse it.
     bare = HTTP.Request("GET", "/form")
-    bare.context[:session_id] = SESSION_A
+    Nitro.Core._state(bare).session_id = SESSION_A
     err = try csrf_token!(bare); nothing catch e; e end
     @test err isa ArgumentError
     @test occursin("did not handle", sprint(showerror, err))

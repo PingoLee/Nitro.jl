@@ -995,11 +995,12 @@ finally
 end
 end
 
-# #1009: `:ip` / `:peer_ip` are read through one total, typed helper per key. The two readers that
-# run after the response is built, the console line and `AccessLog`'s capture, read through it, so a
-# value some middleware wrote to `req.context` directly neither escapes as a throw nor reaches them
-# as `Any`. The accessors keep their refusal (#1001).
-@testitem "A foreign :ip reaches the access logs as no address (#1009)" tags=[:middleware] setup=[NitroCommon] begin
+# #1009: the request's `ip` / `peer_ip` are read through one total, typed helper each. The two
+# readers that run after the response is built, the console line and `AccessLog`'s capture, read
+# through it. Since #1049 step 5a both are typed fields of the request's state, so a foreign value
+# cannot be stored; one a middleware writes to HTTP.jl's `req.context` under the old key is not
+# read at all, and reaches the logs as no address.
+@testitem "An :ip written to req.context reaches the access logs as no address (#1009, #1049)" tags=[:middleware] setup=[NitroCommon] begin
 using Nitro
 using HTTP
 using Sockets
@@ -1013,7 +1014,12 @@ lines(mw, req) = begin
     end
     lock(() -> [string(l.message) for l in logger.logs], logger.lock)
 end
-with_ip(key, value) = (r = HTTP.Request("GET", "/x"); r.context[key] = value; r)
+# An address goes in the request's state; anything else goes where an application used to write
+# it, HTTP.jl's `req.context`, which Nitro no longer reads.
+with_ip(key, value) = (r = HTTP.Request("GET", "/x");
+                       value isa Sockets.IPAddr ? setfield!(Nitro.Core._state(r), key, value) :
+                                                  (r.context[key] = value);
+                       r)
 SECRET = "s3cret-1009-7a7a"
 
 @testset "the console line" begin
@@ -1044,11 +1050,9 @@ end
     @test [(r.path, r.ip) for r in records] == [("/foreign", nothing)]
 end
 
-@testset "the accessors still refuse it, without the value" begin
+@testset "the accessors do not read it" begin
     for (key, read) in ((:ip, getip), (:peer_ip, getpeerip))
-        err = try read(with_ip(key, SECRET)); nothing catch e; e end
-        @test err isa ArgumentError && occursin("req.context[:$key]", err.msg)
-        @test !occursin(SECRET, sprint(showerror, err))
+        @test read(with_ip(key, SECRET)) === nothing
     end
 end
 
@@ -1060,11 +1064,8 @@ end
     end
     @test @inferred(Union{IPv4, IPv6, Nothing}, peek(with_ip(:ip, SECRET))) === nothing
     @test peek(HTTP.Request("GET", "/")) === nothing
-    # `:peer_ip` absent falls back to `:ip`, as `getpeerip` falls back to `getip`; present but
-    # foreign does not.
+    # `peer_ip` absent falls back to `ip`, as `getpeerip` falls back to `getip`.
     @test peek_peer(with_ip(:ip, IPv4("10.0.0.2"))) === IPv4("10.0.0.2")
-    r = with_ip(:ip, IPv4("10.0.0.2")); r.context[:peer_ip] = SECRET
-    @test peek_peer(r) === nothing
     for R in (Nitro.Core.Types.EmptyRequest, Nitro.Core.Types.BytesRequest)
         @test isempty(dynamic_calls(peek, (R,)))
         @test isempty(dynamic_calls(peek_peer, (R,)))

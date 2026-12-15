@@ -9,7 +9,7 @@ using ..Constants: HTTP_METHODS
 using ..Types: NitroRouter, RouteNode, RouteLeaf, EMPTY_PARAMS, EXACT_SCAN_MAX, route_lookup,
                 _exact_child, _method_leaf_index
 using ..Types: Nullable, LifecycleMiddleware, CopyOnWriteDict, snapshot,
-                publish!, RouteResolution, ROUTE_RESOLUTION_KEY, REQUEST_WS_TAKEN_KEY,
+                publish!, RouteResolution, _state,
                 RouteMiddleware, NO_ROUTE_MIDDLEWARE, DeclaredMethodHandler,
                 ChainCache, cached_chain, cache_chain!,
                 RouteEndpoint, RouteNext, RouteChainRecord, PipelineHandler, PipelineRoutes,
@@ -301,12 +301,7 @@ so a `(method, target)` that matched once really can stop matching:
     path("/w", h2, method = "GET")  → replaces the "*" leaf; POST /w is now a 405
     same request object, 2nd pass   → 405 path wrote nothing, stale stash honoured, 200
 
-Writing `nothing` rather than deleting: `HTTP.RequestContext` has no `delete!` in the
-`haskey`/`getindex`/`setindex!`/`get` surface the rest of `src/` uses, and the terminal's
-`res isa RouteResolution` test rejects `nothing` anyway. The `haskey` guard keeps the common
-case — a 404 on a request that never carried a stash — to one probe that cannot allocate the
-metadata `Dict`, since `Base.haskey(::RequestContext, ::Symbol)` returns early when `metadata`
-is `nothing`.
+It sets the state's `route_resolution` back to `nothing`, which the terminal reads as no stash.
 
 `compose`'s emptiness fast path deliberately does NOT call this: it returns before `gethandler`,
 and it can only be taken by a request whose every earlier pass also took it, because
@@ -315,7 +310,7 @@ and it can only be taken by a request whose every earlier pass also took it, bec
 and holds; the route-table one did not, which is why this function exists.
 """
 function _clear_resolution!(req::HTTP.Request)
-    haskey(req.context, ROUTE_RESOLUTION_KEY) && (req.context[ROUTE_RESOLUTION_KEY] = nothing)
+    _state(req).route_resolution = nothing
     return nothing
 end
 
@@ -556,7 +551,7 @@ function compose(service::Service, globalmiddleware::Tuple)
                 # replaced" — `cached_chain` never serves a chain across generations.
                 func = cached_chain(chains, custom_snap, key)
                 if !isnothing(func)
-                    req.context[ROUTE_RESOLUTION_KEY] =
+                    _state(req).route_resolution =
                         RouteResolution(router, req.method, req.target, leafhandler, path,
                                         params, mw_method, custom_snap, pipeline)
                     return _call_chain(func, handler, req)
@@ -567,7 +562,7 @@ function compose(service::Service, globalmiddleware::Tuple)
                 # finished with, so the stash below and the chain agree on one generation.
                 strategy, custom_snap = _route_chain(route_chains, custommiddleware, custom_snap,
                                                      genkey(mw_method, path))
-                req.context[ROUTE_RESOLUTION_KEY] =
+                _state(req).route_resolution =
                     RouteResolution(router, req.method, req.target, leafhandler, path,
                                     params, mw_method, custom_snap, pipeline)
                 strategy === nothing && return _unbuilt_chain(mw_method, path)
@@ -718,15 +713,15 @@ end
 # matched): never the value, which is the handler's own data, and never the request's method or
 # target, which the client chose (#613). A trimmed build drops the record, so it writes its own
 # line, once per (type, route) (#883): the value's type name, and the pattern `_failure_route`
-# reads (the router's `:route`, else the stash `compose` wrote before a route chain ran, else none:
+# reads (the router's `route`, else the stash `compose` wrote before a route chain ran, else none:
 # a global layer before `compose`, or a request that missed every route).
 @noinline function _not_a_response(@nospecialize(value), req::HTTP.Request)::HTTP.Response
     # A WebSocket took the connection: nothing is written after its handshake, so its handler's
     # return value is not a missing response (#1021 step 9; `serve` read the started stream before).
-    get(req.context, REQUEST_WS_TAKEN_KEY, false) === true && return HTTP.Response(200)
+    _state(req).ws_taken && return HTTP.Response(200)
     @error("A middleware returned a value that is not an HTTP.Response; answering 500. Every " *
            "middleware returns a response, and under `serialize = false` so does every handler.",
-           type = typeof(value), route = get(req.context, :route, nothing))
+           type = typeof(value), route = _state(req).route)
     _trimmed_request_failure("a middleware returned a non-response", value, req)
     return Res.json(("message" => "500: Internal Server Error"), status = 500)
 end

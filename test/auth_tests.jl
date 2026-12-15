@@ -71,8 +71,8 @@ end
     @test Nitro.text(res) == "17"
 
     # getuser(req) is the normalized Principal: claims read through, identity is typed
-    @test req.context[:user] isa Principal
-    @test req.context[:user].id == "17"
+    @test Nitro.Core._state(req).user isa Principal
+    @test Nitro.Core._state(req).user.id == "17"
 end
 
 # The app's own domain user — deliberately NOT a dict, which is the whole point of #24.
@@ -83,8 +83,8 @@ end
 
 @testset "user_validator returning a struct still passes the claim guards (#24)" begin
     # The issue's literal failure scenario: a `user_validator` returns a domain struct, so
-    # `req.context[:user]` is not a claims source and the verified `Principal` rides along
-    # at `req.context[:auth_claims]`. Before the fix every claim guard returned 403 here
+    # `Nitro.Core._state(req).user` is not a claims source and the verified `Principal` rides along
+    # at `Nitro.Core._state(req).auth_claims`. Before the fix every claim guard returned 403 here
     # while `kid_required` on the same request worked.
     validator = Nitro.Auth.jwt_validator(
         jwtkey("struct-secret");
@@ -110,10 +110,10 @@ end
     @test Nitro.text(res) == "alice"
 
     # Both slots are populated, and the handler sees the APP's user, not the Principal.
-    @test req.context[:user] isa AppUser
-    @test req.context[:user].id == 42
-    @test req.context[:auth_claims] isa Principal
-    @test req.context[:auth_claims]["role"] == "admin"
+    @test Nitro.Core._state(req).user isa AppUser
+    @test Nitro.Core._state(req).user.id == 42
+    @test Nitro.Core._state(req).auth_claims isa Principal
+    @test Nitro.Core._state(req).auth_claims["role"] == "admin"
 
     # A claim the token does not carry is still a 403 on the same wiring.
     denied_handler = BearerAuth(validator)(GuardMiddleware(
@@ -142,8 +142,8 @@ end
     ])
     res = handler(req)
     @test res.status == 403
-    @test req.context[:user] == (id = 2,)
-    @test !haskey(req.context, :auth_claims)
+    @test Nitro.Core._state(req).user == (id = 2,)
+    @test !(Nitro.Core._state(req).auth_claims !== nothing)
 
     # A nil claims half clears the slot too, rather than parking `nothing` in it, so
     # `haskey` stays a truthful signal for "this request carries verified claims".
@@ -156,7 +156,7 @@ end
         "Cookie" => "c=inner-token",
     ])
     @test nil_handler(req_nil).status == 403
-    @test !haskey(req_nil.context, :auth_claims)
+    @test !(Nitro.Core._state(req_nil).auth_claims !== nothing)
 
     # And an inner layer that DOES produce claims replaces the outer layer's, rather than
     # merging with them: the inner viewer must not inherit the outer admin.
@@ -172,7 +172,7 @@ end
         "Cookie" => "c=inner-token",
     ])
     @test replaced_handler(req_replaced).status == 403
-    @test req_replaced.context[:auth_claims]["role"] == "viewer"
+    @test Nitro.Core._state(req_replaced).auth_claims["role"] == "viewer"
 end
 
 @testset "Service tokens: claim-based authorization" begin

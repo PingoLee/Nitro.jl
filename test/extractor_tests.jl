@@ -186,7 +186,7 @@ end
 
 @testset "Path extract" begin 
     req = HTTP.Request("GET", "/person/john/20", [])
-    req.context[:params] = Dict("name" => "john", "age" => "20") # simulate path params
+    Nitro.Core._state(req).params = Dict("name" => "john", "age" => "20") # simulate path params
 
     param = Param(:path, Path{Person}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
@@ -2105,7 +2105,7 @@ end
 
 @testset "the bound argument is type-stable" begin
     req = HTTP.Request("GET", "/")
-    req.context[:auth_claims] = Principal(Dict{String,Any}("sub" => "u1", "role" => "admin", "org_id" => 7))
+    Nitro.Core._state(req).auth_claims = Principal(Dict{String,Any}("sub" => "u1", "role" => "admin", "org_id" => 7))
     lr = LazyRequest(request = req)
     bound = @inferred extract(Param(:c, Claims{ApiClaims}, nothing, false), lr)
     @test bound isa Claims{ApiClaims}

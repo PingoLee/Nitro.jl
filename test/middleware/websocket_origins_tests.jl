@@ -2,7 +2,7 @@
 using Test
 using HTTP
 using Nitro
-using Nitro.Core.Types: WebSocketOriginPolicy, REQUEST_WS_ORIGINS_KEY, _parse_origin, _origin_listed
+using Nitro.Core.Types: WebSocketOriginPolicy, _parse_origin, _origin_listed
 
 # In-process: the constructor's validation, the canonical form both sides of the comparison share,
 # and what the middleware writes. The handshake itself — what the Origin check does with the
@@ -87,7 +87,7 @@ end
 
 @testset "the middleware only records the policy, and the innermost layer wins" begin
     seen = Ref{Any}(nothing)
-    handler = req -> (seen[] = get(req.context, REQUEST_WS_ORIGINS_KEY, nothing); HTTP.Response(200))
+    handler = req -> (seen[] = Nitro.Core._state(req).ws_origins; HTTP.Response(200))
     outer = WebSocketOrigins(["https://app.example.com"])
     inner = WebSocketOrigins(["https://other.example.com"])
     narrow = WebSocketOrigins(String[])

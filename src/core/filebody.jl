@@ -154,7 +154,7 @@ end
 
 # The response's own `ETag`, if it is one well-formed tag; `""` otherwise.
 function _response_etag(headers::HTTP.Headers)::String
-    raw = HTTP.header(headers, "ETag", "")
+    raw = Messages.header(headers, "ETag", "")
     isempty(raw) && return ""
     etag, remain = _scan_etag(raw)
     isempty(etag) && return ""
@@ -276,7 +276,7 @@ const _HTTP_DATE_FORMAT = Dates.DateFormat("e, dd u yyyy HH:MM:SS \\G\\M\\T")
 _format_http_date(t::DateTime)::String = Dates.format(_whole_seconds(t), _HTTP_DATE_FORMAT)
 
 function _if_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing, Bool}
-    raw = HTTP.header(req.headers, "If-Match", "")
+    raw = Messages.header(req.headers, "If-Match", "")
     isempty(raw) && return nothing
     etag = _response_etag(headers)
     buf = SubString(raw)
@@ -297,7 +297,7 @@ function _if_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing, Boo
 end
 
 function _if_unmodified_since(req::HTTP.Request, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
-    raw = HTTP.header(req.headers, "If-Unmodified-Since", "")
+    raw = Messages.header(req.headers, "If-Unmodified-Since", "")
     (isempty(raw) || modtime === nothing) && return nothing
     parsed = _parse_http_date(raw)
     parsed === nothing && return nothing
@@ -305,7 +305,7 @@ function _if_unmodified_since(req::HTTP.Request, modtime::Union{Nothing, DateTim
 end
 
 function _if_none_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing, Bool}
-    raw = HTTP.header(req.headers, "If-None-Match", "")
+    raw = Messages.header(req.headers, "If-None-Match", "")
     isempty(raw) && return nothing
     etag = _response_etag(headers)
     buf = SubString(raw)
@@ -329,7 +329,7 @@ end
 
 function _if_modified_since(req::HTTP.Request, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
     _get_or_head(req) || return nothing
-    raw = HTTP.header(req.headers, "If-Modified-Since", "")
+    raw = Messages.header(req.headers, "If-Modified-Since", "")
     (isempty(raw) || modtime === nothing) && return nothing
     parsed = _parse_http_date(raw)
     parsed === nothing && return nothing
@@ -338,7 +338,7 @@ end
 
 function _if_range(req::HTTP.Request, headers::HTTP.Headers, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
     _get_or_head(req) || return nothing
-    raw = HTTP.header(req.headers, "If-Range", "")
+    raw = Messages.header(req.headers, "If-Range", "")
     isempty(raw) && return nothing
     etag, remain = _scan_etag(raw)
     if !isempty(etag) && isempty(_ows_view(remain))
@@ -373,7 +373,7 @@ function _preconditions(req::HTTP.Request, headers::HTTP.Headers,
     elseif if_none === nothing
         _if_modified_since(req, modtime) === false && return :not_modified, ""
     end
-    range = _get_or_head(req) ? HTTP.header(req.headers, "Range", "") : ""
+    range = _get_or_head(req) ? Messages.header(req.headers, "Range", "") : ""
     if !isempty(range) && _if_range(req, headers, modtime) === false
         range = ""
     end
@@ -387,7 +387,7 @@ function _not_modified_headers(headers::HTTP.Headers)::HTTP.Headers
     HTTP.removeheader(result, "Content-Type")
     HTTP.removeheader(result, "Content-Length")
     HTTP.removeheader(result, "Content-Encoding")
-    HTTP.hasheader(result, "ETag") && HTTP.removeheader(result, "Last-Modified")
+    Messages.hasheader(result, "ETag") && HTTP.removeheader(result, "Last-Modified")
     return result
 end
 
@@ -477,8 +477,8 @@ function Res._servecontent(req::HTTP.Request, source::Union{Vector{UInt8}, IO};
                            headers::HTTP.Headers = HTTP.Headers(),
                            allow_ranges::Bool = true, name::String = "")
     modtime = modtime === nothing ? nothing : _whole_seconds(modtime)
-    etag === nothing || HTTP.setheader(headers, "ETag" => etag)
-    modtime === nothing || HTTP.setheader(headers, "Last-Modified" => _format_http_date(modtime))
+    etag === nothing || Messages.setheader!(headers, "ETag" => etag)
+    modtime === nothing || Messages.setheader!(headers, "Last-Modified" => _format_http_date(modtime))
 
     outcome, range_header = _preconditions(req, headers, modtime)
     if outcome === :precondition_failed
@@ -490,23 +490,23 @@ function Res._servecontent(req::HTTP.Request, source::Union{Vector{UInt8}, IO};
     end
 
     total = _content_size(source)
-    HTTP.setheader(headers, "Content-Type" => _content_type(source, name, content_type))
+    Messages.setheader!(headers, "Content-Type" => _content_type(source, name, content_type))
     range = nothing
     if allow_ranges
-        HTTP.setheader(headers, "Accept-Ranges" => "bytes")
+        Messages.setheader!(headers, "Accept-Ranges" => "bytes")
         selected = isempty(range_header) ? nothing : _select_range(range_header, total)
         if selected === :unsatisfiable
-            HTTP.setheader(headers, "Content-Range" => string("bytes */", total))
+            Messages.setheader!(headers, "Content-Range" => string("bytes */", total))
             _release_source(source)
             return _file_response(416, HTTP.EmptyBody(), headers, Int64(0), req)
         elseif selected isa _FileRange
             range = selected
-            HTTP.setheader(headers, "Content-Range" => string("bytes ", selected.start, "-",
+            Messages.setheader!(headers, "Content-Range" => string("bytes ", selected.start, "-",
                 selected.start + selected.length - 1, "/", total))
         end
     end
     n_bytes = range === nothing ? total : range.length
-    HTTP.setheader(headers, "Content-Length" => string(n_bytes))
+    Messages.setheader!(headers, "Content-Length" => string(n_bytes))
     return _file_response(range === nothing ? 200 : 206, _content_body(source, total, range),
                           headers, n_bytes, req)
 end

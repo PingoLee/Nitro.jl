@@ -279,12 +279,6 @@ case!("src/types.jl", "_is_nonempty_abstract", "an identity of another string ty
       () -> T._is_identity(Test.GenericString(SENTINEL)), :message, READS_IDENTITY * "GenericString", true)
 dynamic!("src/types.jl", "_is_nonempty_abstract", T._is_nonempty_abstract, Any)
 
-case!("src/types.jl", "_pathparams_foreign", "a :params map a middleware wrote",
-      () -> T._pathparams_foreign(Dict("id" => SENTINEL)),
-      :message, "Nitro: req.context[:params] holds a value that is not a Dict{String,String}",
-      Dict("id" => SENTINEL))
-dynamic!("src/types.jl", "_pathparams_foreign", T._pathparams_foreign, Any)
-
 case!(SMF, "_copy_foreign_session", "a session of another shape",
       () -> SM._copy_session(Dict{Symbol, Any}(:k => SENTINEL)), :message, LOADS_SESSION * "Dict", :any)
 dynamic!(SMF, "_copy_foreign_session", SM._copy_foreign_session, Any)
@@ -317,19 +311,6 @@ case!("src/Auth/validators.jl", "_warn_iss", "a string iss", () -> Auth._warn_is
 dynamic!("src/Auth/validators.jl", "_warn_iss", Auth._warn_iss, Any)
 
 const CF = "src/middleware/csrf_middleware.jl"
-# #851's pin, moved here from test/middleware/csrf_middleware_tests.jl.
-case!(CF, "_foreign_binding", "a session id of another string type",
-      () -> CSRF._foreign_binding(Test.GenericString("x")),
-      :message, BINDS_CSRF * "GenericString", "x")
-function generic_binding_request()
-    req = HTTP.Request("GET", "/")
-    req.context[:session_id] = Test.GenericString(SENTINEL)
-    return req
-end
-case!(CF, "_foreign_binding", "through _binding", () -> CSRF._binding(generic_binding_request()),
-      :message, BINDS_CSRF * "GenericString", SENTINEL)
-dynamic!(CF, "_foreign_binding", CSRF._foreign_binding, Any)
-
 case!(CF, "_foreign_field_token", "a parsed body of another shape",
       () -> CSRF._foreign_field_token(Dict{Symbol, Any}(:_csrf => SENTINEL), "_csrf"), :fallback, nothing, SENTINEL)
 dynamic!(CF, "_foreign_field_token", CSRF._foreign_field_token, Any, String)
@@ -372,10 +353,10 @@ dynamic!(RE, "_trimmed_note", T._trimmed_note, String)
 # writes its line in the trimmed run; the JIT answers `nothing` and records nothing. The request's
 # target and query carry the sentinel: the line names the route's pattern, never the target.
 memo_request(route) = (r = HTTP.Request("GET", "/memo/" * SENTINEL * "?q=" * SENTINEL);
-                       route === nothing || (r.context[:route] = route); r)
+                       route === nothing || (Nitro.Core._state(r).route = route); r)
 function stashed_request(route)
     r = memo_request(nothing)
-    r.context[T.ROUTE_RESOLUTION_KEY] = T.RouteResolution(T.nitro_router(), r.method, r.target,
+    Nitro.Core._state(r).route_resolution = T.RouteResolution(T.nitro_router(), r.method, r.target,
         identity, route, Dict{String,String}(), r.method, Dict{String,T.RouteMiddleware}(),
         T.CopyOnWriteDict{T.RouteMiddleware}())
     return r

@@ -2,6 +2,7 @@ module SecurityHeadersMiddleware
 
 using Dates
 using HTTP
+import ...Messages
 using ...Types
 using ...Core: add_response_headers
 
@@ -213,7 +214,7 @@ function _with_security_headers(resp::HTTP.Response, frozen::Vector{Pair{String,
     # exactly what the middleware cost before the conflict check existed -- it is not
     # allocation-free, because `add_response_headers` builds a new `Response` by design, and
     # nothing here should be "optimized" on the belief that it was.
-    any(p -> HTTP.hasheader(resp, p.first), frozen) || return add_response_headers(resp, frozen)
+    any(p -> Messages.hasheader(resp, p.first), frozen) || return add_response_headers(resp, frozen)
 
     # A handler or an inner middleware already chose a value for at least one of these, so DO NOT
     # add a second copy. Two conflicting `X-Frame-Options` on the wire is not "more secure": RFC 7034
@@ -221,7 +222,7 @@ function _with_security_headers(resp::HTTP.Response, frozen::Vector{Pair{String,
     # protection being dropped entirely -- worse than either value alone. The explicit choice wins,
     # which is also what Django's `SecurityMiddleware` (`setdefault`) and Phoenix's
     # `put_secure_browser_headers` both do.
-    missing_pairs = [p for p in frozen if !HTTP.hasheader(resp, p.first)]
+    missing_pairs = [p for p in frozen if !Messages.hasheader(resp, p.first)]
     # Every header already present -- e.g. a router's own `SecurityHeaders()` inside a
     # `serve(security_headers = …)` layer (#402). Nothing to add, so nothing to rebuild.
     isempty(missing_pairs) && return resp

@@ -5,6 +5,7 @@ using Base: @kwdef
 using HTTP
 using Dates
 
+import ..Messages
 using ..Util: text, json, formdata, multipart, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
@@ -133,7 +134,7 @@ Query
 
 Extractor that binds request headers into a struct `T`. Header names are lowercased before
 matching, and are matched to field names exactly: `Accept` binds a field `accept`. A hyphenated
-header binds only a field spelled the same way, `var"x-api-key"`; `HTTP.header(req, "X-Api-Key")`
+header binds only a field spelled the same way, `var"x-api-key"`; `Nitro.header(req, "X-Api-Key")`
 is usually simpler.
 """
 Header
@@ -144,8 +145,8 @@ Header
 Extractor that binds the **verified token claims** into a struct `T`: the claims of
 [`getprincipal`](@ref)`(req)`, the `Principal` that `jwt_validator` verified. It never reads
 `getuser`, so an object the application built is never bound as if it were verified claims,
-and with a `user_validator` the token's `Principal` at `req.context[:auth_claims]` is read, not
-whatever the app put at `:user` (#517). The one way an application's own object binds is
+and with a `user_validator` the token's `Principal`, the verified claims `getprincipal` reads,
+is bound, not the user `getuser` returns (#517). The one way an application's own object binds is
 `getprincipal`'s: a custom validator that returns a `Principal` itself, which is that validator
 vouching for it.
 
@@ -448,7 +449,7 @@ end
 # so without this `Form{T}` would bind an empty form -- a 400, or a silent 200 when every field of a
 # `@kwdef` struct has a default. The message names the parameter, never the client's Content-Type.
 function require_form_media_type(param::Param, request::LazyRequest)
-    is_form_media_type(HTTP.header(request.request, "Content-Type", "")) && return nothing
+    is_form_media_type(Messages.header(request.request, "Content-Type", "")) && return nothing
     throw(UnsupportedMediaTypeError(
         "parameter '$(param.name)' needs a form body: Content-Type application/x-www-form-urlencoded"))
 end
@@ -458,7 +459,7 @@ end
 # JSON from them regardless accepts a forged request as readily as the app's own client. The
 # message names the parameter, never the client's Content-Type.
 function require_json_media_type(param::Param, request::LazyRequest)
-    is_json_media_type(HTTP.header(request.request, "Content-Type", "")) && return nothing
+    is_json_media_type(Messages.header(request.request, "Content-Type", "")) && return nothing
     throw(UnsupportedMediaTypeError(
         "parameter '$(param.name)' needs a JSON body: Content-Type application/json or application/*+json"))
 end
@@ -718,7 +719,7 @@ end
 Extracts Headers from a request and convert it into a custom struct
 """
 function extract(param::Param{Header{T}}, request::LazyRequest) :: Header{T}  where {T}
-    headers = Types.headers(request)
+    headers = Types._header_map(request)
     instance = safe_extract(param) do 
         struct_builder(T, headers) 
     end
@@ -1053,7 +1054,7 @@ function extract(param::Param{MultipartForm{T}}, request::LazyRequest) :: Multip
     # (but empty or incomplete) multipart body falls through to the field binder
     # and gets a specific "Missing field 'X'" error instead of a misleading
     # "Content-Type must be multipart/form-data".
-    content_type = HTTP.header(request.request, "Content-Type", "")
+    content_type = Messages.header(request.request, "Content-Type", "")
     if !is_multipart_form_media_type(content_type)
         # 415, like a JSON extractor given the wrong type (#327). It was a 400.
         throw(UnsupportedMediaTypeError("parameter '$(param.name)' needs a multipart/form-data body"))

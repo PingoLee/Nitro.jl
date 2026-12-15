@@ -475,7 +475,7 @@ One accepted head, as the HTTP.jl-era `stream_handler` served it:
 3. the body deadline, then the body, whole, under `max_body_bytes` (`413`, the slot given back
    first, #894), chunked included, with `100 Continue` when asked for;
 4. the request (`_transport_request`, with the peer IP and the socket for the disconnect probe),
-   its admission under `max_upgraded_connections` (`_ADMISSION_KEY`, #376) and its eager token
+   its admission under `max_upgraded_connections` (the state's `admission`, #376) and its eager token
    under `handler_timeout`, then the request on a task of its own, which runs the pipeline and
    writes the response;
 5. the slot given back once the response is written (exactly once: `_release_request_slot!`).
@@ -522,16 +522,17 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : HTTP.Headers()
         req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
                                  head.major, head.minor, head.close, HTTP.RequestContext())
-        setip!(req, c.ip)
+        st = _state(req)
+        st.ip = c.ip
         # The socket for a cancellation token's disconnect probe, the request's end (`_cancel_state`,
-        # `_ended`), and the connection for a WebSocket upgrade: one entry, written once.
+        # `_ended`), and the connection for a WebSocket upgrade: one field, written once.
         peer = _H1Peer(c, c.tcp)
-        req.context[_H1_CONN_KEY] = peer
+        st.peer = peer
         # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
         if opts.max_upgraded_connections > 0
             a = adm::_Admission
             a.body_buffered = !(req.body isa HTTP.EmptyBody)
-            req.context[_ADMISSION_KEY] = a
+            st.admission = a
         end
         deadline = opts.handler_timeout_ns > 0 ?
             _arm_deadline!(req, peer, opts.shutting_down, started_ns + UInt64(opts.handler_timeout_ns)) :
@@ -573,7 +574,7 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
     # A request that asks to upgrade keeps a copy of its head, made before any middleware runs: what
     # the handshake is checked against (`_ws_head_request`). On this task, not the connection's, and
     # only for such a request, so every other request pays one header scan.
-    HTTP.hasheader(req, "Upgrade") && (c.ws_head = _ws_snapshot(req))
+    Messages.hasheader(req, "Upgrade") && (c.ws_head = _ws_snapshot(req))
     try
         result = try
             pipeline(req)
@@ -617,7 +618,7 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         # `write_closed` would say so, and its peer's `ended` does instead (`_ended`).
         # One made after it, by a task that asks only then, is born ended for the same reason: the
         # socket the probe would ask is the connection's, which carries the next request now, and
-        # under HTTP.jl's server (before #1021 step 9) such a token reads its stream's `write_closed`. No `req.context` lookup or
+        # under HTTP.jl's server (before #1021 step 9) such a token reads its stream's `write_closed`. No lookup in the request's state or
         # write here: a release store on the request's own peer.
         @atomic :release life.peer.ended = true
     end
@@ -669,8 +670,8 @@ end
 # `_websocket(state)` reads the 101 off the stream; the loop's token has no stream, so the deadline
 # is disarmed here, and `_deadline_returned!` then sees none.
 function _ws_disarm_deadline!(req::HTTP.Request, ::H1Conn)::Nothing
-    state = get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
-    state isa CancelToken && _disarm_deadline!(state)
+    state = _state(req).cancel
+    state === nothing || _disarm_deadline!(state)
     return nothing
 end
 

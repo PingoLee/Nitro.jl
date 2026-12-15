@@ -184,11 +184,11 @@ end
 const REF_VALUE = RequestScope(nothing, Ref{Int64}(0))
 reference(req::HTTP.Request) = @with REQUEST_SCOPE => REF_VALUE nothing
 
-# One fresh request per call. The app context is pre-seeded so the layer's one-off `req.context`
-# insert is not measured. The minimum of 5 runs of 1000 calls (`allocs`, #511).
+# One fresh request per call. The request state and its app context are pre-seeded so the layer's
+# one-off creation of the state is not measured. The minimum of 5 runs of 1000 calls (`allocs`, #511).
 function allocs_per_request(f; calls = 1000, runs = 5)
     reqs = [HTTP.Request("GET", "/") for _ in 1:(2 * runs * calls + 1)]   # as many as `allocs` calls
-    foreach(r -> r.context[Nitro.Core.REQUEST_CONTEXT_KEY] = nothing, reqs)
+    foreach(r -> Nitro.Core._state(r).app_context = nothing, reqs)
     next = Ref(0)
     return allocs(() -> f(reqs[next[] += 1]); calls, runs)
 end

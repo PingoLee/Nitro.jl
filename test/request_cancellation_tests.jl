@@ -4,7 +4,6 @@ using HTTP
 using Nitro
 using Base.ScopedValues: @with
 using Nitro.Core.Constants: REQUEST_SCOPE, RequestScope, ShutdownSignal, signal_shutdown!
-using Nitro.Core: REQUEST_CANCEL_STATE_KEY
 
 @testset "one function for a request and a worker run" begin
     @test Nitro.cancel_reason === Nitro.Workers.cancel_reason
@@ -28,11 +27,11 @@ end
     urlpatterns(app, "", path("/quiet", req -> "ok"), path("/ask", req -> (cancel_requested(req); "ok")))
     quiet = HTTP.Request("GET", "/quiet")
     @test internalrequest(app, quiet).status == 200
-    @test !haskey(quiet.context, REQUEST_CANCEL_STATE_KEY)
+    @test !(Nitro.Core._state(quiet).cancel !== nothing)
     # Positive control: the same probe sees the state when the handler asked.
     asked = HTTP.Request("GET", "/ask")
     @test internalrequest(app, asked).status == 200
-    @test haskey(asked.context, REQUEST_CANCEL_STATE_KEY)
+    @test (Nitro.Core._state(asked).cancel !== nothing)
 end
 
 @testset "the run's flag: read through the scope, kept once read, sticky" begin
@@ -108,7 +107,7 @@ function read_through(sock, marker; limit = 10.0)
     end
 end
 
-using Nitro.Core: REQUEST_CANCEL_STATE_KEY, CANCEL_PROBE_INTERVAL_NS
+using Nitro.Core: CANCEL_PROBE_INTERVAL_NS
 
 # Between two probes a check reads the state and the clock and does not probe. Measured inside a
 # real request, since only a request with a socket gets that far.
@@ -116,7 +115,7 @@ throttle = Channel{Any}(Inf)
 function throttled(req)
     interval_s = 2 * CANCEL_PROBE_INTERVAL_NS / 1e9
     cancel_reason(req)
-    state = req.context[REQUEST_CANCEL_STATE_KEY]
+    state = Nitro.Core._state(req).cancel
     # A pair counts only if its second call started inside the interval the first one armed: a GC
     # pause or a deschedule between them is not the throttle's failure. Up to five pairs.
     armed = still = zero(UInt64)
@@ -288,7 +287,7 @@ using HTTP
 using Nitro
 using Base.CoreLogging: with_logger, Debug
 using Test: TestLogger
-using Nitro.Core: REQUEST_CANCEL_STATE_KEY, CancelToken, _deadline_returned!, _listen_h1,
+using Nitro.Core: CancelToken, _deadline_returned!, _listen_h1,
                   _handler_timeout_ns, setupmiddleware, DEFAULT_MAX_BODY_BYTES
 using Nitro.Core.Constants: ShutdownSignal, NEVER_SHUTTING_DOWN, signal_shutdown!
 
@@ -393,7 +392,7 @@ end
 @testset "a late return is logged at debug with the route pattern and the overrun" begin
     logger = TestLogger(min_level = Debug)
     req = HTTP.Request("GET", "/reports/7?token=secret-in-query")
-    req.context[:route] = "/reports/{id}"
+    Nitro.Core._state(req).route = "/reports/{id}"
     state = CancelToken(NEVER_SHUTTING_DOWN, nothing, time_ns() - UInt64(250_000_000))
     with_logger(logger) do
         _deadline_returned!(state, req)
@@ -430,7 +429,6 @@ using Test
 using HTTP
 using Nitro
 using Sockets
-using Nitro.Core: REQUEST_CANCEL_STATE_KEY
 
 take_within(ch, secs, timed_out = :timed_out) =
     timedwait(() -> isready(ch), secs) === :ok ? take!(ch) : timed_out
@@ -451,7 +449,7 @@ const TIMEOUT_S = 0.5
 # Whether the handler's request carried a cancellation state before it asked for one.
 armed = Channel{Tuple{Bool, UInt64}}(Inf)
 function peek_state(req)
-    st = Base.get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
+    st = Nitro.Core._state(req).cancel
     put!(armed, st === nothing ? (false, zero(UInt64)) : (true, @atomic st.deadline_ns))
     return Res.send("ok")
 end

@@ -3,7 +3,7 @@ using Test
 using HTTP
 using Nitro
 using Nitro.Core.Types: RouteEndpoint, RouteNext, DeclaredMethodHandler, PipelineHandler,
-                        ROUTE_RESOLUTION_KEY, snapshot
+                        snapshot
 import Nitro: App, path, text, urlpatterns
 
 # `RouteEndpoint` (src/routeendpoint.jl) is the one concrete type a route table hands back for a
@@ -95,7 +95,7 @@ end
     p = Nitro.Core.setupmiddleware(app)
     req = HTTP.Request("GET", "/mw")
     @test text(p(req)) == "a|h"
-    res = req.context[ROUTE_RESOLUTION_KEY]
+    res = Nitro.Core._state(req).route_resolution
     @test res.pipeline.has_next
     @test res.pipeline.next isa PipelineHandler
     @test isconcretetype(PipelineHandler)

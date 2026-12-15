@@ -392,7 +392,7 @@ Base.get(::BoundaryStore, ::String, default) =
             mutate! = s -> (s["cart"] = [1, 2]),
         )
         @test resp_probe.status == 200
-        @test !haskey(req_probe.context, :user)                 # never populates the user slot
+        @test !(Nitro.Core._state(req_probe).user !== nothing)                 # never populates the user slot
         @test getuser(req_probe) === nothing                    # ... and the accessor agrees
     end
 

@@ -19,9 +19,8 @@
 # copies the value onto the request. Nothing downstream of here touches the shared cell, which
 # is what removes the window a concurrent request could observe.
 #
-# `haskey` + assignment rather than `get!`: `HTTP.RequestContext` is reached through
-# `haskey`/`getindex`/`setindex!`/`get` throughout `src/` (see `request_input`), and `get!`
-# is not part of that surface.
+# Seeded only when the request carries no app context yet (`_seed_app_context!`): an
+# `internalrequest` stamps its own before the pipeline runs.
 #
 # It also binds `REQUEST_SCOPE` for the request's dynamic extent -- the serving app (#308) and its
 # field cap (#327). The `RequestScope` is built ONCE, here, outside the per-request closure: every
@@ -41,8 +40,7 @@ function _app_context_seed(ctx::App)
     cell = ctx.app_context
     return function(handler::Function)
         return function(req::HTTP.Request)
-            haskey(req.context, REQUEST_CONTEXT_KEY) ||
-                (req.context[REQUEST_CONTEXT_KEY] = cell[])
+            _seed_app_context!(req, cell[])
             return @with Constants.REQUEST_SCOPE => scope handler(req)
         end
     end
@@ -98,11 +96,12 @@ to know which application it belongs to. `misses` is that application's `not_fou
 """
 function _dispatch_resolved(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                             fmt::Val = Val(false))
-    res = get(req.context, Types.ROUTE_RESOLUTION_KEY, nothing)
-    if res isa Types.RouteResolution && res.router === r
+    st = _state(req)
+    res = st.route_resolution
+    if res !== nothing && res.router === r
         if res.method === req.method && res.target === req.target
-            req.context[:route] = res.route
-            isempty(res.params) || (req.context[:params] = res.params)
+            st.route = res.route
+            isempty(res.params) || (st.params = res.params)
             handler = res.handler
             # The common leaf first, in line: crossing `_call_leaf`'s `@nospecialize` frame costs
             # more than the call it guards.
@@ -223,13 +222,14 @@ end
 _leaf(e::Types.RouteEndpoint, req::HTTP.Request, ::Val{true}) = Types.call_formatted(e, req)
 _leaf(e::Types.RouteEndpoint, req::HTTP.Request, ::Val{false}) = e(req)
 
-# `(r::Router)(req)`'s matched branch: `:route`, `:params` only when non-empty, then the handler.
+# `(r::Router)(req)`'s matched branch: `route`, `params` only when non-empty, then the handler.
 # `@nospecialize`: the router hands the leaf back as `Any`, and a call that specializes on an `Any`
 # argument is a dynamic call (#718).
 function _route_call(req::HTTP.Request, @nospecialize(handler), route::String, params,
                      fmt::Val = Val(false))
-    req.context[:route] = route
-    isempty(params) || (req.context[:params] = params)
+    st = _state(req)
+    st.route = route
+    isempty(params) || (st.params = params)
     handler isa Types.RouteEndpoint && return _leaf(handler, req, fmt)
     return _call_leaf(handler, req, route, fmt)
 end
@@ -276,7 +276,7 @@ value is shared by every request it answers (nitro-core §4).
 function _method_not_allowed(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
                              allowed::Nullable{Vector{String}} = nothing)
     res = misses.method_not_allowed
-    HTTP.hasheader(res, "Allow") && return res
+    Messages.hasheader(res, "Allow") && return res
     list = allowed === nothing ? _allowed_methods(r, req.target) : allowed
     return add_response_headers(res, "Allow" => join(list, ", "))
 end
@@ -505,13 +505,14 @@ function internalrequest(ctx::App, req::HTTP.Request; middleware::Union{Tuple,Ve
     # defect this commit exists to remove — a request observing a context that is not its own —
     # just reached by reuse rather than by a data race. Covered by the "a reused request object
     # does not inherit a previous call's context" item in test/appcontext_race_tests.jl.
-    req.context[REQUEST_CONTEXT_KEY] = ismissing(context) ? ctx.app_context[] : Context(context)
+    _stamp_app_context!(req, ismissing(context) ? ctx.app_context[] : Context(context))
 
     # A request a route chain is still running on (a middleware that calls `internalrequest` with
     # its own `req`) carries that chain's stash, and the call below writes its own over it. Put the
     # outer one back, so that when the chain continues, its `RouteNext` goes on into ITS pipeline,
     # with its settings, and its terminal checks the route the chain was chosen for (#718).
-    outer = get(req.context, Types.ROUTE_RESOLUTION_KEY, nothing)
+    st = _state(req)
+    outer = st.route_resolution
     pipeline = setupmiddleware(ctx; middleware, serialize, catch_errors, security_headers)
     if outer === nothing
         _begin_internal_request!(req)
@@ -524,18 +525,18 @@ function internalrequest(ctx::App, req::HTTP.Request; middleware::Union{Tuple,Ve
     try
         return _run_pipeline(pipeline, req)
     finally
-        req.context[Types.ROUTE_RESOLUTION_KEY] = outer
+        st.route_resolution = outer
     end
 end
 
 # A request object run through `internalrequest` again starts with no cancellation state (#662):
-# the previous run's has ended, and kept, it would hide every cause from this run. Stored as
-# `nothing`, which `_cancel_state` reads as absent (`RequestContext` has no `delete!`); a task that
-# still holds the previous run's token keeps that object, and it keeps reading `:completed`.
+# the previous run's has ended, and kept, it would hide every cause from this run. The field goes
+# back to `nothing`, which `_cancel_state` reads as absent; a task that still holds the previous
+# run's token keeps that object, and it keeps reading `:completed`.
 function _begin_internal_request!(req::HTTP.Request)::Nothing
-    state = get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
-    state isa CancelToken && state.peer === nothing && (@atomic state.ended) &&
-        (req.context[REQUEST_CANCEL_STATE_KEY] = nothing)
+    st = _state(req)
+    state = st.cancel
+    state !== nothing && state.peer === nothing && (@atomic state.ended) && (st.cancel = nothing)
     return nothing
 end
 
@@ -547,8 +548,8 @@ end
 # told apart: its inner run ends the state, and the outer handler then reads only causes settled
 # before that.
 function _end_internal_request!(req::HTTP.Request)::Nothing
-    state = get(req.context, REQUEST_CANCEL_STATE_KEY, nothing)
-    state isa CancelToken && state.peer === nothing && _mark_ended!(state)
+    state = _state(req).cancel
+    state !== nothing && state.peer === nothing && _mark_ended!(state)
     return nothing
 end
 

@@ -129,7 +129,7 @@ end
     resC = handler(reqC)
     @test resC.status == 200
     @test text(resC) == "ok"
-    @test reqC.context[:user][:name] == "TestUser"
+    @test Nitro.Core._state(reqC).user[:name] == "TestUser"
 
     # Case D: Valid encrypted cookie
     login_res = HTTP.Response(200)
@@ -139,7 +139,7 @@ end
     resD = encrypted_handler(reqD)
     @test resD.status == 200
     @test text(resD) == "ok"
-    @test reqD.context[:user][:name] == "TestUser"
+    @test Nitro.Core._state(reqD).user[:name] == "TestUser"
 
     # Case E: Invalid encrypted cookie should be rejected as unauthorized, not raise
     wrong_res = HTTP.Response(200)
@@ -167,8 +167,8 @@ end
     reqG = HTTP.Request("GET", "/")
     HTTP.setheader(reqG, "Cookie" => "my_auth_cookie=$good_token")
     @test tuple_handler(reqG).status == 200
-    @test reqG.context[:user] == Dict("uid" => 1)
-    @test reqG.context[:auth_claims] == Dict("sub" => "1")
+    @test Nitro.Core._state(reqG).user == Dict("uid" => 1)
+    @test Nitro.Core._state(reqG).auth_claims == Dict("sub" => "1")
 
     # Case H: a two-argument validator receives the request (arity dispatch, like
     # BearerAuth).
@@ -191,8 +191,8 @@ end
     @test resI.status == 401
     @test contains(text(resI), "Invalid or expired token")
     # Neither slot is populated — the handler never ran.
-    @test !haskey(reqI.context, :user)
-    @test !haskey(reqI.context, :auth_claims)
+    @test !(Nitro.Core._state(reqI).user !== nothing)
+    @test !(Nitro.Core._state(reqI).auth_claims !== nothing)
 end
 
 terminate()
@@ -266,7 +266,7 @@ end
     req = HTTP.Request("GET", "/")
     HTTP.setheader(req, "Authorization" => "Bearer good")
     @test handler(req).status == 200
-    @test req.context[:user] == Dict(:id => 1)
+    @test Nitro.Core._state(req).user == Dict(:id => 1)
 end
 
 end
@@ -321,7 +321,7 @@ urlpatterns(app, "",
     # Keeps an EMPTY session, the way `CSRFMiddleware` does for an anonymous visitor's token.
     # Since #317 a new session nothing marks or writes is not saved at all -- there would be no
     # empty session to test.
-    path("/touch", req -> (req.context[:session_modified] = true; "touched")),
+    path("/touch", req -> (Nitro.Core._state(req).session_modified = true; "touched")),
     path("/api/me", req -> repr(getuser(req)); middleware = [session_auth]))
 mw = [SessionMiddleware(store = store, secure = false)]
 get_with(target, sid) = internalrequest(app, HTTP.Request("GET", target, ["Cookie" => "nitro_session=$sid"]); middleware = mw)
@@ -372,8 +372,8 @@ cookie_req() = HTTP.Request("GET", "/", ["Cookie" => "auth_token=whatever"])
             @test res.status == 401
             @test contains(text(res), "Invalid or expired token")
             @test !ran[]
-            @test !haskey(req.context, :user)
-            @test !haskey(req.context, :auth_claims)
+            @test !(Nitro.Core._state(req).user !== nothing)
+            @test !(Nitro.Core._state(req).auth_claims !== nothing)
         end
     end
 end
@@ -384,7 +384,7 @@ end
         handler = BearerAuth(_ -> real)(req -> HTTP.Response(200, "ok"))
         req = bearer_req()
         @test handler(req).status == 200
-        @test req.context[:user] == real
+        @test Nitro.Core._state(req).user == real
     end
 end
 
@@ -572,7 +572,7 @@ cookie(value) = HTTP.Request("GET", "/", ["Cookie" => "auth_token=$value"])
         res = BearerAuth(validator; unauthorized = f)(_ -> (ran[] = true; HTTP.Response(200)))(req)
         @test (label, res.status, HTTP.header(res, "X-Reason"), seen) == (label, 418, String(reason), [reason])
         @test (label, ran[]) == (label, false)
-        @test !haskey(req.context, :user)
+        @test !(Nitro.Core._state(req).user !== nothing)
     end
 end
 

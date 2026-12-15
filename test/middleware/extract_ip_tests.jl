@@ -401,14 +401,13 @@ end
               proxies = ["0.0.0.0/8"]) == CLIENT
 
     # Nor is the scheme believed from it (#374's `_record_forwarded_proto!`).
-    KEY = Nitro.Core.Types.REQUEST_FORWARDED_PROTO_KEY
     seen = Ref{HTTP.Request}()
     mw = ExtractIP(forwarded_header = :x_forwarded_for, forwarded_proto = :x_forwarded_proto,
                    trusted_proxies = ["0.0.0.0/8", PROXY])
     mw(req -> (seen[] = req; HTTP.Response(200)))(
         create_request(["X-Forwarded-For" => "$SPOOF", "X-Forwarded-Proto" => "https"], UNSPEC))
     @test getip(seen[]) == UNSPEC
-    @test get(seen[].context, KEY, nothing) === nothing
+    @test Nitro.Core._state(seen[]).forwarded_proto === nothing
 end
 
 @testset "The ExtractIP middleware closure" begin
@@ -444,7 +443,7 @@ end
     bare = HTTP.Request("GET", "/", String[], "")
     ExtractIP()(handler)(bare)
     @test getip(seen[]) === nothing
-    @test !haskey(bare.context, :ip)
+    @test !(Nitro.Core._state(bare).ip !== nothing)
 end
 
 @testset "Regression #330: a second extractor cannot rewrite the socket peer" begin
@@ -591,10 +590,9 @@ end
 end
 
 @testset "forwarded_proto records a trusted proxy's scheme (#374)" begin
-    KEY = Nitro.Core.Types.REQUEST_FORWARDED_PROTO_KEY
     seen = Ref{HTTP.Request}()
     handler = req -> (seen[] = req; HTTP.Response(200))
-    scheme(req) = get(req.context, KEY, nothing)
+    scheme(req) = Nitro.Core._state(req).forwarded_proto
     proto_only = ExtractIP(forwarded_proto = :x_forwarded_proto, trusted_proxies = [PROXY])
     through(mw, headers, peer = PROXY) = (mw(handler)(create_request(headers, peer)); seen[])
     via_proxy(value) = scheme(through(proto_only, ["X-Forwarded-Proto" => value]))
@@ -643,17 +641,16 @@ end
     # Nor does a trusted one whose proxy sent no scheme, or one that is not a scheme.
     for headers in (Pair{String,String}[], ["X-Forwarded-Proto" => "gopher"])
         req = create_request(headers, PROXY)
-        req.context[KEY] = "https"          # as an earlier extractor would have left it
+        Nitro.Core._state(req).forwarded_proto = "https"   # as an earlier extractor would have left it
         proto_only(handler)(req)
         @test scheme(seen[]) == "https"
     end
 end
 
 @testset "Forwarded: proto= comes from the element that names the client (#383)" begin
-    KEY = Nitro.Core.Types.REQUEST_FORWARDED_PROTO_KEY
     seen = Ref{HTTP.Request}()
     handler = req -> (seen[] = req; HTTP.Response(200))
-    scheme(req) = get(req.context, KEY, nothing)
+    scheme(req) = Nitro.Core._state(req).forwarded_proto
     through(mw, value, peer = PROXY) =
         (mw(handler)(create_request(["Forwarded" => value], peer)); seen[])
     proto_only = ExtractIP(forwarded_proto = :forwarded, trusted_proxies = [PROXY])
@@ -741,7 +738,7 @@ setip!(req, IPv4("203.0.113.7"))
 
 # An explicit `nothing` is no address: it still becomes loopback.
 blank = HTTP.Request("GET", "/ip")
-blank.context[:ip] = nothing
+Nitro.Core._state(blank).ip = nothing
 @test text(internalrequest(app, blank)) == "127.0.0.1"
 
 # What the docstring promises: route middleware still runs on an internal request.

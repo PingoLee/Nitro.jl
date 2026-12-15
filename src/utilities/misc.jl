@@ -640,10 +640,10 @@ add_response_headers(resp::HTTP.Response, extra) =
 function _appended(headers::HTTP.Headers, extra)
     out = HTTP.Headers(length(headers) + length(extra))
     for header in headers
-        HTTP.appendheader(out, header)
+        Messages.appendheader!(out, header)
     end
     for header in extra
-        HTTP.appendheader(out, header)
+        Messages.appendheader!(out, header)
     end
     return out
 end
@@ -725,7 +725,7 @@ function _mark_private!(headers::HTTP.Headers)
     # `private` or `no-store`, and well-formed, is left alone.
     already_private && !malformed && return headers
     # `setheader` replaces EVERY existing `Cache-Control` line with this one.
-    HTTP.setheader(headers, "Cache-Control" => cache_control ? _privatized_cache_control(headers) : "private")
+    Messages.setheader!(headers, "Cache-Control" => cache_control ? _privatized_cache_control(headers) : "private")
     return headers
 end
 
@@ -818,14 +818,14 @@ function response(content::String, status=200, headers=Res.NO_HEADERS; content_t
     # Through `Res._new_response`, not `HTTP.Response(status, headers, content)` (#541); the
     # caller's headers are read exactly as that constructor read them.
     h = Res._owned_headers(headers)
-    if !HTTP.hasheader(h, "Content-Type")
+    if !Messages.hasheader(h, "Content-Type")
         if !isnothing(content_type)
-            HTTP.setheader(h, "Content-Type" => content_type)
+            Messages.setheader!(h, "Content-Type" => content_type)
         elseif detect
-            HTTP.setheader(h, "Content-Type" => sniff(content))
+            Messages.setheader!(h, "Content-Type" => sniff(content))
         end
     end
-    HTTP.setheader(h, "Content-Length" => string(sizeof(content)))
+    Messages.setheader!(h, "Content-Length" => string(sizeof(content)))
     return Res._new_response(status, h, content)
 end
 

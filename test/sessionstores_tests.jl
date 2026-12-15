@@ -313,8 +313,8 @@ end
     set_session!(store, old_id, session_data; ttl=3600)
 
     req = HTTP.Request("GET", "/")
-    req.context[:session_id] = old_id
-    req.context[:session] = copy(session_data)
+    Nitro.Core._state(req).session_id = old_id
+    Nitro.Core._state(req).session = copy(session_data)
 
     new_id = Nitro.regenerate_session!(req, store; ttl=3600)
 
@@ -329,21 +329,21 @@ end
     @test get_session(store, new_id) == session_data
 
     # Request context updated
-    @test req.context[:session_id] == new_id
+    @test Nitro.Core._state(req).session_id == new_id
 end
 
 @testset "regenerate_session! with no prior session" begin
     store = MemoryStore{String, Dict{String,Any}}()
 
     req = HTTP.Request("GET", "/")
-    req.context[:session] = Dict{String,Any}("fresh" => true)
+    Nitro.Core._state(req).session = Dict{String,Any}("fresh" => true)
     # No :session_id set
 
     new_id = Nitro.regenerate_session!(req, store; ttl=3600)
 
     @test !isempty(new_id)
     @test get_session(store, new_id) == Dict{String,Any}("fresh" => true)
-    @test req.context[:session_id] == new_id
+    @test Nitro.Core._state(req).session_id == new_id
 end
 
 @testset "regenerate_session! integration with SessionMiddleware" begin
@@ -360,7 +360,7 @@ end
 
     # 1. Login handler: creates session, then regenerates
     login_handler = function(req::HTTP.Request)
-        original_id[] = req.context[:session_id]
+        original_id[] = Nitro.Core._state(req).session_id
         getsession(req)["user_id"] = 99
         regenerated_id[] = Nitro.regenerate_session!(req, store; ttl=3600)
         return HTTP.Response(200, "logged in")
@@ -436,13 +436,13 @@ end
 @testset "regenerate_session! fails closed on store rotate errors" begin
     store = RotateFailingSessionStore()
     req = HTTP.Request("GET", "/")
-    req.context[:session_id] = "old-session-id"
-    req.context[:session] = Dict{String,Any}("user_id" => 42)
+    Nitro.Core._state(req).session_id = "old-session-id"
+    Nitro.Core._state(req).session = Dict{String,Any}("user_id" => 42)
 
     # A store FAILURE propagates; it is never read as "the session was logged out". It propagates as
     # a value-free fault, because the store's own message could quote the key (#612).
     @test_throws Nitro.Errors.SessionStoreFault Nitro.regenerate_session!(req, store; ttl=3600)
-    @test req.context[:session_id] == "old-session-id"
+    @test Nitro.Core._state(req).session_id == "old-session-id"
 end
 
 # ── #361: rotation after a concurrent logout ─────────────────────────────────
@@ -491,13 +491,13 @@ end
     set_session!(store, "S", Dict{String,Any}("user_id" => 42); ttl=3600)
 
     req = HTTP.Request("GET", "/")
-    req.context[:session_id] = "S"
-    req.context[:session] = Dict{String,Any}("user_id" => 42)
+    Nitro.Core._state(req).session_id = "S"
+    Nitro.Core._state(req).session = Dict{String,Any}("user_id" => 42)
 
     delete_session!(store, "S")   # the concurrent logout, landing before the rotation
 
     @test Nitro.regenerate_session!(req, store; ttl=3600) === nothing
-    @test req.context[:session_id] == "S"   # no new id for the middleware to hand out
+    @test Nitro.Core._state(req).session_id == "S"   # no new id for the middleware to hand out
     @test isempty(store.data)               # and `user_id = 42` was copied nowhere
 end
 
@@ -544,8 +544,8 @@ end
             store.data[id] = SessionPayload(data, Dates.now(Dates.UTC) + Dates.Hour(1), born)
         end
     end
-    rotate(id, data) = (req = HTTP.Request("GET", "/"); req.context[:session_id] = id;
-                        req.context[:session] = data; Nitro.regenerate_session!(req, store; ttl=3600))
+    rotate(id, data) = (req = HTTP.Request("GET", "/"); Nitro.Core._state(req).session_id = id;
+                        Nitro.Core._state(req).session = data; Nitro.regenerate_session!(req, store; ttl=3600))
 
     kept = rotate("full", Dict{String,Any}("user_id" => 1))
     @test store.data[kept].created == born
@@ -563,19 +563,19 @@ end
     # or a first-time visitor's login would never rotate.
     store = MemoryStore()
     req = HTTP.Request("GET", "/")
-    req.context[:session_id] = "minted"
-    req.context[:session_new] = true
-    req.context[:session] = Dict{String,Any}("user_id" => 5)
+    Nitro.Core._state(req).session_id = "minted"
+    Nitro.Core._state(req).session_new = true
+    Nitro.Core._state(req).session = Dict{String,Any}("user_id" => 5)
 
     new_id = Nitro.regenerate_session!(req, store; ttl=3600)
     @test new_id isa String && new_id != "minted"
-    @test req.context[:session_id] == new_id
+    @test Nitro.Core._state(req).session_id == new_id
     @test isempty(store.data)   # the middleware inserts it on the way out
 end
 
 @testset "getuser accessor" begin
     req = HTTP.Request("GET", "/")
-    req.context[:user] = Dict{String,Any}("id" => 7)
+    Nitro.Core._state(req).user = Dict{String,Any}("id" => 7)
     @test getuser(req)["id"] == 7
 end
 

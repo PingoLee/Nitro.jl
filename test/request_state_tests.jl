@@ -1,0 +1,172 @@
+# The request's typed state (`src/requeststate.jl`, #1049 step 5a): everything Nitro keeps per
+# request in one `RequestState`, with a concrete field per slot, where it used to keep ~30 keys of
+# HTTP.jl's `req.context`. These items pin the state's shape, where it is created, the accessors
+# an application reads and writes it through, `Nitro.extensions`, and that no Nitro code reads or
+# writes a key of `req.context` other than the state's own.
+
+@testitem "RequestState -- every field concrete but the application's own values (#1049)" tags=[:core] setup=[NitroCommon] begin
+    using HTTP
+    T = Nitro.Core.Types
+    RS = T.RequestState
+    # The four `Any` fields hold values whose type is the application's or the client's, each read
+    # behind a function barrier: `getuser`, `getcontext(req, T)`, the `isa` checks on the verified
+    # claims, and `getjson`'s parsed body.
+    any_fields = (:json, :app_context, :user, :auth_claims)
+    for (name, type) in zip(fieldnames(RS), fieldtypes(RS))
+        if name in any_fields
+            @test type === Any
+        else
+            # A concrete type, or a small `Union` of concrete ones (`Nothing` and one or two others).
+            @test isconcretetype(type) || all(isconcretetype, Base.uniontypes(type))
+        end
+    end
+    @test fieldtype(RS, :ext) === Union{Nothing, Dict{Symbol,Any}}
+    @test isconcretetype(RS)
+    # Never printed: it can hold a session or a token.
+    st = RS()
+    st.session = Dict{String,Any}("token" => "s3cret-1049")
+    @test !occursin("s3cret", sprint(show, st))
+    @test !occursin("s3cret", repr(MIME"text/plain"(), st))
+end
+
+@testitem "RequestState -- one per request, eager where Nitro builds it (#1049)" tags=[:core] setup=[NitroCommon] begin
+    using HTTP
+    T = Nitro.Core.Types
+    # A request Nitro builds carries its state from the start.
+    served = Nitro.precompile_request("GET", "/x")
+    ctx = getfield(served, :context)
+    @test get(ctx, T.STATE_KEY, nothing) isa T.RequestState
+    # One key, and nothing else, in HTTP.jl's context.
+    @test collect(keys(ctx.metadata)) == [T.STATE_KEY]
+    # Any other request gets one on first use, and the same one after.
+    req = HTTP.Request("GET", "/")
+    @test getfield(req, :context).metadata === nothing
+    s = T._state(req)
+    @test T._state(req) === s
+    # `internalrequest` gives the caller's request one too, and leaves no other key behind.
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", [path("/hi", r -> (Nitro.extensions(r)[:seen] = getip(r); "hi"))])
+    own = HTTP.Request("GET", "/hi")
+    @test internalrequest(app, own).status == 200
+    @test collect(keys(getfield(own, :context).metadata)) == [T.STATE_KEY]
+    @test T._state(own).route == "/hi"
+end
+
+@testitem "RequestState -- the accessors read and write their fields (#1049)" tags=[:core] setup=[NitroCommon] begin
+    using HTTP
+    using Sockets: IPv4
+    T = Nitro.Core.Types
+    req = HTTP.Request("GET", "/")
+    st = T._state(req)
+
+    @test getuser(req) === nothing
+    @test setuser!(req, "alice") == "alice"
+    @test getuser(req) == "alice" && st.user == "alice"
+    setuser!(req, nothing)
+    @test getuser(req) === nothing
+
+    @test getsessionid(req) === nothing
+    st.session_id = "sid-1"
+    @test getsessionid(req) == "sid-1"
+
+    @test !st.session_modified
+    @test keep_session!(req) === nothing
+    @test st.session_modified
+
+    @test getcsrftoken(req) === nothing
+    st.csrf_token = "masked"
+    @test getcsrftoken(req) == "masked"
+
+    session = Dict{String,Any}("k" => 1)
+    setsession!(req, session)
+    @test getsession(req) === session === st.session
+    setip!(req, IPv4("203.0.113.5"))
+    @test getip(req) === st.ip === IPv4("203.0.113.5")
+    @test getpeerip(req) === IPv4("203.0.113.5")       # no peer recorded: the client address
+
+    # The verified claims are internal; `getprincipal` reads them, first.
+    p = Principal(Dict{String,Any}("sub" => "x"))
+    st.auth_claims = p
+    @test getprincipal(req) === p
+end
+
+@testitem "RequestState -- setuser! is what the guards and handlers see (#1049)" tags=[:core] setup=[NitroCommon] begin
+    using HTTP
+    # The custom-authentication path the docs show: a middleware that verifies the caller and
+    # attaches its identity. A write to `req.context[:user]` is no longer read, so the guard
+    # denies; `setuser!` is the way.
+    app = App(mod = @__MODULE__)
+    attach(handler) = req -> (setuser!(req, Dict{String,Any}("user_id" => 7, "role" => "admin")); handler(req))
+    legacy(handler) = req -> (req.context[:user] = Dict{String,Any}("user_id" => 7); handler(req))
+    urlpatterns(app, "", [
+        path("/me", req -> string(getuser(req)["user_id"]); middleware = [GuardMiddleware(login_required())]),
+        path("/admin", req -> "ok"; middleware = [GuardMiddleware(role_required("admin"))]),
+    ])
+    r = internalrequest(app, HTTP.Request("GET", "/me"); middleware = [attach])
+    @test r.status == 200 && String(r.body) == "7"
+    @test internalrequest(app, HTTP.Request("GET", "/admin"); middleware = [attach]).status == 200
+    # `login_required`'s default denial: a redirect to `/login`, as for no user at all.
+    denied = internalrequest(app, HTTP.Request("GET", "/me"); middleware = [legacy])
+    @test denied.status == 302 && Nitro.header(denied, "Location") == "/login"
+end
+
+@testitem "Nitro.extensions -- the application's own values, created on first use (#1049)" tags=[:core] setup=[NitroCommon] begin
+    using HTTP
+    T = Nitro.Core.Types
+    @test Base.ispublic(Nitro, :extensions) && !Base.isexported(Nitro, :extensions)
+    req = HTTP.Request("GET", "/")
+    @test T._state(req).ext === nothing
+    d = Nitro.extensions(req)
+    @test d isa Dict{Symbol,Any} && isempty(d)
+    @test Nitro.extensions(req) === d === T._state(req).ext
+    d[:tenant] = "acme"
+    @test Nitro.extensions(req)[:tenant] == "acme"
+    # A middleware hands a handler a value down the same request.
+    app = App(mod = @__MODULE__)
+    tag(handler) = r -> (Nitro.extensions(r)[:tenant] = "acme"; handler(r))
+    urlpatterns(app, "", [path("/t", r -> Nitro.extensions(r)[:tenant]::String)])
+    res = internalrequest(app, HTTP.Request("GET", "/t"); middleware = [tag])
+    @test String(res.body) == "acme"
+end
+
+@testitem "RequestState -- no Nitro code touches another key of req.context (#1049)" tags=[:core] setup=[NitroCommon] begin
+    using HTTP
+    # Every Nitro read and write of a per-request value goes through the state's fields; only
+    # `src/requeststate.jl` reaches HTTP.jl's context, for the one key that holds the state. A
+    # new `req.context[:k]`, `get(req.context, …)` or `getfield(req, :context)` anywhere else in
+    # `src/` or `ext/` fails here. Comments and docstrings are skipped: they may name the old keys.
+    root = pkgdir(Nitro)
+    code_lines(path) = begin
+        out = Tuple{Int,String}[]
+        in_doc = false
+        for (i, line) in enumerate(eachline(path))
+            n = count("\"\"\"", line)
+            if in_doc
+                isodd(n) && (in_doc = false)
+                continue
+            end
+            if isodd(n)
+                in_doc = true
+                continue
+            end
+            code = replace(line, r"#.*$" => "")
+            push!(out, (i, code))
+        end
+        out
+    end
+    patterns = (r"\.context\s*\[", r"\breq\.context\b", r"\brequest\.context\b",
+                r"\b(?:get|get!|haskey|delete!|setindex!)\(\s*[\w\.\[\]]+\.context\b",
+                r"getfield\(\s*\w+\s*,\s*:context\s*\)")
+    offenders = String[]
+    for dir in ("src", "ext"), (dirpath, _, files) in walkdir(joinpath(root, dir)), f in files
+        endswith(f, ".jl") || continue
+        path = joinpath(dirpath, f)
+        rel = relpath(path, root)
+        rel == joinpath("src", "requeststate.jl") && continue
+        for (i, code) in code_lines(path), p in patterns
+            occursin(p, code) && push!(offenders, "$rel:$i: $(strip(code))")
+        end
+    end
+    @test isempty(offenders)
+    isempty(offenders) || foreach(o -> println(Main.NitroTestRunner.report_io(), o), offenders)
+end

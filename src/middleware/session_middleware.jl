@@ -8,7 +8,7 @@ using ...Types: AbstractSessionStore, MemoryStore, SessionPayload, Nullable, is_
     update_session!, delete_session!, session_store_full, SESSION_AUTH_HASH_KEY,
     _session_auth_hash_current, _session_auth_hash_of, _store_call, _store_bool
 using ...Types: CookieConfig, LifecycleMiddleware, with_response, _stored_session, _stored_session_id,
-    _trimmed, _json_equal, _json_copy
+    _trimmed, _json_equal, _json_copy, _state
 using ..JanitorMiddleware: _janitor
 using ...Cookies: get_cookie, set_cookie!, storesession!, prunesessions!, regenerate_session!,
     _validate_cookie_prefix, _set_framework_cookie!
@@ -135,7 +135,7 @@ end
                         prune_interval, rotate_on_auth, auth_key, validator, session_auth_hash, ...)
 
 Creates a `LifecycleMiddleware` that manages server-side sessions with cookie-based session
-IDs. The mutable session dictionary is read with `getsession(req)` (`req.context[:session]`).
+IDs. The mutable session dictionary is read with `getsession(req)`, its id with `getsessionid(req)`.
 
 # Required keyword
 
@@ -153,14 +153,13 @@ request path.
 
 # When a session is saved
 
-A request without a valid session cookie gets a fresh id in `req.context[:session_id]` and an
+A request without a valid session cookie gets a fresh id (`getsessionid(req)`) and an
 empty `getsession(req)`. That new session is **saved, and its cookie set, only if** the handler
-leaves data in it, rotates it (`regenerate_session!`), or sets
-`req.context[:session_modified] = true` (#317). Otherwise nothing is stored and no cookie is sent,
+leaves data in it, rotates it (`regenerate_session!`), or calls `keep_session!(req)` (#317). Otherwise nothing is stored and no cookie is sent,
 so health checks and static files do not create sessions. `CSRFMiddleware` sets the flag whenever
 it issues a token bound to the session, and it issues one to a new visitor only when a handler
-asks for it with `csrf_token!` (#431), so a global `CSRFMiddleware` keeps this guarantee. Set the
-flag yourself when you hand the client anything else bound to `req.context[:session_id]`.
+asks for it with `csrf_token!` (#431), so a global `CSRFMiddleware` keeps this guarantee. Call
+`keep_session!(req)` yourself when you hand the client anything else bound to `getsessionid(req)`.
 
 An existing session is written back when its data changed, when it was rotated, when it is still
 unconfirmed (below), or when the flag is set (which also refreshes its expiry). A request that only
@@ -220,8 +219,8 @@ A session has two lifetimes, and it ends at whichever comes first.
   `max_age` from now, so a session that keeps being written keeps going and an idle one lapses.
   It slides on **writes, not reads** (#452), as Django's does by default: a request that only
   reads the session costs no store write, so a session that is only read lapses `max_age` after
-  its last write. A handler that wants a read to keep the session alive sets
-  `req.context[:session_modified] = true`.
+  its last write. A handler that wants a read to keep the session alive calls
+  `keep_session!(req)`.
 - `absolute_max_age::Nullable{Int} = 604800` (7 days) — the **absolute** lifetime, in seconds,
   measured from when the session was first stored (#362). A session older than that is treated as
   absent, like an expired one: the visitor gets a fresh id and signs in again, however recently
@@ -450,12 +449,13 @@ function SessionMiddleware(;
                 session_id = _generate_session_id()
             end
 
-            # Expose the mutable session dictionary through the request context.
-            setsession!(req, session_data)
-            req.context[:session_id] = session_id
+            # Expose the mutable session dictionary on the request's state.
+            st = _state(req)
+            st.session = session_data
+            st.session_id = session_id
             # Tells `regenerate_session!` whether this id is in the store: a minted one is not,
             # and moving it with `rotate_session!` would find nothing and read as a logout.
-            req.context[:session_new] = is_new
+            st.session_new = is_new
 
             # Let downstream middleware and the handler read or mutate the session.
             response = handle(req)
@@ -464,8 +464,8 @@ function SessionMiddleware(;
             # both write these types. Read untyped, every use below was a dynamic call. The
             # session itself is checked after the absolute-deadline exit below, which ends the
             # session without reading it.
-            raw_session = req.context[:session]
-            final_session_id = _stored_session_id(get(req.context, :session_id, session_id))
+            raw_session = st.session
+            final_session_id = _stored_session_id(something(st.session_id, session_id))
 
             # Every write below -- insert, update, rotation -- and the cookie use this, so the
             # stored expiry never passes the absolute deadline (#362). A new session's clock
@@ -492,7 +492,7 @@ function SessionMiddleware(;
             if session_auth_hash !== nothing
                 _stamp_auth_hash!(current_session, final_session_id, original_auth_marker, auth_key,
                                   validator, session_auth_hash,
-                                  get(req.context, :session_auth_rehash, false) === true)
+                                  st.session_auth_rehash)
             end
 
             # Retire the previous ID when an existing session crosses an auth boundary. If a
@@ -503,11 +503,11 @@ function SessionMiddleware(;
                 current_auth_marker = _auth_marker(current_session, final_session_id, auth_key, validator)
                 if _auth_marker_changed(original_auth_marker, current_auth_marker)
                     regenerate_session!(req, store; ttl=ttl)
-                    final_session_id = _stored_session_id(req.context[:session_id])
+                    final_session_id = _stored_session_id(st.session_id)
                 end
             end
 
-            # `:session_modified` is Django's `modified` flag: something OUTSIDE the session data
+            # `session_modified` (`keep_session!`) is Django's `modified` flag: something OUTSIDE the session data
             # depends on this session existing. `CSRFMiddleware` sets it whenever it hands out a
             # token bound to the id -- without it an anonymous visitor's token would be bound to
             # an id that was never saved, and every later POST would 403. It hands one to a new
@@ -516,7 +516,7 @@ function SessionMiddleware(;
             # A loaded session that is still UNCONFIRMED is forced too (#440): its browser just
             # sent the cookie back, which is the confirmation. One write moves it to the full
             # lifetime and re-sets the cookie; a confirmed session never pays it.
-            forced = get(req.context, :session_modified, false) === true || unconfirmed
+            forced = st.session_modified || unconfirmed
             rotated = final_session_id != session_id
 
             # A NEW session is saved lazily (#317): only once it holds data, was rotated, or was
@@ -577,7 +577,7 @@ function SessionMiddleware(;
                 session_written = true
             elseif !is_new && (rotated || forced || _session_changed(current_session, original_session))
                 # The contract's `Bool`, checked so inference does not carry `Any`
-                # (`current_session` comes out of `req.context`) into the branch below, and so a
+                # (`current_session` comes out of the request's state) into the branch below, and so a
                 # wrong return fails by name without the value in the error (#612).
                 session_written = _store_bool(update_session!,
                     _store_call(update_session!, store, final_session_id, current_session; ttl = ttl))
@@ -825,7 +825,7 @@ This call only sets a flag. It has no effect without `SessionMiddleware(session_
 or when the session has no signed-in identity.
 """
 function rehash_session!(req::HTTP.Request)
-    req.context[:session_auth_rehash] = true
+    _state(req).session_auth_rehash = true
     return nothing
 end
 

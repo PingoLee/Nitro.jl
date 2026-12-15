@@ -1,5 +1,6 @@
 module RateLimiterMiddleware
 using HTTP
+import ...Messages
 using Dates
 using Sockets
 using ...Core: getip, header_name_isequal, own_response_headers
@@ -478,7 +479,7 @@ function _refuse_new_client(handle::Function, req::HTTP.Request, fail_open::Bool
           "inside a /48) fills it; raise `max_clients` if this is legitimate traffic." max_clients maxlog=1
     fail_open && return handle(req)
     resp = SERVICE_UNAVAILABLE()
-    HTTP.setheader(resp, "Retry-After" => string(retry_after))
+    Messages.setheader!(resp, "Retry-After" => string(retry_after))
     return resp
 end
 

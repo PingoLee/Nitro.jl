@@ -8,6 +8,7 @@ using Random
 using Base64
 
 using ..Core
+import ..Core.Messages
 using ..Core: CookieConfig, get_cookie, set_cookie!
 using ..Core.Cookies: _set_framework_cookie!
 using ..Core.Types: AbstractSessionStore, get_session, _is_identity, _session_auth_hash_current,
