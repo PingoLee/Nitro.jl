@@ -322,7 +322,7 @@ end
     @test E._value_free(ArgumentError("bad value")).text == "ArgumentError: bad value"
     @test E._value_free(ErrorException("failed")).text == "ErrorException: failed"
     # A failed bind reaches `serve` as this, with only the address in it.
-    @test E._value_free(Nitro.Core.HTTP.AddressInUseError("127.0.0.1:8080")).text ==
+    @test E._value_free(Nitro.AddressInUseError("127.0.0.1:8080")).text ==
           "AddressInUseError: address already in use: 127.0.0.1:8080"
     # A message that is not a `String` could be any `AbstractString`; it is withheld.
     sub = E._value_free(ArgumentError(SubString("S3NT1NEL-sub", 1, 12)))
@@ -347,7 +347,8 @@ fail_on_fold(handler) = throw(StartupFailed(handler))
     end
     @test err isa StartupFailed
     @test !isopen(app.service)
-    # A port already in use stays an `HTTP.AddressInUseError`, which an app can catch by type.
+    # A port already in use is a `Nitro.AddressInUseError` (#1049 step 2), which an app can catch
+    # by type, with the address it tried.
     held = Sockets.listen(Sockets.IPv4("127.0.0.1"), 0)
     busy_app = Nitro.Core.App()
     try
@@ -359,7 +360,9 @@ fail_on_fold(handler) = throw(StartupFailed(handler))
         catch e
             e
         end
-        @test busy isa Nitro.Core.HTTP.AddressInUseError
+        @test busy isa Nitro.AddressInUseError
+        @test busy isa Nitro.AddressInUseError && busy.address == "127.0.0.1:$port"
+        @test !(busy isa Nitro.Core.HTTP.AddressInUseError)
     finally
         # Should the bind ever succeed, the server must not outlive this item.
         isopen(busy_app.service) && Nitro.Core.terminate(busy_app)
@@ -375,7 +378,7 @@ end
     held = () -> (key, sec)
     shapes = (MethodError(identity, (held, 1)), StartupFailed(held), StartupFailed((sec,)),
               ArgumentError(SubString("S3NT1NEL-sub", 1, 12)), KeyError(key),
-              ErrorException("failed"), Nitro.Core.HTTP.AddressInUseError("127.0.0.1:8080"),
+              ErrorException("failed"), Nitro.AddressInUseError("127.0.0.1:8080"),
               E.LoggedException(:KeyError, "KeyError: withheld"))
     for e in shapes
         text = Nitro.startup_failure_text(e)
@@ -385,11 +388,17 @@ end
         @test startswith(text, string(e isa E.LoggedException ? e.type : nameof(typeof(e))))
     end
     @test Nitro.startup_failure_text(ArgumentError("bad value")) == "ArgumentError: bad value"
-    @test Nitro.startup_failure_text(Nitro.Core.HTTP.AddressInUseError("127.0.0.1:8080")) ==
+    @test Nitro.startup_failure_text(Nitro.AddressInUseError("127.0.0.1:8080")) ==
           "AddressInUseError: address already in use: 127.0.0.1:8080"
     # Public, not exported, and the type the recipe matches on is public with it.
     @test Base.ispublic(Nitro, :startup_failure_text) && !Base.isexported(Nitro, :startup_failure_text)
     @test Base.ispublic(Nitro.Errors, :LoggedException) && !Base.isexported(Nitro.Errors, :LoggedException)
+    # `AddressInUseError` likewise (#1049 step 2): `Nitro.AddressInUseError` is the binding an app
+    # catches, and its `showerror` is the same line without the type's name.
+    @test Base.ispublic(Nitro, :AddressInUseError) && !Base.isexported(Nitro, :AddressInUseError)
+    @test Nitro.AddressInUseError === Nitro.Errors.AddressInUseError
+    @test sprint(showerror, Nitro.AddressInUseError("127.0.0.1:8080")) ==
+          "address already in use: 127.0.0.1:8080"
 end
 
 # The gated branch, in a child (see the server handle's item above for why a child), once per

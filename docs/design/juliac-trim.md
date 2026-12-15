@@ -931,7 +931,7 @@ arguments reached. Two parts now cover it:
   or `_juliac_executable()` (#752, below), `rethrow` a `LoggedException` built by
   `Errors._value_free`. It keeps the type's name, the
   message of an `ArgumentError` or an `ErrorException`, the address of an
-  `HTTP.AddressInUseError` (a failed bind), and nothing else. It never calls
+  `AddressInUseError` (a failed bind; HTTP.jl's until #1049 step 2), and nothing else. It never calls
   `showerror`, which the image cannot dispatch for an arbitrary exception. `rethrow(x)` keeps the
   original backtrace. Interrupts, and everything under the JIT, pass through unchanged. Both
   helpers take `@nospecialize` arguments: without that, the call on the caught `e::Any` is itself

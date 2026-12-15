@@ -68,12 +68,259 @@ function _transport_request(
     )
 end
 
-# HTTP.jl's own WebSocket Origin policy — the browser same-origin rule over (scheme, host, port) —
-# with the server's scheme supplied by the caller instead of read off the transport (#374). Private
-# upstream (not in `HTTP.WebSockets`' `public` list), and wrapped rather than reimplemented so Nitro
-# inherits HTTP's Host/Origin/IPv6 parsing instead of keeping a second copy of a security check.
-_http_origin_allowed_default(req::HTTP.Request, server_secure::Bool)::Bool =
-    HTTP.WebSockets._origin_allowed_default(req, server_secure)
+# ── The WebSocket Origin rule (#374, ported in #1049 step 2) ─────────────────────────────────────
+#
+# The browser same-origin rule over (scheme, host, port), with the server's scheme supplied by the
+# caller instead of read off the transport (#374). Ported from HTTP.jl 2.16's
+# `WebSockets._origin_allowed_default` and `_split_host_with_default_port` (`src/http_websockets.jl`)
+# and the part of its client URL parser they reach (`_parse_http_url` and its checks,
+# `src/http_client_url.jl`), MIT, notice in LICENSE.md. It is a security check, so it is held to
+# HTTP.jl's function cell for cell by test/ws_origin_differential_tests.jl, which stays the oracle.
+# The host-and-port splitting and the IPv6 literal check are Reseau's, as they are for HTTP.jl
+# (`HostResolvers.split_host_port`, `join_host_port`, `_parse_ipv6_literal`: private, pinned by
+# `Reseau = "~1.7"` and canaried in test/http_internals_contract_tests.jl).
+
+@inline _origin_lower(b::UInt8)::UInt8 = 0x41 <= b <= 0x5a ? b + 0x20 : b
+
+# Whether `a` and `b` are equal under ASCII case folding (HTTP.jl's `_ascii_equal_fold`).
+function _origin_equal_fold(a::String, b::String)::Bool
+    ncodeunits(a) == ncodeunits(b) || return false
+    @inbounds for i in 1:ncodeunits(a)
+        _origin_lower(codeunit(a, i)) == _origin_lower(codeunit(b, i)) || return false
+    end
+    return true
+end
+
+# Whether bytes `lo:hi` of `bytes` spell `literal`, ASCII case folded.
+function _origin_equal_fold_literal(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int,
+                                    literal::String)::Bool
+    n = hi >= lo ? hi - lo + 1 : 0
+    n == ncodeunits(literal) || return false
+    @inbounds for j in 1:n
+        _origin_lower(bytes[lo + j - 1]) == _origin_lower(codeunit(literal, j)) || return false
+    end
+    return true
+end
+
+function _origin_find(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int, byte::UInt8)::Int
+    @inbounds for i in lo:hi
+        bytes[i] == byte && return i
+    end
+    return 0
+end
+
+function _origin_find_last(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int, byte::UInt8)::Int
+    @inbounds for i in hi:-1:lo
+        bytes[i] == byte && return i
+    end
+    return 0
+end
+
+@inline _origin_hex(b::UInt8)::Bool = 0x30 <= b <= 0x39 || 0x41 <= b <= 0x46 || 0x61 <= b <= 0x66
+
+# RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~".
+@inline _origin_unreserved(b::UInt8)::Bool =
+    (UInt8('A') <= b <= UInt8('Z')) || (UInt8('a') <= b <= UInt8('z')) ||
+    (UInt8('0') <= b <= UInt8('9')) || b == UInt8('-') || b == UInt8('.') || b == UInt8('_') ||
+    b == UInt8('~')
+
+@inline _origin_sub_delim(b::UInt8)::Bool =
+    b == UInt8('!') || b == UInt8('$') || b == UInt8('&') || b == UInt8('\'') || b == UInt8('(') ||
+    b == UInt8(')') || b == UInt8('*') || b == UInt8('+') || b == UInt8(',') || b == UInt8(';') ||
+    b == UInt8('=')
+
+# RFC 3986 §3.2.1 userinfo, plus `@` and non-ASCII bytes, with well-formed percent escapes.
+function _origin_userinfo_ok(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int)::Bool
+    i = lo
+    while i <= hi
+        b = @inbounds bytes[i]
+        if b == UInt8('%')
+            (i + 2 <= hi && _origin_hex(bytes[i + 1]) && _origin_hex(bytes[i + 2])) || return false
+            i += 3
+            continue
+        end
+        (b >= 0x80 || b == UInt8(':') || b == UInt8('@') || _origin_unreserved(b) || _origin_sub_delim(b)) ||
+            return false
+        i += 1
+    end
+    return true
+end
+
+# RFC 3986 §3.2.3: a port is decimal digits, and a connection needs 1–65535.
+function _origin_port_ok(port::SubString{String})::Bool
+    all(isdigit, port) || return false
+    n = tryparse(Int, port)
+    return n !== nothing && 1 <= n <= 65535
+end
+
+# RFC 3986 §3.2.2 IPv4address: four decimal octets without leading zeros.
+function _origin_dotted_decimal_ipv4(host::SubString{String})::Bool
+    parts = split(host, '.')
+    length(parts) == 4 || return false
+    return all(p -> 1 <= ncodeunits(p) <= 3 && all(isdigit, p) && (p == "0" || p[1] != '0') &&
+        parse(Int, p) <= 255, parts)
+end
+
+# Whether the last label, ignoring one trailing dot, is decimal digits or `0x` hex: a host the
+# WHATWG URL parser reads as an IPv4 address.
+function _origin_ends_in_number(bytes::AbstractVector{UInt8})::Bool
+    hi = lastindex(bytes)
+    hi >= 1 && bytes[hi] == UInt8('.') && (hi -= 1)
+    lo = hi
+    while lo >= 1 && bytes[lo] != UInt8('.')
+        lo -= 1
+    end
+    label = @view bytes[(lo + 1):hi]
+    isempty(label) && return false
+    all(b -> UInt8('0') <= b <= UInt8('9'), label) && return true
+    return length(label) >= 2 && label[1] == UInt8('0') && (label[2] | 0x20) == UInt8('x') &&
+        all(_origin_hex, @view label[3:end])
+end
+
+# A URL host as written: a bracketed IPv6 address (with an optional zone), or a reg-name of
+# unreserved and sub-delim characters and non-ASCII bytes, never a non-dotted numeric IPv4 form.
+function _origin_host_ok(host::SubString{String}, bracketed::Bool)::Bool
+    bytes = codeunits(host)
+    if bracketed
+        zone = findfirst(==(UInt8('%')), bytes)
+        stop = zone === nothing ? length(bytes) : zone - 1
+        return stop > 0 &&
+            all(b -> _origin_hex(b) || b == UInt8(':') || b == UInt8('.'), @view(bytes[1:stop])) &&
+            Reseau.HostResolvers._parse_ipv6_literal(SubString(host, 1, stop)) !== nothing &&
+            (zone === nothing || (zone < length(bytes) &&
+                all(b -> _origin_unreserved(b) || b == UInt8('%'), @view(bytes[(zone + 1):end]))))
+    end
+    for b in bytes
+        (b >= 0x80 || _origin_unreserved(b) || _origin_sub_delim(b)) || return false
+    end
+    return !(_origin_ends_in_number(bytes) && !_origin_dotted_decimal_ipv4(host))
+end
+
+"""
+    _origin_address(origin) -> Union{Nothing, Tuple{Bool, String}}
+
+An `Origin` value read as HTTP.jl's client reads an `http`/`https` URL: whether it is secure, and the
+`host:port` it addresses, the scheme's default port filled in. `nothing` for anything that URL
+parser refuses (another scheme, a missing or malformed host, userinfo or port).
+
+The index arithmetic is HTTP.jl's, kept as it is: a range ends on a character's first byte
+(`lastindex`, `prevind`), and `SubString` then takes that whole character. The delimiters scanned for
+are ASCII, which no byte of a multi-byte character equals.
+"""
+function _origin_address(s::String)::Union{Nothing, Tuple{Bool, String}}
+    bytes = codeunits(s)
+    sep = findfirst("://", s)
+    sep === nothing && return nothing
+    scheme_last = prevind(s, first(sep))
+    secure = if _origin_equal_fold_literal(bytes, firstindex(s), scheme_last, "http")
+        false
+    elseif _origin_equal_fold_literal(bytes, firstindex(s), scheme_last, "https")
+        true
+    else
+        return nothing
+    end
+    rest_start = nextind(s, last(sep))
+    rest_start > lastindex(s) && return nothing
+    fragment = _origin_find(bytes, rest_start, lastindex(s), UInt8('#'))
+    rest_last = fragment == 0 ? lastindex(s) : prevind(s, fragment)
+    # The authority ends before the first `/` or `?`. A range whose first index is 0 is empty, as
+    # HTTP.jl's `_TextRange`.
+    stop = 0
+    @inbounds for i in rest_start:rest_last
+        if bytes[i] == UInt8('/') || bytes[i] == UInt8('?')
+            stop = i
+            break
+        end
+    end
+    auth_first, auth_last = _origin_range(rest_start, stop == 0 ? rest_last : prevind(s, stop))
+    if auth_first != 0
+        at = _origin_find_last(bytes, auth_first, auth_last, UInt8('@'))
+        if at != 0
+            _origin_userinfo_ok(bytes, auth_first, at - 1) || return nothing
+            auth_first, auth_last = _origin_range(nextind(s, at), auth_last)
+        end
+    end
+    auth_first == 0 && return nothing
+    host_first, host_last = auth_first, auth_last
+    port_first = 0
+    bracketed = @inbounds bytes[auth_first] == UInt8('[')
+    if bracketed
+        close_idx = _origin_find(bytes, auth_first, auth_last, UInt8(']'))
+        close_idx == 0 && return nothing
+        host_first, host_last = _origin_range(nextind(s, auth_first), prevind(s, close_idx))
+        if close_idx < auth_last
+            # Only `:port` may follow an IPv6 literal.
+            @inbounds(bytes[close_idx + 1] == UInt8(':')) || return nothing
+            port_first = close_idx + 2
+        end
+    else
+        colon = _origin_find_last(bytes, auth_first, auth_last, UInt8(':'))
+        if colon != 0
+            host_first, host_last = _origin_range(auth_first, prevind(s, colon))
+            port_first = colon + 1
+        end
+    end
+    # An empty port (`host:`) means the scheme's default port (RFC 3986 §3.2.3).
+    explicit_port = port_first != 0 && port_first <= auth_last
+    explicit_port && !_origin_port_ok(SubString(s, port_first, auth_last)) && return nothing
+    # RFC 9110 §4.2.1: an http(s) URI with an empty host is invalid.
+    host_first == 0 && return nothing
+    host = SubString(s, host_first, host_last)
+    _origin_host_ok(host, bracketed) || return nothing
+    address = explicit_port ? String(SubString(s, auth_first, auth_last)) :
+        Reseau.HostResolvers.join_host_port(host, secure ? 443 : 80)
+    return (secure, address)
+end
+
+# HTTP.jl's `_text_range`: `(lo, hi)`, or `(0, 0)`, the empty range, when `lo > hi`.
+@inline _origin_range(lo::Int, hi::Int)::Tuple{Int, Int} = lo <= hi ? (lo, hi) : (0, 0)
+
+# A Host value split into (host, port), `default_port` filled in when it names none. `nothing` if
+# it cannot be read as host[:port] (HTTP.jl's `_split_host_with_default_port`).
+function _origin_split_host(s::String, default_port::Int)::Union{Nothing, Tuple{String, String}}
+    isempty(s) && return nothing
+    explicit_port = if startswith(s, '[')
+        close_idx = findfirst(==(']'), s)
+        close_idx === nothing && return nothing
+        close_idx < lastindex(s) && s[nextind(s, close_idx)] == ':'
+    else
+        occursin(':', s)
+    end
+    if explicit_port
+        return try
+            Reseau.HostResolvers.split_host_port(s)
+        catch err
+            err isa InterruptException && rethrow()
+            nothing
+        end
+    end
+    host = startswith(s, '[') ? s[nextind(s, firstindex(s)):prevind(s, lastindex(s))] : s
+    return (host, string(default_port))
+end
+
+"""
+    _origin_allowed_default(req, server_secure::Bool) -> Bool
+
+The WebSocket upgrade's same-origin rule: `true` with no `Origin`, otherwise only when the Origin's
+scheme matches the server's (`server_secure` for https/wss) and its host (ASCII case folded) and
+port equal the request's `Host`, each scheme's default port filled in where one is omitted.
+"""
+function _origin_allowed_default(req::HTTP.Request, server_secure::Bool)::Bool
+    origin = HTTP.header(req.headers, "Origin", nothing)
+    origin === nothing && return true
+    parsed = _origin_address(String(origin))
+    parsed === nothing && return false
+    secure, address = parsed
+    # The Origin's scheme must match the server's transport.
+    secure == server_secure || return false
+    request_host = req.host === nothing ? HTTP.header(req.headers, "Host", nothing) : req.host
+    request_host === nothing && return false
+    origin_host, origin_port = Reseau.HostResolvers.split_host_port(address)
+    server = _origin_split_host(String(request_host), server_secure ? 443 : 80)
+    server === nothing && return false
+    req_host, req_port = server
+    return _origin_equal_fold(origin_host, req_host) && origin_port == req_port
+end
 
 # ── Has the client gone? (#466) ──────────────────────────────────────────────────────────────────
 #
@@ -295,7 +542,7 @@ const _SWALLOW_READ_BYTES = 16 * 1024
 # switching off the only defense against cross-site WebSocket hijacking. So a scheme reported by a
 # TRUSTED proxy (`ExtractIP(forwarded_proto = …)`, which alone writes `REQUEST_FORWARDED_PROTO_KEY`)
 # replaces the transport's. With no such report the transport decides, and the comparison itself
-# stays HTTP.jl's (`_http_origin_allowed_default`).
+# is HTTP.jl's rule, ported (`_origin_allowed_default`, #1049 step 2).
 #
 # A refused handshake is logged like the 413 and the capacity 503: one first-sighting warning and
 # debug detail, never an application error with a backtrace.
@@ -516,7 +763,7 @@ function _upgrade_websocket!(f::F, req::HTTP.Request, transport::T) where {F, T}
         # route, since each layer replaces the key — consulted only after same-origin said no, so an
         # app without the middleware does exactly what it did.
         listed = get(req.context, Types.REQUEST_WS_ORIGINS_KEY, nothing)::Nullable{Types.WebSocketOriginPolicy}
-        origin_allowed = _http_origin_allowed_default(head, secure) ||
+        origin_allowed = _origin_allowed_default(head, secure) ||
             (listed !== nothing && Types._origin_listed(listed, HTTP.header(head, "Origin", "")))
         status, bytes = _ws_handshake(head, origin_allowed)
         tcp = _ws_commit!(transport, status, bytes)
