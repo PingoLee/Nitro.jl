@@ -15,7 +15,7 @@ for lives here:
 | [`Res.sse`](@ref) | `text/event-stream` — a long-lived Server-Sent Events stream, chunked and flushed per event |
 
 `Res.sse` is the one builder whose body is **not** materialized when it returns: it hands back a
-response whose body is an open `HTTP.SSEStream` cursor that a producer fills afterwards. That makes
+response whose body is an open [`SSEStream`](@ref) that a producer fills afterwards. That makes
 it single-use — never cache or share an SSE response — and it is why it is the only builder with a
 background task behind it. See the streaming tutorial for the shape. Its companion is
 [`Res.pause`](@ref pause), the wait between two events that `terminate` wakes at once.
@@ -497,11 +497,10 @@ end
 
 
 """
-Default ceiling, in bytes, on **one serialized SSE event** — `HTTP.SSEStream`'s `max_len`.
+Default ceiling, in bytes, on **one serialized SSE event**: an [`SSEStream`](@ref)'s `max_len`.
 
-16 MiB is HTTP.jl's own `SSEStream` default. It is spelled out here rather than inherited because
-`_DEFAULT_SSE_STREAM_MAX_LEN` is private, while the three names [`sse`](@ref) actually builds on —
-`HTTP.sse_stream`, `HTTP.SSEStream` and `HTTP.SSEEvent` — are public API.
+16 MiB, HTTP.jl's own `SSEStream` default, which Nitro's stream kept when it replaced it (#1049
+step 4).
 
 This caps a single event, **not** the stream's buffer. See [`sse`](@ref) on pacing.
 """
@@ -530,58 +529,6 @@ function _is_closed_stream_error(err, depth::Int = 0)::Bool
     return false
 end
 
-# Run a `Res.sse` producer on its own task and close the stream when it finishes.
-#
-# Closing in `finally` is not hygiene, it is what ENDS the response: the transport's drain parks in
-# `body_read!` → `eof(buffer)` until a byte arrives or the stream closes, so a producer that
-# returned (or threw) without closing would hold the connection open forever.
-#
-# `errormonitor` at the call site, plus `InterruptException` rethrow here, per the one background-task
-# discipline in src/middleware/janitor.jl: nothing waits on this task, so a throw that is neither
-# caught nor monitored dies mute.
-function _run_sse_producer(producer::Function, events::HTTP.SSEStream)
-    try
-        producer(events)
-    catch err
-        err isa InterruptException && rethrow()
-        # A producer woken by the process's exit is not a failing producer (#777). Exit runs every
-        # finalizer, live `Timer`s included, and a `Timer`'s wakes a producer parked in `sleep`
-        # with `EOFError` -- the docstring's own example parks there. Logging that would compile
-        # and print an error during teardown, the hazard that crashed CI in #772, and say nothing
-        # the operator can act on. Checked FIRST and alone: whatever the producer threw now is the
-        # exit's consequence, and nothing else here (`_is_closed_stream_error`, `loggable`) needs to
-        # be dispatched for it. Keying on `EOFError` instead would hide a real upstream end of
-        # file while the process runs normally. The `finally` still closes the stream.
-        process_exiting() && return nothing
-        # A write that failed BECAUSE the stream was closed is the expected end, not a fault. The
-        # transport closes the body when the client disconnects — and `terminate` force-closes the
-        # socket on a long-lived handler by design (src/core/lifecycle.jl) — after which the
-        # producer's next `write` throws. Reporting that at error level would make the most common
-        # way an SSE connection ends look like a bug, once per connected client.
-        #
-        # BOTH halves of the predicate are load-bearing, and `!isopen` alone was wrong. The
-        # docstring below teaches `try … finally close(events) end`, so a producer that throws for
-        # its OWN reasons routinely reaches this `catch` with the stream already closed by its own
-        # `finally` — and keying on the state alone silently demoted that to `@debug`, which is
-        # compiled out by default. The operator got nothing and the client got a clean short stream.
-        #
-        # `_is_closed_stream_error` is the second half, and it is what keeps a genuine fault
-        # visible: HTTP's own SSE faults — an oversized event, a CR in `event`/`id` — are
-        # `ArgumentError`, so they stay at error level even when the stream is closed, which is
-        # exactly the case that used to be swallowed.
-        if !isopen(events) && _is_closed_stream_error(err)
-            @debug "Nitro.Res.sse: producer stopped because the event stream was closed" exception=loggable(err)
-            return nothing
-        end
-        # Deliberately no event payload in the message — an SSE body carries whatever the
-        # application chose to stream, which may be session- or user-scoped.
-        @error "Nitro.Res.sse: the event producer failed" exception=(loggable(err), catch_backtrace())
-    finally
-        HTTP.body_close!(events)
-    end
-    return nothing
-end
-
 """
     sse(; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> HTTP.Response
     sse(producer; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> HTTP.Response
@@ -590,8 +537,8 @@ Return a Server-Sent Events response: `Content-Type: text/event-stream`, `Cache-
 `X-Accel-Buffering: no`, no `Content-Length`, and `Transfer-Encoding: chunked` — one chunk per
 event, flushed as it is written.
 
-The body is an `HTTP.SSEStream`. Write `HTTP.SSEEvent` values to it (`SSEEvent` is re-exported, so
-`using Nitro` is enough) and **close it to end the response**.
+The body is an [`SSEStream`](@ref). Write [`SSEEvent`](@ref) values to it (`SSEEvent` is exported,
+so `using Nitro` is enough) and **close it to end the response**.
 
 The `producer` form is the usual one: Nitro runs it on its own task, closes the stream when it
 returns, and treats a client disconnect as a normal ending rather than an error.
@@ -670,24 +617,28 @@ Caller-supplied `headers` are applied last, so they override the defaults above 
 `Cache-Control` you pass wins.
 """
 function sse(; status::Int=200, headers::Vector=NO_HEADERS, max_len::Integer=SSE_MAX_EVENT_BYTES)
-    response = HTTP.sse_stream(status; max_len = max_len)
-    # Nitro's one addition to HTTP's SSE header set. nginx buffers a proxied response by default,
+    events = SSEStream(; max_len = max_len)
+    status < 0 && throw(ArgumentError("status must be >= 0"))
+    h = HTTP.Headers(3 + length(headers))
+    push!(h, "Content-Type" => "text/event-stream")
+    push!(h, "Cache-Control" => "no-cache")
+    # Nitro's one addition to HTTP.jl's SSE header set. nginx buffers a proxied response by default,
     # and an event stream that arrives in one lump at the end is indistinguishable from a hung
     # endpoint — so the hint ships with the builder rather than being left to every deployment.
-    HTTP.setheader(response, "X-Accel-Buffering" => "no")
-    apply_headers!(response, headers)
-    return response
+    push!(h, "X-Accel-Buffering" => "no")
+    # Caller headers last, so they replace a default of the same name.
+    apply_headers!(h, headers)
+    # No length (`-1`): the stream is framed chunked, one chunk per event.
+    return HTTP.Response{SSEStream}(status, "", h, HTTP.Headers(), events, Int64(-1), 0x01, 0x01,
+                                    false, nothing, nothing, nothing, 0)
 end
 
 function sse(producer::Function; status::Int=200, headers::Vector=NO_HEADERS,
              max_len::Integer=SSE_MAX_EVENT_BYTES)
-    # Built through the method above, NOT through `HTTP.sse_stream(response, f)`. That overload
-    # re-runs HTTP's `_configure_sse_response!`, which would `setheader` `Content-Type` and
-    # `Cache-Control` back over anything the caller passed — breaking the `Res` contract that
-    # caller headers apply last. It also logs every client disconnect as an error; see
-    # `_run_sse_producer`.
+    # Built through the method above, so caller headers apply last, as in every `Res` builder, and
+    # a client disconnect is the producer's normal ending (`_run_sse_producer`).
     response = sse(; status = status, headers = headers, max_len = max_len)
-    events = response.body::HTTP.SSEStream
+    events = response.body::SSEStream
     # Spawned, not sticky: the producer runs for the connection's whole life and must not pin the
     # thread that served the request. Same reasoning as the loop's per-request task
     # (`H1RequestTask`, src/core/h1server.jl) and the janitor discipline (src/middleware/janitor.jl).
@@ -744,20 +695,268 @@ end
 function Base.write(body::ByteStream, bytes::AbstractVector{UInt8})::Int
     n = length(bytes)
     n <= body.max_len || throw(ArgumentError("Res.stream: one write of $(n) bytes exceeds max_len"))
+    return _queue!(body, bytes, "Res.stream")
+end
+
+# Queue `bytes` for the client, whole, under the body's lock: `Res.stream`'s writes and `Res.sse`'s
+# events (`SSEStream`, which is built on this body). `who` names the builder in the two refusals.
+function _queue!(body::ByteStream, bytes::AbstractVector{UInt8}, who::String)::Int
+    n = length(bytes)
     return lock(body.lock) do
-        isopen(body.buffer) || throw(Base.IOError("Res.stream: the stream is closed", 0))
-        # A client that stops reading must not make the server keep every write.
+        isopen(body.buffer) || throw(Base.IOError(string(who, ": the stream is closed"), 0))
+        # A client that stops reading must not make the server keep every write. The floor keeps a
+        # burst of small writes from tripping a small `max_len`; a `max_len` too large for
+        # `4 * max_len` to fit an `Int` means no cap.
         waiting = bytesavailable(body.buffer)
         cap = body.max_len > typemax(Int) ÷ 4 ? typemax(Int) : 4 * body.max_len
         if waiting + n > max(cap, STREAM_MAX_WRITE_BYTES)
             close(body.buffer)
-            throw(Base.IOError("Res.stream client is not reading: $(waiting) bytes are waiting", 0))
+            throw(Base.IOError(string(who, " client is not reading: ", waiting, " bytes are waiting"), 0))
         end
         write(body.buffer, bytes)
     end
 end
 Base.write(body::ByteStream, s::Union{String, SubString{String}})::Int = write(body, codeunits(s))
 Base.write(body::ByteStream, b::UInt8)::Int = write(body, UInt8[b])
+
+# ── Server-Sent Events: the event and the stream (#1049 step 4) ─────────────────────────────────
+#
+# Nitro's own since #1049 step 4, in place of HTTP.jl's `SSEEvent` and `SSEStream`. The frame is
+# HTTP.jl 2.16's (`src/http_sse.jl`, MIT, notice in LICENSE.md), byte for byte:
+# test/sse_differential_tests.jl holds `write(::SSEStream, ::SSEEvent)` to HTTP.jl's on an event
+# corpus, and the constructor's refusals to its. The event drops HTTP.jl's `fields`, the parsed
+# fields of an event a *client* received, which a server never reads: one `Dict` per event.
+
+"""
+    SSEEvent(data; event = nothing, id = nothing, retry = nothing)
+
+One Server-Sent Event, what a [`Res.sse`](@ref sse) producer writes to its stream:
+`write(events, SSEEvent("hello"; event = "greeting"))`.
+
+- `data`: the event's data. A line break in it (CRLF, CR or LF) starts a new `data:` line, so the
+  client receives the lines joined with `"\\n"`.
+- `event`: the event type, or `nothing` for the default `message`.
+- `id`: the event ID, which the client sends back as `Last-Event-ID` when it reconnects.
+- `retry`: the client's reconnection delay, in milliseconds.
+
+`event` and `id` are single-line fields, so a CR or LF in either is refused (`ArgumentError`), as
+is a NUL in `id` and a negative `retry`: a line break there would let one event forge more fields or
+more events in every client. The refusals, and the frame `write` sends, are HTTP.jl's.
+
+Exported: `using Nitro` is enough. Nitro's own type since #1049 step 4, not `HTTP.SSEEvent`.
+"""
+struct SSEEvent
+    data::String
+    event::Union{Nothing, String}
+    id::Union{Nothing, String}
+    retry::Union{Nothing, Int}
+
+    function SSEEvent(data::String, event::Union{Nothing, String}, id::Union{Nothing, String},
+                      retry::Union{Nothing, Int})
+        event === nothing || _refuse_sse_line_break("event", event)
+        if id !== nothing
+            _refuse_sse_line_break("id", id)
+            occursin('\0', id) && throw(ArgumentError("SSE id field must not contain NUL"))
+        end
+        retry !== nothing && retry < 0 && throw(ArgumentError("SSE retry field must be non-negative"))
+        return new(data, event, id, retry)
+    end
+end
+
+function SSEEvent(data::AbstractString; event::Union{Nothing, AbstractString} = nothing,
+                  id::Union{Nothing, AbstractString} = nothing, retry::Union{Nothing, Integer} = nothing)
+    ev = event === nothing ? nothing : String(event)
+    i = id === nothing ? nothing : String(id)
+    # HTTP.jl's order, so the same argument is refused with the same message: `event`, `id`, then
+    # `retry`'s sign before it is converted (a `retry` past `typemax(Int)` is an `InexactError`).
+    ev === nothing || _refuse_sse_line_break("event", ev)
+    i === nothing || _refuse_sse_line_break("id", i)
+    i !== nothing && occursin('\0', i) && throw(ArgumentError("SSE id field must not contain NUL"))
+    retry !== nothing && retry < 0 && throw(ArgumentError("SSE retry field must be non-negative"))
+    return SSEEvent(String(data), ev, i, retry === nothing ? nothing : Int(retry))
+end
+
+function _refuse_sse_line_break(name::String, value::String)::Nothing
+    (occursin('\n', value) || occursin('\r', value)) &&
+        throw(ArgumentError(string("SSE ", name, " field must not contain CR or LF characters")))
+    return nothing
+end
+
+"""
+    Res.SSEStream
+
+The body of an [`sse`](@ref) response: what its producer writes [`SSEEvent`](@ref)s to.
+`write(events, event)` queues one event for the client, `isopen(events)` says whether the client
+can still receive them, and `close(events)` ends the response. Its fields are not API.
+
+Built on [`ByteStream`](@ref), `Res.stream`'s body, with the event framing on top: `max_len` caps
+one serialized event (an `ArgumentError` past it), and the events the client has not read yet are
+bounded as a `ByteStream`'s writes are: past four times `max_len`, and never under 16 MiB, the next
+`write` closes the stream and throws `IOError`, as it does once the client has gone.
+"""
+struct SSEStream <: HTTP.AbstractBody
+    bytes::ByteStream
+end
+
+SSEStream(; max_len::Integer = SSE_MAX_EVENT_BYTES) = SSEStream(ByteStream(; max_len = max_len))
+
+Base.isopen(events::SSEStream)::Bool = isopen(events.bytes)
+Base.close(events::SSEStream) = close(events.bytes)
+Base.flush(::SSEStream) = nothing
+HTTP.body_closed(events::SSEStream)::Bool = HTTP.body_closed(events.bytes)
+HTTP.body_close!(events::SSEStream) = HTTP.body_close!(events.bytes)
+HTTP.body_read!(events::SSEStream, dst::Vector{UInt8})::Int = HTTP.body_read!(events.bytes, dst)
+
+const _SSE_EVENT = codeunits("event: ")
+const _SSE_ID = codeunits("id: ")
+const _SSE_RETRY = codeunits("retry: ")
+const _SSE_DATA = codeunits("data: ")
+
+# Copy `src` into `dst` from `at`; the index after it.
+@inline function _put!(dst::Vector{UInt8}, at::Int, src::AbstractVector{UInt8})::Int
+    n = length(src)
+    n == 0 || copyto!(dst, at, src, 1, n)
+    return at + n
+end
+
+# The decimal digits of `n >= 0`, written backwards from `last`.
+function _put_digits!(dst::Vector{UInt8}, last::Int, n::Int)::Nothing
+    i = last
+    while true
+        dst[i] = UInt8('0') + UInt8(n % 10)
+        n ÷= 10
+        n == 0 && return nothing
+        i -= 1
+    end
+end
+
+
+# The end of the line of `data` that starts at `i`, and where the next one starts: a line ends at
+# CRLF, CR or LF, as an EventSource reads it.
+@inline function _sse_line(bytes::AbstractVector{UInt8}, i::Int)::Tuple{Int, Int}
+    n = length(bytes)
+    j = i
+    @inbounds while j <= n
+        b = bytes[j]
+        b == UInt8('\n') && return j - 1, j + 1
+        b == UInt8('\r') && return j - 1, (j < n && bytes[j + 1] == UInt8('\n')) ? j + 2 : j + 1
+        j += 1
+    end
+    return n, n + 2       # the last line; `n + 2` says there is no next one
+end
+
+"""
+    _sse_frame(event::SSEEvent) -> Vector{UInt8}
+
+The bytes of one event, HTTP.jl's frame: `event: `, `id: ` and `retry: ` lines for the fields that
+are set, one `data: ` line per line of the data, then a blank line. Sized first and written once.
+"""
+function _sse_frame(ev::SSEEvent)::Vector{UInt8}
+    data = codeunits(ev.data)
+    total = 1
+    ev.event === nothing || (total += 8 + ncodeunits(ev.event))
+    ev.id === nothing || (total += 5 + ncodeunits(ev.id))
+    ev.retry === nothing || (total += 8 + ndigits(ev.retry))
+    i = 1
+    while i <= length(data) + 1
+        last, next = _sse_line(data, i)
+        total += 7 + (last - i + 1)
+        i = next
+    end
+    out = Vector{UInt8}(undef, total)
+    at = 1
+    if ev.event !== nothing
+        at = _put!(out, at, _SSE_EVENT); at = _put!(out, at, codeunits(ev.event))
+        out[at] = UInt8('\n'); at += 1
+    end
+    if ev.id !== nothing
+        at = _put!(out, at, _SSE_ID); at = _put!(out, at, codeunits(ev.id))
+        out[at] = UInt8('\n'); at += 1
+    end
+    if ev.retry !== nothing
+        at = _put!(out, at, _SSE_RETRY)
+        nd = ndigits(ev.retry)
+        _put_digits!(out, at + nd - 1, ev.retry)
+        at += nd
+        out[at] = UInt8('\n'); at += 1
+    end
+    i = 1
+    while i <= length(data) + 1
+        last, next = _sse_line(data, i)
+        at = _put!(out, at, _SSE_DATA)
+        at = _put!(out, at, view(data, i:last))
+        out[at] = UInt8('\n'); at += 1
+        i = next
+    end
+    out[at] = UInt8('\n')
+    return out
+end
+
+"""
+    write(events::SSEStream, event::SSEEvent) -> Int
+
+Queue `event` for the client, framed as HTTP.jl frames it; the number of bytes queued. An event
+whose frame is over the stream's `max_len` is refused (`ArgumentError`); a closed stream, or a
+client that has stopped reading, throws `IOError`.
+"""
+function Base.write(events::SSEStream, ev::SSEEvent)::Int
+    frame = _sse_frame(ev)
+    length(frame) <= events.bytes.max_len || throw(ArgumentError("serialized SSE event exceeds max_len"))
+    return _queue!(events.bytes, frame, "SSE")
+end
+
+# Run a `Res.sse` producer on its own task and close the stream when it finishes.
+#
+# Closing in `finally` is not hygiene, it is what ENDS the response: the transport's drain parks in
+# `body_read!` → `eof(buffer)` until a byte arrives or the stream closes, so a producer that
+# returned (or threw) without closing would hold the connection open forever.
+#
+# `errormonitor` at the call site, plus `InterruptException` rethrow here, per the one background-task
+# discipline in src/middleware/janitor.jl: nothing waits on this task, so a throw that is neither
+# caught nor monitored dies mute.
+function _run_sse_producer(producer::Function, events::SSEStream)
+    try
+        producer(events)
+    catch err
+        err isa InterruptException && rethrow()
+        # A producer woken by the process's exit is not a failing producer (#777). Exit runs every
+        # finalizer, live `Timer`s included, and a `Timer`'s wakes a producer parked in `sleep`
+        # with `EOFError` -- the docstring's own example parks there. Logging that would compile
+        # and print an error during teardown, the hazard that crashed CI in #772, and say nothing
+        # the operator can act on. Checked FIRST and alone: whatever the producer threw now is the
+        # exit's consequence, and nothing else here (`_is_closed_stream_error`, `loggable`) needs to
+        # be dispatched for it. Keying on `EOFError` instead would hide a real upstream end of
+        # file while the process runs normally. The `finally` still closes the stream.
+        process_exiting() && return nothing
+        # A write that failed BECAUSE the stream was closed is the expected end, not a fault. The
+        # transport closes the body when the client disconnects — and `terminate` force-closes the
+        # socket on a long-lived handler by design (src/core/lifecycle.jl) — after which the
+        # producer's next `write` throws. Reporting that at error level would make the most common
+        # way an SSE connection ends look like a bug, once per connected client.
+        #
+        # BOTH halves of the predicate are load-bearing, and `!isopen` alone was wrong. The
+        # docstring below teaches `try … finally close(events) end`, so a producer that throws for
+        # its OWN reasons routinely reaches this `catch` with the stream already closed by its own
+        # `finally` — and keying on the state alone silently demoted that to `@debug`, which is
+        # compiled out by default. The operator got nothing and the client got a clean short stream.
+        #
+        # `_is_closed_stream_error` is the second half, and it is what keeps a genuine fault
+        # visible: the SSE faults — an oversized event, a CR in `event`/`id` — are
+        # `ArgumentError`, so they stay at error level even when the stream is closed, which is
+        # exactly the case that used to be swallowed.
+        if !isopen(events) && _is_closed_stream_error(err)
+            @debug "Nitro.Res.sse: producer stopped because the event stream was closed" exception=loggable(err)
+            return nothing
+        end
+        # Deliberately no event payload in the message — an SSE body carries whatever the
+        # application chose to stream, which may be session- or user-scoped.
+        @error "Nitro.Res.sse: the event producer failed" exception=(loggable(err), catch_backtrace())
+    finally
+        HTTP.body_close!(events)
+    end
+    return nothing
+end
+
 
 # Run a `Res.stream` producer on its own task and close the body when it finishes: closing is what
 # ends the response, as for `Res.sse` (`_run_sse_producer`, whose reasoning this follows line for
@@ -884,7 +1083,7 @@ around it.
 `seconds` must be finite and non-negative; anything else is an `ArgumentError`. `0` returns at once
 with the same answer.
 """
-function pause(events::Union{HTTP.SSEStream, ByteStream}, seconds::Real)::Bool
+function pause(events::Union{SSEStream, ByteStream}, seconds::Real)::Bool
     s = Float64(seconds)
     (isfinite(s) && s >= 0) ||
         throw(ArgumentError("Res.pause: `seconds` must be finite and non-negative, got $(seconds)"))

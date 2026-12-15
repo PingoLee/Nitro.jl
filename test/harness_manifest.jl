@@ -53,6 +53,7 @@ const TEST_FILES = [
 
     # ── Special Handler Tests ─────────────────────────────────────────────────
     "sse_tests.jl",
+    "sse_differential_tests.jl",
     "websocket_tests.jl",
     "websocket_codec_tests.jl",
     "websocket_message_cap_tests.jl",

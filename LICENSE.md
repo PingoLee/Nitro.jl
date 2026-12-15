@@ -32,7 +32,8 @@ and its range selection), of `src/websockets.jl` and `src/core/transport.jl` (th
 codec, read task and message API, the server handshake, and the WebSocket Origin rule with the URL
 parsing it needs), of `test/multipart_parser_tests.jl` and of
 `test/.helpers/http1/verdict.jl` (the header-joining rule the conformance verdict applies) are
-ported from HTTP.jl, which is licensed under the MIT "Expat" License:
+ported from HTTP.jl, as are the Server-Sent Events frame and its checks in `src/response.jl`.
+HTTP.jl is licensed under the MIT "Expat" License:
 
 > Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors.
 >

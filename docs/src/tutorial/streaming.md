@@ -51,7 +51,9 @@ last, so a `Cache-Control` of your own wins.
 
 ### Events are `SSEEvent` values
 
-`SSEEvent` is re-exported, so `using Nitro` is enough:
+`SSEEvent` is exported, so `using Nitro` is enough. It is Nitro's own type since #1049, not
+`HTTP.SSEEvent`: the frame it is written as is HTTP.jl's, byte for byte, and it has no `fields`
+(a client's parse result, which a server never reads).
 
 ```julia
 SSEEvent("hello")                                  # data: hello
@@ -80,7 +82,7 @@ response with the stream still open, and closing it is then yours:
 ```julia
 function manual(req)
     response = Res.sse()
-    events = response.body::HTTP.SSEStream
+    events = response.body::Res.SSEStream
     Threads.@spawn begin
         try
             write(events, SSEEvent("from my own task"))

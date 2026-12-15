@@ -64,7 +64,7 @@ end
 # stream with a 200. This route is the regression, and it fails on the unpatched writer.
 function fast_burst(req::HTTP.Request)
     response = Res.sse()
-    events = response.body::HTTP.SSEStream
+    events = response.body::Nitro.Res.SSEStream
     write(events, SSEEvent("burst-1"))
     write(events, SSEEvent("burst-2"))
     close(events)
@@ -160,7 +160,7 @@ head_auto_probe(req::HTTP.Request) = paced_probe("/events/head-auto")
 
 # A bodyless STATUS is the same hazard as HEAD (#671). HTTP's `startwrite` sets `ignore_writes` for
 # 1xx, 204 and 304 as well, so a drain of these consumes the producer exactly as HEAD's used to --
-# and `Res.sse(; status)` hands the status straight to `HTTP.sse_stream`, so nothing stops a handler
+# and `Res.sse(; status)` takes any status, so nothing stops a handler
 # asking for one. 1xx is not exercised over the wire: a client reads it as an interim response and
 # waits for the final one. The predicate's agreement with HTTP's rule for every status, 1xx
 # included, is pinned in test/http_internals_contract_tests.jl.
@@ -504,7 +504,7 @@ end
     using Nitro
 
     @testset "outside a request it is a sleep that checks the stream" begin
-        events = Res.sse().body::HTTP.SSEStream
+        events = Res.sse().body::Nitro.Res.SSEStream
         t0 = time()
         @test Res.pause(events, 0.05) === true
         @test time() - t0 >= 0.04
@@ -514,12 +514,12 @@ end
         @test Res.pause(events, 30) === false   # a closed stream answers at once
         @test time() - t0 < 5
         for bad in (-1, NaN, Inf)
-            @test_throws ArgumentError Res.pause(Res.sse().body::HTTP.SSEStream, bad)
+            @test_throws ArgumentError Res.pause(Res.sse().body::Nitro.Res.SSEStream, bad)
         end
         # Outside a request the scope's signal is the shared never-set one, and pause must not
         # register on it. Asserted WHILE a pause is parked: every exit path drops its waiter, so
         # an empty table afterwards would prove nothing.
-        parked_events = Res.sse().body::HTTP.SSEStream
+        parked_events = Res.sse().body::Nitro.Res.SSEStream
         parked = Threads.@spawn Res.pause(parked_events, 2)
         sleep(0.3)
         @test !istaskdone(parked)

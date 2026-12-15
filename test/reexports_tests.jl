@@ -40,18 +40,22 @@ end
     @test !isdefined(Nitro, :sse)
 end
 
-@testset "SSE framing comes from HTTP, not from Nitro (#160)" begin
+@testset "SSE framing is HTTP.jl's, ported, and there is one of it (#160, #1049 step 4)" begin
     # `format_sse_message` was Nitro's own SSE framer and it is GONE. It rejected LF in `event`
     # and `id` but not CR -- and a bare CR is a valid SSE line terminator, so attacker-influenced
-    # data could forge fields or a dispatch boundary at every connected EventSource. `HTTP.SSEEvent`
-    # rejects CR, LF and NUL, so the framing is upstream's now and there is exactly one of it.
+    # data could forge fields or a dispatch boundary at every connected EventSource. #160 moved the
+    # framing to HTTP.jl's `SSEEvent`, which rejects CR, LF and NUL; #1049 step 4 ported that
+    # framing into `Res.SSEEvent`/`Res.SSEStream`, held to HTTP.jl's byte for byte by
+    # test/sse_differential_tests.jl.
     @test !isdefined(Nitro, :format_sse_message)
     @test !isdefined(Nitro.Core.Util, :format_sse_message)
 
     # `SSEEvent` is what a `Res.sse` producer writes, so it must be reachable from `using Nitro`
     # alone -- same contract as `Request`/`Response`/`Stream` above.
     @test isdefined(Nitro, :SSEEvent)
-    @test Nitro.SSEEvent === HTTP.SSEEvent
+    @test Nitro.SSEEvent === Nitro.Res.SSEEvent
+    @test Nitro.SSEEvent !== HTTP.SSEEvent
+    @test Base.isexported(Nitro, :SSEEvent)
 
     # `SSEStream`/`sse_stream` are deliberately NOT re-exported: the stream arrives as the
     # producer's argument, and building the response is `Res.sse`'s job.
