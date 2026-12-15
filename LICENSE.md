@@ -23,6 +23,7 @@ SOFTWARE.
 
 
 Portions of `src/utilities/multipart.jl` (the multipart/form-data parser), of
+`src/utilities/sniff.jl` (the content-sniffing table and its JSON detection), of
 `src/routetree.jl` (the route tree's matching rules), of `src/utilities/http1parser.jl` (the
 HTTP/1.1 request parser's checks), of `src/core/h1conn.jl`, `src/core/h1write.jl` and
 `src/core/h1server.jl` (the HTTP/1.1 connection loop's deadlines, error answers and drain, and the

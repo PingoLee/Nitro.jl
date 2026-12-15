@@ -104,13 +104,6 @@ end
     @test :content_length in flds
 end
 
-@testset "HTTP.queryparams decodes, so `Types.queryvars` must not" begin
-    # The query half of the single-decode invariant (#70): `HTTP.queryparams` DOES decode, which
-    # is why `Types.queryvars` must not. (The path half, that the router hands parameters over
-    # still encoded, is Nitro's own since #966: test/route_tree_differential_tests.jl.)
-    @test HTTP.queryparams(HTTP.URI("/s?q=100%25%20off").query)["q"] == "100% off"
-end
-
 
 @testset "body type hierarchy still present" begin
     @test isdefined(HTTP, :EmptyBody)

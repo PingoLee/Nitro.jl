@@ -26,8 +26,9 @@ The two writers take only those types: `setsession!(req, ::Dict{String,Any})` an
 included, is a `MethodError` at the call (#1001), so `getsession`, `getip` and `getpeerip` return
 what they document and a handler's use of them is a static call.
 
-`queryparams`, also exported, is `HTTP.queryparams` re-exported unchanged: it parses a URI's query
-string with no caching. Inside a handler, `getquery(req)` is the accessor to use.
+`queryparams`, also exported, is URIs.jl's `queryparams` (the same function HTTP.jl re-exports):
+on a query string it parses with no caching. Nitro adds a method for a request, which returns the
+same cached values as `getquery(req)`. Inside a handler, `getquery(req)` is the accessor to use.
 
 ```@docs
 getparams

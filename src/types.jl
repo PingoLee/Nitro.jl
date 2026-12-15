@@ -4,6 +4,7 @@ This module holds Structs that are used throughout the application
 """
 
 using HTTP
+import URIs
 using Sockets
 using JSON
 using Dates
@@ -1667,7 +1668,7 @@ end
 #   - The router (`src/routetree.jl`) takes each parameter from the segment as split, without
 #     unescaping, so path parameters are still encoded and this accessor owes them the single
 #     decode. Pinned by `test/route_tree_differential_tests.jl`.
-#   - `HTTP.queryparams` already decodes, so `queryvars` must NOT decode again (#70).
+#   - `URIs.queryparams` already decodes, so `queryvars` must NOT decode again (#70).
 #
 # `:params` is absent for a request that never went through the router, and
 # callers (`Core.merge_request_input!`, `payload(req)`) rely on that passthrough — so the `nothing`
@@ -1685,7 +1686,7 @@ end
 # use `req.context` to pass values down a request. `getjson`/`getform` have always behaved
 # this way; this accessor and `queryvars` were the outliers.
 #
-# `HTTP.unescapeuri` THROWS on a malformed escape (`EOFError` for a trailing "%", `ArgumentError`
+# `URIs.unescapeuri` THROWS on a malformed escape (`EOFError` for a trailing "%", `ArgumentError`
 # for "%ZZ"). That is client input, so it must be a 400 -- and the decode now runs here, outside
 # `parseparam_checked`, which is what used to convert it. Wrapping it keeps #18's guarantee that
 # a malformed scalar param is a client error rather than a 500 with a logged backtrace.
@@ -1733,7 +1734,7 @@ function _decode_pathparams(raw)
     decoded = Dict{String,String}()
     for (k, v) in raw
         value = try
-            HTTP.unescapeuri(v)
+            URIs.unescapeuri(v)
         catch e
             e isa InterruptException && rethrow()
             throw(ValidationError("Malformed percent-encoding in path parameter '$k'", e))
@@ -1765,10 +1766,10 @@ end
 const MAX_QUERY_KEY_REPORT = 64
 
 # The raw (still percent-encoded) query of a request-target: everything after the first `?`, up
-# to a `#` -- RFC 3986's delimiting, which is what `HTTP.URI(target).query` returned, but without
+# to a `#` -- RFC 3986's delimiting, which is what `URIs.URI(target).query` returned, but without
 # parsing the authority. An absolute-form target with a malformed authority
 # (`GET http://h:abc/items?a=1`) is ROUTED -- HTTP.jl's router never parses the authority -- yet
-# `HTTP.URI` throws on it, so every route that read its query answered a 500 with a logged
+# `URIs.URI` throws on it, so every route that read its query answered a 500 with a logged
 # backtrace (#326).
 function _target_query(target::AbstractString) :: String
     i = findfirst(c -> c === '?' || c === '#', target)
@@ -1778,7 +1779,7 @@ function _target_query(target::AbstractString) :: String
     return j === nothing ? String(rest) : String(SubString(rest, 1, prevind(rest, j)))
 end
 
-# Same guard, same reason: `HTTP.queryparams` decodes internally and throws on a malformed
+# Same guard, same reason: `URIs.queryparams` decodes internally and throws on a malformed
 # escape, so `?q=%ZZ` was a 500 here too (pre-existing -- this accessor's decode was never
 # inside `parseparam_checked` either). Both accessors now owe their caller a well-formed map
 # or a `ValidationError`; neither leaks a raw decode failure into the server-error path.
@@ -1790,7 +1791,7 @@ function _queryvars_uncached(req::HTTP.Request)
     # Before the parse, and outside the guard: too many fields is a refused request (#327).
     Util.BodyParsers._check_field_count(query, "The query string")
     vars = try
-        HTTP.queryparams(query)
+        URIs.queryparams(query)
     catch e
         e isa InterruptException && rethrow()
         throw(ValidationError("Malformed percent-encoding in query string", e))

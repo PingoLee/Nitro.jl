@@ -69,7 +69,7 @@ Returns the path parameters for the request, **percent-decoded exactly once**.
 HTTP.jl's router hands over raw, still-encoded segments; the single decode happens in
 `Types.pathparams`, which every path-parameter consumer goes through — this accessor, scalar
 handler parameters, and the `Path{T}` extractor. They therefore all observe the same value.
-Query parameters ([`getquery`](@ref)) are decoded once by `HTTP.queryparams` for the same
+Query parameters ([`getquery`](@ref)) are decoded once by `URIs.queryparams` for the same
 reason. See #70.
 
 Returns the **same `Dict` for the lifetime of the request** — it is decoded once and cached
@@ -205,8 +205,8 @@ end :: Dict{String, Union{String, Vector{String}}}
 # the URIs `queryparams(::AbstractString)` / `(::URI)`. Re-add the message overloads (which
 # Nitro re-exports) so existing call sites keep working. A `Response` resolves its query
 # from the linked request, returning `nothing` when there is none.
-HTTP.queryparams(req::HTTP.Request) = Types.queryvars(req)
-function HTTP.queryparams(res::HTTP.Response)
+URIs.queryparams(req::HTTP.Request) = Types.queryvars(req)
+function URIs.queryparams(res::HTTP.Response)
     linked = res.request
     return linked === nothing ? nothing : Types.queryvars(linked)
 end
