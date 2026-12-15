@@ -49,11 +49,10 @@ import HTTP: Request, Response
 import URIs: queryparams
 # `HTTP.Stream` and its write primitives (`startwrite`/`closewrite` and the read side) are no longer
 # re-exported: they were for `method = "STREAM"` handlers, which `Res.stream` replaced (#1021 step 6).
-# `SSEEvent` is the value `Res.sse`'s producer writes, so it has to be reachable without
-# qualifying HTTP — same reasoning as `Request`/`Response` above. `SSEStream` and
-# `sse_stream` are NOT re-exported: the stream arrives as an argument to the producer, and
-# building the response is `Res.sse`'s job.
-import HTTP: SSEEvent
+# `SSEEvent` is the value `Res.sse`'s producer writes, so it is exported. Nitro's own type since
+# #1049 step 4 (`Res.SSEEvent`), no longer HTTP.jl's. `Res.SSEStream` is not exported: the stream
+# arrives as an argument to the producer, and building the response is `Res.sse`'s job.
+using .Core.Res: SSEEvent
 # `WebSocket` is Nitro's own since #1021 step 5 (`src/websockets.jl`), not HTTP.jl's: a WEBSOCKET
 # route's handler takes one on either server. Its functions are `Nitro.WebSockets.send` & co.
 using .Core: WebSocket, WebSocketError, WebSockets

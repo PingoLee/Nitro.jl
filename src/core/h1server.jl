@@ -704,7 +704,7 @@ end
 
 # The response body types `Types.with_response` dispatches over.
 const _H1_BODY_TYPES = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-                        HTTP.BytesBody{Types.RangeBytes}, Types.StreamedFileBody, HTTP.SSEStream,
+                        HTTP.BytesBody{Types.RangeBytes}, Types.StreamedFileBody, Types.SSEBody,
                         Types.StreamBody)
 
 """

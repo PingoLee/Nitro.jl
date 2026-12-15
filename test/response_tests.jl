@@ -447,7 +447,7 @@ end
         resp = Res.sse()
         try
             @test resp.status == 200
-            @test resp.body isa HTTP.SSEStream
+            @test resp.body isa Nitro.Res.SSEStream
             @test HTTP.header(resp, "Content-Type") == "text/event-stream"
             @test HTTP.header(resp, "Cache-Control") == "no-cache"
             # Nitro's one addition over HTTP's SSE header set: without it nginx buffers the
@@ -510,7 +510,7 @@ end
         # `catch` with the stream already closed by the producer's own `finally`. Keying on the
         # state alone demoted that to `@debug` -- compiled out by default -- so the operator saw
         # nothing and the client saw a clean short stream.
-        events = HTTP.SSEStream()
+        events = Nitro.Res.SSEStream()
         @test_logs (:error, r"event producer failed") match_mode=:any begin
             Nitro.Res._run_sse_producer(events) do ev
                 try
@@ -524,7 +524,7 @@ end
 
         # A framing fault is an `ArgumentError`, not an `IOError`, so it stays at error level too
         # even though the `finally` has closed the stream by the time it is caught.
-        small = HTTP.SSEStream(; max_len = 16)
+        small = Nitro.Res.SSEStream(; max_len = 16)
         @test_logs (:error, r"event producer failed") match_mode=:any begin
             Nitro.Res._run_sse_producer(small) do ev
                 try
@@ -541,7 +541,7 @@ end
         # `CompositeException` -> `TaskFailedException` -> `Base.IOError`. Classifying the wrapper
         # as a fault would log an error per departing client -- the noise the predicate exists to
         # suppress -- so the check unwraps a bounded number of levels.
-        gone = HTTP.SSEStream()
+        gone = Nitro.Res.SSEStream()
         close(gone)
         @test_logs min_level = Base.CoreLogging.Error begin
             Nitro.Res._run_sse_producer(gone) do ev
@@ -560,7 +560,7 @@ end
         # The other direction of the same predicate: writing into a stream the transport already
         # closed is how most SSE connections end, so it must not log at error level once per
         # departing client. `Base.IOError` + closed is the signature.
-        gone = HTTP.SSEStream()
+        gone = Nitro.Res.SSEStream()
         close(gone)
         @test_logs min_level = Base.CoreLogging.Error begin
             Nitro.Res._run_sse_producer(ev -> write(ev, SSEEvent("into the void")), gone)

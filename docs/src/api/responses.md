@@ -18,6 +18,8 @@ Res.status
 Res.file
 Res.redirect
 Res.sse
+Res.SSEEvent
+Res.SSEStream
 Res.stream
 Res.ByteStream
 Res.pause

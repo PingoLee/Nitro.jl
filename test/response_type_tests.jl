@@ -139,7 +139,7 @@ using Nitro
 
 const T = Nitro.Core.Types
 const LISTED = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
+                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, T.SSEBody, T.StreamBody)
 
 # Whether `with_response(f, ::HTTP.Response{B})` compiles to the fallback's call.
 function reaches_fallback(f, B)
@@ -190,7 +190,7 @@ end
         end
     finally
         for r in built
-            r.body isa Union{T.StreamedFileBody, HTTP.SSEStream, T.StreamBody} && HTTP.body_close!(r.body)
+            r.body isa Union{T.StreamedFileBody, T.SSEBody, T.StreamBody} && HTTP.body_close!(r.body)
         end
     end
 end
@@ -258,7 +258,7 @@ const M = Nitro.Core.Middleware
 const T = Nitro.Core.Types
 const R = HTTP.Request{HTTP.EmptyBody}
 const LISTED = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, HTTP.SSEStream, T.StreamBody)
+                HTTP.BytesBody{T.RangeBytes}, T.StreamedFileBody, T.SSEBody, T.StreamBody)
 
 @testset "no dynamic call on the typed paths" begin
     cors = Cors(allowed_origins = ["https://a.example"])(req -> Res.send("x"))
