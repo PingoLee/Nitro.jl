@@ -18,13 +18,14 @@ import Sockets
 #   • src/utilities/bodyparsers.jl — the `EmptyBody` / `BytesBody` body hierarchy. (It also
 #       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
 #       Nitro its own multipart parser.)
-#   • src/core/transport.jl — `_upgrade_websocket!` (#374) runs the private
-#       `WebSockets._origin_allowed_default` with a proxy-reported scheme; and the disconnect
-#       probe (`_peer_gone`, #466) reads Reseau internals on the loop's own socket.
+#   • src/core/transport.jl — the WebSocket Origin rule (#374), Nitro's own since #1049 step 2,
+#       splits `host:port` and checks an IPv6 literal through Reseau's private `HostResolvers`
+#       helpers; and the disconnect probe (`_peer_gone`, #466) reads Reseau internals on the
+#       loop's own socket.
 #   • src/core/h1write.jl — the loop's write of a large body in rooted pieces through Reseau's
 #       `TCP._write_rooted!` (#1021 step 2), and its bodyless-status rule, ported from HTTP.jl.
 #   • src/core/h1server.jl — `_h1_address_in_use` reads Reseau's `HostResolvers.OpError` around a
-#       bind's EADDRINUSE, so a taken port is HTTP.jl's public `AddressInUseError` (#1021 step 9).
+#       bind's EADDRINUSE, so a taken port is `Nitro.AddressInUseError` (#1021 step 9, #1049 step 2).
 #   • test/h1server_tests.jl (test-only) — reads `SO_REUSEADDR` back from the loop's listening
 #       socket through Reseau's `TCP.Listener` fields and `SocketOps.get_sockopt_int` (#1040), and
 #       the TCP keepalive options back from an accepted connection's socket the same way.
@@ -341,30 +342,24 @@ end
     @test all(s -> Nitro.Core._h1_body_allowed(s) == HTTP._body_allowed_for_status(s), 0:999)
 end
 
-@testset "WebSocket Origin policy surface (src/core/transport.jl `_upgrade_websocket!`)" begin
-    # #374: the handshake runs HTTP's own same-origin rule with the scheme a trusted proxy reported,
-    # instead of the transport's. It calls the PRIVATE default rule (through
-    # `_http_origin_allowed_default`). A
-    # rename here would 500 every upgrade; a change in the rule's meaning would silently re-open or
-    # re-close the #374 case — which is what the truth table pins. The rest of what this row pinned
-    # (`upgrade`'s `check_origin`, `WebSocketError`'s fields) went with #1021 step 5, which answers
-    # the handshake itself; the rule stays HTTP's until the types stage ports its URL parsing.
-    WS = HTTP.WebSockets
-    @test isdefined(WS, :_origin_allowed_default)
-    @test hasmethod(WS._origin_allowed_default, Tuple{HTTP.Request, Bool})
-
-    req(origin) = HTTP.Request("GET", "/ws",
-        origin === nothing ? ["Host" => "app.example.com"] :
-                             ["Host" => "app.example.com", "Origin" => origin])
-    allowed(origin, secure) = Nitro.Core._http_origin_allowed_default(req(origin), secure)
-    @test allowed("https://app.example.com", true)        # behind TLS, told the scheme: allowed
-    @test !allowed("https://app.example.com", false)      # the #374 refusal itself
-    @test allowed("http://app.example.com", false)
-    @test !allowed("http://app.example.com", true)        # scheme still matters once known
-    @test !allowed("https://evil.example", true)          # cross-site: never
-    @test !allowed("https://app.example.com:8443", true)  # port is part of the origin
-    @test allowed(nothing, false)                         # no Origin: not a browser, allowed
-    @test !allowed("null", true)
+@testset "the WebSocket Origin rule's Reseau helpers (src/core/transport.jl `_origin_allowed_default`, #1049 step 2)" begin
+    # The Origin rule is Nitro's since #1049 step 2 (held to HTTP.jl's by
+    # test/ws_origin_differential_tests.jl), and it splits and joins `host:port` and checks an IPv6
+    # literal through Reseau's private helpers, as HTTP.jl's rule did. Under the `~1.7` pin a rename
+    # or a change of meaning fails here, rather than as a refused or admitted upgrade.
+    H = Nitro.Core.Reseau.HostResolvers
+    @test hasmethod(H.split_host_port, Tuple{String})
+    @test hasmethod(H.join_host_port, Tuple{SubString{String}, Int})
+    @test hasmethod(H._parse_ipv6_literal, Tuple{SubString{String}})
+    @test H.split_host_port("app.example.com:443") == ("app.example.com", "443")
+    @test H.split_host_port("[::1]:8080") == ("::1", "8080")
+    @test H.split_host_port("app:") == ("app", "")
+    @test_throws Exception H.split_host_port("app")
+    @test H.join_host_port(SubString("::1"), 443) == "[::1]:443"
+    @test H.join_host_port(SubString("app"), 80) == "app:80"
+    @test H._parse_ipv6_literal(SubString("::1")) !== nothing
+    @test H._parse_ipv6_literal(SubString("fe80::1%eth0")) === nothing
+    @test H._parse_ipv6_literal(SubString("1.2.3.4")) === nothing
 end
 
 @testset "H1 body write surface (src/core/h1write.jl `_h1_write_pieces!`, #1021 step 2)" begin
@@ -376,8 +371,8 @@ end
 end
 
 @testset "a taken port's error (src/core/h1server.jl `_h1_address_in_use`, #1021 step 9)" begin
-    # `serve` on a port in use raises HTTP.jl's public `AddressInUseError`, as HTTP.jl's server did.
-    # The loop recognizes the bind failure by Reseau's shape for it: a `HostResolvers.OpError` whose
+    # `serve` on a port in use raises `Nitro.AddressInUseError` (#1049 step 2; HTTP.jl's type until
+    # then). The loop recognizes the bind failure by Reseau's shape for it: a `HostResolvers.OpError` whose
     # `err` is the bind's `SystemError` with EADDRINUSE. A rename or a new wrapper fails here.
     R = Nitro.Core.Reseau
     @test hasfield(R.HostResolvers.OpError, :err)

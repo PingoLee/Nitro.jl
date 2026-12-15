@@ -67,6 +67,7 @@ executable's `@main` prints `Nitro.startup_failure_text(e)` for anything else. T
 ```@docs
 Nitro.Core.Errors.startup_failure_text
 Nitro.Core.Errors.LoggedException
+Nitro.Core.Errors.AddressInUseError
 ```
 
 ## Environment Resolution

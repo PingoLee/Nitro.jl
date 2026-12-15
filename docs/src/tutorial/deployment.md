@@ -995,7 +995,8 @@ It keeps the original's type name in `type` and, in `text`, the message of an `A
 `ErrorException` (so Nitro's own refusals still read in full) or the address of a port already in
 use. The backtrace is kept too, and nothing else. A port already in use is therefore caught as
 `e isa Nitro.Errors.LoggedException && e.type === :AddressInUseError`, not as
-`HTTP.AddressInUseError`. Under the JIT, `serve` rethrows the original exception unchanged.
+[`Nitro.AddressInUseError`](@ref Nitro.Core.Errors.AddressInUseError). Under the JIT, `serve`
+rethrows the original exception unchanged.
 
 Your own start-up code runs before `serve` and outside its frames, so the entry point still
 catches what escapes. Print [`Nitro.startup_failure_text`](@ref Nitro.Core.Errors.startup_failure_text)

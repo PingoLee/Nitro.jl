@@ -56,6 +56,7 @@ const TEST_FILES = [
     "websocket_tests.jl",
     "websocket_codec_tests.jl",
     "websocket_message_cap_tests.jl",
+    "ws_origin_differential_tests.jl",
     "streaming_tests.jl",
     "handler_tests.jl",
 

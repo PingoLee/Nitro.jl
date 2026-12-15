@@ -180,11 +180,11 @@ function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reusea
     listener = try
         _H1_TCP.listen("tcp", address; backlog, reuseaddr)
     catch err
-        # A port already in use is HTTP.jl's public `AddressInUseError`, as HTTP.jl's server raised it
-        # (`_wrap_server_listen_error`), so an app that catches it by type keeps working (#1021 step 9).
-        # Reseau reports it as an `OpError` around the bind's `SystemError` (pinned in
-        # test/http_internals_contract_tests.jl). Anything else propagates as Reseau raised it.
-        _h1_address_in_use(err) && throw(HTTP.AddressInUseError(address))
+        # A port already in use is `Nitro.AddressInUseError` (#1049 step 2; HTTP.jl's own type
+        # until then), so an app catches it by type. Reseau reports it as an `OpError` around the
+        # bind's `SystemError` (pinned in test/http_internals_contract_tests.jl). Anything else
+        # propagates as Reseau raised it.
+        _h1_address_in_use(err) && throw(Errors.AddressInUseError(address))
         rethrow()
     end
     # Narrowed to the concrete address types: `addr` is declared to return the abstract `SocketAddr`,
@@ -555,9 +555,11 @@ end
 
 The request's task: the pipeline, then the write, on this task (#453). A pipeline that throws
 (no error boundary: `serve(catch_errors = false)`) is logged as the HTTP.jl-era `stream_handler`'s
-`_report_escaped!` logs it and answered `500` (`400` for an `HTTP.ParseError`, the status
-HTTP.jl derives for it), and the connection closes. A write that fails because the peer left
-ends the connection quietly.
+`_report_escaped!` logs it and answered `500`, and the connection closes. A write that fails
+because the peer left ends the connection quietly. (HTTP.jl's server answered `400` for an
+`HTTP.ParseError`, which its own request reader threw. Here the request was read by Nitro's parser
+before the pipeline ran, and nothing in `src/` calls a function of HTTP.jl that throws one, so the
+branch went in #1049 step 2.)
 
 Under `handler_timeout` the deadline is disarmed when the pipeline returns, and a late return is
 still answered with what it produced (#661), as the HTTP.jl-era `stream_handler` did. Under a request cap, a
@@ -582,7 +584,7 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
             # The slot first, as under HTTP.jl's server (before #1021 step 9), where it is free before HTTP.jl writes the 500.
             adm === nothing || _release_request_slot!(adm)
             # A connection a WebSocket took gets nothing more written on it.
-            c.upgraded || _h1_write_error!(c, err isa HTTP.ParseError ? 400 : 500)
+            c.upgraded || _h1_write_error!(c, 500)
             return false
         end
         # The handler is done (#661): no `:timeout` after this point.

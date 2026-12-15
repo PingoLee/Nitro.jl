@@ -161,5 +161,11 @@ public WebSockets
 using .Core.Errors: startup_failure_text
 public startup_failure_text
 
+# Public, not exported (#1049 step 2): what `serve` throws on a port already in use, Nitro's own since
+# its server stopped being HTTP.jl's. Caught qualified, `e isa Nitro.AddressInUseError`, like the
+# other start-up names above.
+using .Core.Errors: AddressInUseError
+public AddressInUseError
+
 include("precompile.jl")
 end

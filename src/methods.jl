@@ -33,7 +33,7 @@ _juliac_executable() = isdefined(Main, :_main)
 # a route keeps the swap whatever `_juliac_executable` reads. `rethrow(x)` keeps the original
 # backtrace, whose frames carry no values. Unrecoverable errors (an interrupt, a stack overflow)
 # carry nothing either and pass unchanged, as does everything under the JIT, where an app can
-# still catch, say, the `HTTP.AddressInUseError` of a port already in use.
+# still catch, say, the `Nitro.AddressInUseError` of a port already in use.
 function _rethrow_value_free(@nospecialize(e))
     if (Nitro.Core.Types._trimmed() || _juliac_executable()) &&
        !Nitro.Core.Errors.is_unrecoverable(e)

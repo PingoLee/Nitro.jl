@@ -200,6 +200,26 @@ Base.showerror(io::IO, e::RefreshTokenError) =
     print(io, "RefreshTokenError: refresh token refused (:", e.reason, ")")
 
 """
+    Nitro.AddressInUseError(address::String)
+
+What [`serve`](@ref Nitro.serve) throws when it cannot bind because the address is already in use.
+`address` is the bind target, `host:port` (an IPv6 host in brackets). Nitro's HTTP/1.1 server raises
+it for the bind's `EADDRINUSE` (#1049 step 2); before that it was HTTP.jl's `HTTP.AddressInUseError`,
+which carried the same field.
+
+Public, not exported: catch it as `e isa Nitro.AddressInUseError`. In a juliac executable `serve`
+throws a [`LoggedException`](@ref Nitro.Core.Errors.LoggedException) in its place, whose `type` is
+`:AddressInUseError`.
+"""
+struct AddressInUseError <: Exception
+    address::String
+end
+
+AddressInUseError(address::AbstractString) = AddressInUseError(String(address))
+
+Base.showerror(io::IO, e::AddressInUseError) = print(io, "address already in use: ", e.address)
+
+"""
     AuthDenial(response::HTTP.Response)
 
 A refusal that a denial factory has already built, thrown from where a response cannot be
@@ -355,7 +375,8 @@ for the static printer to walk.
 - `type` is `nameof(typeof(e))`, as for `loggable`.
 - `text` is the message of an `ArgumentError` or an `ErrorException` whose `msg` is a `String`,
   so Nitro's own start-up refusals still read in full, and the address of an
-  `HTTP.AddressInUseError`, which is how a failed bind reaches `serve`. For every other exception
+  [`AddressInUseError`](@ref Nitro.Core.Errors.AddressInUseError), which is how a failed bind
+  reaches `serve`. For every other exception
   it is a fixed line that names only the type.
 
 Unlike `loggable`, it never calls `showerror`, which a trimmed image cannot dispatch for an
@@ -366,7 +387,7 @@ function _value_free(@nospecialize(e))::LoggedException
     e isa LoggedException && return e
     type = nameof(typeof(e))
     msg = e isa ArgumentError ? e.msg : e isa ErrorException ? e.msg :
-          e isa HTTP.AddressInUseError ? string("address already in use: ", e.address) : nothing
+          e isa AddressInUseError ? string("address already in use: ", e.address) : nothing
     text = msg isa String ? string(type, ": ", msg) :
         string(type, " (its contents are withheld: a compiled executable prints an uncaught exception's raw fields)")
     return LoggedException(type, text)
@@ -383,7 +404,8 @@ field, `SecretString` contents included, so the entry point catches it and print
 The line is the exception type's name, then:
 - the message of an `ArgumentError` or an `ErrorException` whose `msg` is a `String`, which
   covers Nitro's own start-up refusals;
-- the address of an `HTTP.AddressInUseError`, a port already in use;
+- the address of an [`AddressInUseError`](@ref Nitro.Core.Errors.AddressInUseError), a port
+  already in use;
 - the `text` of a [`LoggedException`](@ref Nitro.Core.Errors.LoggedException), which is what `serve`
   throws in a juliac executable (#752);
 - for anything else, a fixed note that the contents are withheld.
@@ -396,7 +418,7 @@ Public, not exported: call it as `Nitro.startup_failure_text(e)`.
 """
 startup_failure_text(@nospecialize(e))::String = _value_free(e).text
 
-public LoggedException, startup_failure_text
+public LoggedException, startup_failure_text, AddressInUseError
 
 """
     UnsupportedMediaTypeError(msg::String)
