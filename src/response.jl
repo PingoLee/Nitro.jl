@@ -198,31 +198,6 @@ function file_validators(path::AbstractString; etag = :weak_stat, bytes = nothin
 end
 
 """
-    adopt_stream_io!(response, io) -> response
-
-Hand ownership of `io` to a streaming response body, or close it when there is no body.
-
-`HTTP.servecontent(req, ::IO)` builds its streaming body with `owns_io = false`, because it does
-not know whether the caller wants the handle back. HTTP's own `servefile` then claims it through a
-private helper; this is that step, done without naming the private body type — the field is set
-only if it exists, which is exactly the condition under which a body will be drained.
-
-**The `else` branch is not defensive padding.** A `304`, `412` or `416` carries *no* body, so
-nothing will ever drain it and the handle would leak until finalization. Under load that is an
-unbounded file-descriptor leak in precisely the common case: a client that already has the file
-cached.
-"""
-function adopt_stream_io!(response::HTTP.Response, io::IO)
-    body = response.body
-    if body isa HTTP.AbstractBody && hasfield(typeof(body), :owns_io)
-        body.owns_io = true
-    else
-        close(io)
-    end
-    return response
-end
-
-"""
     SeekableFileBody{I<:IO}
 
 A file's bytes, or one range of them, read as the response is written: `remaining` bytes from `io`'s
@@ -232,8 +207,8 @@ MIT, notice in LICENSE.md).
 
 The body of every streamed file Nitro serves since #1021 step 4 (`Types.StreamedFileBody` is
 `SeekableFileBody{IOStream}`): a mount's file over its `stream_threshold` and `Res.file(req, path)`
-streamed, through `adopt_file_body`. It replaced HTTP.jl's
-private `_SeekableResponseBody`, so Nitro names no private body type of HTTP.jl's for files.
+streamed, built by `_servecontent` (#1049 step 3). It replaced HTTP.jl's private
+`_SeekableResponseBody`.
 """
 mutable struct SeekableFileBody{I<:IO} <: HTTP.AbstractBody
     io::I
@@ -271,46 +246,13 @@ function HTTP.body_close!(body::SeekableFileBody)::Nothing
 end
 
 """
-    adopt_file_body(response, io::IOStream) -> response
+    _servecontent(req, source; modtime, content_type, etag, headers, allow_ranges, name)
 
-`HTTP.servecontent(req, io)`'s answer for a file, with the file handle handed over: a `200` or `206`
-gets Nitro's own `SeekableFileBody` in place of HTTP.jl's
-private body, owning `io`, so the handle is closed once the body is drained or released; a `304`,
-`412` or `416` carries no body, and `io` is closed at once (`adopt_stream_io!`'s rule).
-
-`servecontent` still decides everything else: the preconditions, the range, the headers, the status
-and the length. Only the body object changes, and it reads the same bytes: the whole file from its
-start for a `200`, `content_length` bytes from the start its `Content-Range` names for a `206`. The
-response is rebuilt field for field around it (its headers are `servecontent`'s own, freshly built
-for this call, so nothing is shared with another response), since `HTTP.Response{B}` cannot change
-`B`. test/filebody_tests.jl holds the result to `servecontent`'s, byte for byte, for every
-precondition and range.
+What `file` and the static mounts answer for a file's content: the preconditions, the range and the
+body, as HTTP.jl's `servecontent` does. Declared here and defined in src/core/filebody.jl (#1049
+step 3), since its `Content-Type` fallback is `Util.sniff` and `Res` loads before `Util`.
 """
-function adopt_file_body(response::HTTP.Response, io::IOStream)
-    body = response.body
-    if !(body isa HTTP.AbstractBody) || body isa HTTP.EmptyBody || body isa HTTP.BytesBody
-        close(io)
-        return response
-    end
-    remaining = Int64(response.content_length)
-    if response.status == 206
-        seek(io, _content_range_start(HTTP.header(response, "Content-Range")))
-    else
-        seekstart(io)
-    end
-    fb = SeekableFileBody{IOStream}(io, remaining, true, false)
-    return HTTP.Response{SeekableFileBody{IOStream}}(response.status, response.reason, response.headers,
-        response.trailers, fb, response.content_length, response.proto_major, response.proto_minor,
-        response.close, response.request, response.request_url, response.previous, response.redirect_count)
-end
-
-# The first byte of a `206`'s `Content-Range: bytes <first>-<last>/<total>`, as `servecontent` writes it.
-function _content_range_start(value::AbstractString)::Int64
-    startswith(value, "bytes ") || throw(ArgumentError("not a byte Content-Range: $(repr(value))"))
-    dash = findfirst(isequal('-'), value)
-    dash === nothing && throw(ArgumentError("not a byte Content-Range: $(repr(value))"))
-    return parse(Int64, SubString(value, 7, prevind(value, dash)))
-end
+function _servecontent end
 
 """
     json(data; status=200, headers=[])
@@ -467,10 +409,11 @@ response reusable.
 `Content-Disposition` is opt-in exactly as in [`file(path)`](@ref), and caller `headers` are
 applied last so they override anything computed here.
 
-The protocol work is `HTTP.servecontent`, which is HTTP.jl **public** API. Nitro does not
-hand-roll the precondition table: weak-versus-strong tag comparison, the order `If-Match` /
-`If-Unmodified-Since` / `If-None-Match` / `If-Modified-Since` must be evaluated in, and which
-headers a `304` may carry are all places where a plausible implementation is subtly wrong.
+The protocol work is HTTP.jl's `servecontent`, ported (#1049 step 3) and held to it by a
+differential test over every precondition and range: weak-versus-strong tag comparison, the order
+`If-Match` / `If-Unmodified-Since` / `If-None-Match` / `If-Modified-Since` / `If-Range` are
+evaluated in (RFC 9110 §13.2.2), and which headers a `304` may carry are all places where a
+plausible implementation is subtly wrong.
 
 ```julia
 path("/reports/<int:id>.csv", function (req::HTTP.Request, id::Int)
@@ -495,9 +438,8 @@ function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filen
         (isnothing(loadfile) && etag !== :strong && filesize(path) > FILE_STREAM_THRESHOLD) :
         stream
 
-    # An `HTTP.Headers`, which `servecontent`'s `mkheaders` takes as is: a `Vector` of pairs would
-    # be converted into one first (#549). Built per call, never shared — `servecontent` copies it
-    # today, but that is its business, not a contract to lean on.
+    # The response's own headers from here on: `_servecontent` adds to this collection rather than
+    # copying it (#549's sizing kept). Built per call, never shared.
     extra = HTTP.Headers(2)
     if !isnothing(cache_control)
         push!(extra, "Cache-Control" => String(cache_control))
@@ -511,17 +453,18 @@ function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filen
             content_disposition(resolved_filename, something(wanted, "attachment")))
     end
 
-    # No `name =` below: `servecontent` reads it only when `content_type` is missing, and
+    # No `name =` below: `_servecontent` reads it only when `content_type` is missing, and
     # `file_content_type` always returns one (#549).
     if streamed
         io = open(path, "r")
         try
             tag, modtime = file_validators(path; etag = etag)
-            resp = HTTP.servecontent(req, io; modtime = modtime,
-                                     content_type = file_content_type(path), etag = tag,
-                                     headers = extra, allow_ranges = allow_ranges)
-            # Nitro's own file body, owning the handle (#1021 step 4); no body closes it.
-            return apply_headers!(adopt_file_body(resp, io), headers)
+            # The response owns the handle: its file body closes it once drained, and an answer
+            # without a body (304, 412, 416) closes it at once.
+            resp = _servecontent(req, io; modtime = modtime,
+                                 content_type = file_content_type(path), etag = tag,
+                                 headers = extra, allow_ranges = allow_ranges)
+            return apply_headers!(resp, headers)
         catch
             close(io)
             rethrow()
@@ -536,9 +479,9 @@ function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filen
     # When `loadfile` decided the body, the file's own size is not the body's size, so the
     # validators must describe what is being sent (#92's rule, one layer up).
     tag, modtime = file_validators(path; etag = etag, bytes = source)
-    resp = HTTP.servecontent(req, source; modtime = modtime,
-                             content_type = file_content_type(path), etag = tag,
-                             headers = extra, allow_ranges = allow_ranges)
+    resp = _servecontent(req, source; modtime = modtime,
+                         content_type = file_content_type(path), etag = tag,
+                         headers = extra, allow_ranges = allow_ranges)
     return apply_headers!(resp, headers)
 end
 

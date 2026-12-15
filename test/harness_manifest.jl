@@ -100,6 +100,7 @@ const TEST_FILES = [
     "h1server_tests.jl",
     "h1server_types_tests.jl",
     "filebody_tests.jl",
+    "servecontent_differential_tests.jl",
     "max_body_bytes_tests.jl",
     "max_fields_tests.jl",
     "ergonomics_tests.jl",

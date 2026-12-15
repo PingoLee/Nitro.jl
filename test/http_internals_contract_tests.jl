@@ -36,9 +36,9 @@ import Sockets
 #       in src/utilities/misc.jl (#447) uses the same constructor for every header-adding
 #       middleware layer, carrying each field over by position.
 #   • src/routeendpoint.jl — `Types.with_response`'s closed body dispatch names
-#       `BytesBody{RangeBytes}`, the body `servecontent` builds for a range over bytes. It no
-#       longer names HTTP.jl's private file body: since #1021 step 4 a streamed file is Nitro's own
-#       `Res.SeekableFileBody` (`Res.adopt_file_body`), and row 10 went with it.
+#       `BytesBody{RangeBytes}`, the body Nitro's `Res._servecontent` builds for a range over bytes
+#       (#1049 step 3, which deleted the "public static-serving API" row with `HTTP.servecontent`'s
+#       last call). A streamed file is Nitro's own `Res.SeekableFileBody` (#1021 step 4, row 10).
 #
 # #1021 step 9 deleted the server rows with the code that reached them, since `serve` no longer runs
 # HTTP.jl's server: the `Stream` head/body split and `startread` (row 6), the swallow deadline
@@ -176,7 +176,7 @@ end
     # already sent or closed. Nitro's whole non-consuming write path
     # (`src/core/transport.jl::_write_response_body!`) depends on `BytesBody.data` being
     # readable without tripping that check, because a shared `BytesBody` response — every
-    # `HTTP.servecontent` response behind `staticfiles` and `Res.file` is one — hands the SAME
+    # `Res._servecontent` response behind `staticfiles` and `Res.file` is one — hands the SAME
     # object to the writer repeatedly.
     #
     # Since HTTP 2.8.0 the `BytesBody` docstring documents this: `data` is "the public `data`
@@ -189,7 +189,7 @@ end
     # Since #1364 a String or Vector{UInt8} body is stored AS-IS — `HTTP.Response(200, "x")`
     # no longer wraps it in a `BytesBody` at all, which is why `_write_response_body!` carries
     # an `AbstractString`/`AbstractVector{UInt8}` method alongside the `BytesBody` one. Pin
-    # that, then build the `BytesBody` explicitly: `HTTP.servecontent` returns one for a byte
+    # that, then build the `BytesBody` explicitly: `Res._servecontent` returns one for a byte
     # source, so it is still the cursor-bearing shape the static mounts hand to the writer.
     @test HTTP.Response(200, "abc").body isa AbstractString
     @test HTTP.Response(200, Vector{UInt8}("abc")).body isa AbstractVector{UInt8}
@@ -209,127 +209,6 @@ end
     @test body.closed     == before_closed  # never closed
     @test String(take!(buf)) == "shared-body"^3
     @test HTTP._check_response_body_unsent(resp) === nothing  # still sendable after 3 writes
-end
-
-@testset "public static-serving API (src/core/staticfiles.jl, src/response.jl)" begin
-    # `servecontent` builds Nitro's file responses: it owns ETag/Last-Modified, the whole
-    # precondition table (If-None-Match/-Modified-Since/-Match/-Unmodified-Since/-Range),
-    # 304/412/416, and byte ranges. `body_read!`/`body_closed` drive the streaming write path.
-    #
-    # These are DECLARED PUBLIC by HTTP.jl (`Expr(:public, …)` in HTTP.jl), unlike everything
-    # above — so they carry a SemVer promise and this testset is a smoke check, not a canary.
-    # It is here so a bump that moves them fails in the same place as the internals.
-    for sym in (:servecontent, :servefile, :fileserver, :AbstractBody, :CallbackBody,
-                :body_read!, :body_close!, :body_closed)
-        @test isdefined(HTTP, sym)
-    end
-
-    # `Res.adopt_stream_io!` sets `owns_io` so a streamed body releases the file handle when it is
-    # drained -- the job HTTP's own `servefile` does through a private `_finalize_servefile_source!`.
-    # It is written with `hasfield` so it does not name the private body type, which means a rename
-    # upstream would make it degrade SILENTLY into an unbounded descriptor leak rather than fail.
-    # This is the assertion that makes that loud instead.
-    let io = IOBuffer(Vector{UInt8}("streamed"))
-        streamed = HTTP.servecontent(HTTP.Request("GET", "/x"), io; name = "x.bin")
-        @test streamed.body isa HTTP.AbstractBody
-        @test !(streamed.body isa HTTP.BytesBody)          # a cursor, not a buffer
-        @test hasfield(typeof(streamed.body), :owns_io)
-        @test streamed.body.owns_io === false              # servecontent does NOT claim it
-        Nitro.Res.adopt_stream_io!(streamed, io)
-        @test streamed.body.owns_io === true               # ... and we do
-    end
-
-    # `Types.with_response` (src/routeendpoint.jl) names the body `servecontent` builds for a range
-    # over bytes, a `BytesBody` over a view, so its type is a branch of its closed dispatch. Renamed
-    # or reparameterized upstream, that response would take the dispatch's fallback: one dynamic call
-    # under the JIT, a refusal in a trimmed image. Fail here instead.
-    #
-    # A streamed file is no longer HTTP.jl's private `_SeekableResponseBody` (row 10, deleted in
-    # #1021 step 4): `Res.adopt_file_body` replaces it with Nitro's own `SeekableFileBody`, relying
-    # only on what `servecontent` (public) answers: a body that is neither an `EmptyBody` nor a
-    # `BytesBody` for a `200`/`206` over an `IO`, its `content_length`, and a `206`'s
-    # `Content-Range`. Those are pinned here.
-    let path = joinpath(mktempdir(), "x.bin")
-        write(path, "some streamable bytes")
-        for (hdrs, status, bytes) in ((Pair{String,String}[], 200, "some streamable bytes"),
-                                      (["Range" => "bytes=5-14"], 206, "streamable"))
-            io = open(path)
-            resp = HTTP.servecontent(HTTP.Request("GET", "/x", hdrs), io)
-            @test resp.status == status
-            @test !(resp.body isa Union{HTTP.EmptyBody, HTTP.BytesBody})
-            @test resp.content_length == sizeof(bytes)
-            status == 206 && @test HTTP.header(resp, "Content-Range") == "bytes 5-14/21"
-            adopted = Nitro.Res.adopt_file_body(resp, io)
-            @test typeof(adopted.body) === Nitro.Core.Types.StreamedFileBody
-            @test adopted.headers === resp.headers && adopted.status == status
-            buf = Vector{UInt8}(undef, 64)
-            n = HTTP.body_read!(adopted.body, buf)
-            @test String(buf[1:n]) == bytes
-            @test HTTP.body_read!(adopted.body, buf) == 0 && !isopen(io)   # drained: the handle closed
-        end
-        ranged = HTTP.servecontent(HTTP.Request("GET", "/x", ["Range" => "bytes=0-3"]), read(path))
-        @test ranged.status == 206
-        @test typeof(ranged.body) === HTTP.BytesBody{Nitro.Core.Types.RangeBytes}
-    end
-
-    # The OTHER branch, which is the one that leaks if it is wrong. A 304/412/416 carries no body
-    # at all, so nothing will ever drain it and the handle has to be closed directly -- on the
-    # cheapest request a client can make, and the one a warm client makes constantly.
-    #
-    # This asserts `!isopen(io)`, which is the only thing that fails if `else close(io)` is
-    # deleted. Asserting `status == 304` (as the mount-level tests do) passes either way.
-    let path = joinpath(mktempdir(), "x.bin")
-        write(path, "some streamable bytes")
-        tag = "\"pinned\""
-        io  = open(path, "r")
-        resp = HTTP.servecontent(HTTP.Request("GET", "/x", ["If-None-Match" => tag]), io;
-                                 name = "x.bin", etag = tag)
-        @test resp.status == 304
-        @test isopen(io)                                   # servecontent leaves it to the caller
-        Nitro.Res.adopt_stream_io!(resp, io)
-        @test !isopen(io)                                  # <-- the branch under test
-
-        # And the streamed counterpart: the handle stays open until the body is drained, then
-        # `body_close!` releases it because `owns_io` was adopted.
-        io2 = open(path, "r")
-        full = HTTP.servecontent(HTTP.Request("GET", "/x"), io2; name = "x.bin", etag = tag)
-        Nitro.Res.adopt_stream_io!(full, io2)
-        @test isopen(io2)
-        buf = Vector{UInt8}(undef, 4096)
-        while !HTTP.body_closed(full.body)
-            HTTP.body_read!(full.body, buf) == 0 && break
-        end
-        HTTP.body_close!(full.body)
-        @test !isopen(io2)
-
-        # `Res.adopt_file_body`, what both producers call since #1021 step 4: the same two
-        # branches. A body-less answer closes the handle at once; a file body owns it.
-        io3 = open(path, "r")
-        nm = HTTP.servecontent(HTTP.Request("GET", "/x", ["If-None-Match" => tag]), io3;
-                               name = "x.bin", etag = tag)
-        @test Nitro.Res.adopt_file_body(nm, io3) === nm && !isopen(io3)
-        io4 = open(path, "r")
-        owned = Nitro.Res.adopt_file_body(HTTP.servecontent(HTTP.Request("GET", "/x"), io4; name = "x.bin"), io4)
-        @test owned.body.owns_io && isopen(io4)
-        HTTP.body_close!(owned.body)
-        @test !isopen(io4)
-    end
-
-    # The two outcomes the mount handler relies on, end to end.
-    src = Vector{UInt8}("hello")
-    etag = "\"v1\""
-    plain = HTTP.servecontent(HTTP.Request("GET", "/x"), src; name="x.txt", etag=etag)
-    @test plain.status == 200
-    @test HTTP.header(plain, "ETag") == etag
-    # `servecontent` writes the name as `ETag`, and since HTTP 2.8 that is what every static, SPA
-    # and `Res.file` response sends (2.7 canonicalized it to `Etag`). Pinned by raw name, since the
-    # lookup above cannot tell the two apart.
-    @test "ETag" in first.(collect(plain.headers))
-
-    cond = HTTP.servecontent(HTTP.Request("GET", "/x", ["If-None-Match" => etag]), src;
-                             name="x.txt", etag=etag)
-    @test cond.status == 304
-    @test isempty(HTTP.header(cond, "Content-Length"))  # `_not_modified_headers` strips it
 end
 
 @testset "Nitro's bodyless-status rule is HTTP's (src/core/h1write.jl `_h1_body_allowed`, #671)" begin

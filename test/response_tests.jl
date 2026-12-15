@@ -886,7 +886,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
             @test ranged.status == 206
             @test ranged.body == STREAM_BYTES[1001:1100]
 
-            # Interleave 304s (no body at all) with full downloads: if `adopt_stream_io!` failed to
+            # Interleave 304s (no body at all) with full downloads: if `Res._servecontent` failed to
             # close the handle on the bodyless path, this is where descriptors would pile up.
             for _ in 1:10
                 HTTP.get("http://$HOST:$port/stream", ["If-None-Match" => etag]; status_exception = false)

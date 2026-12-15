@@ -27,7 +27,7 @@ Portions of `src/utilities/multipart.jl` (the multipart/form-data parser), of
 `src/routetree.jl` (the route tree's matching rules), of `src/utilities/http1parser.jl` (the
 HTTP/1.1 request parser's checks), of `src/core/h1conn.jl`, `src/core/h1write.jl` and
 `src/core/h1server.jl` (the HTTP/1.1 connection loop's deadlines, error answers and drain, and the
-response head's framing rules and status texts), of `src/core/filebody.jl` (the seekable file body
+response head's framing rules and status texts), of `src/response.jl` (the seekable file body), of `src/core/filebody.jl` (serving a file's content: the preconditions, the ETag scan, the HTTP-date parse, the content type,
 and its range selection), of `src/websockets.jl` and `src/core/transport.jl` (the WebSocket frame
 codec, read task and message API, the server handshake, and the WebSocket Origin rule with the URL
 parsing it needs), of `test/multipart_parser_tests.jl` and of

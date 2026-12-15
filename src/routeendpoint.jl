@@ -440,8 +440,8 @@ end
 # `servecontent`'s 206 over a byte source: `BytesBody(@view(source[a:b]))`.
 const RangeBytes = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int64}}, true}
 # A streamed file over `open(path)`: `Res.file(req, path; stream = true)` and a mount's files over
-# its threshold, Nitro's own body since #1021 step 4 (`Res.adopt_file_body` replaces the private one
-# `servecontent(req, ::IO)` builds).
+# its threshold, Nitro's own body since #1021 step 4 (`Res._servecontent` builds it since #1049
+# step 3).
 const StreamedFileBody = Res.SeekableFileBody{IOStream}
 # `Res.stream`'s body (#1021 step 6).
 const StreamBody = Res.ByteStream

@@ -1588,8 +1588,8 @@ end
 
     @testset "a streaming body IS closed, and its handle released" begin
         io = open(big, "r")
-        resp = HTTP.servecontent(HTTP.Request("GET", "/x"), io; name = "big.bin")
-        Nitro.Res.adopt_stream_io!(resp, io)
+        # The body owns the handle (#1049 step 3), as a mount's and `Res.file`'s do.
+        resp = Nitro.Res._servecontent(HTTP.Request("GET", "/x"), io; name = "big.bin")
         @test isopen(io)
         release(resp.body)                   # what the server's write `finally` does
         @test HTTP.body_closed(resp.body)
