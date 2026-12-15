@@ -584,7 +584,7 @@ _is_streaming_body(_) = false
 # Whether a response may hand its `max_concurrent_requests` slot back before it is written (#298):
 # a streaming body with NO declared length, and nothing else. HTTP.jl 2.7 writes such a body to the
 # socket live, one chunk at a time, so it holds one chunk however long it runs — an SSE stream, with
-# no end the server controls. A streamed `Res.file` has a length (`servecontent` gives it one), and
+# no end the server controls. A streamed `Res.file` has a length (`Res._servecontent` gives it one), and
 # since #377 it is ALSO written live, one chunk at a time (`_write_fixed_body!`) — until then
 # HTTP/1.1 buffered it whole, and releasing early would have freed the slot while the file sat in
 # memory. It keeps its slot anyway: a download is bounded work that ends when the file does, and the

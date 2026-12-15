@@ -283,7 +283,7 @@ end
     # ── A static mount, end to end ──────────────────────────────────────────────
     #
     # Nothing above touches the file-serving stack at all (#41): not `mountable_files`, not
-    # `mountfolder`, not `_route_encode`, not `mount_remainder`, not `servecontent`, and not the
+    # `mountfolder`, not `_route_encode`, not `mount_remainder`, not `Res._servecontent`, and not the
     # router's `doublestar` branch — a mount is the only thing in Nitro that registers a `**`
     # route. A server whose main job is serving an SPA therefore paid full JIT latency on the very
     # first asset request, which is the *first page load*, after a package that was precompiled.
@@ -308,7 +308,7 @@ end
         Core.internalrequest(ctx, Request("GET", "/precompile-static"); catch_errors=false)
         Core.internalrequest(ctx, Request("GET", "/precompile-static/caf%C3%A9.txt"); catch_errors=false)
         Core.internalrequest(ctx, Request("GET", "/precompile-static/none.txt"); catch_errors=false)
-        # The conditional-GET short circuit (#40): a different `servecontent` exit than the 200s
+        # The conditional-GET short circuit (#40): a different `Res._servecontent` exit than the 200s
         # above, and the one a warm client actually takes.
         Core.internalrequest(ctx, Request("GET", "/precompile-static/app.js",
                                           ["If-None-Match" => "W/\"x\""]); catch_errors=false)

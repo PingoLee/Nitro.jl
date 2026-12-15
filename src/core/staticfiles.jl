@@ -293,17 +293,14 @@ end
 # Build the response for one mounted file, for THIS request.
 #
 # A response can no longer be prebuilt and handed out unchanged: whether it is a 200, a 304 or a
-# 206 depends on the request's `If-None-Match` / `If-Modified-Since` / `Range`. `servecontent`
-# decides that, and it is HTTP.jl public API precisely so callers do not re-derive the precondition
-# table — weak-versus-strong tag comparison and the order the four preconditions are evaluated in
-# are both easy to get plausibly wrong.
+# 206 depends on the request's `If-None-Match` / `If-Modified-Since` / `Range`. `Res._servecontent`
+# decides that: HTTP.jl's `servecontent`, ported (#1049 step 3, src/core/filebody.jl) and held to it
+# by a differential test, since weak-versus-strong tag comparison and the order the preconditions
+# are evaluated in are both easy to get plausibly wrong.
 #
-# Two things this deliberately does NOT pass `servecontent` (#549). No `name`: `servecontent` reads it
-# only to infer a `Content-Type` when none is given, and `mf.content_type` always is, so the
-# `basename` it used to take cost 13 allocations per hit for nothing. And `extra` is an
-# `HTTP.Headers`, which `servecontent`'s `mkheaders` takes as is rather than converting a `Vector`.
-# It is built per request, never shared across them: that `servecontent` copies it before writing
-# is HTTP.jl's implementation, not a contract.
+# No `name` is passed (#549): it is read only to infer a `Content-Type` when none is given, and
+# `mf.content_type` always is, so the `basename` it used to take cost 13 allocations per hit for
+# nothing. `extra` becomes the response's own headers; it is built per request, never shared.
 function _serve_mounted(req::HTTP.Request, mf::MountedFile, policy::MountPolicy, cache,
                         headers::Vector, loadfile, cache_control)
     extra = HTTP.Headers(1)
@@ -311,21 +308,20 @@ function _serve_mounted(req::HTTP.Request, mf::MountedFile, policy::MountPolicy,
 
     if mf.stream
         # Peak memory is one chunk buffer, not the file. The body is a cursor over an open handle
-        # and is therefore single-use — which is why a streamed file is never cached, and why
-        # `adopt_file_body` must hand the handle over to Nitro's `SeekableFileBody` (or close it
-        # when a 304/412/416 carries no body at all, or the descriptor leaks on exactly the
-        # cheapest request). `servecontent` answers the preconditions and the range; only its
-        # private body is replaced (#1021 step 4).
+        # and is therefore single-use, which is why a streamed file is never cached. The response
+        # owns the handle: its `SeekableFileBody` closes it once drained, and a 304/412/416, which
+        # carries no body at all, closes it at once, or the descriptor would leak on exactly the
+        # cheapest request.
         #
         # Validators are computed PER REQUEST here: the file is re-opened each time, so a
         # mount-time tag would describe a representation this response is not sending.
         io = open(mf.path, "r")
         try
             tag, modtime = Res.file_validators(mf.path; etag = _effective_etag(policy, true))
-            resp = HTTP.servecontent(req, io; modtime = modtime,
+            resp = Res._servecontent(req, io; modtime = modtime,
                                      content_type = mf.content_type, etag = tag,
                                      headers = extra)
-            return Res.apply_headers!(Res.adopt_file_body(resp, io), headers)
+            return Res.apply_headers!(resp, headers)
         catch
             close(io)
             rethrow()
@@ -350,7 +346,7 @@ function _serve_mounted(req::HTTP.Request, mf::MountedFile, policy::MountPolicy,
         fresh = _read_with_validators(mf.path, policy, loadfile)
         (fresh.bytes, fresh.etag, fresh.modtime)
     end
-    resp = HTTP.servecontent(req, source; modtime = modtime,
+    resp = Res._servecontent(req, source; modtime = modtime,
                              content_type = mf.content_type, etag = tag, headers = extra)
     return Res.apply_headers!(resp, headers)
 end
