@@ -39,7 +39,7 @@ API routes. Whatever the model, the result of authentication is the same artifac
 ## 2. The principal
 
 Auth middleware (`BearerAuth`, `CookieAuthMiddleware`) attaches the authenticated identity
-at `req.context[:user]`, read with `getuser(req)`. With `jwt_validator` the attached value
+to the request, read with `getuser(req)` (a custom middleware attaches one with `setuser!(req, user)`). With `jwt_validator` the attached value
 is a `Principal` — an immutable, dict-like wrapper over the **verified** claims:
 
 ```julia
@@ -60,10 +60,10 @@ The contract:
   demand one (`required_claims=["sub"]`).
 - **A `Principal` is read-only.** It is a verified security artifact; enrich it by
   building your own user object in a `user_validator`, or copy it with `Dict(principal)`.
-- **Two context slots.** Without a `user_validator`, the `Principal` *is* `getuser(req)`. With
-  one, your returned user object lands in `req.context[:user]` and the `Principal` rides
-  along at `req.context[:auth_claims]` — so the guards still see the verified metadata even
-  when your user object is a plain struct.
+- **Two slots.** Without a `user_validator`, the `Principal` *is* `getuser(req)`. With
+  one, your returned user object is `getuser(req)` and the `Principal` rides along as the
+  request's verified claims, read with `getprincipal(req)` — so the guards still see the
+  verified metadata even when your user object is a plain struct.
 - **Custom validators** can opt into the same contract by returning a `Principal` (or a
   `(user, principal)` tuple). A `(nothing, principal)` tuple is *not* authenticated — a nil
   user is a 401, the same as returning `nothing`.
@@ -73,8 +73,8 @@ The contract:
   right key included. Name the caller instead:
   `BearerAuth(t -> t == API_KEY ? "api-client" : nothing)`. A user id of `0` is an identity.
 - **The claim guards resolve claims in three steps.** `claim_required` (and its
-  `role_required`/`permission_required` aliases) reads `req.context[:user]` when it is
-  dict-like; otherwise `req.context[:auth_claims]`; otherwise the raw `getsession(req)` dict,
+  `role_required`/`permission_required` aliases) reads `getuser(req)` when it is
+  dict-like; otherwise the verified claims (`getprincipal(req)`); otherwise the raw `getsession(req)` dict,
   which serves session-based apps — but only while it is logged in: it must carry the login
   marker (`session_key`, default `"user_id"`) with an identity as its value, the same test
   `login_required` applies. A logout that clears `user_id` but leaves `role` behind authorizes
@@ -88,7 +88,7 @@ The contract:
   request with a struct identity, so an unauthenticated session dict is never promoted into
   a claims source for it — the guard denies instead.
 - **`login_required` is authentication, not authorization**, so it does not use that
-  resolution: it trusts any identity at `req.context[:user]` as-is, and falls back to the
+  resolution: it trusts any identity in `getuser(req)` as-is, and falls back to the
   session only when it carries the login marker (`session_key`, default `"user_id"`) with an
   identity as its value. It refuses the same non-identities the auth middleware does, so a
   `false`, a `""` or a `session["user_id"] = nothing` left behind by a logout is not a login.
@@ -574,8 +574,8 @@ request, with nothing at startup to say why.
 
 `decode_jwt` selects the key by the token's `kid` header, and the *verified* key id is
 exposed as `getprincipal(req).kid` — in both validator flows, since with a `user_validator`
-`getuser(req)` is your own user object and the token's `Principal` rides at
-`req.context[:auth_claims]`. The trust boundary matters: **a `kid` is only trusted when it
+`getuser(req)` is your own user object and the token's `Principal` rides along as the request's
+verified claims. The trust boundary matters: **a `kid` is only trusted when it
 was resolved against a keyset** — with a single string secret the header `kid` is an
 attacker-writable label, so it is never exposed on the `Principal`, `kid_required` denies,
 and `identity_from=:kid` is a construction-time `ArgumentError`.
@@ -902,7 +902,7 @@ the claim sources and session fallback below.
 Notes:
 
 - The claim guards read any dict-like principal — a `Principal`, a plain claims dict from
-  a custom validator, the `Principal` at `req.context[:auth_claims]` when your
+  a custom validator, the verified `Principal` (`getprincipal(req)`) when your
   `user_validator` returned a non-dict user object, or (last) the raw session dict of a
   session-authenticated app, while it carries the login marker (`session_key`). Full
   precedence and its rationale: §2.

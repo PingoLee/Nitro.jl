@@ -53,10 +53,16 @@ Exactly five. An unknown name throws at `path()` time.
 
 ## The request object
 
-Exported accessor **functions** over the request. Prefer these over `req.context` lookups. The
-param and body accessors (`getparams`, `getquery`, `getjson`, `getform`, `getpost`, `getfiles`,
-`payload`) parse once per request and cache, returning a live handle — treat it as read-only.
-`getsession`, `getuser` and `getip` are plain context lookups, not parsed or cached.
+Exported accessor **functions** over the request — Nitro keeps no per-request value under a `req.context` key since
+#1049 step 5a, so these are the only way to it. The param and body accessors (`getparams`,
+`getquery`, `getjson`, `getform`, `getpost`, `getfiles`, `payload`) parse once per request and
+cache, returning a live handle — treat it as read-only. `getsession`, `getsessionid`, `getuser`,
+`getprincipal`, `getcsrftoken` and `getip` read a typed field of the request's state; the
+writers are `setsession!`, `setuser!` (custom auth middleware), `setip!` and `keep_session!` (save
+the session even unchanged). Your own per-request values go in `Nitro.extensions(req)`, a
+`Dict{Symbol,Any}` (public, not exported). Headers: `Nitro.header(req, "Accept")` and
+`Nitro.hasheader` / `headers` / `headercontains` / `setheader!` / `appendheader!` — public, not
+exported, answering as HTTP.jl's functions of the same names.
 
 | Accessor | Type | Notes |
 |----------|------|-------|
@@ -79,9 +85,10 @@ were removed in #151 — a same-signature `Base.getproperty(::HTTP.Request, ::Sy
 HTTP.jl's own method process-wide, which is type piracy on a foreign type. `req.<prop>` now raises
 `FieldError`.
 
-What still works on the request, because it is HTTP.jl's own: `req.context` (the metadata view —
-the sanctioned place to pass values down a request), `req.version`, and the real fields
-`req.method`, `req.target`, `req.body`, `req.headers`.
+What still works on the request, because it is HTTP.jl's own: `req.version`, and the real fields
+`req.method`, `req.target`, `req.body`, `req.headers`. `req.context` is still there, but Nitro
+neither reads nor writes it: a value written to `req.context[:user]` is not seen by the guards.
+Pass values down a request through `Nitro.extensions(req)`.
 
 ---
 
@@ -252,7 +259,7 @@ CSRFMiddleware(secret::Union{AbstractString, SecretString};  # needs SessionMidd
                config      = CookieConfig(httponly=false, secure=true,
                                           samesite="Lax", path="/", maxage=ttl),
                exempt_bearer::Bool = true)          # #438: see below
-# Tokens are HMAC'd over (raw_token | req.context[:session_id]). No session id => no token
+# Tokens are HMAC'd over (raw_token | getsessionid(req)). No session id => no token
 # issued and 403 on every unsafe method. Throws ArgumentError if a __Host-/__Secure- name is
 # paired with a config browsers would reject.
 # Lazy (#431): a token is issued only when a handler calls csrf_token!(req), or when the
@@ -271,7 +278,7 @@ CrossOriginProtection(; trusted_origins::Vector{String} = String[],   # exact or
 
 csrf_token!(req) -> String   # the token to embed (hidden `_csrf` field, JSON for an SPA),
                              # MASKED: a new string every call, all of them valid (#436, BREACH).
-                             # The cookie's raw half is accepted too. req.context[:csrf_token]
+                             # The cookie's raw half is accepted too. getcsrftoken(req)
                              # is masked as well; issue_csrf_token! returns a masked token.
                              # The middleware sets (or refreshes) the matching cookie. Call it
                              # AFTER regenerate_session!: rotation retires the earlier token.

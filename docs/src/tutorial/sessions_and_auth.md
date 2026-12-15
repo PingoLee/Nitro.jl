@@ -299,10 +299,11 @@ Changes are automatically detected and persisted at the end of the request.
 You do not need to call a save method.
 
 A **new** session is saved, and its cookie set, only once it is used: once the handler stores
-something in it, rotates it, or sets `req.context[:session_modified] = true`. That is the
+something in it, rotates it, or calls `keep_session!(req)`. That is the
 equivalent of Django's `request.session.modified = True`. A request that never touches the
-session, such as a health check or a static file, creates nothing. Set the flag yourself when you
-hand the client something bound to `req.context[:session_id]` without writing to the session.
+session, such as a health check or a static file, creates nothing. Call `keep_session!(req)`
+yourself when you hand the client something bound to the session id (`getsessionid(req)`)
+without writing to the session.
 `CSRFMiddleware` sets it whenever it issues a token. It issues one to a new visitor only when a
 handler asks, so a global `CSRFMiddleware` does not create sessions either (see
 [When a token is issued](#When-a-token-is-issued)).
@@ -446,10 +447,10 @@ function SessionAuthMiddleware(handle)
         # dict is an identity, and `role_required` would authorize off it.
         uid = isnothing(session) ? nothing : get(session, "user_id", nothing)
         if is_login_marker(uid)
-            req.context[:user] = Dict(
+            setuser!(req, Dict(
                 "id"   => uid,
                 "role" => get(session, "role", "user"),
-            )
+            ))
         end
         return handle(req)
     end
@@ -838,8 +839,8 @@ every safe response and kept a session for each one, so every cookieless `GET` w
 This is the model Django (`get_token`), Spring Security 6 (deferred CSRF tokens), Rails and
 Phoenix all use. A token is created when something renders it, not on every request.
 
-Issuing a token also **keeps the session it is bound to**. It sets
-`req.context[:session_modified]`, so an anonymous visitor's session is saved and their token still
+Issuing a token also **keeps the session it is bound to**. It calls
+`keep_session!(req)`, so an anonymous visitor's session is saved and their token still
 verifies on the next request.
 
 ### Server-rendered forms
@@ -989,7 +990,7 @@ is harmless here, since a `404` has no form to protect. See
 
 **`SessionMiddleware` must sit outside `CSRFMiddleware`.** The token's signature covers the
 session id as well as the random token value, so a token minted for one visitor does not
-validate for another. That binding is read from `req.context[:session_id]`, which only exists
+validate for another. That binding is the session id (`getsessionid(req)`), which only exists
 once `SessionMiddleware` has run. With no session available Nitro **fails closed**: it issues
 no token and rejects every unsafe request with `403`, after logging a warning naming this
 ordering rule. It does not silently fall back to an unbound token.

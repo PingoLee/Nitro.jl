@@ -178,7 +178,7 @@ shutdown. Close the channel from a `LifecycleMiddleware`'s `on_shutdown`, which 
 drain begins.
 
 Polling `cancel_requested(req)` from the producer is not a substitute: the producer runs on a task
-of its own, and that accessor reads `req.context`, which only the handler's task may do.
+of its own, and that accessor reads the request's state, which only the handler's task may do.
 
 A producer still parked in `sleep` when the process *exits* is woken by the exit itself. Julia
 finalizes every `Timer`, and the `sleep` then throws `EOFError`. Nitro treats that as the end of the stream,
