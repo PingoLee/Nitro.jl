@@ -1,0 +1,618 @@
+[2026-12-15 23:41:49] driver start: steps [prep env starved mixed cell81 cell80 floorfib pfib2 pfib81 spawnpath arm mwe report], OUT /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215, SMOKE=0
+[2026-12-15 23:41:49] build control: /home/pingo03/app/julia-618-master/bin/julia-pin1215-control: 1.15.0-DEV.1301 d3955e7bfa
+[2026-12-15 23:41:49] build control2: /home/pingo03/app/julia-618-master/bin/julia-pin1215-control2: 1.15.0-DEV.1301 d3955e7bfa*
+[2026-12-15 23:41:49] build candidate: /home/pingo03/app/julia-618-master/bin/julia-v5b: 1.15.0-DEV.1303 bbcaaf2651
+[2026-12-15 23:41:49] step prep: start
+Precompiling project...
+   0.2 s  ✓ Statistics
+   0.2 s  ✓ Compat
+   0.1 s  ✓ Compat → CompatLinearAlgebraExt
+   0.3 s  ✓ Preferences
+   0.1 s  ✓ PrecompileTools
+   0.5 s  ✓ StructUtils
+   5.9 s  ✓ Parsers
+   4.5 s  ✓ JSON
+   2.2 s  ✓ BenchmarkTools
+  9 dependencies successfully precompiled in 13 seconds. 8 already precompiled.
+Precompiling project...
+   0.1 s  ✓ EnumX
+   0.1 s  ✓ JSON → JSONSerializationExt
+   0.2 s  ✓ TranscodingStreams
+   0.2 s  ✓ URIs
+   0.2 s  ✓ CodecZlib
+  11.9 s  ✓ Reseau
+  19.2 s  ✓ HTTP
+  7 dependencies successfully precompiled in 31 seconds. 16 already precompiled.
+Precompiling project...
+   0.2 s  ✓ Statistics
+   0.2 s  ✓ Compat
+   0.1 s  ✓ Compat → CompatLinearAlgebraExt
+   0.3 s  ✓ Preferences
+   0.1 s  ✓ PrecompileTools
+   0.5 s  ✓ StructUtils
+   5.9 s  ✓ Parsers
+   4.5 s  ✓ JSON
+   2.2 s  ✓ BenchmarkTools
+  9 dependencies successfully precompiled in 13 seconds. 8 already precompiled.
+Precompiling project...
+   0.1 s  ✓ EnumX
+   0.1 s  ✓ JSON → JSONSerializationExt
+   0.2 s  ✓ TranscodingStreams
+   0.2 s  ✓ URIs
+   0.1 s  ✓ CodecZlib
+  11.7 s  ✓ Reseau
+  18.9 s  ✓ HTTP
+  7 dependencies successfully precompiled in 31 seconds. 16 already precompiled.
+Precompiling project...
+   0.2 s  ✓ Statistics
+   0.2 s  ✓ Compat
+   0.1 s  ✓ Compat → CompatLinearAlgebraExt
+   0.3 s  ✓ Preferences
+   0.1 s  ✓ PrecompileTools
+   0.5 s  ✓ StructUtils
+   5.9 s  ✓ Parsers
+   4.5 s  ✓ JSON
+   2.2 s  ✓ BenchmarkTools
+  9 dependencies successfully precompiled in 13 seconds. 8 already precompiled.
+Precompiling project...
+   0.1 s  ✓ EnumX
+   0.1 s  ✓ JSON → JSONSerializationExt
+   0.2 s  ✓ TranscodingStreams
+   0.2 s  ✓ URIs
+   0.2 s  ✓ CodecZlib
+  11.7 s  ✓ Reseau
+  19.0 s  ✓ HTTP
+  7 dependencies successfully precompiled in 31 seconds. 16 already precompiled.
+[2026-12-15 23:44:04] step prep: exit 0 after 2 min
+[2026-12-15 23:44:04] cache check prep: CACHE FILES CREATED OR REPLACED during the step (path size inode):
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/BenchmarkTools/ZXPQo_kllsk_e3c943a8992a3250.ji 3634679 24941638
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/BenchmarkTools/ZXPQo_kllsk_e3c943a8992a3250.so 396416 24941639
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/CodecZlib/1TI30_T0L5y_f334af2831742b99.ji 168960 25072702
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Compat/GSFWK_GeR0p_8dad3802a5b81745.ji 121543 24941625
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/CompatLinearAlgebraExt/ljs2z_GeR0p_bb241ffadaa6bfcf.ji 10042 24941627
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/EnumX/yh1Fz_T0L5y_779c27a3a3c43359.ji 62010 24941657
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/HTTP/zXWya_MUV7S_213e35cb0c81a5b4.ji 16791951 25072701
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/HTTP/zXWya_MUV7S_213e35cb0c81a5b4.so 5701304 25072703
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/JSONSerializationExt/QneaF_T0L5y_4bb6e5f595bb72eb.ji 12439 24941652
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/JSON/uf6oy_nU69k_5f3ddcb8564baa61.ji 5753259 24941635
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/JSON/uf6oy_nU69k_5f3ddcb8564baa61.so 1031816 24941636
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Parsers/833b9_oeR9T_19889187e4055be5.ji 12571366 24941634
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Parsers/833b9_oeR9T_19889187e4055be5.so 1336040 24941632
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/PrecompileTools/AQ9Mk_HxeQV_f5823e73f12173ec.ji 54730 24941626
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Preferences/pWSk8_GeR0p_92bb14838db5b74e.ji 199666 24941620
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Preferences/pWSk8_GeR0p_92bb14838db5b74e.so 31720 24941621
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Reseau/vKBJ8_zt6CD_86837112dca428ea.ji 12453421 24941647
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Reseau/vKBJ8_zt6CD_86837112dca428ea.so 2914192 24941644
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/Statistics/ERcPL_GeR0p_b88e4c8edd4dd121.ji 395270 24644204
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/StructUtils/vyJDy_GeR0p_c3603bfdc89ad8bf.ji 1175786 24941630
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/StructUtils/vyJDy_GeR0p_c3603bfdc89ad8bf.so 10288 24941631
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/TranscodingStreams/eJQ7D_T0L5y_1d116bbf2fc3391a.ji 364367 24941642
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/TranscodingStreams/eJQ7D_T0L5y_1d116bbf2fc3391a.so 10288 24941643
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/URIs/eec2u_T0L5y_35c1229061feb441.ji 347583 25053470
+/home/pingo03/app/julia-618-master/depot-pin1215-control2/compiled/v1.15/URIs/eec2u_T0L5y_35c1229061feb441.so 22640 25072558
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/BenchmarkTools/ZXPQo_8cdZX_070d81af72ca7be5.ji 3634679 24644189
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/BenchmarkTools/ZXPQo_8cdZX_070d81af72ca7be5.so 396312 24644190
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/CodecZlib/1TI30_Ze6GZ_a6cb2216066ee264.ji 168960 24941616
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/Compat/GSFWK_Kx2V4_91337bc0a3a08cc7.ji 121543 24644179
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/CompatLinearAlgebraExt/ljs2z_Kx2V4_92a27087181e6c78.ji 10042 24644171
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/EnumX/yh1Fz_Ze6GZ_42617aa13120cc64.ji 62010 24941610
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/HTTP/zXWya_pFFtv_b7dc719147965fca.ji 16791951 24941614
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/HTTP/zXWya_pFFtv_b7dc719147965fca.so 5702184 24941618
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/JSONSerializationExt/QneaF_Ze6GZ_7d2f5652cdfd0a3e.ji 12439 24644202
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/JSON/uf6oy_p6Zfz_fea2cd78140a8e0b.ji 5753259 24644186
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/JSON/uf6oy_p6Zfz_fea2cd78140a8e0b.so 1031736 24644187
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/Parsers/833b9_mGLK8_a96ba116f871f21b.ji 12571302 24644180
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/Parsers/833b9_mGLK8_a96ba116f871f21b.so 1336224 24644181
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/PrecompileTools/AQ9Mk_3cNhX_95a3742a38e09b28.ji 54730 24644176
+/home/pingo03/app/julia-618-master/depot-pin1215-control/compiled/v1.15/Preferences/pWSk8_Kx2V4_84eb7500d01d50b5.ji 199666 24644174
+[2026-12-15 23:44:04] cache check prep: logged, not fatal (untimed step or smoke)
+[2026-12-15 23:44:04] step env: start
+[2026-12-15 23:44:07] environment.md written
+[2026-12-15 23:44:07] step env: exit 0 after 0 min
+[2026-12-15 23:44:07] cache check env: no cache file created or replaced
+[2026-12-15 23:44:07] step starved: start
+[23:44:07] quiet gate for fairrounds: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[23:46:17] gate passed after 130s (load1 0.43); running: /home/pingo03/app/Nitro.jl/bench/tasks/rounds_fifo.sh --run fairrounds_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/starved/attempt-fairrounds-spawn-20261215-234407.tsv
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,1, guard 1, a plain @spawn from :interactive lands on :default, :default tids [2, 3, 4, 5, 6, 7, 8, 9], D = 8.0 s, variant N
+[23:48:58] sampler summary for fairrounds (/home/pingo03/app/Nitro.jl/bench/results/quiet-fairrounds-20261215-234407.tsv):
+  samples 29 every 5s; load1 min 0.48 median 6.57 max 8.36
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 1  [tmux: peak 6.7%]
+  block exit status 0
+[23:48:58] rounds_fifo: fairrounds done
+[23:48:58] rounds_fifo: done (status 0); next: julia /home/pingo03/app/Nitro.jl/bench/tasks/aggregate_fifo.jl /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/starved
+[2026-12-15 23:48:58] step starved: exit 0 after 4 min
+[2026-12-15 23:48:58] cache check starved: no cache file created or replaced
+[2026-12-15 23:48:58] step mixed: start
+[23:48:58] quiet gate for 618ce-mixed: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[23:51:59] gate passed after 180s (load1 0.44); running: bench/julia/candidate_evidence.sh --run mixed_rounds /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/mixed A%control N%candidate 5
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape plain
+multiq_variant: VARIANT=A
+mixed_cell: julia 1.15.0-DEV.1301 (d3955e7bfa), threads 8,1, variant A, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+mixed_cell: julia 1.15.0-DEV.1303 (bbcaaf2651), threads 8,1, variant N, C = 500, H = 2.0 ms, D = 8.0 s, fib_fine 42:12 looping on :default, shape inner
+[23:57:22] sampler summary for 618ce-mixed (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-mixed-20261215-234858.tsv):
+  samples 59 every 5s; load1 min 0.44 median 7.27 max 8.36
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 2  [julia peak 200.0%]  [tmux: peak 6.5%]
+  block exit status 0
+[2026-12-15 23:57:22] step mixed: exit 0 after 8 min
+[2026-12-15 23:57:22] cache check mixed: no cache file created or replaced
+[2026-12-15 23:57:22] step cell81: start
+[23:57:22] quiet gate for 618ce-cell81: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:00:12] gate passed after 170s (load1 0.42); running: env FRESH=1 BACKLOG=1024 ROTATE=1 THROWAWAY=1 PROBE=0 ROUTE=/aggregate?n=100000&op=groupby JULIAS=control=/home/pingo03/app/julia-618-master/bin/julia-pin1215-control,/home/pingo03/app/julia-618-master/envs/server-master candidate=/home/pingo03/app/julia-618-master/bin/julia-v5b,/home/pingo03/app/julia-618-master/envs/server-master /home/pingo03/app/Nitro.jl/bench/socket/fairness.sh bare_spawn@8,1%control bare_marked_listen@8,1@N%candidate 5 8s
+fairness bench: modes [bare_spawn@8,1%control bare_marked_listen@8,1@N%candidate], /aggregate?n=100000&op=groupby, c=500, 5 x 8s interleaved
+  server CPUs 0,1,2,3,6,7,8,9 (--threads=8 unless mode@threads; go GOMAXPROCS=8), client CPUs 4,5,10,11
+  concurrency bounds: serve() max_concurrent_requests at its default (nothing: no cap); HTTP.jl listen! defaults (no HTTP/1 connection cap); bare_pool POOL=nthreads(:default)
+  julia: julia version 1.13.5; go version go1.27.1 linux/amd64
+servers up and warm in 6.0 s (-r0): bare_spawn@8,1%control
+servers up and warm in 10.6 s (-r1): bare_spawn@8,1%control bare_marked_listen@8,1@N%candidate
+servers up and warm in 9.2 s (-r2): bare_marked_listen@8,1@N%candidate bare_spawn@8,1%control
+servers up and warm in 9.2 s (-r3): bare_spawn@8,1%control bare_marked_listen@8,1@N%candidate
+servers up and warm in 9.2 s (-r4): bare_marked_listen@8,1@N%candidate bare_spawn@8,1%control
+servers up and warm in 9.2 s (-r5): bare_spawn@8,1%control bare_marked_listen@8,1@N%candidate
+
+| mode | rps | p50 ms | p90 ms | p99 ms | p99.9 ms | max ms | share > 1 s | requests per connection: min / p1 / p10 / median / max | Jain | longest wait per connection: median / p90 ms | GC: collections / ms | RSS MB | swap in / out (pages, summed) | listen overflows (summed) | oha rps |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| bare_spawn@8,1%control | 4879 [4871–4891] | 13.318 [13.211–13.37] | 96.188 [93.424–100.834] | 2232.6 [2109.63–2459.32] | 6461.36 [5904.73–8056.91] | 8074.54 [6468.24–8100.32] | 0.023 [0.02–0.026] | 1 / 1 / 22 / 74 / 237 | 0.741 [0.667–0.751] | 3241.57 / 6160.55 | 65 [65–69] / 139 [136.9–145.5] | 770 [765–777] | 0 / 0 | 0 | 0 [0–0] |
+| bare_marked_listen@8,1@N%candidate | 4955 [4927–4960] | 100.246 [100.095–100.753] | 106.504 [106.442–107.287] | 114.408 [113.689–114.925] | 121.186 [119.943–125.618] | 139.517 [131.349–155.541] | 0 [0–0] | 79 / 79 / 79 / 80 / 83 | 1 [1–1] | 114.882 / 120.429 | 73 [69–74] / 136.9 [126.3–156.9] | 746 [742–763] | 0 / 0 | 0 | 0 [0–0] |
+results: /home/pingo03/app/Nitro.jl/bench/results/fairness-20261216-000012.tsv
+[00:03:08] sampler summary for 618ce-cell81 (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-cell81-20261215-235722.tsv):
+  samples 32 every 5s; load1 min 0.42 median 5.45 max 7.57
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 2  [tmux: peak 6.5%]  [cc1 peak 6.5%]
+  block exit status 0
+[2026-12-16 00:03:08] step cell81: exit 0 after 5 min
+[2026-12-16 00:03:08] cache check cell81: no cache file created or replaced
+[2026-12-16 00:03:08] step cell80: start
+[00:03:08] quiet gate for 618ce-cell80: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:05:59] gate passed after 170s (load1 0.49); running: env FRESH=1 BACKLOG=1024 ROTATE=1 THROWAWAY=1 PROBE=0 ROUTE=/aggregate?n=100000&op=groupby JULIAS=control=/home/pingo03/app/julia-618-master/bin/julia-pin1215-control,/home/pingo03/app/julia-618-master/envs/server-master candidate=/home/pingo03/app/julia-618-master/bin/julia-v5b,/home/pingo03/app/julia-618-master/envs/server-master /home/pingo03/app/Nitro.jl/bench/socket/fairness.sh bare_spawn@8,0%control bare_marked_listen@8,0@N%candidate 5 8s
+fairness bench: modes [bare_spawn@8,0%control bare_marked_listen@8,0@N%candidate], /aggregate?n=100000&op=groupby, c=500, 5 x 8s interleaved
+  server CPUs 0,1,2,3,6,7,8,9 (--threads=8 unless mode@threads; go GOMAXPROCS=8), client CPUs 4,5,10,11
+  concurrency bounds: serve() max_concurrent_requests at its default (nothing: no cap); HTTP.jl listen! defaults (no HTTP/1 connection cap); bare_pool POOL=nthreads(:default)
+  julia: julia version 1.13.5; go version go1.27.1 linux/amd64
+servers up and warm in 4.6 s (-r0): bare_spawn@8,0%control
+servers up and warm in 9.2 s (-r1): bare_spawn@8,0%control bare_marked_listen@8,0@N%candidate
+servers up and warm in 9.2 s (-r2): bare_marked_listen@8,0@N%candidate bare_spawn@8,0%control
+servers up and warm in 9.2 s (-r3): bare_spawn@8,0%control bare_marked_listen@8,0@N%candidate
+servers up and warm in 9.2 s (-r4): bare_marked_listen@8,0@N%candidate bare_spawn@8,0%control
+servers up and warm in 9.2 s (-r5): bare_spawn@8,0%control bare_marked_listen@8,0@N%candidate
+
+| mode | rps | p50 ms | p90 ms | p99 ms | p99.9 ms | max ms | share > 1 s | requests per connection: min / p1 / p10 / median / max | Jain | longest wait per connection: median / p90 ms | GC: collections / ms | RSS MB | swap in / out (pages, summed) | listen overflows (summed) | oha rps |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| bare_spawn@8,0%control | 5053 [5041–5060] | 10.903 [10.857–11.039] | 131.076 [121.314–136.726] | 2083.33 [1945.32–2686.03] | 5804.21 [4968.18–7381.19] | 7895.83 [7506.6–8096.63] | 0.022 [0.021–0.022] | 2 / 5 / 27 / 79 / 226 | 0.78 [0.75–0.803] | 2841.09 / 5377.95 | 67 [65–71] / 154.4 [146.1–165.4] | 763 [757–764] | 0 / 0 | 0 | 0 [0–0] |
+| bare_marked_listen@8,0@N%candidate | 5113 [5096–5125] | 97.087 [96.968–97.567] | 103.201 [102.9–103.827] | 110.716 [110.091–111.281] | 118.534 [117.124–121.547] | 134.795 [128.572–147.831] | 0 [0–0] | 81 / 81 / 82 / 83 / 85 | 1 [1–1] | 111.226 / 117.474 | 75 [71–75] / 162.2 [146–165] | 720 [719–733] | 0 / 0 | 0 | 0 [0–0] |
+results: /home/pingo03/app/Nitro.jl/bench/results/fairness-20261216-000559.tsv
+[00:08:46] sampler summary for 618ce-cell80 (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-cell80-20261216-000308.tsv):
+  samples 30 every 5s; load1 min 0.49 median 3.52 max 6.04
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 0
+  block exit status 0
+[2026-12-16 00:08:46] step cell80: exit 0 after 5 min
+[2026-12-16 00:08:46] cache check cell80: no cache file created or replaced
+[2026-12-16 00:08:46] step floorfib: start
+[00:08:46] quiet gate for fibabba: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:11:26] gate passed after 160s (load1 0.45); running: /home/pingo03/app/Nitro.jl/bench/tasks/rounds_fifo.sh --run fibabba_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/floorfib/attempt-fibabba-20261216-000846.tsv
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa*/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+[00:18:07] sampler summary for fibabba (/home/pingo03/app/Nitro.jl/bench/results/quiet-fibabba-20261216-000846.tsv):
+  samples 72 every 5s; load1 min 0.45 median 5.75 max 6.99
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 3  [tmux: peak 6.7%]  [top peak 6.7%]
+  block exit status 0
+[00:18:07] rounds_fifo: fibabba done
+[00:18:07] rounds_fifo: done (status 0); next: julia /home/pingo03/app/Nitro.jl/bench/tasks/aggregate_fifo.jl /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/floorfib
+[2026-12-16 00:18:07] step floorfib: exit 0 after 9 min
+[2026-12-16 00:18:07] cache check floorfib: no cache file created or replaced
+[2026-12-16 00:18:07] step pfib2: start
+[00:18:07] quiet gate for 618ce-pfib2: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:20:47] gate passed after 160s (load1 0.47); running: bench/julia/candidate_evidence.sh --run pfib_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/pfib2/pfib.tsv 6 2 0,1,2 ctl:control:none ctl2:control2:none cand:candidate:none root:candidate:root all:candidate:all
+[00:23:09] sampler summary for 618ce-pfib2 (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-pfib2-20261216-001807.tsv):
+  samples 26 every 5s; load1 min 0.47 median 1.52 max 1.70
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 0
+  block exit status 0
+[2026-12-16 00:23:09] step pfib2: exit 0 after 5 min
+[2026-12-16 00:23:09] cache check pfib2: no cache file created or replaced
+[2026-12-16 00:23:09] step pfib81: start
+[00:23:09] quiet gate for 618ce-pfib81: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:24:29] gate passed after 80s (load1 0.45); running: bench/julia/candidate_evidence.sh --run pfib_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/pfib81/pfib.tsv 6 8,1 0,1,2,3,6,7,8,9 ctl:control:none ctl2:control2:none cand:candidate:none root:candidate:root all:candidate:all
+[00:26:48] sampler summary for 618ce-pfib81 (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-pfib81-20261216-002309.tsv):
+  samples 25 every 5s; load1 min 0.45 median 5.28 max 6.77
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 1  [top peak 6.7%]
+  block exit status 0
+[2026-12-16 00:26:48] step pfib81: exit 0 after 3 min
+[2026-12-16 00:26:48] cache check pfib81: no cache file created or replaced
+[2026-12-16 00:26:48] step spawnpath: start
+[00:26:48] quiet gate for costrounds: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:29:19] gate passed after 150s (load1 0.49); running: /home/pingo03/app/Nitro.jl/bench/tasks/rounds_fifo.sh --run costrounds_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/spawnpath/attempt-costrounds-spawn-20261216-002648.tsv /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/spawnpath/attempt-costrounds-micro-20261216-002648.tsv
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N
+multiq_variant: VARIANT=N, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks handlers+clients
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+[00:43:09] sampler summary for costrounds (/home/pingo03/app/Nitro.jl/bench/results/quiet-costrounds-20261216-002648.tsv):
+  samples 150 every 5s; load1 min 0.49 median 2.62 max 3.64
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 7  [tmux: peak 6.7%]  [kcompactd0 peak 16.7%]  [top peak 6.5%]
+  block exit status 0
+[00:43:09] rounds_fifo: costrounds done
+[00:43:09] rounds_fifo: done (status 0); next: julia /home/pingo03/app/Nitro.jl/bench/tasks/aggregate_fifo.jl /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/spawnpath
+[2026-12-16 00:43:09] step spawnpath: exit 0 after 16 min
+[2026-12-16 00:43:09] cache check spawnpath: no cache file created or replaced
+[2026-12-16 00:43:09] step arm: start
+[00:43:09] quiet gate for fibabba: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:44:39] gate passed after 90s (load1 0.46); running: /home/pingo03/app/Nitro.jl/bench/tasks/rounds_fifo.sh --run fibabba_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/arm/attempt-fibabba-20261216-004309.tsv
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-arm, F queue: class mark, serve g, 16 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-arm
+nested: N-arm fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-arm, F queue: class mark, serve g, 16 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-arm
+nested: N-arm fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-arm, F queue: class mark, serve g, 16 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-arm
+nested: N-arm fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-arm, F queue: class mark, serve g, 16 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-arm
+nested: N-arm fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-arm, F queue: class mark, serve g, 16 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-arm
+nested: N-arm fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-arm, F queue: class mark, serve g, 16 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-arm
+nested: N-arm fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=A
+nested: julia 1.15.0-DEV.1301 (d3955e7bfa/local), threads 8,1, variant A
+nested: A fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+nested: julia 1.15.0-DEV.1303 (bbcaaf2651/native), threads 8,1, variant N-none
+nested: N-none fib_fine: result matches the serial reference; every one of 2178308 spawned tasks completed, in 3 counted runs
+[00:48:07] sampler summary for fibabba (/home/pingo03/app/Nitro.jl/bench/results/quiet-fibabba-20261216-004309.tsv):
+  samples 38 every 5s; load1 min 0.46 median 5.22 max 6.65
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 1  [tmux: peak 6.5%]
+  block exit status 0
+[00:48:07] rounds_fifo: fibabba done
+[00:48:07] rounds_fifo: done (status 0); next: julia /home/pingo03/app/Nitro.jl/bench/tasks/aggregate_fifo.jl /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/arm
+[2026-12-16 00:48:07] step arm: exit 0 after 4 min
+[2026-12-16 00:48:07] cache check arm: no cache file created or replaced
+[2026-12-16 00:48:07] step mwe: start
+[00:48:07] quiet gate for 618ce-mwe: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[00:50:48] gate passed after 160s (load1 0.49); running: bench/julia/candidate_evidence.sh --run mwe_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/mwe
+[00:51:05] sampler summary for 618ce-mwe (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-mwe-20261216-004807.tsv):
+  samples 4 every 5s; load1 min 0.49 median 1.80 max 2.91
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 0
+  block exit status 0
+[2026-12-16 00:51:05] step mwe: exit 0 after 2 min
+[2026-12-16 00:51:05] cache check mwe: no cache file created or replaced
+[2026-12-16 00:51:05] step report: start
+[2026-12-16 00:51:10] step report: exit 0 after 0 min
+[2026-12-16 00:51:10] cache check report: no cache file created or replaced
+[2026-12-16 00:51:10] driver done: every step finished
+[2026-12-16 07:21:26] driver start: steps [floorh0 report], OUT /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215, SMOKE=0
+[2026-12-16 07:21:26] build control: /home/pingo03/app/julia-618-master/bin/julia-pin1215-control: 1.15.0-DEV.1301 d3955e7bfa
+[2026-12-16 07:21:27] build control2: /home/pingo03/app/julia-618-master/bin/julia-pin1215-control2: 1.15.0-DEV.1301 d3955e7bfa*
+[2026-12-16 07:21:27] build candidate: /home/pingo03/app/julia-618-master/bin/julia-v5b: 1.15.0-DEV.1303 bbcaaf2651
+[2026-12-16 07:21:27] step floorh0: start
+[07:21:27] quiet gate for costrounds: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[07:21:27] gate passed after 0s (load1 0.01); running: /home/pingo03/app/Nitro.jl/bench/tasks/rounds_fifo.sh --run costrounds_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/floorh0/attempt-costrounds-spawn-20261216-072127.tsv /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/floorh0/attempt-costrounds-micro-20261216-072127.tsv
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=N-none, F queue: class mark, serve g, 0 rings, pop samples 2, descendants R (into the R heaps), request-side weight 0.5, marks none
+spawn_order: julia 1.15.0-DEV.1303 (bbcaaf2651 2026-12-16 02:04 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant N-none
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+multiq_variant: VARIANT=A
+spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8,0, guard 1, a plain @spawn from :interactive lands on :default, :default tids [1, 2, 3, 4, 5, 6, 7, 8], D = 8.0 s, variant A
+[07:58:47] sampler summary for costrounds (/home/pingo03/app/Nitro.jl/bench/results/quiet-costrounds-20261216-072127.tsv):
+  samples 403 every 5s; load1 min 0.01 median 2.93 max 4.10
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 76  [node peak 83.9%]  [mysqld peak 6.7%]  [agy peak 10.0%]  [firewall peak 6.7%]  [kcompactd0 peak 25.8%]  [top peak 6.7%]  [claude peak 30.0%]
+  block exit status 0
+[07:58:47] rounds_fifo: costrounds done
+[07:58:47] rounds_fifo: done (status 0); next: julia /home/pingo03/app/Nitro.jl/bench/tasks/aggregate_fifo.jl /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/floorh0
+[2026-12-16 07:58:47] step floorh0: exit 0 after 37 min
+[2026-12-16 07:58:47] cache check floorh0: no cache file created or replaced
+[2026-12-16 07:58:47] step report: start
+[2026-12-16 07:58:49] step report: exit 0 after 0 min
+[2026-12-16 07:58:49] cache check report: no cache file created or replaced
+[2026-12-16 07:58:49] driver done: every step finished

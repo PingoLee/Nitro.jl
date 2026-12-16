@@ -1,0 +1,2 @@
+julia	commit	threads	guard	variant	round	mode	clients	c	h_ms	rps	p50_ms	p90_ms	p99_ms	max_ms	count_min	count_p1	count_median	count_max	jain	slow1_spawn_to_start_pct	slow1_end_to_wake_pct	shape	hw_p50_ms	hw_p99_ms	hw_max_ms	inflight_mean	inflight_peak	slot_wait_p50_ms	slot_wait_p99_ms
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	1	spawn	interactive	500	2.0	3773	15.0	132.0	3329.0	8127.0	1	1	57	223	0.688	99.9	0.0	plain	2.0	2.035	4.991	7.554	-1	NaN	NaN

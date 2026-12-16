@@ -1,0 +1,16 @@
+julia	commit	threads	guard	variant	round	mode	clients	c	h_ms	rps	p50_ms	p90_ms	p99_ms	max_ms	count_min	count_p1	count_median	count_max	jain	slow1_spawn_to_start_pct	slow1_end_to_wake_pct	shape	hw_p50_ms	hw_p99_ms	hw_max_ms	inflight_mean	inflight_peak	slot_wait_p50_ms	slot_wait_p99_ms
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	1	pool	interactive	500	2.0	3773	132.0	136.0	139.4	141.8	61	61	61	62	1.0	93.2	5.4	plain	2.0	2.028	6.102	7.55	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	1	spawn	interactive	500	2.0	3773	15.01	130.0	2889.0	8130.0	1	1	57	203	0.672	99.9	0.0	plain	2.0	2.035	7.015	7.552	-1	NaN	NaN
+1.15.0-DEV.1303	bbcaaf2651/native	8,1	1	N	1	spawn	interactive	500	2.0	3771	132.0	141.0	151.0	171.1	60	60	61	63	1.0	96.4	2.3	plain	2.0	2.041	6.634	7.551	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	2	pool	interactive	500	2.0	3773	132.0	136.0	139.0	141.7	61	61	61	62	1.0	93.2	5.4	plain	2.0	2.029	4.947	7.552	-1	NaN	NaN
+1.15.0-DEV.1303	bbcaaf2651/native	8,1	1	N	2	spawn	interactive	500	2.0	3772	132.0	141.0	150.9	171.0	60	60	61	63	1.0	96.1	2.6	plain	2.0	2.038	7.719	7.552	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	2	spawn	interactive	500	2.0	3773	15.0	120.0	3258.0	8127.0	1	1	56	194	0.644	99.9	0.0	plain	2.0	2.034	7.264	7.553	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	3	pool	interactive	500	2.0	3774	132.0	136.0	139.0	142.0	61	61	61	62	1.0	93.2	5.4	plain	2.0	2.032	6.502	7.555	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	3	spawn	interactive	500	2.0	3773	15.0	120.0	3514.0	8121.0	1	1	56	199	0.672	99.9	0.1	plain	2.0	2.037	4.96	7.555	-1	NaN	NaN
+1.15.0-DEV.1303	bbcaaf2651/native	8,1	1	N	3	spawn	interactive	500	2.0	3774	132.0	141.0	151.0	178.0	60	60	61	63	1.0	96.3	2.4	plain	2.0	2.038	6.461	7.555	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	4	pool	interactive	500	2.0	3773	132.0	136.3	139.0	142.0	61	61	61	62	1.0	93.3	5.3	plain	2.0	2.032	4.175	7.551	-1	NaN	NaN
+1.15.0-DEV.1303	bbcaaf2651/native	8,1	1	N	4	spawn	interactive	500	2.0	3774	132.0	141.0	150.9	167.0	60	60	61	63	1.0	96.1	2.6	plain	2.0	2.039	6.316	7.557	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	4	spawn	interactive	500	2.0	3773	15.0	126.0	3124.0	8131.0	1	1	58	221	0.687	99.9	0.1	plain	2.0	2.035	6.381	7.553	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	5	pool	interactive	500	2.0	3773	132.0	136.0	139.0	143.2	61	61	61	62	1.0	93.3	5.3	plain	2.0	2.033	6.368	7.55	-1	NaN	NaN
+1.15.0-DEV.1301	d3955e7bfa/local	8,1	1	A	5	spawn	interactive	500	2.0	3773	15.01	137.0	3121.0	8107.0	1	1	56	231	0.636	99.9	0.0	plain	2.0	2.034	6.388	7.552	-1	NaN	NaN
+1.15.0-DEV.1303	bbcaaf2651/native	8,1	1	N	5	spawn	interactive	500	2.0	3772	132.0	141.0	151.0	174.0	60	60	61	63	1.0	96.4	2.3	plain	2.0	2.04	6.352	7.552	-1	NaN	NaN

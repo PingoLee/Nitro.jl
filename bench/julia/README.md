@@ -875,3 +875,58 @@ A second rule was written in the notes after the smoke and before the block: if 
 The seven predictions: 1 and 2 missed (`ws` uses less time, and gives requests a larger part); 3 held in part (the p99, not the rps: 0.872×); 4 to 7 held.
 
 **After the block,** one cosmetic change was made to `mixed_split.sh`. Under `quiet.sh` each log line was written twice, and now it is written once. The run's `driver.log` shows the doubled lines. Notes are in `~/app/julia-618-master/notes-s13.md`.
+
+## The PR candidate, v5b: v5a on a newer master, with the sticky-task sentence and test (#618)
+
+v5a rebased onto Julia's master of 2026-12-15 (`d3955e7bfa`, 327 commits after `419aba7972`), with three edits, none in the scheduler. Local only: nothing was pushed to, or proposed on, JuliaLang. **`base/partr.jl` is byte-identical to v5a's** (`git diff nitro-618-fair-candidate-v5a nitro-618-fair-candidate-v5b -- base/partr.jl` is empty; master did not touch the file in between). The series stays two commits, with the edits folded into commit 1: `fc0e705d54` and `bbcaaf2651`.
+
+**The three edits.** The first two were made on v5a's base (`base/threadingconstructs.jl` +4 −1, `test/threads_exec.jl` +22) and the third after the rebase (`src/julia_threads.h` +3 −2):
+
+1. **Two sentences in `Threads.@spawn`'s docstring**, at the end of the `fair` paragraph: "A sticky task, such as one created by `@async` or a `Task` scheduled as it was constructed, is never request work: it runs from its thread's own queue, as it does without the keyword. With nothing marked the scheduler's order is unchanged." *Why:* `enq_work` sends a sticky task to its thread's work queue, so it never reaches `multiq_insert`, where the class is read. The patch does not change that, and the docstring did not say it.
+2. **A `sticky tasks` testset** in the `@spawn fair=` testset, before `the weight`. Under a marked root: a task from `@async` has no class, a `Task` scheduled as it was built has no class, a `Task` made non-sticky by hand has the request class, and so does a later `@spawn` from the root, which `@async` has made sticky as well (JuliaLang/julia#41324). *Check:* it passes at each of `threads.jl`'s five layouts.
+3. **The comment on `sched_class`** in `src/julia_threads.h` said that 1 is "a marked root not yet run" and that 3 is "cleared at the task's first enqueue". Both were loose: the class is read and cleared in `multiq_insert`, which a sticky task's enqueue never reaches, and a marked root keeps 1 while it runs, until its first insert after it has started. It now reads "1 a marked root, until its first insert into the multiqueue after it has started, 2 request work in flight, 3 opted out at the spawn (`fair=false`), until its first insert into the multiqueue".
+
+**The rebase.** Eight of the nine files merged with no conflict. `test/threads_exec.jl` conflicted at the end of the file, where master had appended two tests: master's block is kept as it is, and the `@spawn fair=` testset stays last. `sched_class` is still field 14 of `Task`, at offset 63, the last byte of the first cache line, and atomic.
+
+| File in `candidate-v5b/` | sha256 | What |
+|---|---|---|
+| `0001-*.patch` | `4bd41594688abfcf1a5c2b596ebb5a0243fa59787ba5173a609de70e655929f8` | commit 1 (`fc0e705d54`): v5a's commit 1, rebased, with the three edits |
+| `0002-*.patch` | `a36b34cd24538ae62bd746f7c5f0012f650a1fcba5e0d632ea3654ac47b4d569` | commit 2 (`bbcaaf2651`): the unmarked insert inlined into `enq_work`, rebased |
+
+They are `git format-patch -2` of the branch, so `git am` on `d3955e7bfa` gives v5b. No `validate.patch` or `bypass.patch` was regenerated for this base: v5a's are the last ones.
+
+**The checks on `bbcaaf2651`:**
+- **Julia's own sets** (core, threads, channels, channel_threadpool, threadpool_use, threadpool_latency, cancellation): on `pin1215-control` and on v5b, the same counts: 7,357,283 passed, 12 broken, SUCCESS on both. `threads_exec.jl` passed at all five layouts on both; it runs in child processes, so its own tests are not in the total (`evidence/candidate-v5b-20261215/tests-*.txt`).
+- **The fairness testset alone** at 1,0 / 1,1 / 2,0 / 2,1 / 4,0: 3 of 3 runs pass at each.
+- **`make check-whitespace`** finds no issues, and `git diff --check` over the series gives 0 lines.
+
+### The evidence of v5b: a confirmation round on the new base
+
+`evidence/candidate-v5b-20261215/`, from `candidate_evidence.sh` with two fresh builds of `d3955e7bfa` as master and its second build. It is a shorter round than v5's: the steps `tests`, `repro` and `repro_gh` were left out, there is no bypass build, and `floorh0` ran the next morning (2026-12-16) into the same directory. So `results.md`'s row i and its reproducer section are empty, and row e names no bypass. Every criterion that was measured passes.
+
+v5's round (2026-11-27) and this one sit on different bases, each against its own rounds of master, so the columns below are two runs, not one build measured against the other.
+
+| row | measure | v5 | v5b |
+|---|---|--:|--:|
+| a | master's p99 (ms) | 3086 | 3124 |
+| b | marked p99 (ms) / least-served client | 151.0 / 60 | 151.0 / 60 |
+| c | mixed, p99 plain / inner (ms) | 329.0 / 325.4 | 325.6 / 324.0 |
+| c | mixed, compute speed plain / inner | 0.545 / 0.541 | 0.546 / 0.535 |
+| d | HTTP 8,1: p99 (ms) / throughput speed | 114.1 / 1.021 | 114.4 / 1.014 |
+| d | HTTP 8,0: p99 (ms) / throughput speed | 110.9 / 0.994 | 110.7 / 1.013 |
+| e | unmarked `fib_fine`, 8,1 (second build) | 0.994 (0.999) | 1.000 (1.000) |
+| e | unmarked spawn path, H = 0, C = 50 (second build) | 1.004 (1.002) | 0.993 (0.994) |
+| e | unmarked spawn path, H = 0, C = 500 (second build) | 1.001 (1.001) | 0.996 (0.993) |
+| f | pfib(25), `--threads=2`: unmarked / root marked / every spawn marked | 1.000 / 0.942 / 0.428 | 0.999 / 0.931 / 0.422 |
+| f | pfib(25), 8,1: unmarked / root marked / every spawn marked | 1.004 / 0.911 / 0.396 | 1.005 / 0.899 / 0.397 |
+| g | spawn path, everything marked, C = 50 / C = 500 | 0.844 / 0.839 | 0.838 / 0.848 |
+| h | after one marked task, against never marked / against master | 0.966 / 0.960 | 0.969 / 0.958 |
+
+- **Row e holds on the new base:** the three unmarked cells read −0.05%, −0.68% and −0.38% against master, inside the ±2.00% floor, and master's second build reads +0.05%, −0.57% and −0.66%.
+- **The root-marked cost of row f reads about one point higher** than in v5's round (rounds 0.896–0.938 at `--threads=2` and 0.878–0.916 at 8,1). Whether that is the base or the run was not separated.
+- **The description's reproducer** (`mwe.jl`, 8,1): master p99 3156 ms with a least-served client at 1 task; v5b with `fair=true` p99 162.1 ms, least-served 59.
+- No sample of any block had a foreign julia, oha or go-server process, and no cache file was created or replaced.
+
+**`environment.md` has no `versioninfo()` block.** On this master `versioninfo` is not defined in `Main` under `-e`, so the harness's line printed an `UndefVarError` for each build; the commit, the depot and `Make.user` are there, and the version (`1.15.0-DEV.1301` for master, `.1303` for v5b) is in `driver.log`. `candidate_evidence.sh` now loads `InteractiveUtils` first.
+
+**Builds and trees** under `~/app/julia-618-master/`: `v5b` (`1.15.0-DEV.1303 bbcaaf2651`) with its wrapper `bin/julia-v5b` and depot `depot-v5b`; `pin1215-control` and `pin1215-control2` (`d3955e7bfa`, the second with an untracked marker file, so it reports `d3955e7bfa*`). The local branches are `nitro-618-fair-candidate-v5b` and `…-v5b-prerebase`, the tip before the rebase with the first two edits only. v5a's branch, tree and build are as they were.
