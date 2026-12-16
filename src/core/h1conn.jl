@@ -24,6 +24,31 @@ const _H1_TCP = Reseau.TCP
 
 # HTTP.jl `_ConnReader`'s buffer. It grows only with the bytes a head occupies, up to the parser's
 # limits (`_h1_head_capacity`).
+# ── bench/h1-conn-budget: MEASUREMENT BRANCH ONLY, not proposed for merge ──────────────────────
+#
+# The loop's variant, read once when a server starts (`H1Server.variant`) and copied into each
+# connection: `:main` (unchanged), `:dl` (the minimal deadline sequence), `:coarse` (a per-connection
+# deadline field and one sweeper per server), `:move` (the request built on the request task). Set by
+# the bench server, or by the test harness (`NITRO_H1_VARIANT`), before `serve`.
+const _H1_CONN_VARIANT = Ref{Symbol}(:main)
+# The per-step probe of the connection task: each step's `time_ns()` delta is added to
+# `_H1_PROBE_ACC[][step, threadid()]` (a 16-row column per thread, two cache lines, so no two threads
+# share one). Rows: `_H1P_*` below; row 16 counts the requests whose every step was stamped.
+const _H1_PROBE = Ref{Bool}(false)
+const _H1_PROBE_ACC = Ref{Matrix{Int64}}(zeros(Int64, 16, 1))
+const _H1P_HDR_DL  = 1   # the `closing` check and the header deadline
+const _H1P_HEAD    = 2   # the head: parse (and a fill when incomplete), the ACTIVE claim
+const _H1P_PRE     = 3   # the handler clock, the admission, the request slot, the body deadline
+const _H1P_BODY    = 4   # the body read (and the trailers)
+const _H1P_BUILD   = 5   # `_transport_request`, the state's fields, `_H1Peer`, the token
+const _H1P_SPAWN   = 6   # the request task's creation and `schedule`
+const _H1P_WAIT    = 7   # `fetch`: the connection task parked until the request task returns
+const _H1P_CLEAR   = 8   # the post-handler clear
+const _H1P_POST    = 9   # keep/closing checks, the IDLE store, `_h1_shrink!`
+const _H1P_IDLE_DL = 10  # the idle deadline
+const _H1P_FILL    = 11  # the idle wait and the fill that ends it
+const _H1P_COUNT   = 16
+
 const _H1_READ_BUFFER_BYTES = 16 * 1024
 # HTTP.jl `_FIXED_BODY_COALESCE_BYTES`: a fixed body up to this size goes out in the head's write.
 const _H1_COALESCE_BYTES = 4096
@@ -180,19 +205,95 @@ mutable struct H1Conn <: Types.AbstractH1Conn
     lingered::Int
     ws_head::Request
     upgraded::Bool
+    # bench/h1-conn-budget
+    const variant::Symbol
+    dl_rd::Int64               # :dl, the read deadline the loop last set (0 = none)
+    @atomic coarse_dl::Int64   # :coarse, the deadline the sweeper enforces (0 = none, -1 = swept)
+    const coarse_lock::ReentrantLock  # :coarse, the server's lock, which the sweeper holds
+    pt::UInt64                 # the probe's last stamp
 end
 
 # What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
 const _H1_NO_WS_HEAD = _transport_request("GET", "/", Headers(), nothing, Types.EMPTY_BODY, nothing,
                                           0x01, 0x01, false)
 
-function H1Conn(tcp::Reseau.TCP.Conn)
+function H1Conn(tcp::Reseau.TCP.Conn, variant::Symbol = :main, coarse_lock::ReentrantLock = ReentrantLock())
     addr = _H1_TCP.remote_addr(tcp)
     # Fail closed (#404, `_UNKNOWN_PEER`): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
                   HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0,
-                  _H1_NO_WS_HEAD, false)
+                  _H1_NO_WS_HEAD, false, variant, Int64(0), Int64(0), coarse_lock, UInt64(0))
+end
+
+# The probe's stamp: the time since the last one into `slot`. Only on the connection's own task.
+@inline function _h1p!(c::H1Conn, probe::Bool, slot::Int)::Nothing
+    probe || return nothing
+    t = time_ns()
+    acc = _H1_PROBE_ACC[]
+    @inbounds acc[slot, Threads.threadid()] += Int64(t - c.pt)
+    c.pt = t
+    return nothing
+end
+@inline function _h1p_count!(probe::Bool)::Nothing
+    probe || return nothing
+    acc = _H1_PROBE_ACC[]
+    @inbounds acc[_H1P_COUNT, Threads.threadid()] += 1
+    return nothing
+end
+
+# ── V-dl: a read deadline only where a read will observe it ─────────────────────────────────────
+#
+# Reseau's deadline firing only marks the descriptor expired and wakes a waiter (`deadline_fire!`),
+# and nothing in the loop reads the socket except the head, body, idle, lingering and swallow reads
+# (the disconnect probe peeks with a raw `recv`, which no deadline governs). So each of those reads
+# arming its own deadline just before its FIRST socket read keeps every timeout's semantics, and a
+# deadline no read would observe need not be set at all. A `0` over a `0` is skipped here, before
+# Reseau's incref and lock.
+@inline function _h1_dl_set_read!(c::H1Conn, target::Int64)::Nothing
+    (target == 0 && c.dl_rd == 0) && return nothing
+    _H1_TCP.set_read_deadline!(c.tcp, target)
+    c.dl_rd = target
+    return nothing
+end
+
+@inline _h1_dl_header_target(t::H1Timeouts)::Int64 =
+    _h1_any_timeout(t) ? _h1_deadline_after(t.read_header_ns > 0 ? t.read_header_ns : t.read_ns) : Int64(0)
+
+# Whether reading this head's body reads the socket: not when it has none, or when it is all
+# buffered already. A chunked body is assumed to (conservative).
+function _h1_body_needs_read(c::H1Conn, head::HTTP1Head)::Bool
+    head.framing == HTTP1_FRAMING_NONE && return false
+    head.framing == HTTP1_FRAMING_LENGTH && return head.content_length > Int64(max(0, c.hi - c.lo + 1))
+    return true
+end
+
+# ── V-coarse: a per-connection deadline, enforced by one sweeper per server ──────────────────────
+#
+# The connection task stores its phase's deadline (`coarse_dl`, an atomic swap) instead of changing
+# Reseau's timer heap. The sweeper (`_h1_sweep!`, src/core/h1server.jl) claims a passed one by a
+# compare-and-swap to `_H1_SWEPT` and sets an already-passed Reseau read deadline, under the server's
+# lock: the blocked read then fails exactly as a passed deadline fails it today, so the 408 and the
+# quiet idle close are the loop's own. A connection that moves to its next phase after a sweep (the
+# bytes arrived first) takes the same lock, so after the sweeper's set, and clears it.
+const _H1_SWEPT = Int64(-1)
+
+@inline function _h1_coarse_set!(c::H1Conn, target::Int64)::Nothing
+    old = @atomicswap c.coarse_dl = target
+    old == _H1_SWEPT && _h1_coarse_unsweep!(c)
+    return nothing
+end
+
+@noinline function _h1_coarse_unsweep!(c::H1Conn)::Nothing
+    lock(c.coarse_lock)
+    try
+        _H1_TCP.set_read_deadline!(c.tcp, Int64(0))
+    catch err
+        err isa InterruptException && rethrow()
+    finally
+        unlock(c.coarse_lock)
+    end
+    return nothing
 end
 
 # ── Deadlines, in HTTP.jl 2.16's order ──────────────────────────────────────────────────────────
@@ -328,6 +429,29 @@ function _h1_read_head!(c::H1Conn, limits::HTTP1Limits)::Union{HTTP1Head, _H1Abo
             return r
         elseif r isa HTTP1Refused
             return _H1Abort(r.status, false)
+        end
+        n = _h1_fill!(c, cap)
+        n < 0 && return _H1Abort(Int16(431), false)
+        n == 0 && return _H1_TRUNCATED
+    end
+end
+
+# V-dl's `_h1_read_head!`: the header deadline armed before the head's first socket read, never
+# when the bytes the idle wait read already hold the whole head.
+function _h1_read_head_dl!(c::H1Conn, limits::HTTP1Limits, t::H1Timeouts)::Union{HTTP1Head, _H1Abort}
+    cap = _h1_head_capacity(limits)
+    armed = false
+    while true
+        r = parse_request_head!(c.scanner, c.buf, c.lo, c.hi, limits)
+        if r isa HTTP1Head
+            c.lo += r.consumed
+            return r
+        elseif r isa HTTP1Refused
+            return _H1Abort(r.status, false)
+        end
+        if !armed
+            _h1_dl_set_read!(c, _h1_dl_header_target(t))
+            armed = true
         end
         n = _h1_fill!(c, cap)
         n < 0 && return _H1Abort(Int16(431), false)
@@ -481,6 +605,7 @@ function _h1_close_lingering!(c::H1Conn)::Nothing
     c.quiet_close = true
     ended = _H1_LINGER_ERROR
     drained = 0
+    c.variant === :coarse && _h1_coarse_set!(c, Int64(0))
     try
         closewrite(c.tcp)
         _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(Constants.H1_LINGER_NS))
@@ -566,6 +691,7 @@ end
 # `_swallow_request_body!` over the connection: at most `budget` bytes, within
 # `_SWALLOW_TIMEOUT_NS`, and a peer that leaves while being swallowed is the expected case.
 function _h1_swallow!(c::H1Conn, budget::Int)::Nothing
+    c.variant === :coarse && _h1_coarse_set!(c, Int64(0))
     try
         _H1_TCP.set_read_deadline!(c.tcp, Int64(time_ns()) + _SWALLOW_TIMEOUT_NS)
         spent = max(0, c.hi - c.lo + 1)

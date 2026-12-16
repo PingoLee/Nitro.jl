@@ -252,6 +252,14 @@ function run_items(items::Vector{TestItem}, setups::Dict{Symbol,TestSetup};
     watched && start_orphan_guard()
     watched && monitor_tasks!()
     capture_dir = something(pop!(ENV, "NITRO_TEST_CAPTURE_DIR", nothing), mktempdir())
+    # bench/h1-conn-budget (MEASUREMENT BRANCH ONLY): run the items under a connection-loop
+    # variant. Set before any item starts a server; a julia an item starts itself runs `:main`.
+    h1_variant = get(ENV, "NITRO_H1_VARIANT", "")
+    if !isempty(h1_variant)
+        Core.eval(Main, :(import Nitro))
+        Base.invokelatest(() -> (Main.Nitro.Core._H1_CONN_VARIANT[] = Symbol(h1_variant)))
+        println(stdout, "NITRO_H1_VARIANT: the connection loop runs variant :", h1_variant)
+    end
     # An item that calls `exit` must not take its own buffered output with it: that output is
     # what the watchdog prints to say why the run ended early.
     atexit(() -> (io = CURRENT_CAPTURE[]; io === nothing || flush(io)))

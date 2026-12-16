@@ -178,7 +178,12 @@ const SPIKE_MODE = MODE in ("spike", "spike_notimeouts")
 # script and that checkout's Nitro.
 const H1_MODE = MODE in ("h1", "h1_notimeouts")
 const LOOP_MODE = SPIKE_MODE || H1_MODE
-const NITRO_MODE = MODE in ("nitro", "nitro_log", "nitro_notimeouts") || LOOP_MODE
+# bench/h1-conn-budget: `nitro_vdl`, `nitro_vcoarse`, `nitro_vmove` are `nitro` with the connection
+# loop's variant set before `serve` (`Nitro.Core._H1_CONN_VARIANT`); `nitro_vmain` sets `:main`
+# explicitly. H1PROBE=1 turns on the loop's per-step probe, read and reset at `/h1probe`.
+const H1_VARIANT_MODE = MODE in ("nitro_vmain", "nitro_vdl", "nitro_vcoarse", "nitro_vmove")
+const H1PROBE = get(ENV, "H1PROBE", "0") == "1"
+const NITRO_MODE = MODE in ("nitro", "nitro_log", "nitro_notimeouts") || LOOP_MODE || H1_VARIANT_MODE
 
 # Only where it is used, so a `bare_*` process has no Nitro in it at all: `rss.sh` reports that
 # mode as the HTTP.jl-only floor (#451), and a loaded-but-idle Nitro would be counted in it.
@@ -700,6 +705,26 @@ function start_bare_pool()
     return HTTP.listen!(handler, "127.0.0.1", PORT; backlog = BACKLOG)
 end
 
+# The loop probe's sums since the last read, per step over every thread, then reset; with the
+# cost of one `time_ns()` stamp measured here (1e6 back to back), for the probe's own overhead.
+const H1P_NAMES = ("hdr_dl", "head", "pre", "body", "build", "spawn", "wait", "clear", "post", "idle_dl", "fill")
+function h1probe_body()
+    acc = Nitro.Core._H1_PROBE_ACC[]
+    sums = vec(sum(acc; dims = 2))
+    fill!(acc, 0)
+    t0 = time_ns(); x = UInt64(0)
+    for _ in 1:1_000_000
+        x += time_ns()
+    end
+    stamp_ns = (time_ns() - t0) / 1e6
+    d = Dict{String, Any}("count" => sums[16], "stamp_ns" => stamp_ns, "x" => x % 7,
+                          "variant" => string(Nitro.Core._H1_CONN_VARIANT[]))
+    for (i, n) in enumerate(H1P_NAMES)
+        d[n] = sums[i]
+    end
+    return JSON.json(d)
+end
+
 function start_nitro()
     app = App()
     urlpatterns(app, "",
@@ -719,6 +744,14 @@ function start_nitro()
         path("/links",     req -> Res.send(links_body(i -> url(app, "item"; id = i))); method = "GET"),
         path("/links_prebuilt", req -> Res.send(links_body(i -> string("/items/", i))); method = "GET"),
     )
+    if H1PROBE
+        urlpatterns(app, "", path("/h1probe", req -> Res.send(h1probe_body(); content_type = "application/json"); method = "GET"))
+    end
+    H1_VARIANT_MODE && (Nitro.Core._H1_CONN_VARIANT[] = Symbol(MODE[8:end]))
+    if H1PROBE
+        Nitro.Core._H1_PROBE_ACC[] = zeros(Int64, 16, Threads.maxthreadid())
+        Nitro.Core._H1_PROBE[] = true
+    end
     if HOLDS
         hold_json, hold_json_typed, hold_multipart, hold_file, hold_file_stream = hold_routes()
         urlpatterns(app, "",

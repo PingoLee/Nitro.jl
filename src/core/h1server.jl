@@ -55,6 +55,7 @@ mutable struct H1Server{P} <: Types.AbstractH1Server
     const in_flight::Threads.Atomic{Int64}
     const upgraded::Threads.Atomic{Int64}
     @atomic closing::Bool
+    const variant::Symbol   # bench/h1-conn-budget: `_H1_CONN_VARIANT[]` at the start
 end
 
 # The port and the state only: the pipeline captures the app's secrets (the rule `App`'s `show`
@@ -136,6 +137,85 @@ struct H1RequestTask{P, Q} <: Function
 end
 (t::H1RequestTask)()::Bool = _h1_handle(t.server.pipeline, t.conn, t.req, t.rq, t.server.opts, t.life)
 
+# bench/h1-conn-budget, V-move: the connection task hands over the head and the body it read, and
+# the request task builds the request, writes the state's fields and arms the handler's token
+# (whose clock, `started_ns`, the connection task took before the body read, #661), then runs it.
+struct H1RawRequestTask{P} <: Function
+    server::H1Server{P}
+    conn::H1Conn
+    head::HTTP1Head
+    body::Vector{UInt8}
+    trailers::Union{Nothing, Headers}
+    adm::Nullable{_Admission}
+    started_ns::UInt64
+end
+function (t::H1RawRequestTask)()::Bool
+    s = t.server
+    c = t.conn
+    head = t.head
+    opts = s.opts
+    adm = t.adm
+    req = _transport_request(head.method, head.target, head.headers, t.trailers, t.body, head.host,
+                             head.major, head.minor, head.close)
+    st = _state(req)
+    st.ip = c.ip
+    peer = _H1Peer(c, c.tcp)
+    st.peer = peer
+    if opts.max_upgraded_connections > 0
+        a = adm::_Admission
+        a.body_buffered = !isempty(req.body)
+        st.admission = a
+    end
+    deadline = opts.handler_timeout_ns > 0 ?
+        _arm_deadline!(req, peer, opts.shutting_down, t.started_ns + UInt64(opts.handler_timeout_ns)) :
+        nothing
+    return _h1_handle(s.pipeline, c, req, _H1Request(head), opts, _H1Lifecycle(adm, deadline, peer))
+end
+
+# bench/h1-conn-budget, V-coarse: the sweeper, one per server on `:interactive`, every second. It
+# ends when the drain begins: the drain closes idle connections at once and NEW ones after its own
+# grace, so no header or idle deadline is left for it to enforce.
+struct H1SweepTask{P} <: Function
+    server::H1Server{P}
+end
+function (t::H1SweepTask)()
+    s = t.server
+    try
+        while !(@atomic s.closing)
+            sleep(1.0)
+            (@atomic s.closing) && break
+            _h1_sweep!(s)
+        end
+    catch err
+        # `sleep`'s timer finalized at exit wakes it with an EOFError; an interrupt ends it too.
+        (err isa EOFError || err isa InterruptException) && return nothing
+        _h1_task_failed("sweeper", err)
+    end
+    return nothing
+end
+
+function _h1_sweep!(s::H1Server)::Nothing
+    now = Int64(time_ns())
+    lock(s.lock)
+    try
+        for c in s.conns
+            d = @atomic c.coarse_dl
+            if d > 0 && d <= now && (@atomicreplace c.coarse_dl d => _H1_SWEPT).success
+                try
+                    # An already-passed deadline: Reseau marks the read expired and wakes it, as
+                    # its own timer does when a deadline passes (`deadline_fire!`).
+                    _H1_TCP.set_read_deadline!(c.tcp, Int64(1))
+                catch err
+                    err isa InterruptException && rethrow()
+                end
+            end
+        end
+    finally
+        unlock(s.lock)
+    end
+    return nothing
+end
+
 """
     _listen_h1(pipeline, host, port; timeouts, limits, max_body_bytes, rejection_headers,
                max_concurrent_requests, max_upgraded_connections, handler_timeout_ns,
@@ -192,9 +272,11 @@ function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reusea
     bound = _H1_TCP.addr(listener)
     actual = bound isa _H1_TCP.SocketAddrV4 ? Int(bound.port) :
              bound isa _H1_TCP.SocketAddrV6 ? Int(bound.port) : port
+    variant = _H1_CONN_VARIANT[]
     server = H1Server{P}(listener, pipeline, opts, actual, Set{H1Conn}(), ReentrantLock(), Ref{Task}(),
-                         Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0), false)
+                         Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0), false, variant)
     server.accept_task[] = _h1_spawn(H1AcceptTask{P}(server), :interactive)
+    variant === :coarse && _h1_spawn(H1SweepTask{P}(server), :interactive)
     return server
 end
 
@@ -354,7 +436,7 @@ function _h1_serve_conn(s::H1Server{P}, tcp::Reseau.TCP.Conn)::Nothing where {P}
     try
         # Before the connection is registered, so whoever finds it in `s.conns` finds it set.
         _h1_keepalive!(tcp, s.opts.keepalive)
-        c = H1Conn(tcp)
+        c = H1Conn(tcp, s.variant, s.lock)
         conn = c
         lock(s.lock)
         try
@@ -406,6 +488,9 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
     opts = s.opts
     t = opts.timeouts
     cap = _h1_head_capacity(opts.limits)
+    v = c.variant
+    probe = _H1_PROBE[]
+    probe && (c.pt = time_ns())
     while true
         if @atomic s.closing
             # Input already read and not served (a request that arrived as the drain began) is
@@ -413,9 +498,22 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             c.lo <= c.hi && _h1_close_lingering!(c)
             return nothing
         end
-        _h1_header_deadline!(c, t)
+        if v === :dl
+            # armed in `_h1_read_head_dl!`, before the head's first socket read only
+        elseif v === :coarse
+            if t.read_header_ns > 0
+                _h1_coarse_set!(c, _h1_deadline_after(t.read_header_ns))
+            else
+                # No header timeout: the read timeout, if any, bounds the head exactly, as today.
+                _h1_coarse_set!(c, Int64(0))
+                _h1_header_deadline!(c, t)
+            end
+        else
+            _h1_header_deadline!(c, t)
+        end
+        _h1p!(c, probe, _H1P_HDR_DL)
         head = try
-            _h1_read_head!(c, opts.limits)
+            v === :dl ? _h1_read_head_dl!(c, opts.limits, t) : _h1_read_head!(c, opts.limits)
         catch err
             _h1_timed_out(err) || rethrow()
             _h1_write_error!(c, 408)
@@ -427,8 +525,21 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             _h1_write_error!(c, head.status)
             return nothing
         end
-        keep = _h1_request!(s, c, head)
-        _h1_clear_deadlines!(c, t)
+        _h1p!(c, probe, _H1P_HEAD)
+        keep = _h1_request!(s, c, head, probe)
+        if v === :main || v === :move
+            _h1_clear_deadlines!(c, t)
+        elseif v === :dl
+            # Only a write deadline can be left for a later write to observe: every read re-arms.
+            if t.write_ns > 0
+                _h1_clear_deadlines!(c, t)
+                c.dl_rd = 0
+            end
+        else # :coarse: Reseau holds a deadline only when the read or write timeout put one there
+            (t.read_ns > 0 || t.write_ns > 0) && _h1_clear_deadlines!(c, t)
+        end
+        _h1p!(c, probe, _H1P_CLEAR)
+        _h1p_count!(probe)
         # A close the client did not ask to wait for (`Connection: close`, HTTP/1.0, a response that
         # closes): it may have pipelined more. A refusal has lingered already, and a peer that left
         # skips it (`quiet_close`).
@@ -449,7 +560,16 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             return nothing
         end
         _h1_shrink!(c)
-        _h1_idle_deadline!(c, t)
+        _h1p!(c, probe, _H1P_POST)
+        if v === :dl
+            ns = t.idle_ns > 0 ? t.idle_ns : t.read_ns
+            _h1_dl_set_read!(c, _h1_deadline_after(ns))
+        elseif v === :coarse && t.idle_ns > 0
+            _h1_coarse_set!(c, _h1_deadline_after(t.idle_ns))
+        else
+            _h1_idle_deadline!(c, t)
+        end
+        _h1p!(c, probe, _H1P_IDLE_DL)
         if c.lo > c.hi
             n = try
                 _h1_fill!(c, cap)
@@ -458,6 +578,7 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
                 return nothing
             end
             n <= 0 && return nothing
+            _h1p!(c, probe, _H1P_FILL)
         end
     end
 end
@@ -483,8 +604,9 @@ One accepted head, as the HTTP.jl-era `stream_handler` served it:
 Returns whether the connection stays open. With every cap off (`serve`'s default) step 1 and 2 are
 one branch each on an `Int64`, and nothing is allocated for them.
 """
-function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P}
+function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head, probe::Bool = false)::Bool where {P}
     opts = s.opts
+    v = c.variant
     started_ns = opts.handler_timeout_ns > 0 ? time_ns() : zero(UInt64)
     # Allocated BEFORE the slot is taken, so nothing stands between the acquire and the `try`.
     adm = _h1_capped(opts) ? _Admission(false, s.in_flight, s.upgraded, opts.max_upgraded_connections, false) :
@@ -497,7 +619,16 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         @atomic (adm::_Admission).held = true
     end
     try
-        _h1_body_deadline!(c, opts.timeouts)
+        if v === :dl
+            _h1_body_needs_read(c, head) && _h1_dl_set_read!(c, _h1_deadline_after(opts.timeouts.read_ns))
+        elseif v === :coarse
+            # The head's coarse deadline ends here; a read timeout keeps Reseau's exact one.
+            _h1_coarse_set!(c, Int64(0))
+            opts.timeouts.read_ns > 0 && _h1_body_deadline!(c, opts.timeouts)
+        else
+            _h1_body_deadline!(c, opts.timeouts)
+        end
+        _h1p!(c, probe, _H1P_PRE)
         # Every refusal below gives the slot back BEFORE it writes: the answer and the lingering close
         # after it (up to `Constants.H1_LINGER_NS`, #1027) hold no body, and under HTTP.jl's server (before #1021 step 9) the slot
         # is already free when HTTP.jl writes its 400 or 408 (the HTTP.jl-era `stream_handler`'s `finally` runs
@@ -520,6 +651,15 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
             return false
         end
         trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : nothing
+        _h1p!(c, probe, _H1P_BODY)
+        if v === :move
+            c.requests += 1
+            rtask = _h1_spawn(H1RawRequestTask{P}(s, c, head, body, trailers, adm, started_ns), :default)
+            _h1p!(c, probe, _H1P_SPAWN)
+            keep_m = fetch(rtask)::Bool
+            _h1p!(c, probe, _H1P_WAIT)
+            return keep_m
+        end
         req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
                                  head.major, head.minor, head.close)
         st = _state(req)
@@ -538,6 +678,14 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
             _arm_deadline!(req, peer, opts.shutting_down, started_ns + UInt64(opts.handler_timeout_ns)) :
             nothing
         c.requests += 1
+        _h1p!(c, probe, _H1P_BUILD)
+        if probe
+            rtask = _h1_spawn(H1RequestTask{P, typeof(req)}(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline, peer)), :default)
+            _h1p!(c, probe, _H1P_SPAWN)
+            keep_p = fetch(rtask)::Bool
+            _h1p!(c, probe, _H1P_WAIT)
+            return keep_p
+        end
         return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline, peer))
     finally
         adm === nothing || _release_request_slot!(adm)
