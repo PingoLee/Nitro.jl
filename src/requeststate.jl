@@ -155,81 +155,93 @@ Internal. An application reads and writes it through the accessors (`getuser`/`s
 
 Every field is concrete except the three noted `Any`, which hold the application's own values.
 """
-mutable struct RequestState
-    # ── The router (`_dispatch_resolved`, `_route_call`) ──
-    params           :: Union{Nothing, PathParams}         # was `:params`: the router's, still encoded
-    route            :: Union{Nothing, String}             # was `:route`: the matched pattern
-    route_resolution :: Union{Nothing, RouteResolution}    # was ROUTE_RESOLUTION_KEY (#80)
-    route_miss       :: Union{Nothing, Tuple{String,String}} # was ROUTE_MISS_KEY (#401)
-
+# bench/h1-conn-budget, item 4 (MEASUREMENT BRANCH ONLY): `RequestState` split hot/cold. The fields
+# most requests write stay in `RequestState`; the rest live in `RequestStateCold`, allocated on the
+# first write to any of them. `getproperty`/`setproperty!` forward, so every `st.field` site is
+# unchanged; a read of a cold field before any write answers its default from `_COLD_DEFAULT`
+# without allocating.
+mutable struct RequestStateCold
     # ── Per-request caches (#38, #539). `nothing` = not built yet ──
-    pathparams       :: Union{Nothing, Dict{String,String}}  # decoded `params`; never caches `nothing`
+    pathparams       :: Union{Nothing, Dict{String,String}}
     query            :: Union{Nothing, Dict{String,String}}
-    header_map       :: Union{Nothing, Dict{String,String}}  # lowercased names, for the `Header` extractor
+    header_map       :: Union{Nothing, Dict{String,String}}
     multipart        :: Union{Nothing, Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}}
     form             :: Union{Nothing, Dict{String,String}}
     files            :: Union{Nothing, Dict{String, Union{FormFile, Vector{FormFile}}}}
     post             :: Union{Nothing, Dict{String, Union{String, Vector{String}}}}
-    input            :: Union{Nothing, Dict{String,Any}}     # `payload(req)`
-    input_routed     :: Bool                                 # `input` was built after the router ran
-    # Any JSON value, `nothing` included (an absent or non-JSON body answers `nothing` and is cached
-    # as such), hence the flag. `Any` because a parse returns any JSON type; `getjson` returns it
-    # as-is, and Nitro's own readers narrow it with `isa` (`with_json_value`, `merge_request_input!`).
+    input            :: Union{Nothing, Dict{String,Any}}
+    input_routed     :: Bool
     json             :: Any
     json_cached      :: Bool
-
-    # ── The transport ──
-    ip               :: Union{Nothing, IPv4, IPv6}  # `setip!`: the client, or `ExtractIP`'s resolution
-    peer_ip          :: Union{Nothing, IPv4, IPv6}  # the socket peer `ExtractIP` saw first (#330)
-    peer             :: Union{Nothing, _H1Peer}     # was _H1_CONN_KEY: the loop's connection (#1021)
-    admission        :: Union{Nothing, _Admission}  # was _ADMISSION_KEY: the WebSocket budget (#376)
-    cancel           :: Union{Nothing, CancelToken} # was REQUEST_CANCEL_STATE_KEY (#466, #661)
-    forwarded_proto  :: Union{Nothing, String}      # was REQUEST_FORWARDED_PROTO_KEY (#374)
-    ws_origins       :: Union{Nothing, WebSocketOriginPolicy}  # was REQUEST_WS_ORIGINS_KEY (#382)
-    ws_taken         :: Bool                        # was REQUEST_WS_TAKEN_KEY
-
-    # ── The app context (#31). `Any`: the payload passed to `serve(context = …)` is the
-    #    application's own type, wrapped in a `Context{T}`, or `missing` when there is none; read
-    #    through `getcontext(req, T)`, whose `::T` is the function barrier (nitro-core §7) ──
-    app_context      :: Any
-
-    # ── Authentication. `user` is `Any`: it is whatever the application's validator returned, read
-    #    back as-is by `getuser` and narrowed with `isa` by the guards (`_request_claims`).
-    #    `auth_claims` is `Any` for the same reason: a custom validator's `(user, claims)` pair
-    #    stores its claims as given; Nitro's readers narrow them (`isa Principal` in
-    #    `getprincipal`, `isa AbstractDict` in the claim guards) ──
-    user             :: Any
+    # ── The transport's optional slots ──
+    peer_ip          :: Union{Nothing, IPv4, IPv6}
+    admission        :: Union{Nothing, _Admission}
+    cancel           :: Union{Nothing, CancelToken}
+    forwarded_proto  :: Union{Nothing, String}
+    ws_origins       :: Union{Nothing, WebSocketOriginPolicy}
+    ws_taken         :: Bool
     auth_claims      :: Any
-
     # ── `SessionMiddleware` ──
     session          :: Union{Nothing, Dict{String,Any}}
     session_id       :: Union{Nothing, String}
-    session_new      :: Bool   # minted in this request, so not in the store yet
-    session_modified :: Bool   # `keep_session!`: save it even unchanged (#317)
-    session_auth_rehash :: Bool  # `rehash_session!`
-
+    session_new      :: Bool
+    session_modified :: Bool
+    session_auth_rehash :: Bool
     # ── `CSRFMiddleware` ──
-    csrf_token       :: Union{Nothing, String}   # the masked token a handler may embed (`getcsrftoken`)
-    csrf_raw         :: Union{Nothing, String}   # the client's verified raw token
-    csrf_binding     :: Union{Nothing, String}   # the session id that token is bound to, at entry
+    csrf_token       :: Union{Nothing, String}
+    csrf_raw         :: Union{Nothing, String}
+    csrf_binding     :: Union{Nothing, String}
     csrf_active      :: Bool
-    csrf_requested   :: Bool                     # `csrf_token!` was called: the response carries it
+    csrf_requested   :: Bool
     csrf_minted_here :: Bool
-
-    # ── The application's own values: `extensions(req)`, allocated on first use ──
+    # ── `extensions(req)` ──
     ext              :: Union{Nothing, Dict{Symbol,Any}}
 
-    RequestState() = new(
-        nothing, nothing, nothing, nothing,                                # router
-        nothing, nothing, nothing, nothing, nothing, nothing, nothing,     # caches
-        nothing, false, nothing, false,                                    # input, json
-        nothing, nothing, nothing, nothing, nothing, nothing, nothing, false,  # transport
-        _NO_APP_CONTEXT,
-        nothing, nothing,                                                  # user, claims
-        nothing, nothing, false, false, false,                             # session
-        nothing, nothing, nothing, false, false, false,                    # csrf
-        nothing)                                                           # ext
+    RequestStateCold() = new(
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, false, nothing, false,
+        nothing, nothing, nothing, nothing, nothing, false, nothing,
+        nothing, nothing, false, false, false,
+        nothing, nothing, nothing, false, false, false,
+        nothing)
 end
+
+mutable struct RequestState
+    params           :: Union{Nothing, PathParams}
+    route            :: Union{Nothing, String}
+    route_resolution :: Union{Nothing, RouteResolution}
+    route_miss       :: Union{Nothing, Tuple{String,String}}
+    ip               :: Union{Nothing, IPv4, IPv6}
+    peer             :: Union{Nothing, _H1Peer}
+    app_context      :: Any
+    user             :: Any
+    cold             :: Union{Nothing, RequestStateCold}
+
+    RequestState() = new(nothing, nothing, nothing, nothing, nothing, nothing, _NO_APP_CONTEXT, nothing, nothing)
+end
+
+# Read-only defaults for a cold field never written: never mutated (a write allocates the request's own).
+const _COLD_DEFAULT = RequestStateCold()
+
+@inline function Base.getproperty(s::RequestState, f::Symbol)
+    hasfield(RequestState, f) && return getfield(s, f)
+    c = getfield(s, :cold)
+    return c === nothing ? getfield(_COLD_DEFAULT, f) : getfield(c::RequestStateCold, f)
+end
+
+@inline function Base.setproperty!(s::RequestState, f::Symbol, v)
+    if hasfield(RequestState, f)
+        return setfield!(s, f, convert(fieldtype(RequestState, f), v))
+    end
+    c = getfield(s, :cold)
+    if c === nothing
+        c = RequestStateCold()
+        setfield!(s, :cold, c)
+    end
+    return setfield!(c::RequestStateCold, f, convert(fieldtype(RequestStateCold, f), v))
+end
+
+Base.propertynames(::RequestState, private::Bool = false) =
+    (filter(!=(:cold), fieldnames(RequestState))..., fieldnames(RequestStateCold)...)
 
 # The state is the request's, and it can hold a session or a token: never print it (the rule
 # `App`'s and `CancelToken`'s `show` follow).
