@@ -47,7 +47,7 @@ serve(app)
 
 ### Setting Cookies
 
-To set a cookie, use the `set_cookie!` function on an `HTTP.Response` object.
+To set a cookie, use the `set_cookie!` function on a `Response` object.
 
 ```julia
 set_cookie!(app, response, name, value; kwargs...)
@@ -56,7 +56,7 @@ set_cookie!(app, response, name, value; kwargs...)
 | Argument | Description | Default |
 |---|---|---|
 | `app` | The application whose cookie defaults apply | Required |
-| `response` | The `HTTP.Response` object to modify | Required |
+| `response` | The `Response` object to modify | Required |
 | `name` | Name of the cookie (String) | Required |
 | `value` | Value to store (String, Int, Bool) | Required |
 | `maxage` | Lifetime in seconds — also enforced on the server for an encrypted cookie | `nothing` (Session) |
@@ -76,7 +76,7 @@ set_cookie!(app, res, "cart", "item-17,item-42", encrypted=true, maxage=86400)
 
 ### Reading Cookies
 
-To read a cookie, use `get_cookie` with the `HTTP.Request`.
+To read a cookie, use `get_cookie` with the `Request`.
 
 ```julia
 value = get_cookie(app, request, name, default=nothing; encrypted)

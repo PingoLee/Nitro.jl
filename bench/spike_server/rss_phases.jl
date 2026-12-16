@@ -19,7 +19,7 @@ const MODE = get(ENV, "MODE", "serve")
 const PORT = parse(Int, get(ENV, "PORT", "18760"))
 MODE in ("serve", "h1") || error("MODE must be serve or h1, got $(MODE)")
 
-function sse(req::HTTP.Request)
+function sse(req::Request)
     q = HTTP.queryparams(HTTP.URI(req.target))
     rate = parse(Float64, get(q, "rate", "10"))
     n = parse(Int, get(q, "n", "300"))

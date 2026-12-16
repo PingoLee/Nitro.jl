@@ -1,4 +1,6 @@
 module SecurityHeadersMiddleware
+using ...Messages: Response
+using ...Types: Request
 
 using Dates
 using HTTP
@@ -186,9 +188,9 @@ end
 function (sh::SecurityHeaders)(handle::Function)
     frozen = sh.headers
 
-    return function(req::HTTP.Request)
+    return function(req::Request)
         # Everything was disabled: pass the response through rather than rebuilding it to add
-        # nothing, since `add_response_headers` allocates a new `HTTP.Response` on every call.
+        # nothing, since `add_response_headers` allocates a new `Response` on every call.
         # Decided per request, not by returning `handle` itself, so this layer has one type
         # whatever its headers: `setupmiddleware` installs an empty one when
         # `serve(security_headers = …)` is not given, and the pipeline's type must not depend
@@ -197,13 +199,13 @@ function (sh::SecurityHeaders)(handle::Function)
         resp = handle(req)
         # Only a response has headers to add. Anything else (a raw handler value under
         # `serialize = false`, reaching a router's own `SecurityHeaders()`) passes through untouched.
-        resp isa HTTP.Response || return resp
-        # At its concrete body type, so every call below is static (`Types.with_response`).
-        return Types.with_response(_with_security_headers, resp, frozen)
+        resp isa Response || return resp
+        # `Response` is one concrete type (#1049 step 5b), so every call below is static.
+        return _with_security_headers(resp, frozen)
     end
 end
 
-function _with_security_headers(resp::HTTP.Response, frozen::Vector{Pair{String,String}})
+function _with_security_headers(resp::Response, frozen::Vector{Pair{String,String}})
     # A NEW response, never a mutation of the one the inner layer returned. That response may be a
     # shared module-level `const` (an auth rejection, a cached error), and Nitro serves every
     # request on its own thread -- so `setheader` here would both leak these headers across

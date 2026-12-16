@@ -11,34 +11,34 @@ validate_token(token) = token == good_token ? Dict(:id => 1, :name => "TestUser"
 @testset "BearerAuth unit tests (direct middleware calls)" begin
     # Build middleware around a simple handler that returns 200
     mw = BearerAuth(validate_token)
-    handler = mw(req->HTTP.Response(200, "ok"))
+    handler = mw(req->Response(200, "ok"))
 
     # Case A: header == "Bearer " (exactly the scheme + single space) -> nothing follows the scheme -> invalid
-    reqA = HTTP.Request("GET", "/")
-    HTTP.setheader(reqA, "Authorization" => "Bearer ")
+    reqA = Request("GET", "/")
+    Nitro.setheader!(reqA, "Authorization" => "Bearer ")
     resA = handler(reqA)
-    @test isa(resA, HTTP.Response)
+    @test isa(resA, Response)
     @test resA.status == 401
 
     # Case B: header == "Bearer  " (scheme + two spaces) -> token portion is whitespace, stripped to empty -> invalid
-    reqB = HTTP.Request("GET", "/")
-    HTTP.setheader(reqB, "Authorization" => "Bearer  ")
+    reqB = Request("GET", "/")
+    Nitro.setheader!(reqB, "Authorization" => "Bearer  ")
     resB = handler(reqB)
-    @test isa(resB, HTTP.Response)
+    @test isa(resB, Response)
     @test resB.status == 401
 
     # Case C: valid token but invalid (validator returns nothing) -> EXPIRED_TOKEN (401)
-    reqC = HTTP.Request("GET", "/")
-    HTTP.setheader(reqC, "Authorization" => "Bearer badtoken")
+    reqC = Request("GET", "/")
+    Nitro.setheader!(reqC, "Authorization" => "Bearer badtoken")
     resC = handler(reqC)
-    @test isa(resC, HTTP.Response)
+    @test isa(resC, Response)
     @test resC.status == 401
 
     # Case D: valid token -> handler should be invoked and return 200
-    reqD = HTTP.Request("GET", "/")
-    HTTP.setheader(reqD, "Authorization" => "Bearer $good_token")
+    reqD = Request("GET", "/")
+    Nitro.setheader!(reqD, "Authorization" => "Bearer $good_token")
     resD = handler(reqD)
-    @test isa(resD, HTTP.Response)
+    @test isa(resD, Response)
     @test resD.status == 200
     @test text(resD) == "ok"
 end
@@ -49,7 +49,7 @@ urlpatterns("/auth",
     path("/protected", function(req)
         # Return user info from context
         user = getuser(req)
-        return HTTP.Response(200, "Hello, $(user[:name])!")
+        return Response(200, "Hello, $(user[:name])!")
     end, method="GET", middleware=[BearerAuth(validate_token)]),
 )
 
@@ -78,7 +78,7 @@ serve(port=port, host=HOST, async=true, show_errors=false, show_banner=false, ac
 
     r = HTTP.get("$localhost/auth/protected"; headers=Dict("Authorization" => "Bearer $good_token"))
     @test r.status == 200
-    @test text(r) == "Hello, TestUser!"
+    @test text(from_http(r)) == "Hello, TestUser!"
 end
 
 @testset "Reused const error Response survives repeated requests (HTTP.jl footgun guard)" begin
@@ -93,59 +93,59 @@ end
         r = HTTP.get("$localhost/auth/protected";
                      headers=Dict("Authorization" => "Bearer badtoken"), status_exception=false)
         @test r.status == 401
-        @test text(r) == "Unauthorized: Invalid or expired token"     # const EXPIRED_TOKEN
+        @test text(from_http(r)) == "Unauthorized: Invalid or expired token"     # const EXPIRED_TOKEN
     end
     for _ in 1:4
         r = HTTP.get("$localhost/auth/protected"; status_exception=false)
         @test r.status == 401
-        @test text(r) == "Unauthorized: Missing or invalid Authorization header"  # const INVALID_HEADER
+        @test text(from_http(r)) == "Unauthorized: Missing or invalid Authorization header"  # const INVALID_HEADER
     end
 end
 
 @testset "CookieAuthMiddleware unit tests" begin
     # Build middleware
     mw = CookieAuthMiddleware(validate_token, cookie_name="my_auth_cookie")
-    handler = mw(req->HTTP.Response(200, "ok"))
+    handler = mw(req->Response(200, "ok"))
     secret = "auth-secret-0123456789abcdefghijklmnop"
     encrypted_mw = CookieAuthMiddleware(validate_token, cookie_name="my_auth_cookie", secret_key=secret)
-    encrypted_handler = encrypted_mw(req->HTTP.Response(200, "ok"))
+    encrypted_handler = encrypted_mw(req->Response(200, "ok"))
 
     # Case A: Missing cookie
-    reqA = HTTP.Request("GET", "/")
+    reqA = Request("GET", "/")
     resA = handler(reqA)
     @test resA.status == 401
     @test contains(text(resA), "Missing or invalid authentication cookie")
 
     # Case B: Invalid token (validator returns nothing)
-    reqB = HTTP.Request("GET", "/")
-    HTTP.setheader(reqB, "Cookie" => "my_auth_cookie=badtoken")
+    reqB = Request("GET", "/")
+    Nitro.setheader!(reqB, "Cookie" => "my_auth_cookie=badtoken")
     resB = handler(reqB)
     @test resB.status == 401
     @test contains(text(resB), "Invalid or expired token")
 
     # Case C: Valid token
-    reqC = HTTP.Request("GET", "/")
-    HTTP.setheader(reqC, "Cookie" => "my_auth_cookie=$good_token")
+    reqC = Request("GET", "/")
+    Nitro.setheader!(reqC, "Cookie" => "my_auth_cookie=$good_token")
     resC = handler(reqC)
     @test resC.status == 200
     @test text(resC) == "ok"
     @test Nitro.Core._state(reqC).user[:name] == "TestUser"
 
     # Case D: Valid encrypted cookie
-    login_res = HTTP.Response(200)
+    login_res = Response(200)
     set_cookie!(login_res, "my_auth_cookie", good_token, encrypted=true, secret_key=secret)
-    reqD = HTTP.Request("GET", "/")
-    HTTP.setheader(reqD, "Cookie" => HTTP.header(login_res, "Set-Cookie"))
+    reqD = Request("GET", "/")
+    Nitro.setheader!(reqD, "Cookie" => Nitro.header(login_res, "Set-Cookie"))
     resD = encrypted_handler(reqD)
     @test resD.status == 200
     @test text(resD) == "ok"
     @test Nitro.Core._state(reqD).user[:name] == "TestUser"
 
     # Case E: Invalid encrypted cookie should be rejected as unauthorized, not raise
-    wrong_res = HTTP.Response(200)
+    wrong_res = Response(200)
     set_cookie!(wrong_res, "my_auth_cookie", good_token, encrypted=true, secret_key="wrong-secret-0123456789abcdefghijklmnop")
-    reqE = HTTP.Request("GET", "/")
-    HTTP.setheader(reqE, "Cookie" => HTTP.header(wrong_res, "Set-Cookie"))
+    reqE = Request("GET", "/")
+    Nitro.setheader!(reqE, "Cookie" => Nitro.header(wrong_res, "Set-Cookie"))
     resE = encrypted_handler(reqE)
     @test resE.status == 401
     @test contains(text(resE), "Missing or invalid authentication cookie")
@@ -153,9 +153,9 @@ end
     # Case F (error contract regression): a THROWING validator (e.g. jwt_validator on an
     # expired/malformed token) must be a clean 401, never an unhandled exception → 500.
     throwing_mw = CookieAuthMiddleware(_ -> error("boom"), cookie_name="my_auth_cookie")
-    throwing_handler = throwing_mw(req->HTTP.Response(200, "ok"))
-    reqF = HTTP.Request("GET", "/")
-    HTTP.setheader(reqF, "Cookie" => "my_auth_cookie=whatever")
+    throwing_handler = throwing_mw(req->Response(200, "ok"))
+    reqF = Request("GET", "/")
+    Nitro.setheader!(reqF, "Cookie" => "my_auth_cookie=whatever")
     resF = throwing_handler(reqF)
     @test resF.status == 401
     @test contains(text(resF), "Invalid or expired token")
@@ -163,9 +163,9 @@ end
     # Case G: a (user, claims) tuple return populates both context slots (same contract
     # as BearerAuth).
     tuple_mw = CookieAuthMiddleware(token -> (Dict("uid" => 1), Dict("sub" => "1")), cookie_name="my_auth_cookie")
-    tuple_handler = tuple_mw(req->HTTP.Response(200, "ok"))
-    reqG = HTTP.Request("GET", "/")
-    HTTP.setheader(reqG, "Cookie" => "my_auth_cookie=$good_token")
+    tuple_handler = tuple_mw(req->Response(200, "ok"))
+    reqG = Request("GET", "/")
+    Nitro.setheader!(reqG, "Cookie" => "my_auth_cookie=$good_token")
     @test tuple_handler(reqG).status == 200
     @test Nitro.Core._state(reqG).user == Dict("uid" => 1)
     @test Nitro.Core._state(reqG).auth_claims == Dict("sub" => "1")
@@ -174,9 +174,9 @@ end
     # BearerAuth).
     seen_req = Ref{Any}(nothing)
     twoarg_mw = CookieAuthMiddleware((token, req) -> (seen_req[] = req; Dict("uid" => 2)), cookie_name="my_auth_cookie")
-    twoarg_handler = twoarg_mw(req->HTTP.Response(200, "ok"))
-    reqH = HTTP.Request("GET", "/")
-    HTTP.setheader(reqH, "Cookie" => "my_auth_cookie=$good_token")
+    twoarg_handler = twoarg_mw(req->Response(200, "ok"))
+    reqH = Request("GET", "/")
+    Nitro.setheader!(reqH, "Cookie" => "my_auth_cookie=$good_token")
     @test twoarg_handler(reqH).status == 200
     @test seen_req[] === reqH
 
@@ -184,9 +184,9 @@ end
     # with a nil user. This matches `jwt_validator`, which maps a `user_validator`
     # returning nothing to a 401 rather than to a `(nothing, principal)` tuple.
     nil_user_mw = CookieAuthMiddleware(token -> (nothing, Dict("sub" => "1")), cookie_name="my_auth_cookie")
-    nil_user_handler = nil_user_mw(req->HTTP.Response(200, "ok"))
-    reqI = HTTP.Request("GET", "/")
-    HTTP.setheader(reqI, "Cookie" => "my_auth_cookie=$good_token")
+    nil_user_handler = nil_user_mw(req->Response(200, "ok"))
+    reqI = Request("GET", "/")
+    Nitro.setheader!(reqI, "Cookie" => "my_auth_cookie=$good_token")
     resI = nil_user_handler(reqI)
     @test resI.status == 401
     @test contains(text(resI), "Invalid or expired token")
@@ -222,16 +222,16 @@ using Nitro
 const UNRECOVERABLE = (InterruptException(), StackOverflowError(), OutOfMemoryError())
 
 @testset "BearerAuth propagates $(typeof(ex))" for ex in UNRECOVERABLE
-    handler = BearerAuth(_ -> throw(ex))(req -> HTTP.Response(200, "ok"))
-    req = HTTP.Request("GET", "/")
-    HTTP.setheader(req, "Authorization" => "Bearer whatever")
+    handler = BearerAuth(_ -> throw(ex))(req -> Response(200, "ok"))
+    req = Request("GET", "/")
+    Nitro.setheader!(req, "Authorization" => "Bearer whatever")
     @test_throws typeof(ex) handler(req)
 end
 
 @testset "CookieAuthMiddleware propagates $(typeof(ex))" for ex in UNRECOVERABLE
-    handler = CookieAuthMiddleware(_ -> throw(ex), cookie_name="my_auth_cookie")(req -> HTTP.Response(200, "ok"))
-    req = HTTP.Request("GET", "/")
-    HTTP.setheader(req, "Cookie" => "my_auth_cookie=whatever")
+    handler = CookieAuthMiddleware(_ -> throw(ex), cookie_name="my_auth_cookie")(req -> Response(200, "ok"))
+    req = Request("GET", "/")
+    Nitro.setheader!(req, "Cookie" => "my_auth_cookie=whatever")
     @test_throws typeof(ex) handler(req)
 end
 
@@ -244,16 +244,16 @@ end
                     _ -> throw(ArgumentError("bad")),
                     _ -> throw(KeyError(:missing)),
                     _ -> throw(Nitro.Auth.AuthError("expired")))
-        bearer = BearerAuth(thrower)(req -> HTTP.Response(200, "ok"))
-        reqB = HTTP.Request("GET", "/")
-        HTTP.setheader(reqB, "Authorization" => "Bearer whatever")
+        bearer = BearerAuth(thrower)(req -> Response(200, "ok"))
+        reqB = Request("GET", "/")
+        Nitro.setheader!(reqB, "Authorization" => "Bearer whatever")
         resB = bearer(reqB)
         @test resB.status == 401
         @test contains(text(resB), "Invalid or expired token")
 
-        cookie = CookieAuthMiddleware(thrower, cookie_name="my_auth_cookie")(req -> HTTP.Response(200, "ok"))
-        reqC = HTTP.Request("GET", "/")
-        HTTP.setheader(reqC, "Cookie" => "my_auth_cookie=whatever")
+        cookie = CookieAuthMiddleware(thrower, cookie_name="my_auth_cookie")(req -> Response(200, "ok"))
+        reqC = Request("GET", "/")
+        Nitro.setheader!(reqC, "Cookie" => "my_auth_cookie=whatever")
         resC = cookie(reqC)
         @test resC.status == 401
         @test contains(text(resC), "Invalid or expired token")
@@ -262,9 +262,9 @@ end
 
 # A validator that succeeds is untouched by any of this.
 @testset "a working validator is unaffected" begin
-    handler = BearerAuth(t -> Dict(:id => 1))(req -> HTTP.Response(200, "ok"))
-    req = HTTP.Request("GET", "/")
-    HTTP.setheader(req, "Authorization" => "Bearer good")
+    handler = BearerAuth(t -> Dict(:id => 1))(req -> Response(200, "ok"))
+    req = Request("GET", "/")
+    Nitro.setheader!(req, "Authorization" => "Bearer good")
     @test handler(req).status == 200
     @test Nitro.Core._state(req).user == Dict(:id => 1)
 end
@@ -288,11 +288,11 @@ oversized = sign(string(raw64(JSON.json(Dict("alg" => "HS256", "typ" => "JWT", "
 control = Nitro.Auth.encode_jwt(Dict("sub" => "1"), key; expires_in = 60)
 @test ncodeunits(first(split(oversized, '.'))) > 1024
 
-ok(req) = HTTP.Response(200, "ok")
+ok(req) = Response(200, "ok")
 bearer = BearerAuth(Nitro.Auth.jwt_validator(key))(ok)
 cookie = CookieAuthMiddleware(Nitro.Auth.jwt_validator(key))(ok)
-via_bearer(tok) = bearer(HTTP.Request("GET", "/", ["Authorization" => "Bearer " * tok])).status
-via_cookie(tok) = cookie(HTTP.Request("GET", "/", ["Cookie" => "auth_token=" * tok])).status
+via_bearer(tok) = bearer(Request("GET", "/", ["Authorization" => "Bearer " * tok])).status
+via_cookie(tok) = cookie(Request("GET", "/", ["Cookie" => "auth_token=" * tok])).status
 
 @test via_bearer(control) == 200
 @test via_cookie(control) == 200
@@ -310,7 +310,7 @@ end
 using HTTP
 using Nitro
 
-session_cookie(r) = match(r"nitro_session=([^;]+)", HTTP.header(r, "Set-Cookie"))[1]
+session_cookie(r) = match(r"nitro_session=([^;]+)", Nitro.header(r, "Set-Cookie"))[1]
 
 app = App(mod = @__MODULE__)
 store = MemoryStore()
@@ -324,22 +324,22 @@ urlpatterns(app, "",
     path("/touch", req -> (Nitro.Core._state(req).session_modified = true; "touched")),
     path("/api/me", req -> repr(getuser(req)); middleware = [session_auth]))
 mw = [SessionMiddleware(store = store, secure = false)]
-get_with(target, sid) = internalrequest(app, HTTP.Request("GET", target, ["Cookie" => "nitro_session=$sid"]); middleware = mw)
+get_with(target, sid) = internalrequest(app, Request("GET", target, ["Cookie" => "nitro_session=$sid"]); middleware = mw)
 
 @testset "an anonymous cart session is a 401, not the cart as a user" begin
-    sid = session_cookie(internalrequest(app, HTTP.Request("GET", "/cart/add"); middleware = mw))
+    sid = session_cookie(internalrequest(app, Request("GET", "/cart/add"); middleware = mw))
     r = get_with("/api/me", sid)
     @test r.status == 401
     @test contains(text(r), "Invalid or expired token")
 end
 
 @testset "an empty anonymous session is a 401" begin
-    sid = session_cookie(internalrequest(app, HTTP.Request("GET", "/touch"); middleware = mw))
+    sid = session_cookie(internalrequest(app, Request("GET", "/touch"); middleware = mw))
     @test get_with("/api/me", sid).status == 401
 end
 
 @testset "a logged-in session authenticates as the stored id" begin
-    sid = session_cookie(internalrequest(app, HTTP.Request("GET", "/login"); middleware = mw))
+    sid = session_cookie(internalrequest(app, Request("GET", "/login"); middleware = mw))
     r = get_with("/api/me", sid)
     @test r.status == 200
     @test text(r) == "42"
@@ -359,14 +359,14 @@ using Nitro
 
 const NON_IDENTITIES = (false, true, "", missing, Dict{String,Any}(), Principal(Dict{String,Any}()))
 
-bearer_req() = HTTP.Request("GET", "/", ["Authorization" => "Bearer whatever"])
-cookie_req() = HTTP.Request("GET", "/", ["Cookie" => "auth_token=whatever"])
+bearer_req() = Request("GET", "/", ["Authorization" => "Bearer whatever"])
+cookie_req() = Request("GET", "/", ["Cookie" => "auth_token=whatever"])
 
 @testset "$(repr(bogus)) is a 401, alone or as the user half of a tuple" for bogus in NON_IDENTITIES
     for (mw, mkreq) in ((BearerAuth, bearer_req), (CookieAuthMiddleware, cookie_req))
         for returned in (bogus, (bogus, Dict("sub" => "1")))
             ran = Ref(false)
-            handler = mw(_ -> returned)(req -> (ran[] = true; HTTP.Response(200, "ok")))
+            handler = mw(_ -> returned)(req -> (ran[] = true; Response(200, "ok")))
             req = mkreq()
             res = handler(req)
             @test res.status == 401
@@ -381,7 +381,7 @@ end
 @testset "0, a string id, an id-less Principal and a claim-less signer are still identities" begin
     for real in (0, "alice", Principal(Dict{String,Any}("action" => "sync")),
                  Principal(Dict{String,Any}(); id = "service-a", kid = "service-a", source = :kid))
-        handler = BearerAuth(_ -> real)(req -> HTTP.Response(200, "ok"))
+        handler = BearerAuth(_ -> real)(req -> Response(200, "ok"))
         req = bearer_req()
         @test handler(req).status == 200
         @test Nitro.Core._state(req).user == real
@@ -395,15 +395,15 @@ end
         path("/pred", req -> "user = $(repr(getuser(req)))"; middleware = [BearerAuth(t -> t == "s3cr3t")]),
         path("/named", req -> "user = $(repr(getuser(req)))";
              middleware = [BearerAuth(t -> t == "s3cr3t" ? "api-client" : nothing)]))
-    wrong = internalrequest(app, HTTP.Request("GET", "/pred", ["Authorization" => "Bearer WRONG"]))
+    wrong = internalrequest(app, Request("GET", "/pred", ["Authorization" => "Bearer WRONG"]))
     @test wrong.status == 401
     # The predicate authenticates nobody, the right key included — that is the contract.
-    @test internalrequest(app, HTTP.Request("GET", "/pred", ["Authorization" => "Bearer s3cr3t"])).status == 401
+    @test internalrequest(app, Request("GET", "/pred", ["Authorization" => "Bearer s3cr3t"])).status == 401
     # Naming the caller is the fix the docs give.
-    named = internalrequest(app, HTTP.Request("GET", "/named", ["Authorization" => "Bearer s3cr3t"]))
+    named = internalrequest(app, Request("GET", "/named", ["Authorization" => "Bearer s3cr3t"]))
     @test named.status == 200
     @test text(named) == "user = \"api-client\""
-    @test internalrequest(app, HTTP.Request("GET", "/named", ["Authorization" => "Bearer WRONG"])).status == 401
+    @test internalrequest(app, Request("GET", "/named", ["Authorization" => "Bearer WRONG"])).status == 401
 end
 
 end
@@ -417,8 +417,8 @@ using Nitro
 # backtrace, once per request, for anyone.
 seen = String[]
 validator(token) = (push!(seen, token); token == "ключ" ? Dict("sub" => "u") : nothing)
-handler = BearerAuth(validator)(req -> HTTP.Response(200, "ok"))
-call(value) = handler(HTTP.Request("GET", "/", ["Authorization" => value]))
+handler = BearerAuth(validator)(req -> Response(200, "ok"))
+call(value) = handler(Request("GET", "/", ["Authorization" => value]))
 
 @test call("Bearer éé").status == 401
 @test call("Bearer abcé").status == 401            # ends in a multibyte character
@@ -428,12 +428,12 @@ call(value) = handler(HTTP.Request("GET", "/", ["Authorization" => value]))
 
 # A non-ASCII scheme, configured by the app.
 handler2 = BearerAuth(t -> t == "tok" ? Dict("sub" => "u") : nothing; scheme = "Tökén")(
-    req -> HTTP.Response(200, "ok"))
-@test handler2(HTTP.Request("GET", "/", ["Authorization" => "Tökén tok"])).status == 200
-@test handler2(HTTP.Request("GET", "/", ["Authorization" => "Tökén ü"])).status == 401
+    req -> Response(200, "ok"))
+@test handler2(Request("GET", "/", ["Authorization" => "Tökén tok"])).status == 200
+@test handler2(Request("GET", "/", ["Authorization" => "Tökén ü"])).status == 401
 
 # `extract_auth_token` had the same character/byte mix-up (latent for an ASCII scheme).
-req = HTTP.Request("GET", "/", ["Authorization" => "Tökén ключ"])
+req = Request("GET", "/", ["Authorization" => "Tökén ключ"])
 @test Nitro.Auth.extract_auth_token(req; scheme = "Tökén", cookie_name = nothing) == "ключ"
 end
 
@@ -447,9 +447,9 @@ using Nitro
 # already read it as a bearer credential. All three now share one parser.
 seen = String[]
 validator(token) = (push!(seen, token); token == "x" ? Dict("sub" => "u") : nothing)
-handler = BearerAuth(validator)(req -> HTTP.Response(200, "ok"))
-call(value) = handler(HTTP.Request("GET", "/", ["Authorization" => value]))
-extract(value) = Nitro.Auth.extract_auth_token(HTTP.Request("GET", "/", ["Authorization" => value]))
+handler = BearerAuth(validator)(req -> Response(200, "ok"))
+call(value) = handler(Request("GET", "/", ["Authorization" => value]))
+extract(value) = Nitro.Auth.extract_auth_token(Request("GET", "/", ["Authorization" => value]))
 
 @testset "any case, SP or HTAB" begin
     for value in ("bearer x", "BEARER x", "bEaReR x", "Bearer\tx", "BEARER\tx", "bearer \t x",
@@ -469,13 +469,13 @@ end
 
 @testset "only ASCII letters fold" begin
     # `K` (U+212A KELVIN SIGN) lowercases to `k` under Unicode rules; it must not spell a scheme.
-    kh = BearerAuth(t -> t == "x" ? "u" : nothing; scheme = "Key")(req -> HTTP.Response(200, "ok"))
-    @test kh(HTTP.Request("GET", "/", ["Authorization" => "Key x"])).status == 401
-    @test kh(HTTP.Request("GET", "/", ["Authorization" => "KEY x"])).status == 200
+    kh = BearerAuth(t -> t == "x" ? "u" : nothing; scheme = "Key")(req -> Response(200, "ok"))
+    @test kh(Request("GET", "/", ["Authorization" => "Key x"])).status == 401
+    @test kh(Request("GET", "/", ["Authorization" => "KEY x"])).status == 200
     # A configured non-ASCII scheme matches its own bytes exactly, case-folding only the ASCII.
-    th = BearerAuth(t -> t == "x" ? "u" : nothing; scheme = "Tökén")(req -> HTTP.Response(200, "ok"))
-    @test th(HTTP.Request("GET", "/", ["Authorization" => "TöKéN x"])).status == 200
-    @test th(HTTP.Request("GET", "/", ["Authorization" => "TÖkén x"])).status == 401
+    th = BearerAuth(t -> t == "x" ? "u" : nothing; scheme = "Tökén")(req -> Response(200, "ok"))
+    @test th(Request("GET", "/", ["Authorization" => "TöKéN x"])).status == 200
+    @test th(Request("GET", "/", ["Authorization" => "TÖkén x"])).status == 401
 end
 
 @testset "malformed UTF-8 is a 401 or the validator's call, never a 500" begin
@@ -496,7 +496,7 @@ end
     urlpatterns(app, "",
         path("/api", req -> "user = $(getuser(req)["sub"])"; method = "POST",
              middleware = [CSRFMiddleware(repeat("k", 64)), BearerAuth(validator)]))
-    post(value) = internalrequest(app, HTTP.Request("POST", "/api", ["Authorization" => value]))
+    post(value) = internalrequest(app, Request("POST", "/api", ["Authorization" => value]))
     for value in ("Bearer x", "bearer x", "BEARER\tx")
         res = post(value)
         @test res.status == 200
@@ -515,20 +515,20 @@ using Nitro
 # The auth cookie is an AMBIENT credential: a browser attaches it to a cross-site request
 # too. The helper used to fall back to `auth_token` by default, so a "bearer-only" API
 # built on it quietly accepted the cookie -- and with it, CSRF. It now matches `BearerAuth`.
-cookie_only = HTTP.Request("GET", "/", ["Cookie" => "auth_token=from-cookie"])
+cookie_only = Request("GET", "/", ["Cookie" => "auth_token=from-cookie"])
 @test Nitro.Auth.extract_auth_token(cookie_only) === nothing
 @test Nitro.Auth.extract_auth_token(cookie_only; cookie_name = "auth_token") == "from-cookie"
 @test Nitro.Auth.extract_auth_token(cookie_only; cookie_name = "other") === nothing
 
 # The header still wins when both are present, with or without the opt-in.
-both = HTTP.Request("GET", "/", ["Authorization" => "Bearer from-header", "Cookie" => "auth_token=from-cookie"])
+both = Request("GET", "/", ["Authorization" => "Bearer from-header", "Cookie" => "auth_token=from-cookie"])
 @test Nitro.Auth.extract_auth_token(both) == "from-header"
 @test Nitro.Auth.extract_auth_token(both; cookie_name = "auth_token") == "from-header"
 
 # A statement of agreement, not a guard: BearerAuth did not change, so these two pass on the
 # old code too. The `=== nothing` line above is what fails without the fix. They pin that the
 # helper and the middleware agree -- neither reads a cookie unless given its name.
-accept_any = BearerAuth(t -> Dict("sub" => t))(req -> HTTP.Response(200, "ok"))
+accept_any = BearerAuth(t -> Dict("sub" => t))(req -> Response(200, "ok"))
 @test accept_any(cookie_only).status == 401
 @test accept_any(both).status == 200
 end
@@ -545,20 +545,20 @@ using Nitro
 const AM = Nitro.Core.Middleware.AuthMiddleware
 
 struct JsonDenial end
-(::JsonDenial)(req::HTTP.Request, reason::Symbol) = HTTP.Response(401, "{}")
+(::JsonDenial)(req::Request, reason::Symbol) = Response(401, "{}")
 
 # Records every reason it is called with, and answers with it so a test can read it back.
 function recorder()
     seen = Symbol[]
-    f = (req, reason) -> (push!(seen, reason); HTTP.Response(418, ["X-Reason" => String(reason)], "denied"))
+    f = (req, reason) -> (push!(seen, reason); Response(418, ["X-Reason" => String(reason)], "denied"))
     return f, seen
 end
-bearer(value) = HTTP.Request("GET", "/", ["Authorization" => value])
-cookie(value) = HTTP.Request("GET", "/", ["Cookie" => "auth_token=$value"])
+bearer(value) = Request("GET", "/", ["Authorization" => value])
+cookie(value) = Request("GET", "/", ["Cookie" => "auth_token=$value"])
 
 @testset "BearerAuth: each refusal is reported with its coarse reason" begin
     cases = (
-        ("no header",           HTTP.Request("GET", "/"),       _ -> "u",                  :missing_credentials),
+        ("no header",           Request("GET", "/"),       _ -> "u",                  :missing_credentials),
         ("another scheme",      bearer("Basic dXNlcg=="),       _ -> "u",                  :missing_credentials),
         ("empty credential",    bearer("Bearer "),              _ -> "u",                  :missing_credentials),
         ("validator: nothing",  bearer("Bearer t"),             _ -> nothing,              :invalid_credentials),
@@ -569,8 +569,8 @@ cookie(value) = HTTP.Request("GET", "/", ["Cookie" => "auth_token=$value"])
     for (label, req, validator, reason) in cases
         f, seen = recorder()
         ran = Ref(false)
-        res = BearerAuth(validator; unauthorized = f)(_ -> (ran[] = true; HTTP.Response(200)))(req)
-        @test (label, res.status, HTTP.header(res, "X-Reason"), seen) == (label, 418, String(reason), [reason])
+        res = BearerAuth(validator; unauthorized = f)(_ -> (ran[] = true; Response(200)))(req)
+        @test (label, res.status, Nitro.header(res, "X-Reason"), seen) == (label, 418, String(reason), [reason])
         @test (label, ran[]) == (label, false)
         @test !(Nitro.Core._state(req).user !== nothing)
     end
@@ -578,18 +578,18 @@ end
 
 @testset "CookieAuthMiddleware: missing / undecryptable cookie vs a refused one" begin
     secret = "auth-secret-0123456789abcdefghijklmnop"
-    other = HTTP.Response(200)
+    other = Response(200)
     set_cookie!(other, "auth_token", "t"; encrypted = true, secret_key = "wrong-secret-0123456789abcdefghijklmnop")
-    wrong_key = HTTP.Request("GET", "/", ["Cookie" => HTTP.header(other, "Set-Cookie")])
+    wrong_key = Request("GET", "/", ["Cookie" => Nitro.header(other, "Set-Cookie")])
 
     for (label, req, mw_kw, validator, reason) in (
-            ("no cookie",      HTTP.Request("GET", "/"), (;),                      _ -> "u",     :missing_credentials),
+            ("no cookie",      Request("GET", "/"), (;),                      _ -> "u",     :missing_credentials),
             ("empty cookie",   cookie(""),               (;),                      _ -> "u",     :missing_credentials),
             ("wrong key",      wrong_key,                (; secret_key = secret),  _ -> "u",     :missing_credentials),
             ("validator: nothing", cookie("t"),          (;),                      _ -> nothing, :invalid_credentials))
         f, seen = recorder()
         ran = Ref(false)
-        res = CookieAuthMiddleware(validator; unauthorized = f, mw_kw...)(_ -> (ran[] = true; HTTP.Response(200)))(req)
+        res = CookieAuthMiddleware(validator; unauthorized = f, mw_kw...)(_ -> (ran[] = true; Response(200)))(req)
         @test (label, res.status, seen, ran[]) == (label, 418, [reason], false)
     end
 end
@@ -597,25 +597,25 @@ end
 @testset "an admitted request never calls the factory" begin
     for (mw, req) in ((BearerAuth, bearer("Bearer t")), (CookieAuthMiddleware, cookie("t")))
         f, seen = recorder()
-        @test mw(_ -> "alice"; unauthorized = f)(_ -> HTTP.Response(200))(req).status == 200
+        @test mw(_ -> "alice"; unauthorized = f)(_ -> Response(200))(req).status == 200
         @test isempty(seen)
     end
 end
 
 @testset "without `unauthorized`, the responses are exactly today's consts" begin
-    ok = _ -> HTTP.Response(200)
-    @test BearerAuth(_ -> "u")(ok)(HTTP.Request("GET", "/")) === AM.INVALID_HEADER
+    ok = _ -> Response(200)
+    @test BearerAuth(_ -> "u")(ok)(Request("GET", "/")) === AM.INVALID_HEADER
     @test BearerAuth(_ -> nothing)(ok)(bearer("Bearer t")) === AM.EXPIRED_TOKEN
-    @test CookieAuthMiddleware(_ -> "u")(ok)(HTTP.Request("GET", "/")) === AM.MISSING_COOKIE
+    @test CookieAuthMiddleware(_ -> "u")(ok)(Request("GET", "/")) === AM.MISSING_COOKIE
     @test CookieAuthMiddleware(_ -> nothing)(ok)(cookie("t")) === AM.EXPIRED_TOKEN
 end
 
 @testset "a factory that returns no response fails closed" begin
     for bad in ((req, reason) -> nothing, (req, reason) -> Dict("error" => "Unauthorized"), (req, reason) -> 401)
         for (mw, req) in ((BearerAuth, bearer("Bearer t")), (CookieAuthMiddleware, cookie("t")),
-                          (BearerAuth, HTTP.Request("GET", "/")))
+                          (BearerAuth, Request("GET", "/")))
             ran = Ref(false)
-            handler = mw(_ -> nothing; unauthorized = bad)(_ -> (ran[] = true; HTTP.Response(200)))
+            handler = mw(_ -> nothing; unauthorized = bad)(_ -> (ran[] = true; Response(200)))
             @test_throws ArgumentError handler(req)
             @test !ran[]
         end
@@ -624,17 +624,17 @@ end
 
 @testset "the factory must take (req, reason) -- checked when the middleware is built" begin
     for mw in (BearerAuth, CookieAuthMiddleware)
-        @test_throws ArgumentError mw(_ -> "u"; unauthorized = req -> HTTP.Response(401))
-        @test_throws ArgumentError mw(_ -> "u"; unauthorized = HTTP.Response(401))
+        @test_throws ArgumentError mw(_ -> "u"; unauthorized = req -> Response(401))
+        @test_throws ArgumentError mw(_ -> "u"; unauthorized = Response(401))
         # A callable struct is fine; so is an untyped two-argument function.
-        @test mw(_ -> nothing; unauthorized = JsonDenial())(_ -> HTTP.Response(200))(cookie("t")).status == 401
-        @test mw(_ -> "u"; unauthorized = (req, _) -> HTTP.Response(401)) isa Function
+        @test mw(_ -> nothing; unauthorized = JsonDenial())(_ -> Response(200))(cookie("t")).status == 401
+        @test mw(_ -> "u"; unauthorized = (req, _) -> Response(401)) isa Function
     end
 end
 
 @testset "an unrecoverable validator error still propagates, past the factory (#254)" begin
     f, seen = recorder()
-    handler = BearerAuth(_ -> throw(InterruptException()); unauthorized = f)(_ -> HTTP.Response(200))
+    handler = BearerAuth(_ -> throw(InterruptException()); unauthorized = f)(_ -> Response(200))
     @test_throws InterruptException handler(bearer("Bearer t"))
     @test isempty(seen)
 end
@@ -646,13 +646,13 @@ end
     urlpatterns(app, "",
         path("/api", req -> "hi $(getuser(req))";
              middleware = [BearerAuth(t -> t == "k" ? "client" : nothing; unauthorized)]))
-    for req in (HTTP.Request("GET", "/api"), HTTP.Request("GET", "/api", ["Authorization" => "Bearer nope"]))
+    for req in (Request("GET", "/api"), Request("GET", "/api", ["Authorization" => "Bearer nope"]))
         res = internalrequest(app, req)
         @test res.status == 401
         @test text(res) == "{\"error\":\"Unauthorized\"}"
-        @test startswith(HTTP.header(res, "Content-Type"), "application/json")
+        @test startswith(Nitro.header(res, "Content-Type"), "application/json")
     end
-    @test text(internalrequest(app, HTTP.Request("GET", "/api", ["Authorization" => "Bearer k"]))) == "hi client"
+    @test text(internalrequest(app, Request("GET", "/api", ["Authorization" => "Bearer k"]))) == "hi client"
 end
 
 end
@@ -661,8 +661,8 @@ end
 using HTTP
 using Nitro
 
-bearer(t) = HTTP.Request("GET", "/", ["Authorization" => "Bearer $t"])
-ok = _ -> HTTP.Response(200)
+bearer(t) = Request("GET", "/", ["Authorization" => "Bearer $t"])
+ok = _ -> Response(200)
 
 @testset "one- and two-argument token validators get what they declare" begin
     for mw in (BearerAuth, CookieAuthMiddleware)
@@ -670,7 +670,7 @@ ok = _ -> HTTP.Response(200)
         one = mw(t -> (seen[] = (t,); "u"); cookie_name = "c")(ok)
         two = mw((t, r) -> (seen[] = (t, r); "u"); cookie_name = "c")(ok)
         for (handler, arity) in ((one, 1), (two, 2))
-            req = mw === BearerAuth ? bearer("tok") : HTTP.Request("GET", "/", ["Cookie" => "c=tok"])
+            req = mw === BearerAuth ? bearer("tok") : Request("GET", "/", ["Cookie" => "c=tok"])
             @test handler(req).status == 200
             @test (mw, length(seen[])) == (mw, arity)
             arity == 2 && @test seen[][2] === req
@@ -685,7 +685,7 @@ struct GrowingValidator <: Function end
 
 @testset "a two-argument method added after the first request is seen on the next" begin
     who = Ref{Any}(nothing)
-    handler = BearerAuth(GrowingValidator())(req -> (who[] = getuser(req); HTTP.Response(200)))
+    handler = BearerAuth(GrowingValidator())(req -> (who[] = getuser(req); Response(200)))
     @test handler(bearer("a")).status == 200
     @test who[] == "one:a"
     @eval (::GrowingValidator)(t, req) = "two:$t"
@@ -710,14 +710,14 @@ end
 # turned into a 401: the validator was never called, and nothing was logged (#627).
 @testset "a validator with a `where` clause is called, with the arity it declares (#627)" begin
     one_where = ((t::T) where {T<:AbstractString}) -> "one:$t"
-    two_where = ((t::T, r::R) where {T<:AbstractString, R}) -> "two:$t:$(r isa HTTP.Request)"
+    two_where = ((t::T, r::R) where {T<:AbstractString, R}) -> "two:$t:$(r isa Request)"
     @test !Nitro.Core.Util._has_two_arg_method(one_where)
     @test Nitro.Core.Util._has_two_arg_method(two_where)
     for mw in (BearerAuth, CookieAuthMiddleware), (validator, expected) in ((one_where, "one:tok"),
                                                                            (two_where, "two:tok:true"))
         who = Ref{Any}(nothing)
-        handler = mw(validator; cookie_name = "c")(req -> (who[] = getuser(req); HTTP.Response(200)))
-        req = mw === BearerAuth ? bearer("tok") : HTTP.Request("GET", "/", ["Cookie" => "c=tok"])
+        handler = mw(validator; cookie_name = "c")(req -> (who[] = getuser(req); Response(200)))
+        req = mw === BearerAuth ? bearer("tok") : Request("GET", "/", ["Cookie" => "c=tok"])
         @test (mw, handler(req).status) == (mw, 200)
         @test (mw, who[]) == (mw, expected)
     end
@@ -766,15 +766,15 @@ end
     @test_throws AuthError validator(refresh)
 
     reached = Ref(0)
-    inner = req -> (reached[] += 1; HTTP.Response(200, "ok"))
+    inner = req -> (reached[] += 1; Response(200, "ok"))
     function bearer(mw, token)
-        req = HTTP.Request("GET", "/drivers")
-        HTTP.setheader(req, "Authorization" => "Bearer $token")
+        req = Request("GET", "/drivers")
+        Nitro.setheader!(req, "Authorization" => "Bearer $token")
         return mw(inner)(req)
     end
     function cookie(mw, token)
-        req = HTTP.Request("GET", "/drivers")
-        HTTP.setheader(req, "Cookie" => "auth_token=$token")
+        req = Request("GET", "/drivers")
+        Nitro.setheader!(req, "Cookie" => "auth_token=$token")
         return mw(inner)(req)
     end
 

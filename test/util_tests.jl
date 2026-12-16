@@ -781,7 +781,7 @@ hdrs = ["Host" => "a.example", "User-Agent" => "probe/1.0", "Accept" => "*/*",
         "Sec-Fetch-Dest" => "empty", "Sec-Fetch-Mode" => "cors", "DNT" => "1",
         "sec-fetch-site" => "same-origin", "AUTHORIZATION" => "Bearer abc.def",
         "x-forwarded-for" => "203.0.113.7"]
-req = HTTP.Request("POST", "/", hdrs, "")
+req = Request("POST", "/", hdrs, "")
 
 @testset "names match ASCII case-insensitively, and nothing looser" begin
     @test U.header_name_isequal("Sec-Fetch-Site", "sec-fetch-site")
@@ -793,11 +793,11 @@ req = HTTP.Request("POST", "/", hdrs, "")
     @test COP._single_header(req, "Origin") === nothing
     @test CSRF._bearer_only(req)
     @test XIP._header_value(req, "X-Forwarded-For", true) == "203.0.113.7"
-    res = HTTP.Response(200, ["SET-COOKIE" => "csrftoken=v; Path=/"])
+    res = Response(200, ["SET-COOKIE" => "csrftoken=v; Path=/"])
     @test CSRF._response_sets_cookie(res, "csrftoken")
     @test !CSRF._response_sets_cookie(res, "csrf")             # a prefix of the name, not the name
-    @test !CSRF._response_sets_cookie(HTTP.Response(200, ["Set-Cookie" => "csrftoken"]), "csrftoken")
-    @test !CSRF._response_sets_cookie(HTTP.Response(200, ["X-Set-Cookie" => "csrftoken=v"]), "csrftoken")
+    @test !CSRF._response_sets_cookie(Response(200, ["Set-Cookie" => "csrftoken"]), "csrftoken")
+    @test !CSRF._response_sets_cookie(Response(200, ["X-Set-Cookie" => "csrftoken=v"]), "csrftoken")
 end
 
 @testset "ExtractIP's Forwarded tokens fold without lowercase" begin

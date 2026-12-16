@@ -1,4 +1,4 @@
-using Test, HTTP, Nitro, ReportKit
+using Test, Nitro, ReportKit
 using Nitro.Workers: InMemoryWorkerStore, uninstall!
 
 # Poll a report until it leaves PENDING/RUNNING, or give up after `timeout` seconds.
@@ -17,12 +17,12 @@ end
     register_jobs!(app)
     worker_startup(app; queues = ["reports"], store = InMemoryWorkerStore())
     # Tests stand in for the host's auth middleware with a header; a host must never trust one.
-    user_of(req) = (user = HTTP.header(req, "X-Test-User", ""); isempty(user) ? nothing : user)
+    user_of(req) = (user = Nitro.header(req, "X-Test-User", ""); isempty(user) ? nothing : user)
     urlpatterns(app, "", routes(app; queue = "reports", user_of))
 
-    submit(user, body) = internalrequest(app, HTTP.Request("POST", "/reports",
+    submit(user, body) = internalrequest(app, Request("POST", "/reports",
         ["Content-Type" => "application/json", "X-Test-User" => user], body))
-    status(user) = id -> internalrequest(app, HTTP.Request("GET", "/reports/$id", ["X-Test-User" => user]))
+    status(user) = id -> internalrequest(app, Request("GET", "/reports/$id", ["X-Test-User" => user]))
 
     try
         @testset "routes() returns definitions and registers nothing" begin
@@ -30,7 +30,7 @@ end
             @test defs isa Vector{RouteDefinition}
             @test sort([d.name for d in defs]) == ["jobs.status", "jobs.submit"]
             # Building them registered nothing: only the mount above is on the app.
-            @test internalrequest(app, HTTP.Request("POST", "/jobs")).status == 404
+            @test internalrequest(app, Request("POST", "/jobs")).status == 404
             @test url(app, "reports.status"; id = "0123456789abcdef") == "/reports/0123456789abcdef"
         end
 
@@ -64,7 +64,7 @@ end
 
         @testset "refusals" begin
             @test submit("", """{"title": "t"}""").status == 401
-            @test internalrequest(app, HTTP.Request("GET", "/reports/0123456789abcdef")).status == 401
+            @test internalrequest(app, Request("GET", "/reports/0123456789abcdef")).status == 401
             @test submit("alice", """{"rows": 5}""").status == 400              # no title
             @test submit("alice", """{"title": "t", "rows": 0}""").status == 400
         end
@@ -77,11 +77,11 @@ end
             worker_startup(failing; queues = ["reports"], store = InMemoryWorkerStore())
             urlpatterns(failing, "", routes(failing; queue = "reports", user_of))
             try
-                res = internalrequest(failing, HTTP.Request("POST", "/reports",
+                res = internalrequest(failing, Request("POST", "/reports",
                     ["Content-Type" => "application/json", "X-Test-User" => "alice"], """{"title": "t"}"""))
                 id = Nitro.json(res)["id"]
                 report = await_report(id -> internalrequest(failing,
-                    HTTP.Request("GET", "/reports/$id", ["X-Test-User" => "alice"])), id)
+                    Request("GET", "/reports/$id", ["X-Test-User" => "alice"])), id)
                 @test report["status"] == "FAILED"
                 @test report["error"] == "the report could not be built"
             finally
@@ -93,10 +93,10 @@ end
             # A host passing `getuser` where its auth middleware stores a dict there.
             dict_user = req -> Dict("id" => "alice")
             @test_throws "`user_of` must return a user id String" ReportKit.request_owner(
-                dict_user, HTTP.Request("GET", "/"))
+                dict_user, Request("GET", "/"))
             other = App(mod = ReportKit)
             urlpatterns(other, "", routes(other; queue = "reports", user_of = dict_user))
-            @test internalrequest(other, HTTP.Request("POST", "/reports",
+            @test internalrequest(other, Request("POST", "/reports",
                 ["Content-Type" => "application/json"], """{"title": "t"}""")).status == 500
         end
     finally

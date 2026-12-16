@@ -402,6 +402,26 @@ function _refuse_stream_route(httpmethod::String, arg_type::Type)::Nothing
     return nothing
 end
 
+# A handler typed on HTTP.jl's `Request` (#1049 step 5b, design decision 7). Nitro's request is its own
+# type since that step, so such a handler would never match: it is refused at registration, with the
+# replacement, rather than failing with a `MethodError` on its first request. Matched by the type's
+# name and its package's, so Nitro does not need HTTP.jl to recognise it. A refusal, not a shim.
+const _HTTP_REQUEST_REFUSED = "this handler's first argument is typed `HTTP.Request`, which Nitro no " *
+    "longer passes (#1049 step 5b): type it `Request` (`Nitro.Request`), or leave it untyped. See " *
+    "`Nitro.upgrade_guide()`, entry \"Nitro's own `Request`, `Response` and `Headers` replace HTTP.jl's\"."
+
+function _is_http_jl_request(@nospecialize(T))::Bool
+    T === Union{} && return false
+    U = Base.unwrap_unionall(T)
+    U isa DataType || return false
+    return nameof(U) === :Request && nameof(Base.moduleroot(parentmodule(U))) === :HTTP
+end
+
+function _refuse_http_request_handler(arg_type::Type)::Nothing
+    _is_http_jl_request(arg_type) && throw(ArgumentError(_HTTP_REQUEST_REFUSED))
+    return nothing
+end
+
 function register(ctx::App, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}(),
                   options::RouteOptions = RouteOptions())
     _refuse_stream_route(httpmethod, Union{})
@@ -430,11 +450,12 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
 
     arg_type = first_arg_type(method, httpmethod)
     _refuse_stream_route(httpmethod, arg_type)
+    _refuse_http_request_handler(arg_type)
     func_handle = select_handler(arg_type, has_ctx_kwarg, has_req_kwarg, has_path_params; no_args=no_args)
     parse_params = create_param_parser(ctx, func_details)
 
     if isempty(info.sig)
-        handle = function(req::HTTP.Request)
+        handle = function(req::Request)
             func_handle(req, func)
         end
     elseif any(p -> p.type <: Claims, info.sig)
@@ -447,7 +468,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
         # `format_response` and every middleware, the position the `catch_errors=true` path gave it.
         #
         # Only a route that binds a `Claims` pays for the `try`; nothing else throws an `AuthDenial`.
-        handle = function(req::HTTP.Request)
+        handle = function(req::Request)
             params = try
                 parse_params(req)
             catch e
@@ -458,7 +479,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
             func_handle(req, func; parameters=params)
         end
     else
-        handle = function(req::HTTP.Request)
+        handle = function(req::Request)
             params = parse_params(req)
             func_handle(req, func; parameters=params)
         end
@@ -526,7 +547,7 @@ end
 
 # A method miss like the router's own 405, so `route_missed` must say so (#401) -- the router
 # resolved `HEAD` to this leaf, so it never took the miss path that would have marked it.
-(h::RetiredHeadHandler)(req::HTTP.Request) =
+(h::RetiredHeadHandler)(req::Request) =
     (_mark_route_miss!(req); _method_not_allowed(h.router, h.misses, req))
 
 # A leaf Nitro registered: a `RouteEndpoint` (#718), alone or in a `DeclaredMethodHandler`, or the

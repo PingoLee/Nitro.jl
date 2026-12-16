@@ -1,30 +1,403 @@
-# `Messages`: Nitro's HTTP message vocabulary (#1049). Step 5a puts the **header verbs** here: `header`,
-# `headers`, `hasheader`, `setheader!`, `appendheader!` and `headercontains`, with methods on
-# today's `HTTP.Headers`, `HTTP.Request` and `HTTP.Response`. Step 5b adds Nitro's own `Request`,
-# `Response` and `Headers` here, and the verbs gain methods on them, so that step changes method
-# definitions, not the call sites.
+# `Messages`: Nitro's HTTP message types and their header verbs (#1049).
 #
-# The verbs are **public but not exported** (`Nitro.header(req, "Accept")`): names this generic
-# (`header`, `headers`) do not belong in every `using Nitro` namespace, where they would collide
-# with an application's own functions or variables. HTTP.jl makes its functions of the same names
-# public without exporting them, so `Nitro.header` reads like `HTTP.header` did.
+# Step 5b puts Nitro's own message types here, in place of HTTP.jl's:
 #
-# They answer exactly as HTTP.jl 2.16's functions of the same names do (`src/http_core.jl`, MIT,
-# notice in `LICENSE.md`), which stay the oracle: `test/header_verbs_tests.jl` holds the two to the
-# same answers over a header corpus. A name matches in any ASCII case, without allocating and
-# without lowercasing the caller's key.
+# - `Headers`, an ordered vector of name/value pairs. Duplicates are kept apart, names are stored as
+#   given (the parser gives them in canonical form), and every lookup folds ASCII case;
+# - the response bodies Nitro builds, and `ResponseBody`, their closed `Union` (not `Body`, the
+#   name of the request-body extractor);
+# - `Response`, one concrete type whose `body` is a `ResponseBody`;
+# - `AbstractRequest`, the declaration `Types.Request` subtypes. `Request` holds the request's
+#   `RequestState` as a field, and that type names the router's and the app's types, so `Request` is
+#   defined beside it in `Types`. The modules that load before `Types` (`Res`, `Util`) name a request
+#   as `AbstractRequest`, which has one concrete subtype: a method is still compiled for `Request`.
 #
-# Loaded before `Res`, so every module of Nitro can use them; it depends on nothing in Nitro.
+# The reference is Rust's `http` crate as axum uses it (#1049's design): a request and a response are
+# values; a response is built by the handler and rebuilt, never mutated, by middleware (nitro-core
+# §4). The body is one closed `Union` instead of axum's erased `Body`, because that is what a
+# trimmed image can dispatch on statically (`with_body`, src/routeendpoint.jl).
+#
+# The **header verbs** (step 5a) are `header`, `headers`, `hasheader`, `setheader!`, `appendheader!`
+# and `headercontains`. They are **public but not exported** (`Nitro.header(req, "Accept")`): names
+# this generic do not belong in every `using Nitro` namespace. They answer exactly as HTTP.jl 2.16's
+# functions of the same names do (`src/http_core.jl`, MIT, notice in `LICENSE.md`), which stay the
+# oracle: `test/header_verbs_tests.jl` holds the two to the same answers over a header corpus,
+# through the test converters (`test/.helpers/http_oracle.jl`). A name matches in any ASCII case,
+# without allocating and without lowercasing the caller's key.
+#
+# Loaded first among Nitro's modules (src/core.jl): `Errors` names `Response`, and every module
+# after it can import this one. It depends on nothing in Nitro.
 module Messages
 
-import HTTP
+export Headers, Response
+
+# ── Headers ───────────────────────────────────────────────────────────────────────────────────
+
+# The marker of the one constructor that adopts a vector as it is.
+struct _Adopt end
+
+"""
+    Nitro.Headers
+    Headers(items)
+    Headers(n::Integer)
+
+An HTTP message's headers: an ordered vector of `name => value` pairs, both `String`. A name may
+repeat (every `Set-Cookie` is its own entry), names are stored as spelled, and every lookup through
+the header verbs (`Nitro.header` & co.) folds ASCII case.
+
+`items` may be a vector, a dictionary or a tuple of pairs or 2-tuples. It is copied, and a header
+with the same name as the one before it is joined onto it, as `Nitro.appendheader!` joins one: the rule HTTP.jl's `Headers(items)` follows.
+`Headers(n)` is an empty collection with room for `n` headers.
+"""
+struct Headers <: AbstractVector{Pair{String,String}}
+    entries::Vector{Pair{String,String}}
+    Headers(entries::Vector{Pair{String,String}}, ::_Adopt) = new(entries)
+end
+
+Headers() = Headers(Pair{String,String}[], _Adopt())
+
+function Headers(hint::Integer)
+    hint < 0 && throw(ArgumentError("hint must be >= 0"))
+    h = Headers()
+    sizehint!(h.entries, Int(hint))
+    return h
+end
+
+Headers(h::Headers) = Headers(copy(h.entries), _Adopt())
+Headers(items::AbstractDict) = mkheaders(items)
+Headers(items::AbstractVector) = mkheaders(items)
+Headers(items::Tuple) = mkheaders(items)
+Headers(items::Union{Pair,Tuple}...) = mkheaders(items)
+
+Base.copy(h::Headers) = Headers(h)
+Base.IndexStyle(::Type{Headers}) = IndexLinear()
+Base.size(h::Headers) = (length(h.entries),)
+Base.length(h::Headers) = length(h.entries)
+Base.isempty(h::Headers) = isempty(h.entries)
+Base.empty!(h::Headers) = (empty!(h.entries); h)
+Base.iterate(h::Headers, state...) = iterate(h.entries, state...)
+Base.getindex(h::Headers, i::Int) = h.entries[i]
+Base.sizehint!(h::Headers, n::Integer) = (sizehint!(h.entries, n); h)
+
+@inline _pair(key, value)::Pair{String,String} = String(key) => String(value)
+
+function Base.setindex!(h::Headers, item, i::Int)
+    h.entries[i] = _pair(first(item), last(item))
+    return h.entries[i]
+end
+
+Base.setindex!(h::Headers, value, key::Union{Symbol,AbstractString}) =
+    setheader!(h, String(key) => string(value))
+
+function Base.push!(h::Headers, item)
+    push!(h.entries, _pair(first(item), last(item)))
+    return h
+end
+
+function Base.append!(h::Headers, items)
+    for (key, value) in mkheaders(items)
+        appendheader!(h, key => value)
+    end
+    return h
+end
+
+function Base.merge!(h::Headers, items)
+    for (key, value) in mkheaders(items)
+        if _eqfold(key, "Set-Cookie")
+            push!(h.entries, key => value)
+        else
+            setheader!(h, key => value)
+        end
+    end
+    return h
+end
+
+function _append_header_values!(h::Headers, key, value)
+    if value isa AbstractVector && !(value isa AbstractString)
+        for item in value
+            appendheader!(h, String(key) => String(item))
+        end
+        return h
+    end
+    appendheader!(h, String(key) => String(value))
+    return h
+end
+
+"""
+    Nitro.mkheaders(items) -> Headers
+
+`items` as a `Headers`: `nothing`, a pair or 2-tuple, a dictionary, or an iterable of pairs or
+2-tuples. A `Headers` is returned as is, without a copy. Each value, and each element of a vector
+value, is added with `appendheader!`, which joins it onto the
+previous header when the names match. HTTP.jl 2.16's `mkheaders`, ported.
+"""
+function mkheaders(items)
+    items === nothing && return Headers()
+    items isa Headers && return items
+    h = Headers()
+    if items isa AbstractDict
+        for (k, v) in pairs(items)
+            _append_header_values!(h, k, v)
+        end
+        return h
+    elseif items isa Pair
+        _append_header_values!(h, items.first, items.second)
+        return h
+    elseif items isa Tuple && length(items) == 2 && !(items[1] isa Union{Pair,Tuple})
+        _append_header_values!(h, items[1], items[2])
+        return h
+    end
+    for item in items
+        if item isa Pair
+            _append_header_values!(h, item.first, item.second)
+            continue
+        end
+        if item isa Tuple && length(item) == 2
+            _append_header_values!(h, item[1], item[2])
+            continue
+        end
+        throw(ArgumentError("unsupported header entry type $(typeof(item)); expected Pair or 2-tuple"))
+    end
+    return h
+end
+
+"""
+    Nitro.removeheader!(h, key) -> h
+
+Removes every header named `key`, in any case.
+"""
+function removeheader!(h::Headers, key::AbstractString)
+    filter!(entry -> !_eqfold(entry.first, key), h.entries)
+    return h
+end
+
+# ── Bodies ────────────────────────────────────────────────────────────────────────────────────
+#
+# What a response's `body` holds besides a `String` or a `Vector{UInt8}`. The structs are here so
+# that `Response`'s `ResponseBody` can name them; their methods live where they are built (`Res`,
+# src/core/filebody.jl). A streamed body is read with `body_read!` until it returns `0`, and released
+# with `body_close!`: the protocol HTTP.jl's `AbstractBody` had, under Nitro's own names.
+
+"""
+    Nitro.AbstractBody
+
+The supertype of the response bodies Nitro builds other than a `String` or a `Vector{UInt8}`: an
+empty body, a range of bytes, and the streamed ones (a file, `Res.stream`, `Res.sse`). Internal.
+"""
+abstract type AbstractBody end
+
+"""
+    body_read!(body, dst::Vector{UInt8}) -> Int
+
+Read up to `length(dst)` bytes of a streamed body into `dst`; `0` once it is drained or closed.
+"""
+function body_read! end
+
+"""
+    body_close!(body)
+
+Release a streamed body: its file handle, or its producer's stream. Idempotent.
+"""
+function body_close! end
+
+"""
+    body_closed(body) -> Bool
+
+Whether a streamed body has been closed.
+"""
+function body_closed end
+
+"""
+    EmptyBody()
+
+A body of no bytes: what a bodyless status, a `HEAD`-style answer or `Res.status` carries.
+"""
+struct EmptyBody <: AbstractBody end
+
+body_read!(::EmptyBody, ::Vector{UInt8})::Int = 0
+body_close!(::EmptyBody) = nothing
+body_closed(::EmptyBody)::Bool = true
+
+# The bytes of one range of an in-memory source (`Res._servecontent`'s 206).
+const RangeBytes = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int64}}, true}
+
+"""
+    RangeBody(data)
+
+One range of an in-memory source, as a view: `Res.file` and the static mounts' `206` over bytes.
+`data` is borrowed, never consumed, so the response can be written again.
+"""
+struct RangeBody <: AbstractBody
+    data::RangeBytes
+end
+
+"""
+    SeekableFileBody{I<:IO}
+
+A file's bytes, or one range of them, read as the response is written: `remaining` bytes from
+`io`'s current position. `owns_io` says whether closing the body closes `io`. Reading it to the end
+closes it, as HTTP.jl's `_SeekableResponseBody` does (ported from HTTP 2.16's
+`src/http_server_files.jl`, MIT, notice in LICENSE.md).
+
+The body of every streamed file Nitro serves since #1021 step 4: a mount's file over its
+`stream_threshold` and `Res.file(req, path)` streamed, built by `Res._servecontent` (#1049 step 3).
+A response carries `SeekableFileBody{IOStream}`, the one `ResponseBody` names. Its methods are in `Res`.
+"""
+mutable struct SeekableFileBody{I<:IO} <: AbstractBody
+    io::I
+    remaining::Int64
+    owns_io::Bool
+    @atomic closed::Bool
+end
+
+"""
+    Res.ByteStream
+
+The body of a `Res.stream` response: what its producer writes to. `write(body, bytes)` (or a
+string) queues bytes for the client, `isopen(body)` says whether the client can still receive them,
+and `close(body)` ends the response. Its fields are not API; its methods are in `Res`.
+"""
+mutable struct ByteStream <: AbstractBody
+    const buffer::Base.BufferStream
+    const lock::ReentrantLock
+    const max_len::Int
+end
+
+"""
+    Res.SSEStream
+
+The body of a `Res.sse` response: what its producer writes `SSEEvent`s to. Built on
+`ByteStream`, with the event framing on top. Its fields are
+not API; its methods are in `Res`.
+"""
+struct SSEStream <: AbstractBody
+    bytes::ByteStream
+end
+
+"""
+    Nitro.Core.Messages.ResponseBody
+
+What a `Response`'s `body` holds: a closed `Union` of the
+bodies Nitro builds. A `String` or a `Vector{UInt8}` is stored as given and can be sent any number of
+times; the others are `AbstractBody`s.
+
+It has seven members, past Julia's union-splitting limit of four, so code that reads `resp.body`
+without `with_body` dispatches on it at run time.
+"""
+const ResponseBody = Union{String, Vector{UInt8}, EmptyBody, RangeBody, SeekableFileBody{IOStream},
+                   ByteStream, SSEStream}
+
+# ── Response ──────────────────────────────────────────────────────────────────────────────────
+
+"""
+    Nitro.Response
+    Response(status, [body]; headers = [], reason = "", trailers = nothing, content_length = -1,
+             proto_major = 1, proto_minor = 1, close = false)
+    Response(status; body, …)
+    Response(status, headers, body)
+    Response(status, headers; body = nothing)
+    Response(body)
+
+An HTTP response: what a handler returns. One concrete type (#1049 step 5b); `body` is a
+`ResponseBody`.
+
+Handlers build responses with `Res` (`Res.json`, `Res.send`, …); the constructor is for a fixed
+response a middleware returns. `body` may be a `String`, a byte vector, `nothing` or a `ResponseBody` member. A
+`String` or a byte vector is stored as given, so one `Response` can be returned for many requests.
+`content_length` defaults to that body's length. `Response(body)` is status 200. `headers` is
+copied, and adjacent headers of the same name are joined (`Headers(items)`).
+
+Never mutate a response an inner middleware returned: build a new one (nitro-core §4).
+"""
+mutable struct Response
+    status::Int
+    reason::String
+    headers::Headers
+    trailers::Union{Nothing, Headers}
+    body::ResponseBody
+    content_length::Int64
+    proto_major::UInt8
+    proto_minor::UInt8
+    close::Bool
+end
+
+# What a constructor stores for a body argument.
+@inline _response_body(::Nothing) = EmptyBody()
+@inline _response_body(body::String) = body
+@inline _response_body(body::AbstractString) = String(body)
+@inline _response_body(body::Vector{UInt8}) = body
+@inline _response_body(body::AbstractVector{UInt8}) = Vector{UInt8}(body)
+@inline _response_body(body::ResponseBody) = body
+_response_body(body) = throw(ArgumentError(
+    "a Nitro.Response body must be a String, a byte vector, `nothing` or a Nitro body; got a $(typeof(body))"))
+
+@inline _body_length(::EmptyBody)::Int64 = Int64(0)
+@inline _body_length(body::String)::Int64 = Int64(ncodeunits(body))
+@inline _body_length(body::Vector{UInt8})::Int64 = Int64(length(body))
+@inline _body_length(body::RangeBody)::Int64 = Int64(length(body.data))
+@inline _body_length(::AbstractBody)::Int64 = Int64(-1)
+
+_owned_trailers(::Nothing) = nothing
+_owned_trailers(t) = (h = copy(mkheaders(t)); isempty(h) ? nothing : h)
+
+# The default of the positional and the keyword `body`: neither given is no body.
+struct _NoBody end
+const _NO_BODY = _NoBody()
+
+function Response(status::Integer, positional = _NO_BODY; body = _NO_BODY, headers = nothing,
+                  reason::AbstractString = "", trailers = nothing, content_length::Integer = -1,
+                  proto_major::Integer = 1, proto_minor::Integer = 1, close::Bool = false)
+    if !(positional isa _NoBody) && !(body isa _NoBody)
+        throw(ArgumentError("give a Response's body by position or as `body = …`, not both"))
+    end
+    body = positional isa _NoBody ? (body isa _NoBody ? nothing : body) : positional
+    status < 0 && throw(ArgumentError("status must be >= 0"))
+    content_length < -1 && throw(ArgumentError("content_length must be >= -1"))
+    (0 <= proto_major <= typemax(UInt8)) || throw(ArgumentError("proto_major must fit in UInt8"))
+    (0 <= proto_minor <= typemax(UInt8)) || throw(ArgumentError("proto_minor must fit in UInt8"))
+    b = _response_body(body)
+    n = content_length < 0 ? _body_length(b) : Int64(content_length)
+    return Response(Int(status), String(reason), copy(mkheaders(headers)), _owned_trailers(trailers),
+                    b, n, UInt8(proto_major), UInt8(proto_minor), close)
+end
+
+Response(status::Integer, headers, body) = Response(status, body; headers = headers)
+# `Response(status, headers; body)`: a header list in second place, as HTTP.jl's constructor reads it.
+Response(status::Integer, headers::Union{AbstractDict, Tuple, AbstractVector{<:Pair}, AbstractVector{<:Tuple}};
+         body = nothing, kwargs...) = Response(status, body; headers = headers, kwargs...)
+Response(body::AbstractString) = Response(200, body)
+Response(body::AbstractVector{UInt8}) = Response(200, body)
+Response() = Response(0)
+
+# A response's headers can carry a cookie or a token, and its body the application's data: show the
+# shape, never the values (the rule `App`'s and `CancelToken`'s `show` follow).
+function Base.show(io::IO, r::Response)
+    print(io, "Nitro.Response(", r.status, ", ", length(r.headers), " headers, ",
+          nameof(typeof(r.body)), " body)")
+end
+
+# ── Requests ──────────────────────────────────────────────────────────────────────────────────
+
+"""
+    Nitro.Core.Messages.AbstractRequest
+
+The supertype of `Nitro.Request`, its one concrete subtype, declared here so the modules that load
+before `Types` can name a request (`Request` holds a `RequestState`, which `Types` defines).
+Internal.
+"""
+abstract type AbstractRequest end
+
+# `Request`, the concrete type, for the code before `Types` that has to name it rather than dispatch
+# on it: a `hasmethod` check of a callable the application passed (`Util`'s guard factories). Defined
+# in `Types` beside `Request`. Not for the request path.
+function _request_type end
+
+# ── Reading ───────────────────────────────────────────────────────────────────────────────────
 
 # A request or a response: the verbs below read and write its `headers`.
-const _Message = Union{HTTP.Request, HTTP.Response}
+const _Message = Union{AbstractRequest, Response}
 
-# The vector behind HTTP.jl's `Headers`. The verbs write it directly, as HTTP.jl's own do; Nitro's
-# `Headers` (step 5b) keeps the same field.
-@inline _entries(h::HTTP.Headers)::Vector{Pair{String,String}} = getfield(h, :entries)
+@inline _entries(h::Headers)::Vector{Pair{String,String}} = h.entries
 
 @inline _lower(b::UInt8)::UInt8 = (0x41 <= b <= 0x5a) ? b + 0x20 : b
 
@@ -37,17 +410,13 @@ const _Message = Union{HTTP.Request, HTTP.Response}
     return true
 end
 
-@inline _pair(key, value)::Pair{String,String} = String(key) => String(value)
-
-# ── Reading ───────────────────────────────────────────────────────────────────────────────────
-
 """
     Nitro.header(m, key, default = "")
 
 The first value of header `key` on a request, a response or a header list, or `default` when
 there is none. `key` matches in any case. An empty value is returned as `""`, not as `default`.
 """
-function header(h::HTTP.Headers, key::AbstractString, default = "")
+function header(h::Headers, key::AbstractString, default = "")
     for (name, value) in _entries(h)
         _eqfold(name, key) && return value
     end
@@ -60,7 +429,7 @@ header(m::_Message, key::AbstractString, default = "") = header(m.headers, key, 
 
 Every value of header `key`, in order, or an empty vector when there is none.
 """
-function headers(h::HTTP.Headers, key::AbstractString)::Vector{String}
+function headers(h::Headers, key::AbstractString)::Vector{String}
     out = String[]
     for (name, value) in _entries(h)
         _eqfold(name, key) && push!(out, value)
@@ -76,8 +445,8 @@ headers(m::_Message, key::AbstractString)::Vector{String} = headers(m.headers, k
 With two arguments: whether header `key` is present **and its first value is not empty**. With
 three: whether any value of header `key` equals `value`, both compared in any case.
 """
-hasheader(h::HTTP.Headers, key::AbstractString)::Bool = header(h, key) != ""
-function hasheader(h::HTTP.Headers, key::AbstractString, value::AbstractString)::Bool
+hasheader(h::Headers, key::AbstractString)::Bool = header(h, key) != ""
+function hasheader(h::Headers, key::AbstractString, value::AbstractString)::Bool
     for (name, current) in _entries(h)
         _eqfold(name, key) || continue
         _eqfold(current, value) && return true
@@ -130,7 +499,7 @@ end
 Whether a value of header `key`, read as a comma-separated list, holds `token`. The name and the
 token match in any case. For list-valued headers such as `Connection` and `Transfer-Encoding`.
 """
-function headercontains(h::HTTP.Headers, key::AbstractString, token::AbstractString)::Bool
+function headercontains(h::Headers, key::AbstractString, token::AbstractString)::Bool
     for (name, value) in _entries(h)
         _eqfold(name, key) || continue
         _contains_token(value, token) && return true
@@ -151,7 +520,7 @@ occurrence and takes the spelling of `key`; a new header goes at the end.
 
 Never call it on a response an inner middleware returned: build a new one (nitro-core §4).
 """
-function setheader!(h::HTTP.Headers, p::Pair)
+function setheader!(h::Headers, p::Pair)
     item = _pair(p.first, p.second)
     key = item.first
     entries = _entries(h)
@@ -173,7 +542,7 @@ function setheader!(h::HTTP.Headers, p::Pair)
     first_idx == 0 ? push!(entries, item) : resize!(entries, write_idx - 1)
     return h
 end
-setheader!(h::HTTP.Headers, key::AbstractString, value::AbstractString) = setheader!(h, key => value)
+setheader!(h::Headers, key::AbstractString, value::AbstractString) = setheader!(h, key => value)
 setheader!(m::_Message, p::Pair) = (setheader!(m.headers, p); m)
 setheader!(m::_Message, key::AbstractString, value::AbstractString) = setheader!(m, key => value)
 
@@ -185,7 +554,7 @@ Adds a header value. When the last header has the same name, in any case, the va
 onto it instead: with `"; "` for `Cookie` (RFC 6265 §5.4) and with `","` for other names
 (RFC 9110 §5.3). `Set-Cookie` values always stay separate headers.
 """
-function appendheader!(h::HTTP.Headers, p::Pair)
+function appendheader!(h::Headers, p::Pair)
     item = _pair(p.first, p.second)
     entries = _entries(h)
     if !isempty(entries)
@@ -199,7 +568,7 @@ function appendheader!(h::HTTP.Headers, p::Pair)
     push!(entries, item)
     return h
 end
-appendheader!(h::HTTP.Headers, key::AbstractString, value::AbstractString) = appendheader!(h, key => value)
+appendheader!(h::Headers, key::AbstractString, value::AbstractString) = appendheader!(h, key => value)
 appendheader!(m::_Message, p::Pair) = (appendheader!(m.headers, p); m)
 appendheader!(m::_Message, key::AbstractString, value::AbstractString) = appendheader!(m, key => value)
 

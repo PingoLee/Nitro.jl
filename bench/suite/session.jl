@@ -29,9 +29,9 @@ const STORE_MW = let s = Nitro.Core.Types.MemoryStore{String,Dict{String,Any}}()
     s
 end
 const SESSION_MW = Nitro.SessionMiddleware(cookie_name = "sid", store = STORE_MW).middleware(
-    req -> HTTP.Response(200, "ok"))
+    req -> Response(200, "ok"))
 
 SUITE["session"]["middleware_loaded"] = @benchmarkable SESSION_MW(r) setup=(
-    r = HTTP.Request("GET", "/", ["Cookie" => "sid=sid-mw"])) evals=1
+    r = Request("GET", "/", ["Cookie" => "sid=sid-mw"])) evals=1
 SUITE["session"]["middleware_cookieless"] = @benchmarkable SESSION_MW(r) setup=(
-    r = HTTP.Request("GET", "/")) evals=1
+    r = Request("GET", "/")) evals=1

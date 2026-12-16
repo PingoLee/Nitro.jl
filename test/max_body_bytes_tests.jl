@@ -11,7 +11,7 @@ using Nitro
 const LIMIT = 1024
 
 urlpatterns("",
-    path("/echo", function(req::HTTP.Request)
+    path("/echo", function(req::Request)
         return Dict("n" => length(Nitro.binary(req)))
     end, methods=["POST"]),
 )

@@ -4,14 +4,14 @@ using Test
 using HTTP
 
 @testset "Security: Crypto Robustness" begin
-    res = HTTP.Response(200)
+    res = Response(200)
     # This should succeed without error since cryptography is built-in
     set_cookie!(res, "session", "secret-data", secret_key="my-key-0123456789abcdefghijklmnop")
     @test length(res.headers) == 1
     cookie_header = res.headers[1][2]
     @test contains(cookie_header, "session=")
 
-    req = HTTP.Request("GET", "/", ["Cookie" => cookie_header])
+    req = Request("GET", "/", ["Cookie" => cookie_header])
     # Should decrypt properly
     val = get_cookie(req, "session", encrypted=true, secret_key="my-key-0123456789abcdefghijklmnop")
     @test val == "secret-data"
@@ -21,20 +21,20 @@ using HTTP
     @test get_cookie(req, "session", encrypted=true, secret_key="wrong-key-0123456789abcdefghijklmnop") === nothing
 
     # Encrypted operations fail closed when the key is missing...
-    @test_throws Nitro.Core.Errors.CookieError set_cookie!(HTTP.Response(200), "session", "secret-data", encrypted=true)
-    @test_throws Nitro.Core.Errors.CookieError get_cookie(HTTP.Request("GET", "/", ["Cookie" => "session=plaintext"]), "session", encrypted=true)
+    @test_throws Nitro.Core.Errors.CookieError set_cookie!(Response(200), "session", "secret-data", encrypted=true)
+    @test_throws Nitro.Core.Errors.CookieError get_cookie(Request("GET", "/", ["Cookie" => "session=plaintext"]), "session", encrypted=true)
     # ...and an EMPTY key is refused as an argument before it is used (#307): every key now
     # passes one normalizer, and an empty secret is an `ArgumentError` there, as it is for JWT
     # (#264) and CSRF (#269) secrets. It used to be a `CookieError` raised at the cipher.
-    @test_throws ArgumentError set_cookie!(HTTP.Response(200), "session", "secret-data", encrypted=true, secret_key="")
-    @test_throws ArgumentError get_cookie(HTTP.Request("GET", "/", ["Cookie" => "session=plaintext"]), "session", encrypted=true, secret_key="")
+    @test_throws ArgumentError set_cookie!(Response(200), "session", "secret-data", encrypted=true, secret_key="")
+    @test_throws ArgumentError get_cookie(Request("GET", "/", ["Cookie" => "session=plaintext"]), "session", encrypted=true, secret_key="")
 end
 
 @testset "Security: Cookie Header Validation" begin
-    @test_throws ArgumentError set_cookie!(HTTP.Response(200), "bad;name", "value", encrypted=false)
-    @test_throws ArgumentError set_cookie!(HTTP.Response(200), "session", "abc; Domain=evil.com", encrypted=false)
-    @test_throws ArgumentError set_cookie!(HTTP.Response(200), "session", "abc\r\nSet-Cookie: other=value", encrypted=false)
-    @test_throws ArgumentError set_cookie!(HTTP.Response(200), "session", "value", path="/api;Secure", encrypted=false)
+    @test_throws ArgumentError set_cookie!(Response(200), "bad;name", "value", encrypted=false)
+    @test_throws ArgumentError set_cookie!(Response(200), "session", "abc; Domain=evil.com", encrypted=false)
+    @test_throws ArgumentError set_cookie!(Response(200), "session", "abc\r\nSet-Cookie: other=value", encrypted=false)
+    @test_throws ArgumentError set_cookie!(Response(200), "session", "value", path="/api;Secure", encrypted=false)
 end
 end
 
@@ -49,14 +49,14 @@ using HTTP
 run_once(mw, req) = begin
     logger = Test.TestLogger()
     Base.CoreLogging.with_logger(logger) do
-        mw(_req -> HTTP.Response(200))(req)
+        mw(_req -> Response(200))(req)
     end
     logger.logs
 end
 
 @testset "query string redacted by default" begin
     logs = run_once(Nitro.Core.AccessLogMiddleware(),
-                    HTTP.Request("GET", "/reset?token=SECRET-XYZ&api_key=abc123"))
+                    Request("GET", "/reset?token=SECRET-XYZ&api_key=abc123"))
     @test length(logs) == 1
     msg = logs[1].message
     @test occursin("/reset", msg)        # path is kept
@@ -68,7 +68,7 @@ end
 
 @testset "log_query=true opts back into the full target" begin
     logs = run_once(Nitro.Core.AccessLogMiddleware(log_query=true),
-                    HTTP.Request("GET", "/reset?token=SECRET-XYZ"))
+                    Request("GET", "/reset?token=SECRET-XYZ"))
     @test occursin("token=SECRET-XYZ", logs[1].message)
 end
 
@@ -133,7 +133,7 @@ end
                     "//user:pa55w0rd@evil.example/v1/x?token=SECRET",
                     "user:pa55w0rd@h.example:443",
                     "?token=SECRET", "/foo#frag?token=SECRET", "*")
-            logs = run_once(Nitro.Core.AccessLogMiddleware(), HTTP.Request("GET", bad))
+            logs = run_once(Nitro.Core.AccessLogMiddleware(), Request("GET", bad))
             @test length(logs) == 1
             msg = logs[1].message
             @test !occursin("SECRET", msg)
@@ -160,7 +160,7 @@ end
     for (label, path) in hostile, mw in (Nitro.Core.AccessLogMiddleware(),
                                           Nitro.Core.AccessLogMiddleware(log_query=true))
         for target in (path, path * "?q=" * path)
-            logs = run_once(mw, HTTP.Request("GET", target))
+            logs = run_once(mw, Request("GET", target))
             @test length(logs) == 1
             msg = logs[1].message
             @test isvalid(msg)
@@ -174,7 +174,7 @@ end
     end
 
     # Printable non-ASCII and percent-escapes are not hostile, and stay readable.
-    logs = run_once(Nitro.Core.AccessLogMiddleware(), HTTP.Request("GET", "/café/a%20b"))
+    logs = run_once(Nitro.Core.AccessLogMiddleware(), Request("GET", "/café/a%20b"))
     @test occursin("/café/a%20b", logs[1].message)
 end
 end

@@ -23,15 +23,15 @@ MODE in ("distinct", "onetype") || error("regcost.jl: mode must be distinct or o
 
 if MODE == "distinct"
     for i in 1:N
-        @eval $(Symbol(:h, i))(req::HTTP.Request) = Res.send($(string(i)))
+        @eval $(Symbol(:h, i))(req::Request) = Res.send($(string(i)))
     end
     handler(i) = getfield(Main, Symbol(:h, i))
 else
-    make_handler(s::String) = (req::HTTP.Request) -> Res.send(s)
+    make_handler(s::String) = (req::Request) -> Res.send(s)
     handler(i) = make_handler(string(i))
 end
 
-tag(n) = handler -> (req::HTTP.Request -> handler(req))
+tag(n) = handler -> (req::Request -> handler(req))
 const A, B, C = tag("a"), tag("b"), tag("c")
 const app = App()
 const stacks = ([A], [A, B], [C, A])
@@ -48,10 +48,10 @@ Base.cumulative_compile_timing(false)
 
 const p = Nitro.Core.setupmiddleware(app)
 t_first = @elapsed for i in 1:N
-    p(HTTP.Request("GET", "/r$i"))
+    p(Request("GET", "/r$i"))
 end
 t_warm = @elapsed for i in 1:N
-    p(HTTP.Request("GET", "/r$i"))
+    p(Request("GET", "/r$i"))
 end
 println("regcost: mode=$MODE n=$N register_s=$(round(t_reg; digits = 3)) " *
         "first_s=$(round(t_first; digits = 3)) warm_ms=$(round(t_warm * 1e3; digits = 2)) " *

@@ -14,10 +14,10 @@ cors_headers = [
 ]
 
 function CorsHandler(handle)
-    return function (req::HTTP.Request)
+    return function (req::Request)
         # return headers on OPTIONS request
         if req.method == "OPTIONS"
-            return HTTP.Response(200, cors_headers)
+            return Response(200, cors_headers)
         else
             r = handle(req)
             append!(r.headers, allowed_origins)

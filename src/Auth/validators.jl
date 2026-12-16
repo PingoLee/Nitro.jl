@@ -339,7 +339,7 @@ function jwt_validator(secret_or_keyset;
     # dynamically and infer `claims`/`kid` as `Any` (#265).
     decode_kwargs = profile === :strict ? merge(values(kwargs), (require_exp = true,)) : values(kwargs)
 
-    return function(token::AbstractString, req::Union{HTTP.Request, Nothing}=nothing)
+    return function(token::AbstractString, req::Union{Request, Nothing}=nothing)
         claims, kid = _decode_jwt(token, keyset; decode_kwargs...)
         # Before anything reads a claim or a `user_validator` runs: a refresh token is refused
         # outright (#231). The message names the kind of token, never its value.
@@ -424,8 +424,8 @@ function session_user_validator(store::AbstractSessionStore; user_key::String="u
                                 session_auth_hash::Union{Function, Nothing}=nothing)
     return function(session_id::String, session_data=nothing)
         # The second argument doubles as the middleware arity-dispatch slot: auth
-        # middleware passes the `HTTP.Request` there, which is not session data.
-        from_store = session_data === nothing || session_data isa HTTP.Request
+        # middleware passes the `Request` there, which is not session data.
+        from_store = session_data === nothing || session_data isa Request
         resolved = from_store ? get_session(store, session_id) : session_data
         # Only the login marker is an identity (#310). This used to fall through to
         # `return resolved` — the whole session — whenever `user_key` was absent, and

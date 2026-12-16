@@ -4,6 +4,9 @@ This module holds Structs that are used throughout the application
 """
 
 using HTTP
+import ..Messages
+using ..Messages: Headers, Response, AbstractRequest, AbstractBody, EmptyBody, RangeBody, ResponseBody,
+                  SeekableFileBody
 import URIs
 using Sockets
 using JSON
@@ -21,7 +24,7 @@ using ..Crypto: SecretString, CookieKey, _cookie_secret
 import Reseau
 import ..Constants
 
-export Nullable, Context,
+export Request, Nullable, Context,
     LifecycleMiddleware, startup, shutdown, stopped, require_fixed_period,
     Param, isrequired, LazyRequest, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
     CookieConfig, Cookie, Session, SessionPayload,
@@ -50,48 +53,36 @@ abstract type AbstractH1Conn end
 # read by `_route_miss` and `_method_not_allowed` (src/core/pipeline.jl).
 include("routetree.jl")
 
-# What `App(not_found = …, method_not_allowed = …)` holds. `HTTP.Response{B}` is a `UnionAll` over
-# its body type, so a field typed `HTTP.Response` was abstract, and it admitted a single-use body.
-# These are the three bodies HTTP.jl keeps as given and calls stateless, safe to send any number of
-# times (`_response_body_arg`, HTTP.jl 2.9 src/http_core.jl, JuliaWeb/HTTP.jl#1333). Every miss
-# answers with this one value, and every send reads the same body (the loop's write never mutates
-# what it sends, nitro-core §4), so a cursor body such as
-# `HTTP.BytesBody`, or a streaming one, would be drained by the first miss and every later one
-# would send nothing against the stored `content_length`. A three-member union is split by
-# inference, so the miss path stays resolvable (docs/design/juliac-trim.md §3.1).
-const MissResponse = Union{HTTP.Response{HTTP.EmptyBody}, HTTP.Response{String},
-                           HTTP.Response{Vector{UInt8}}}
+# What `App(not_found = …, method_not_allowed = …)` holds: a `Response` whose body can be sent any
+# number of times, an `EmptyBody`, a `String` or a `Vector{UInt8}` (`miss_response` checks it).
+# Every miss answers with this one value, and every send reads the same body (the loop's write never
+# mutates what it sends, nitro-core §4), so a streaming body would be drained by the first miss and
+# every later one would send nothing against the stored `content_length`. `Response` is one concrete
+# type since #1049 step 5b, so the miss path stays resolvable (docs/design/juliac-trim.md §3.1).
+const MissResponse = Response
 
 """
     miss_response(keyword::Symbol, value) -> MissResponse
 
-`value` as a `MissResponse`: as it is when it already is one, with its body copied into a
-`String` or `Vector{UInt8}` when that body is another string or byte vector (a `SubString`, a
-`view`), both stateless. Anything else throws an `ArgumentError` naming `keyword`: a cursor or
-streaming body is refused rather than read into bytes, because buffering it here would hide which
-body the application meant to send.
+`value` when it is a `Response` with a resendable body (`EmptyBody`, a `String` or a
+`Vector{UInt8}`). Anything else throws an `ArgumentError` naming `keyword`: a range or streaming body
+is refused rather than read into bytes, because buffering it here would hide which body the
+application meant to send.
 """
 function miss_response(keyword::Symbol, @nospecialize(value))::MissResponse
-    value isa MissResponse && return value
-    if value isa HTTP.Response
+    if value isa Response
         body = value.body
-        body isa AbstractString && return _with_miss_body(value, String(body))
-        body isa AbstractVector{UInt8} && return _with_miss_body(value, Vector{UInt8}(body))
+        (body isa EmptyBody || body isa String || body isa Vector{UInt8}) && return value
     end
     throw(ArgumentError(
-        "`App($keyword = …)` must be an `HTTP.Response` with a resendable body: `HTTP.EmptyBody` " *
-        "(`HTTP.Response(404)`), a `String` or a `Vector{UInt8}`, which is what `Res.json` and " *
-        "`Res.send` build. Got a `$(typeof(value))`. A cursor or streaming body such as " *
-        "`HTTP.BytesBody` is refused: every miss shares it, so only the first would send it."))
+        "`App($keyword = …)` must be a `Response` with a resendable body: an empty one " *
+        "(`Response(404)`), a `String` or a `Vector{UInt8}`, which is what `Res.json` and " *
+        "`Res.send` build. Got a `$(_miss_shape(value))`. A range or streaming body is refused: " *
+        "every miss shares it, so only the first would send it."))
 end
 
-# `content_length` is the new body's own byte count, so the stored length can never disagree with
-# what every miss sends.
-_with_miss_body(res::HTTP.Response, body::Union{String, Vector{UInt8}}) = HTTP.Response{typeof(body)}(
-    res.status, res.reason, copy(res.headers), copy(res.trailers), body, Int64(sizeof(body)),
-    res.proto_major, res.proto_minor, res.close, res.request, res.request_url,
-    res.previous, res.redirect_count,
-)
+_miss_shape(@nospecialize(value)) =
+    value isa Response ? string("Response with a ", nameof(typeof(value.body)), " body") : string(typeof(value))
 
 # The two fixed miss answers `App(not_found = …, method_not_allowed = …)` configures, carried
 # together to the sites that serve them: the pipeline's innermost layer (src/core/pipeline.jl),
@@ -1262,7 +1253,7 @@ Handler-parameter extractor for the application context: the value passed as
 `serve(context = …)` (or `internalrequest(…; context = …)`), wrapped with its type written down.
 
 ```julia
-function health(req::HTTP.Request, ctx::Context{AppConfig})
+function health(req::Request, ctx::Context{AppConfig})
     Res.json(Dict("env" => ctx.payload.env))
 end
 
@@ -1593,17 +1584,17 @@ end
 
 # ─── Lazy Request Accessors ───────────────────────────────────────────
 
-# The request's own type is a parameter (#460): `HTTP.Request` is a `UnionAll` over its body type,
-# so a field declared `::HTTP.Request` was abstract, and every accessor below (`pathparams`,
+# The request's own type is a parameter (#460): `Request` is a `UnionAll` over its body type,
+# so a field declared `::Request` was abstract, and every accessor below (`pathparams`,
 # `queryvars`, `headers`, the body readers) dispatched on it at run time. Julia 1.13 hid that
 # where it inlined the param binder's strategies into the parser and forwarded the concrete
 # request through the `LazyRequest` it had just built; where it did not inline, and on 1.14, the
 # call was dynamic, and `juliac --trim` rejects it. Every `::LazyRequest` signature still matches.
-struct LazyRequest{R<:HTTP.Request}
+struct LazyRequest{R<:AbstractRequest}
     req::R
 end
 
-LazyRequest(; request::HTTP.Request) = LazyRequest(request)
+LazyRequest(; request::AbstractRequest) = LazyRequest(request)
 
 function Base.getproperty(request::LazyRequest, sym::Symbol)
     if sym === :request
@@ -1696,7 +1687,7 @@ end
 # with `isa PathParams`, and a map an application had written there was decoded through a dynamic
 # call (`_pathparams_foreign`, 36 `juliac --trim` errors before the check, docs/design/juliac-trim.md
 # §3.5); only the router writes the field now.
-function _pathparams_uncached(req::HTTP.Request)
+function _pathparams_uncached(req::AbstractRequest)
     raw = _state(req).params
     raw === nothing && return nothing
     !isempty(raw) && _pathparams_verbatim(raw) && return raw
@@ -1757,7 +1748,7 @@ end
 # inside `parseparam_checked` either). Both accessors now owe their caller a well-formed map
 # or a `ValidationError`; neither leaks a raw decode failure into the server-error path.
 # Same `.cause` rule as `pathparams` above (#130): attached, never rendered by default.
-function _queryvars_uncached(req::HTTP.Request)
+function _queryvars_uncached(req::AbstractRequest)
     # No URI parse, so nothing here can fail on the shape of the target itself (#326); the
     # guard below covers what can -- the percent-decoding of the query.
     query = _target_query(req.target)
@@ -1793,10 +1784,10 @@ end
 # Header names are case-insensitive per RFC 9110, and downstream consumers (the
 # `Header` extractor's `struct_builder`, cookie lookups) match against lowercase
 # keys, so normalize to lowercase here for stable, case-insensitive access.
-_headers_uncached(req::HTTP.Request) = Dict(lowercase(String(k)) => String(v) for (k, v) in req.headers)
+_headers_uncached(req::AbstractRequest) = Dict(lowercase(String(k)) => String(v) for (k, v) in req.headers)
 
 # The cached accessors, each over its field of the request's state.
-function pathparams(req::HTTP.Request) :: Nullable{Dict{String,String}}
+function pathparams(req::AbstractRequest) :: Nullable{Dict{String,String}}
     s = _state(req)
     cached = s.pathparams
     cached === nothing || return cached
@@ -1808,7 +1799,7 @@ function pathparams(req::HTTP.Request) :: Nullable{Dict{String,String}}
     return decoded
 end
 
-function queryvars(req::HTTP.Request) :: Dict{String,String}
+function queryvars(req::AbstractRequest) :: Dict{String,String}
     s = _state(req)
     cached = s.query
     cached === nothing || return cached
@@ -1819,7 +1810,7 @@ end
 
 # The request's headers as a `Dict` of lowercased names, the `Header` extractor's input. Named
 # `_header_map` since #1049 step 5a: `Nitro.headers(m, key)` is the public header verb (`Messages`).
-function _header_map(req::HTTP.Request) :: Dict{String,String}
+function _header_map(req::AbstractRequest) :: Dict{String,String}
     s = _state(req)
     cached = s.header_map
     cached === nothing || return cached
@@ -1828,15 +1819,15 @@ function _header_map(req::HTTP.Request) :: Dict{String,String}
     return map
 end
 
-jsonbody(req::HTTP.Request; kwargs...) = json(req; kwargs...)
-formbody(req::HTTP.Request)           = formdata(req)
-textbody(req::HTTP.Request)           = text(req)
+jsonbody(req::AbstractRequest; kwargs...) = json(req; kwargs...)
+formbody(req::AbstractRequest)           = formdata(req)
+textbody(req::AbstractRequest)           = text(req)
 # Parsed once per request (#539) and shared by every reader: `getfiles`, `getpost`, `payload`,
 # and the `Files{…}` and `MultipartForm{T}` extractors -- so a handler binding two of them reads
 # and copies the upload once, not once per parameter. The parts' bytes are therefore shared
 # too; a binder, `getfiles` or `getpost` hands out its own containers, never the cached ones. `multipart(req)` stays
 # the uncached parser.
-function multipartbody(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
+function multipartbody(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
     s = _state(req)
     cached = s.multipart
     cached === nothing || return cached
@@ -2341,7 +2332,7 @@ PipelineRoutes(source::CopyOnWriteDict{RouteMiddleware}, next::PipelineHandler) 
 PipelineRoutes(source::CopyOnWriteDict{RouteMiddleware}, ::Nothing) =
     PipelineRoutes(source, false, NO_PIPELINE_HANDLER)
 const NO_PIPELINE_HANDLER = Serializer(false, false, false,
-    RouterEntry(nitro_router(), MissResponses(HTTP.Response(404), HTTP.Response(405))))
+    RouterEntry(nitro_router(), MissResponses(Response(404), Response(405))))
 
 """
     RouteResolution(router, method, target, handler, route, params, mw_method, table, pipeline)
@@ -2367,7 +2358,7 @@ from "do the lookup again". A `router` mismatch falls through to a fresh lookup
 (`_route_unresolved`), which is always correct; a `method` or `target` mismatch is the rewrite case below, and is not.
 
 **`router`** — because the stash lives on the *request*, while the invariant that makes it safe
-lives on the *`App`*. A single `HTTP.Request` object can be passed to `internalrequest` more
+lives on the *`App`*. A single `Request` object can be passed to `internalrequest` more
 than once, and nothing stops the second call naming a **different `App`** — or the same
 `CONTEXT[]` after `resetstate()` replaced it. Those have their own `custommiddleware` and their
 own router, so "the tables only grow" says nothing about them. Without this field, App A's
@@ -2473,6 +2464,12 @@ RouteResolution(router, method, target, handler, route, params, mw_method, table
     RouteResolution(router, method, target, handler, route, params, mw_method, table,
                     PipelineRoutes(source, nothing))
 
+# The request's state (#1049 step 5a) and `Request` (step 5b): after `RouteResolution` and
+# `WebSocketOriginPolicy`, which the state's fields name, and before `routeendpoint.jl`, which reads
+# it. The request-reading functions above (`LazyRequest`, the caches) come earlier, so their
+# signatures name `AbstractRequest`, whose one concrete subtype is `Request`.
+include("requeststate.jl")
+
 """
     DeclaredMethodHandler(method, handler)
 
@@ -2510,11 +2507,8 @@ struct DeclaredMethodHandler{F<:Function} <: Function
     handler :: F
 end
 
-(h::DeclaredMethodHandler)(req::HTTP.Request) = h.handler(req)
+(h::DeclaredMethodHandler)(req::Request) = h.handler(req)
 
-# The request's state (#1049 step 5a): after `RouteResolution` and `WebSocketOriginPolicy`, which
-# its fields name, and before `routeendpoint.jl`, which reads it.
-include("requeststate.jl")
 include("routeendpoint.jl")
 include("jsonvalue.jl")
 

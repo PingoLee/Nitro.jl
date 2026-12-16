@@ -17,8 +17,8 @@ end
 const CLAIMS_PARAM = Nitro.Param(:claims, Nitro.Claims{BenchClaims}, nothing, false)
 
 function claims_request()
-    req = HTTP.Request("GET", "/bench/claims")
-    req.context[:auth_claims] = Nitro.Principal(Dict{String, Any}(
+    req = Request("GET", "/bench/claims")
+    Nitro.Core._state(req).auth_claims = Nitro.Principal(Dict{String, Any}(
         "sub" => "user-17", "role" => "admin", "org_id" => 42, "exp" => 1_900_000_000,
         "iat" => 1_800_000_000, "iss" => "bench"); id = "user-17")
     return req

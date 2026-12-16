@@ -4,7 +4,7 @@ A request body is data sent by the client to your API — usually JSON or a form
 Used when inputs are too complex or large for a URL.
 
 Nitro.jl offers two layers of body access:
-1. **Low-level** — `getjson(req)` / `getform(req)` on `HTTP.Request` (simple, flexible)
+1. **Low-level** — `getjson(req)` / `getform(req)` on `Request` (simple, flexible)
 2. **Extractors** — `Json{T}`, `Form{T}`, `JsonFragment{T}`, `Body{T}` (typed, validated, recommended)
 
 ---
@@ -18,14 +18,13 @@ when you need to inspect the raw payload before deciding what to do.
 # src/Handlers/ProductHandlers.jl
 module ProductHandlers
 
-using HTTP
 using Nitro
 using PormG
 import ..appM  # your app's model module
 
 export get_product
 
-function get_product(req::HTTP.Request)
+function get_product(req::Request)
     payload = getjson(req)  # Dict{String, Any}, or nothing (no JSON Content-Type, empty, malformed)
     if !(payload isa AbstractDict)
         return Res.json(Dict("error" => "Invalid JSON payload"), status=400)
@@ -157,7 +156,7 @@ end
 The request must be `application/x-www-form-urlencoded`, or carry no `Content-Type` at all. A body
 that declares any other type — `text/plain`, XML, JSON, multipart — is a `415`, and `getform(req)`
 returns an empty `Dict` for it, so its `key=value` pieces never reach `getform` or `payload(req)`
-either. The untyped case stays readable for hand-built `HTTP.Request`s and clients that send no type.
+either. The untyped case stays readable for hand-built `Request`s and clients that send no type.
 
 ---
 

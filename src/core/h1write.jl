@@ -2,11 +2,10 @@
 # Included into `module Core` by src/core.jl, after h1conn.jl. Reached from `_listen_h1`
 # (h1server.jl), which `serve` runs since #1021 step 9.
 #
-# The non-consuming write (nitro-core §4) over `H1Conn`, through `Types.with_response`'s closed
-# dispatch on the body type: the bytes of a `String`, a `Vector{UInt8}`, an `EmptyBody` or a
-# `BytesBody` (`.data`, a `RangeBytes` view included) are read as they are, never through a body
-# reader, and nothing is written to the response the pipeline returned, so a shared `const`
-# response can be sent concurrently and again.
+# The non-consuming write (nitro-core §4) over `H1Conn`, through `Types.with_body`'s closed
+# dispatch on the body: the bytes of a `String`, a `Vector{UInt8}`, an `EmptyBody` or a `RangeBody`
+# (`.data`, a view) are read as they are, never through a body reader, and nothing is written to the
+# response the pipeline returned, so a shared `const` response can be sent concurrently and again.
 #
 # The head is HTTP.jl 2.16's, for the same response and request, as `serve` wrote it through HTTP.jl's
 # server stream until #1021 step 9 (`_server_stream_write_mode`, `_write_server_stream_head!`,
@@ -163,7 +162,7 @@ end
 
 # `_validate_declared_trailer_headers!`: every name a `Trailer` header lists is a valid trailer name.
 # Checked in every mode, as HTTP.jl checks it with the other outgoing headers.
-function _h1_declared_trailers_ok(headers::HTTP.Headers)::Bool
+function _h1_declared_trailers_ok(headers::Headers)::Bool
     for (k, v) in headers
         _h1_eq_fold(k, "Trailer") || continue
         for item in eachsplit(v, ',')
@@ -175,14 +174,14 @@ function _h1_declared_trailers_ok(headers::HTTP.Headers)::Bool
 end
 
 # `headercontains(headers, name, token)`, without allocating.
-function _h1_header_has_token(headers::HTTP.Headers, name::String, tok::String)::Bool
+function _h1_header_has_token(headers::Headers, name::String, tok::String)::Bool
     for (k, v) in headers
         _h1_eq_fold(k, name) && _h1_has_token(v, tok) && return true
     end
     return false
 end
 
-function _h1_has_header(headers::HTTP.Headers, name::String)::Bool
+function _h1_has_header(headers::Headers, name::String)::Bool
     for (k, _) in headers
         _h1_eq_fold(k, name) && return true
     end
@@ -191,7 +190,7 @@ end
 
 # `_parse_content_length` on a response's own `Content-Length`: `-1` when absent, `-2` when it is
 # not a length or two of them disagree, which HTTP.jl refuses (a 500).
-function _h1_response_content_length(headers::HTTP.Headers)::Int64
+function _h1_response_content_length(headers::Headers)::Int64
     n = Int64(-1)
     for (k, v) in headers
         _h1_eq_fold(k, "Content-Length") || continue
@@ -234,44 +233,40 @@ const _H1_IDENTITY = 0x03   # HTTP/1.0 with no length: the body ends at the clos
 """
     _h1_send!(produced, conn, rq, opts) -> Bool
 
-Write `produced` (the pipeline's value at a concrete body type, through `Types.with_response`, or
-`nothing` when it returned no response, answered `200` as the HTTP.jl-era `stream_handler` answered it) to the
-connection, on the request's task. Returns whether the connection stays open.
+Write `produced` (the pipeline's response, or `nothing` when it returned no response, answered `200`
+as the HTTP.jl-era `stream_handler` answered it) to the connection, on the request's task. Returns
+whether the connection stays open.
 
-An in-memory body (`String`, `Vector{UInt8}`, `EmptyBody`, `BytesBody`) is written from its bytes,
-under one write deadline. Any other `HTTP.AbstractBody` is streamed (#1021 step 4): a streamed file
-(`StreamedFileBody`), an `SSEStream`, and under the JIT a body outside `with_response`'s list, which
-it reaches through its one dynamic call, as the HTTP.jl-era path did (`_h1_send_streamed!`).
+An in-memory body (`String`, `Vector{UInt8}`, `EmptyBody`, `RangeBody`) is written from its bytes,
+under one write deadline. The streamed ones (#1021 step 4: a streamed file, `Res.stream`'s and
+`Res.sse`'s bodies) go to `_h1_send_streamed!`. The body is reached through `Types.with_body`, the
+closed dispatch over `ResponseBody`, so each write is a static call (#1049 step 5b).
 """
-function _h1_send!(produced::Union{Nothing, HTTP.Response}, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool
+function _h1_send!(produced::Union{Nothing, Response}, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool
     try
-        resp = produced === nothing ? HTTP.Response(200) : produced
-        body = resp.body
-        if body isa String
-            return _h1_send_bytes!(conn, resp, codeunits(body), rq, opts)
-        elseif body isa Vector{UInt8}
-            return _h1_send_bytes!(conn, resp, body, rq, opts)
-        elseif body isa HTTP.EmptyBody
-            return _h1_send_bytes!(conn, resp, _H1_NO_BYTES, rq, opts)
-        elseif body isa HTTP.BytesBody
-            return _h1_send_bytes!(conn, resp, body.data, rq, opts)
-        elseif body isa HTTP.AbstractBody
-            return _h1_send_streamed!(conn, resp, body, rq, opts)
-        end
-        # Not a body HTTP.jl's `Response` can carry: `serve` cannot write it either.
-        @error "Nitro: this connection loop cannot write this response body" body_type = string(nameof(typeof(body)))
-        _h1_write_error!(conn, 500)
-        return false
+        resp = produced === nothing ? Response(200) : produced
+        return Types.with_body(_h1_send_body!, resp, conn, rq, opts)
     finally
-        # Idempotent, and a no-op for the buffered bodies (nitro-core §4): never `body_close!` a
-        # `BytesBody`/`EmptyBody`, which would fail the next send of a shared response.
-        produced === nothing || _release_response_body!(produced.body)
+        # Idempotent, and a no-op for the buffered bodies (nitro-core §4): never close a buffer,
+        # which would fail the next send of a shared response.
+        produced === nothing || _release_response_body!(produced)
     end
 end
 
+_h1_send_body!(body::String, resp::Response, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool =
+    _h1_send_bytes!(conn, resp, codeunits(body), rq, opts)
+_h1_send_body!(body::Vector{UInt8}, resp::Response, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool =
+    _h1_send_bytes!(conn, resp, body, rq, opts)
+_h1_send_body!(::EmptyBody, resp::Response, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool =
+    _h1_send_bytes!(conn, resp, _H1_NO_BYTES, rq, opts)
+_h1_send_body!(body::RangeBody, resp::Response, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool =
+    _h1_send_bytes!(conn, resp, body.data, rq, opts)
+_h1_send_body!(body::AbstractBody, resp::Response, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool =
+    _h1_send_streamed!(conn, resp, body, rq, opts)
+
 const _H1_NO_BYTES = UInt8[]
 
-function _h1_send_bytes!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractVector{UInt8}, rq::_H1Request,
+function _h1_send_bytes!(conn::H1Conn, resp::Response, bytes::AbstractVector{UInt8}, rq::_H1Request,
                          opts::H1Options)::Bool
     _h1_write_deadline!(conn, opts.timeouts)
     keep = _h1_write_response!(conn, resp, bytes, rq)
@@ -301,7 +296,7 @@ would refuse to send (a status outside 100–999, a control byte in the reason o
 invalid header name, an in-memory body whose length is not its `Content-Length`) is answered `500`
 and closes the connection, as it does: `_H1_REFUSED_FRAMING`.
 """
-function _h1_build_head!(conn::H1Conn, resp::HTTP.Response, rq::_H1Request, nbytes::Int)::_H1Framing
+function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::Int)::_H1Framing
     status = resp.status
     headers = resp.headers
     if !(100 <= status <= 999)
@@ -433,9 +428,10 @@ function _h1_build_head!(conn::H1Conn, resp::HTTP.Response, rq::_H1Request, nbyt
     # A chunked body's trailers (`_prepare_trailer_header!`): validated before anything is written,
     # and named in a `Trailer` header unless the response gives one.
     trailer_bytes = _H1_NO_BYTES
-    if mode == _H1_CHUNKED && !isempty(resp.trailers)
+    resp_trailers = resp.trailers
+    if mode == _H1_CHUNKED && resp_trailers !== nothing && !isempty(resp_trailers)
         trailer_bytes = UInt8[]
-        for (k, v) in resp.trailers
+        for (k, v) in resp_trailers
             if !_h1_valid_trailer_name(k)
                 _h1_write_error!(conn, 500)
                 return _H1_REFUSED_FRAMING
@@ -452,7 +448,7 @@ function _h1_build_head!(conn::H1Conn, resp::HTTP.Response, rq::_H1Request, nbyt
             # `header_keys`: each name once, in order.
             _h1_append!(out, "Trailer: ")
             listed = String[]
-            for (k, _) in resp.trailers
+            for (k, _) in resp_trailers
                 any(l -> _h1_eq_fold(l, k), listed) && continue
                 isempty(listed) || _h1_append!(out, ", ")
                 _h1_append!(out, k)
@@ -472,7 +468,7 @@ Write `resp` with the in-memory body `bytes`: the head (`_h1_build_head!`), then
 framing, a small one coalesced with the head. Returns whether the connection stays open; a response
 that could not be sent was answered `500`, and closes it.
 """
-function _h1_write_response!(conn::H1Conn, resp::HTTP.Response, bytes::AbstractVector{UInt8}, rq::_H1Request)::Bool
+function _h1_write_response!(conn::H1Conn, resp::Response, bytes::AbstractVector{UInt8}, rq::_H1Request)::Bool
     framing = _h1_build_head!(conn, resp, rq, length(bytes))
     mode = framing.mode
     mode == _H1_REFUSED && return false
@@ -519,7 +515,7 @@ function _h1_write_body!(tcp::Reseau.TCP.Conn, bytes::AbstractVector{UInt8})::No
         _h1_write_pieces!(tcp, bytes.s, pointer(bytes.s), length(bytes))
     elseif bytes isa Vector{UInt8}
         _h1_write_pieces!(tcp, bytes, pointer(bytes), length(bytes))
-    elseif bytes isa Types.RangeBytes
+    elseif bytes isa Messages.RangeBytes
         _h1_write_pieces!(tcp, bytes, pointer(bytes), length(bytes))
     else
         data = Vector{UInt8}(bytes)
@@ -572,8 +568,8 @@ body is truncated. Each failure is logged once, as `serve` logged it on HTTP.jl:
 `_streamed_body_failed`, any other body's as `_report_escaped!`'s record with `head_sent`, and a peer
 that left or a passed write deadline not at all.
 """
-function _h1_send_streamed!(conn::H1Conn, resp::HTTP.Response, body::B, rq::_H1Request,
-                            opts::H1Options)::Bool where {B<:HTTP.AbstractBody}
+function _h1_send_streamed!(conn::H1Conn, resp::Response, body::B, rq::_H1Request,
+                            opts::H1Options)::Bool where {B<:AbstractBody}
     t = opts.timeouts
     if rq.is_head || !_h1_body_allowed(resp.status)
         _h1_write_deadline!(conn, t)
@@ -583,7 +579,7 @@ function _h1_send_streamed!(conn::H1Conn, resp::HTTP.Response, body::B, rq::_H1R
     head_sent = false
     writing = false
     try
-        n = HTTP.body_read!(body, buffer)::Int
+        n = Messages.body_read!(body, buffer)::Int
         framing = _h1_build_head!(conn, resp, rq, -1)
         mode = framing.mode
         mode == _H1_REFUSED && return false
@@ -601,7 +597,7 @@ function _h1_send_streamed!(conn::H1Conn, resp::HTTP.Response, body::B, rq::_H1R
                 _h1_write_deadline!(conn, t)
                 write(tcp, n == length(buffer) ? buffer : view(buffer, 1:n))
                 writing = false
-                n = HTTP.body_read!(body, buffer)::Int
+                n = Messages.body_read!(body, buffer)::Int
             end
             return false
         end
@@ -626,7 +622,7 @@ function _h1_send_streamed!(conn::H1Conn, resp::HTTP.Response, body::B, rq::_H1R
             writing = false
             head_sent = true
             empty!(out)
-            n = HTTP.body_read!(body, buffer)::Int
+            n = Messages.body_read!(body, buffer)::Int
         end
         _h1_append!(out, "0\r\n")
         append!(out, framing.trailers)
@@ -667,7 +663,7 @@ and what was held go out, then each chunk as it is read. Every failure is logged
 `_streamed_body_failed` (as serve logs it) and closes the connection.
 """
 function _h1_stream_fixed!(conn::H1Conn, body::B, buffer::Vector{UInt8}, n::Int, framing::_H1Framing,
-                           rq::_H1Request, t::H1Timeouts)::Bool where {B<:HTTP.AbstractBody}
+                           rq::_H1Request, t::H1Timeouts)::Bool where {B<:AbstractBody}
     declared = framing.content_length
     tcp = conn.tcp
     out = conn.out
@@ -695,7 +691,7 @@ function _h1_stream_fixed!(conn::H1Conn, body::B, buffer::Vector{UInt8}, n::Int,
                 writing = false
             end
             written += n
-            n = HTTP.body_read!(body, buffer)::Int
+            n = Messages.body_read!(body, buffer)::Int
         end
         written == declared || error("streamed response body ended short of its Content-Length")
         if held

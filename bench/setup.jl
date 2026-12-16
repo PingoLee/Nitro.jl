@@ -64,10 +64,10 @@ Nitro.Core.Routing.urlpatterns(BENCH_CTX, "", Nitro.RouteDefinition[
 ])
 
 bench_request(method::String, target::String; body::String="") =
-    isempty(body) ? HTTP.Request(method, target) :
-        HTTP.Request(method, target, ["Content-Type" => "application/json"], body)
+    isempty(body) ? Request(method, target) :
+        Request(method, target, ["Content-Type" => "application/json"], body)
 
-run_bench_request(req::HTTP.Request) = Nitro.Core.internalrequest(BENCH_CTX, req)
+run_bench_request(req::Request) = Nitro.Core.internalrequest(BENCH_CTX, req)
 
 # ── A SECOND App, for the per-route-middleware path (#80, #76) ──────────────
 #
@@ -83,7 +83,7 @@ run_bench_request(req::HTTP.Request) = Nitro.Core.internalrequest(BENCH_CTX, req
 const BENCH_MW_CTX = Nitro.Core.App()
 
 # Minimal pass-through: the point is the routing work around it, not the layer itself.
-bench_passthrough(handler) = (req::HTTP.Request) -> handler(req)
+bench_passthrough(handler) = (req::Request) -> handler(req)
 
 Nitro.Core.Routing.urlpatterns(BENCH_MW_CTX, "", Nitro.RouteDefinition[
     Nitro.path("/bench/mw/ping", (req) -> "pong", method="GET",
@@ -94,7 +94,7 @@ Nitro.Core.Routing.urlpatterns(BENCH_MW_CTX, "", Nitro.RouteDefinition[
                method="GET", middleware=[bench_passthrough]),
 ])
 
-run_bench_mw_request(req::HTTP.Request) = Nitro.Core.internalrequest(BENCH_MW_CTX, req)
+run_bench_mw_request(req::Request) = Nitro.Core.internalrequest(BENCH_MW_CTX, req)
 
 # One pass-through global layer: the shape of `serve(middleware=[...])` and of every
 # `revise=:lazy|:eager` session. Until #255 any global middleware switched the chain cache off
@@ -102,7 +102,7 @@ run_bench_mw_request(req::HTTP.Request) = Nitro.Core.internalrequest(BENCH_MW_CT
 # and are kept so results stay comparable across commits.
 const BENCH_GLOBAL_MW = Any[bench_passthrough]
 
-run_bench_mw_nocache_request(req::HTTP.Request) =
+run_bench_mw_nocache_request(req::Request) =
     Nitro.Core.internalrequest(BENCH_MW_CTX, req; middleware=BENCH_GLOBAL_MW)
 
 # `internalrequest` rebuilds the WHOLE pipeline per call (src/core/pipeline.jl) — ~12 µs and
@@ -116,8 +116,8 @@ run_bench_mw_nocache_request(req::HTTP.Request) =
 const BENCH_MW_PIPELINE = Nitro.Core.setupmiddleware(BENCH_MW_CTX)
 const BENCH_PIPELINE = Nitro.Core.setupmiddleware(BENCH_CTX)
 
-run_bench_served(req::HTTP.Request) = BENCH_PIPELINE(req)
-run_bench_mw_served(req::HTTP.Request) = BENCH_MW_PIPELINE(req)
+run_bench_served(req::Request) = BENCH_PIPELINE(req)
+run_bench_mw_served(req::Request) = BENCH_MW_PIPELINE(req)
 
 # Global middleware, `serve`-shaped: the pipeline is built once. This is `serve(middleware =
 # [...])` and every `revise=:lazy|:eager` session — the normal production configuration. Before
@@ -126,7 +126,7 @@ run_bench_mw_served(req::HTTP.Request) = BENCH_MW_PIPELINE(req)
 const BENCH_MW_NOCACHE_PIPELINE =
     Nitro.Core.setupmiddleware(BENCH_MW_CTX; middleware = BENCH_GLOBAL_MW)
 
-run_bench_mw_served_nocache(req::HTTP.Request) = BENCH_MW_NOCACHE_PIPELINE(req)
+run_bench_mw_served_nocache(req::Request) = BENCH_MW_NOCACHE_PIPELINE(req)
 
 # A warm `ChainCache` holding one chain, for `routing/chain_cache_hit`. The method and path are
 # returned as SEPARATE strings, so the benchmark builds the tuple key itself, as `compose` does.

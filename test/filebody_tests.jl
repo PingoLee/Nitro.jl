@@ -9,7 +9,9 @@ using Nitro
 using Nitro: HTTP
 const NC = Nitro.Core
 
-drain(body) = (out = UInt8[]; buf = Vector{UInt8}(undef, 7); while (n = HTTP.body_read!(body, buf)) > 0; append!(out, view(buf, 1:n)); end; out)
+# Drain a body through its reader, 7 bytes at a time: Nitro's (`Messages.body_read!`) and HTTP.jl's.
+drain(body) = (out = UInt8[]; buf = Vector{UInt8}(undef, 7); while (n = NC.Messages.body_read!(body, buf)) > 0; append!(out, view(buf, 1:n)); end; out)
+hdrain(body) = (out = UInt8[]; buf = Vector{UInt8}(undef, 7); while (n = HTTP.body_read!(body, buf)) > 0; append!(out, view(buf, 1:n)); end; out)
 
 empty = tempname()
 write(empty, UInt8[])
@@ -18,10 +20,10 @@ data = UInt8[UInt8(i % 251) for i in 1:10_000]
 write(path, data)
 for file in (path, empty), header in ("", "bytes=0-9", "bytes=10-", "bytes=-5", "bytes=-0", "bytes=-99999", "bytes=9990-20000",
                "bytes=5-2", "bytes=99999-", "bytes=0-0,5-6", "items=0-5", "bytes=abc", "bytes=", "bytes= 3 - 8 ")
-    req = HTTP.Request("GET", "/f", isempty(header) ? Pair{String,String}[] : ["Range" => header])
+    req = Request("GET", "/f", isempty(header) ? Pair{String,String}[] : ["Range" => header])
     expected = open(file) do io
-        resp = HTTP.servecontent(req, io)
-        (resp.status, resp.body isa HTTP.EmptyBody ? UInt8[] : drain(resp.body))
+        resp = HTTP.servecontent(to_http(req), io)
+        (resp.status, resp.body isa HTTP.EmptyBody ? UInt8[] : hdrain(resp.body))
     end
     got = open(file) do io
         total = NC._source_size(io)
@@ -41,16 +43,16 @@ path = tempname()
 write(path, "0123456789")
 io = open(path)
 body = NC._file_range_body(io, NC._FileRange(2, 3), Int64(10); owns_io = true)
-@test body isa HTTP.AbstractBody
+@test body isa NC.Messages.AbstractBody
 buf = Vector{UInt8}(undef, 64)
-@test HTTP.body_read!(body, buf) == 3 && String(buf[1:3]) == "234"
-@test HTTP.body_closed(body) && !isopen(io)
-@test HTTP.body_read!(body, buf) == 0
+@test NC.Messages.body_read!(body, buf) == 3 && String(buf[1:3]) == "234"
+@test NC.Messages.body_closed(body) && !isopen(io)
+@test NC.Messages.body_read!(body, buf) == 0
 io2 = open(path)
 body2 = NC._file_range_body(io2, nothing, Int64(10))
-HTTP.body_close!(body2)
-HTTP.body_close!(body2)            # idempotent
-@test HTTP.body_closed(body2) && isopen(io2)
+NC.Messages.body_close!(body2)
+NC.Messages.body_close!(body2)            # idempotent
+@test NC.Messages.body_closed(body2) && isopen(io2)
 close(io2)
 end
 
@@ -60,6 +62,7 @@ using Nitro
 using Nitro: HTTP
 using Dates
 const T = Nitro.Core.Types
+const NC = Nitro.Core
 
 # What a streamed file's answer does with its handle, the job `Res.adopt_file_body` did over
 # `HTTP.servecontent`'s answer until #1049 step 3: a 200 or 206 gets Nitro's `SeekableFileBody`,
@@ -75,7 +78,7 @@ for (hdrs, status) in ((Pair{String,String}[], 200), (["Range" => "bytes=5-14"],
                        (["If-None-Match" => tag], 304), (["If-Match" => "\"other\""], 412),
                        (["Range" => "bytes=999999-"], 416))
     io = open(path)
-    resp = Nitro.Res._servecontent(HTTP.Request("GET", "/f", hdrs), io; modtime, etag = tag,
+    resp = Nitro.Res._servecontent(Request("GET", "/f", hdrs), io; modtime, etag = tag,
                                    content_type = "application/octet-stream")
     @test resp.status == status
     if status in (200, 206)
@@ -83,20 +86,20 @@ for (hdrs, status) in ((Pair{String,String}[], 200), (["Range" => "bytes=5-14"],
         @test isopen(io)                                   # open until the body is drained
         buf = Vector{UInt8}(undef, 64 * 1024)
         total = 0
-        while (n = HTTP.body_read!(resp.body, buf)) > 0
+        while (n = NC.Messages.body_read!(resp.body, buf)) > 0
             total += n
         end
         @test total == resp.content_length
         @test !isopen(io)                                  # drained: closed
     else
-        @test resp.body isa HTTP.EmptyBody
+        @test resp.body isa NC.Messages.EmptyBody
         @test !isopen(io)                                  # no body: closed at once
     end
 end
 # Released before it is drained (a client that left): the handle closes, once.
 io = open(path)
-resp = Nitro.Res._servecontent(HTTP.Request("GET", "/f"), io)
-HTTP.body_close!(resp.body)
-HTTP.body_close!(resp.body)
-@test HTTP.body_closed(resp.body) && !isopen(io)
+resp = Nitro.Res._servecontent(Request("GET", "/f"), io)
+NC.Messages.body_close!(resp.body)
+NC.Messages.body_close!(resp.body)
+@test NC.Messages.body_closed(resp.body) && !isopen(io)
 end

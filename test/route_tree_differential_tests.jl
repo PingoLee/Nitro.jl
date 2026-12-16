@@ -31,7 +31,7 @@ end
 
 oracle_lookup(hr, m, t) = HTTP.Handlers.gethandler(hr, HTTP.Request(m, t))
 nitro_lookup(nr, m, t) = T.route_lookup(nr, m, t)
-nitro_fast_lookup(nr, m, t) = HOF._gethandler(nr, HTTP.Request(m, t))
+nitro_fast_lookup(nr, m, t) = HOF._gethandler(nr, Request(m, t))
 
 # What the router serves at `t`, by brute force over `methods`: those the oracle resolves to a
 # leaf registered for that method (a `"*"` leaf vouches for none).
@@ -155,7 +155,7 @@ end
 using Test
 using HTTP
 
-h = req -> HTTP.Response(200)
+h = req -> Response(200)
 
 @testset "literal segments are stored decoded; exact children are kept sorted by bytes" begin
     r = T.nitro_router()
@@ -182,9 +182,9 @@ end
     @test params isa T.PathParams
     # An exact route's parameters are the one shared, empty map, never stored on a request.
     T.register_route!(r, "GET", "/g", h)
-    @test HOF._gethandler(r, HTTP.Request("GET", "/g"))[3] === T.EMPTY_PARAMS
+    @test HOF._gethandler(r, Request("GET", "/g"))[3] === T.EMPTY_PARAMS
     @test isempty(T.EMPTY_PARAMS)
-    @test Nitro.Types.pathparams(HTTP.Request("GET", "/x")) === nothing
+    @test Nitro.Types.pathparams(Request("GET", "/x")) === nothing
 end
 
 @testset "a node's `allow` is its leaves' methods, sorted, without `\"*\"`" begin

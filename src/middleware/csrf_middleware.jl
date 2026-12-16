@@ -1,10 +1,12 @@
 module CSRFMiddleware_
+using ...Messages: Headers, Response
+using ...Types: Request
 
 using HTTP
 import ...Messages
 import JSON
 
-using ...Types: CookieConfig, Nullable, with_response, _trimmed, _state
+using ...Types: CookieConfig, Nullable, _trimmed, _state
 using ...Cookies: get_cookie, set_cookie!, _set_framework_cookie!
 import ...Cookies
 using ...Crypto: secure_random_bytes, _empty_hmac_key, _hmac_sha256, SecretString, reveal, base64url_encode,
@@ -196,7 +198,7 @@ id is not (`Principal.id` is nullable, and a session-only app never populates `g
 # The state's `session_id` is a `String` or `nothing` (#1049 step 5a): what `SessionMiddleware` and
 # `regenerate_session!` store. Any other string type an application stored used to be converted
 # here, or refused in a trimmed image (`_foreign_binding`); nothing else can write the field now.
-_binding(req::HTTP.Request)::Nullable{String} = _state(req).session_id
+_binding(req::Request)::Nullable{String} = _state(req).session_id
 
 function _warn_unbound()
     @warn "CSRFMiddleware has no session to bind tokens to: the request has no session id " *
@@ -229,7 +231,7 @@ balancer's affinity cookie a token; failing open would cost the session.
 Header values are bytes, possibly malformed UTF-8, so this trims and case-folds without
 consulting the Unicode tables (`_auth_credential`).
 """
-function _bearer_only(req::HTTP.Request)::Bool
+function _bearer_only(req::Request)::Bool
     bearer = false
     for (name, value) in req.headers
         header_name_isequal(name, "Cookie") && return false
@@ -271,7 +273,7 @@ function used to have, so there must be no way to ask for one by omission.
 Throws `ArgumentError` when `secret` is empty or equivalent to the empty HMAC key (a run of
 up to 64 NUL bytes) -- a token signed under it is one anyone can sign.
 """
-function issue_csrf_token!(res::HTTP.Response, secret::String; binding::AbstractString, cookie_name::String=DEFAULT_COOKIE_NAME, ttl::Int=DEFAULT_TTL, config::CookieConfig=CookieConfig(httponly=false, secure=true, samesite="Lax", path="/", maxage=ttl))
+function issue_csrf_token!(res::Response, secret::String; binding::AbstractString, cookie_name::String=DEFAULT_COOKIE_NAME, ttl::Int=DEFAULT_TTL, config::CookieConfig=CookieConfig(httponly=false, secure=true, samesite="Lax", path="/", maxage=ttl))
     _check_csrf_secret(secret)
     _validate_cookie_prefix(cookie_name, config)
     raw_token = _generate_raw_token()
@@ -282,7 +284,7 @@ end
 # Signs `raw_token` under `binding` and sets it on `res`. Split out of `issue_csrf_token!` so the
 # middleware can sign a token it did NOT just generate: the one `csrf_token!` already handed the
 # handler, which may have gone into the response body (#431).
-function _set_token_cookie!(res::Union{HTTP.Response, HTTP.Headers}, secret::String, raw_token::String,
+function _set_token_cookie!(res::Union{Response, Headers}, secret::String, raw_token::String,
                             binding::AbstractString, cookie_name::String, ttl::Int,
                             config::CookieConfig)
     _set_framework_cookie!(res, cookie_name, _signed_token(secret, raw_token, binding), config, false, ttl)
@@ -302,7 +304,7 @@ end
 #                         one but this response has seen it.
 
 # Record `raw_token` (or `nothing`) as the client's token, and expose it masked as `csrf_token`.
-function _set_context_token!(req::HTTP.Request, raw_token::Nullable{String})
+function _set_context_token!(req::Request, raw_token::Nullable{String})
     st = _state(req)
     st.csrf_raw = raw_token
     st.csrf_token = raw_token === nothing ? nothing : _mask_token(raw_token)
@@ -310,7 +312,7 @@ function _set_context_token!(req::HTTP.Request, raw_token::Nullable{String})
 end
 
 """
-    csrf_token!(req::HTTP.Request) -> String
+    csrf_token!(req::Request) -> String
 
 Return this client's CSRF token, minting one if it has none. Call it from a handler behind
 `CSRFMiddleware` wherever the client needs the token: a hidden `_csrf` form field, a JSON body
@@ -358,7 +360,7 @@ Throws `ArgumentError` if `CSRFMiddleware` did not run on this request, or if it
 to bind the token to (put `SessionMiddleware` outside `CSRFMiddleware`). It never returns an
 unbound token.
 """
-function csrf_token!(req::HTTP.Request)::String
+function csrf_token!(req::Request)::String
     st = _state(req)
     st.csrf_active || throw(ArgumentError(
         "csrf_token! was called on a request CSRFMiddleware did not handle. Add " *
@@ -392,7 +394,7 @@ end
 # An unset `session_new` counts as an existing session. Only `SessionMiddleware` sets it; a
 # pipeline that supplies the session id some other way saves nothing on CSRF's behalf, so there is
 # no growth to avoid, and minting as before keeps it working.
-function _session_persists(req::HTTP.Request, binding_before::Nullable{String},
+function _session_persists(req::Request, binding_before::Nullable{String},
                            binding_after::String)::Bool
     st = _state(req)
     st.session_new || return true
@@ -404,7 +406,7 @@ end
 _holds_data(session::Dict{String,Any}) = !isempty(session)
 _holds_data(::Nothing) = false
 
-function _presented_token(req::HTTP.Request, header_name::String, form_field::String)
+function _presented_token(req::Request, header_name::String, form_field::String)
     header_token = Messages.header(req, header_name, "")
     if !isempty(header_token)
         return String(strip(header_token))
@@ -475,7 +477,7 @@ the token does not verify, not because there is nothing to bind to.) An app that
 **both** — an unprefixed `cookie_name` *and* `samesite="None"` — re-opens a token-churn nuisance
 against its own users.
 """
-function _client_echoed_own_cookie(req::HTTP.Request, cookie_value::Nullable{String}, header_name::String, form_field::String)
+function _client_echoed_own_cookie(req::Request, cookie_value::Nullable{String}, header_name::String, form_field::String)
     cookie_value === nothing && return false
     raw_token, _ = _parse_signed_token(cookie_value)
     raw_token === nothing && return false
@@ -489,7 +491,7 @@ end
 # Without this, an anonymous visitor's token was bound to an id nobody stored: the next request
 # got a fresh id, the token no longer verified, and every POST was a 403. Called only when a token
 # actually goes out -- never just because a safe request passed through (#431).
-_keep_session!(req::HTTP.Request) = (_state(req).session_modified = true; nothing)
+_keep_session!(req::Request) = (_state(req).session_modified = true; nothing)
 
 """
 Is `res` already setting `cookie_name` itself? A handler is allowed to mint its own token (and to
@@ -497,10 +499,10 @@ return it, masked, in its body); the middleware must not then append a second, d
 that shadows it — `set_cookie!` appends, and the browser takes the last one, so the client would
 end up holding a token that does not match what the handler told it to send.
 """
-_response_sets_cookie(res::HTTP.Response, cookie_name::String) =
+_response_sets_cookie(res::Response, cookie_name::String) =
     _response_sets_cookie(res.headers, cookie_name)
 
-function _response_sets_cookie(headers::HTTP.Headers, cookie_name::String)
+function _response_sets_cookie(headers::Headers, cookie_name::String)
     n = ncodeunits(cookie_name)
     for (name, value) in headers
         header_name_isequal(name, "Set-Cookie") || continue
@@ -520,7 +522,7 @@ token matches it. With no binding available the answer is `false`, never "unboun
 Throws `ArgumentError` when `secret` is empty or equivalent to the empty HMAC key, on every
 call -- not `false`, because that is a misconfiguration rather than a bad request.
 """
-function validate_csrf_token(req::HTTP.Request, secret::String; cookie_name::String=DEFAULT_COOKIE_NAME, header_name::String="X-CSRF-Token", form_field::String="_csrf", binding::Nullable{String}=_binding(req))
+function validate_csrf_token(req::Request, secret::String; cookie_name::String=DEFAULT_COOKIE_NAME, header_name::String="X-CSRF-Token", form_field::String="_csrf", binding::Nullable{String}=_binding(req))
     # Before any early `false`: an unusable secret is a configuration error on every call,
     # not only on the ones that happen to carry a cookie.
     _check_csrf_secret(secret)
@@ -540,7 +542,7 @@ _verified_token(secret::String, cookie_value::Nullable{String}, binding::Nullabl
 # `validate_csrf_token` over what the caller already has: the cookie value it read once (#543) and
 # the token it verified once (#544). `raw_token === nothing` covers no cookie, no binding and a
 # bad signature alike.
-function _validate_presented(req::HTTP.Request, raw_token::Nullable{String},
+function _validate_presented(req::Request, raw_token::Nullable{String},
                              cookie_value::Nullable{String}, header_name::String,
                              form_field::String)::Bool
     (raw_token === nothing || cookie_value === nothing) && return false
@@ -637,7 +639,7 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
     _check_csrf_secret(reveal(sealed))
     _validate_cookie_prefix(cookie_name, config)
     return function(handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             secret = reveal(sealed)
             binding = _binding(req)
             # Read once: every check below and the post-handler re-issue use this value (#543).
@@ -708,7 +710,7 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
             needs_token = still_valid === nothing
             # On the headers, one concrete type whatever the body, so the call is static. A raw
             # handler value under `serialize = false` set no cookie.
-            handler_minted = response isa HTTP.Response &&
+            handler_minted = response isa Response &&
                              _response_sets_cookie(response.headers, cookie_name)
             if handler_minted
                 _keep_session!(req)
@@ -737,18 +739,17 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
             # A cookie is due. A raw handler value under `serialize = false` cannot carry one,
             # and the handler may have put the token in it, so this fails loudly rather than
             # pass the value through without the cookie that token needs.
-            response isa HTTP.Response || throw(_cookie_on_raw_value("CSRFMiddleware", response))
+            response isa Response || throw(_cookie_on_raw_value("CSRFMiddleware", response))
             # Own the headers before issuing the cookie: `response` may be a shared/`const`
             # object, and setting a cookie mutates the headers in place. The cookie and the
-            # `private` marking go on the copy, whose type is the same whatever the body, and the
-            # new response is built from it once, at its body type (`with_response`).
+            # `private` marking go on the copy, and the new response is built from it once.
             headers = copy(response.headers)
             _set_token_cookie!(headers, secret, raw_token, binding, cookie_name, ttl, config)
             # One visitor's credential in a Set-Cookie (and, when the handler asked, often in the
             # body): never storable by a shared cache. A refresh sends it with no session write,
             # so `SessionMiddleware` would not mark it (#431 review).
             _mark_private!(headers)
-            response = with_response(_rebuild_with_headers, response, headers)
+            response = _rebuild_with_headers(response, headers)
             # `given` is already the context's token; `:csrf_token` keeps the mask handed out.
             raw_token === given || _set_context_token!(req, raw_token)
             # A refresh of a still-valid token needs nothing kept: its session already exists.

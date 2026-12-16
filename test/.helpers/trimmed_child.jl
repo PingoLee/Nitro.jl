@@ -22,6 +22,10 @@ include(joinpath(@__DIR__, "trimmed_sites.jl"))
 
 import Nitro, Test, JSON, Sockets
 const HTTP = Nitro.Core.HTTP
+# Nitro's own message types (#1049 step 5b); the child `import`s Nitro, so it names them.
+const Request = Nitro.Request
+const Response = Nitro.Response
+const Headers = Nitro.Headers
 const T = Nitro.Core.Types
 const U = Nitro.Core.Util
 const MW = Nitro.Core.Middleware
@@ -228,7 +232,7 @@ two_args(token, req) = "two:" * token * ":" * req.target
 # src/Auth/validators.jl): before the redefinition, as at build time.
 const BUILT_ONE = U._takes_request(one_arg)
 const BUILT_TWO = U._takes_request(two_args)
-const REQ = HTTP.Request("GET", "/path")
+const REQ = Request("GET", "/path")
 
 case!("src/Auth/validators.jl", "_validator_takes_request", "a one-argument validator",
       () -> Auth._validator_takes_request(one_arg, BUILT_ONE), :same, false)
@@ -317,19 +321,14 @@ dynamic!(CF, "_foreign_field_token", CSRF._foreign_field_token, Any, String)
 
 
 const RE = "src/routeendpoint.jl"
-unformatted_endpoint() = T.RouteEndpoint(req -> SENTINEL, "", nothing, C_NULL, C_NULL)
+unformatted_endpoint() = T.RouteEndpoint(req -> SENTINEL, "", nothing, C_NULL)
 case!(RE, "_format_unregistered", "a leaf endpoint built without its formatted call",
-      () -> T._format_unregistered(unformatted_endpoint(), HTTP.Request("GET", "/")),
+      () -> T._format_unregistered(unformatted_endpoint(), Request("GET", "/")),
       :message, "Nitro: a route handler endpoint has no formatted call; register routes with path()", :any)
 dynamic!(RE, "_format_unregistered", T._format_unregistered, T.RouteEndpoint, typeof(REQ))
 
-unlisted_response() = HTTP.Response(200, "OK", HTTP.Headers(), HTTP.Headers(), TrimBody(SENTINEL), 0,
-                                    0x01, 0x01, false, nothing, nothing, nothing, 0)
-case!(RE, "_with_unlisted_body", "a response body Nitro does not build",
-      () -> T.with_response(SH._with_security_headers, unlisted_response(), Pair{String, String}[]),
-      :names, "TrimBody", :any)
-dynamic!(RE, "_with_unlisted_body", T._with_unlisted_body,
-         typeof(SH._with_security_headers), HTTP.Response, Vector{Pair{String, String}})
+# `_with_unlisted_body` went with #1049 step 5b: a response's body is a closed `Union`
+# (`Messages.ResponseBody`), so there is no body Nitro does not build and no fallback to refuse.
 
 # The lines a trimmed build writes where a failure is logged (#846). The trimmed run answers the
 # line it wrote to `Core.stderr`, the JIT `nothing`. The line names the exception's type only, not
@@ -352,7 +351,7 @@ dynamic!(RE, "_trimmed_note", T._trimmed_note, String)
 # The request path's line, once per (type, route) (#883). Each case uses a pair of its own, so it
 # writes its line in the trimmed run; the JIT answers `nothing` and records nothing. The request's
 # target and query carry the sentinel: the line names the route's pattern, never the target.
-memo_request(route) = (r = HTTP.Request("GET", "/memo/" * SENTINEL * "?q=" * SENTINEL);
+memo_request(route) = (r = Request("GET", "/memo/" * SENTINEL * "?q=" * SENTINEL);
                        route === nothing || (Nitro.Core._state(r).route = route); r)
 function stashed_request(route)
     r = memo_request(nothing)
@@ -378,7 +377,7 @@ case!(RE, "Util._trimmed_request_failure", "the stashed route, before the termin
 case!(RE, "Util._trimmed_request_failure", "no route: the target is never the route",
       () -> T._trimmed_request_failure("a request failed", KeyError(SENTINEL), memo_request(nothing)),
       :fallback, "Nitro: a request failed: KeyError with no route", nothing)
-dynamic!(RE, "Util._trimmed_request_failure", T._trimmed_request_failure, String, Any, T.BytesRequest)
+dynamic!(RE, "Util._trimmed_request_failure", T._trimmed_request_failure, String, Any, Request)
 dynamic!(RE, "Util._trimmed_request_failure", T._trimmed_request_failure, String, Any, Nothing)
 
 # Run once before the flip and once after it; the parent counts each line on stderr, so a line the
@@ -403,8 +402,8 @@ function rerouted_refusal()
     T.publish!(source, RH.genkey("GET", "/site/new"), (Function[identity], nothing))
     res = T.RouteResolution(r, "GET", "/site/old", identity, "/site/old", Dict{String,String}(),
                             "GET", Dict{String,T.RouteMiddleware}(), source)
-    req = HTTP.Request("GET", "/site/new?q=" * SENTINEL)
-    return Nitro.Core._route_rerouted(r, T.MissResponses(HTTP.Response(404), HTTP.Response(405)), req, res)
+    req = Request("GET", "/site/new?q=" * SENTINEL)
+    return Nitro.Core._route_rerouted(r, T.MissResponses(Response(404), Response(405)), req, res)
 end
 function boundary_sites()
     statuses = Int[]

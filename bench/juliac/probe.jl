@@ -18,12 +18,10 @@
 #
 # `POST /upload` reads a `multipart/form-data` body through `getpost` and `getfiles` (#983), so the
 # count covers the multipart readers, and a well-formed body (200) and a malformed one (400) are
-# answers the probe checks. A probe with a body sends it as a `Vector{UInt8}`, which makes the
-# `Request{HTTP.BytesBody{Vector{UInt8}}}` the transport builds. `HTTP.Request(…, body::String)`
-# makes a `BytesBody{CodeUnits{UInt8,String}}` instead, which no socket delivers, and a trimmed
-# `RouteEndpoint` refuses it with an `ArgumentError` before the handler runs
-# (`_call_exported`, src/routeendpoint.jl). That refusal was half of #983's 500; the other half
-# was `getpost`/`getfiles` themselves, which a trimmed image could not call statically.
+# answers the probe checks. A probe with a body sends it as a `Vector{UInt8}`. (Until #1049 step 5b
+# that mattered: HTTP.jl's `Request(…, body::String)` was another type than the one the transport
+# built, which a trimmed `RouteEndpoint` refused, half of #983's 500; the other half was
+# `getpost`/`getfiles` themselves, which a trimmed image could not call statically.)
 using Nitro
 const Second = Nitro.Core.Dates.Second   # Dates is not a dependency of bench/juliac either
 const HTTP = Nitro.Core.HTTP     # not a dependency of bench/juliac in its own right
@@ -33,7 +31,7 @@ const app = App()
 
 # A user middleware in its documented shape, `handler -> (req -> response)`. Each `tag` is a
 # closure of its own type, as an application's middleware would be.
-tag(name::String) = handler -> function (req::HTTP.Request)
+tag(name::String) = handler -> function (req::Request)
     res = handler(req)
     return res
 end
@@ -63,12 +61,12 @@ const PEER = Nitro.Core.Sockets.IPv4("127.0.0.1")
 
 # The session handler writes one key; the second request reads it back through the cookie. Both
 # narrow what `getsession` returns, as a trimmed app's handler has to: it is an `Any`.
-function session_set(req::HTTP.Request)
+function session_set(req::Request)
     s = getsession(req)
     s isa Dict{String,Any} && (s["n"] = 1)
     return Res.send("set")
 end
-function session_get(req::HTTP.Request)
+function session_get(req::Request)
     s = getsession(req)
     s isa Dict{String,Any} || return Res.send("none")
     n = get(s, "n", 0)
@@ -112,7 +110,7 @@ const GLOBAL_MIDDLEWARE = (
 )
 
 # ── Multipart (#983) ─────────────────────────────────────────────────────────────────────────────
-function upload(req::HTTP.Request)
+function upload(req::Request)
     return Res.send(string(length(getpost(req)), ":", length(getfiles(req))))
 end
 urlpatterns(app, "", path("/upload", upload; method = "POST"))
@@ -162,9 +160,8 @@ const GLOBAL_TARGETS = (
 
 # The `Cookie` header a browser would send back: every `name=value` the response set (the session
 # id and the CSRF token both), or "". Never printed.
-# Takes the headers, not the response: `HTTP.Response` is abstract over its body, and a call on it
-# would be this file's own dynamic call.
-function cookie_of(headers::HTTP.Headers)::String
+# Takes the headers (the response's, since `Response` is one concrete type, #1049 step 5b).
+function cookie_of(headers::Headers)::String
     pairs = String[]
     for (k, v) in headers
         lowercase(k) == "set-cookie" && push!(pairs, String(first(split(v, ';'))))
@@ -172,12 +169,12 @@ function cookie_of(headers::HTTP.Headers)::String
     return join(pairs, "; ")
 end
 
-# The body as text, read at its concrete type: `res.body` on the `HTTP.Response` the pipeline
-# returns is an `Any`, which would add this file's own rows to the count.
-body_text(res::HTTP.Response)::String = Nitro.Core.Types.with_response(_body_text, res)
-_body_text(r::HTTP.Response{String}) = r.body
-_body_text(r::HTTP.Response{Vector{UInt8}}) = String(copy(r.body))
-_body_text(::HTTP.Response) = ""
+# The body as text, read at its concrete type through `with_body` (the body is a closed `Union`,
+# #1049 step 5b), so the read adds no row of this file's own to the count.
+body_text(res::Response)::String = Nitro.Core.Types.with_body(_body_text, res)
+_body_text(b::String, ::Response) = b
+_body_text(b::Vector{UInt8}, ::Response) = String(copy(b))
+_body_text(_, ::Response) = ""
 
 # Runs `probes` through `pipeline` and prints `method target status`, flagged when the status is
 # not the expected one. Returns the number of mismatches.
@@ -189,8 +186,8 @@ function run_probes(pipeline, probes, label::String)::Int
         p.cookie_from > 0 && !isempty(cookies[p.cookie_from]) &&
             push!(headers, "Cookie" => cookies[p.cookie_from])
         # The two request types the transport builds: no body, or its bytes (see the header).
-        req = isempty(p.send) ? HTTP.Request(p.method, p.target, headers) :
-                                HTTP.Request(p.method, p.target, headers, copy(p.send))
+        req = isempty(p.send) ? Request(p.method, p.target, headers) :
+                                Request(p.method, p.target, headers, copy(p.send))
         setip!(req, PEER)
         res = pipeline(req)
         push!(cookies, cookie_of(res.headers))
@@ -205,7 +202,7 @@ end
 function (@main)(args::Vector{String})::Cint
     pipeline = Nitro.Core.setupmiddleware(app)
     for target in TARGETS
-        res = pipeline(HTTP.Request("GET", target))
+        res = pipeline(Request("GET", target))
         println(Core.stdout, target, " ", res.status)
     end
     bad = run_probes(pipeline, MW_ROUTES, "route")

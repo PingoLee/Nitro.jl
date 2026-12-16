@@ -92,8 +92,8 @@ urlpatterns(app, "",
     path("/h", (req, h::Header{Hdr}) -> h.payload.accept),
     path("/frag", (req, outer::JsonFragment{Outer}) -> Res.json(outer.payload); method = "POST"),
 )
-getreq(t, headers = Pair{String,String}[]) = internalrequest(app, HTTP.Request("GET", t, headers))
-post(t, body, ct) = internalrequest(app, HTTP.Request("POST", t, ["Content-Type" => ct], body))
+getreq(t, headers = Pair{String,String}[]) = internalrequest(app, Request("GET", t, headers))
+post(t, body, ct) = internalrequest(app, Request("POST", t, ["Content-Type" => ct], body))
 
 @testset "routes: each extractor binds by field" begin
     r = getreq("/q?limit=7&tier=silver&id=$UID&unknown=1")
@@ -186,7 +186,7 @@ urlpatterns(app, "",
     end; method = "POST"),
 )
 send(method, t; headers = Pair{String,String}[], body = "") =
-    internalrequest(app, HTTP.Request(method, t, headers, body))
+    internalrequest(app, Request(method, t, headers, body))
 const JSON_CT = ["Content-Type" => "application/json"]
 
 @testset "unknown keys" begin
@@ -330,12 +330,12 @@ end
         path("/session", (req, s::Session{WithSymbol}) -> "x"),
         path("/opaque", (req, o::Opaque{WithSymbol}) -> "x"; method = "POST"),
     )
-    @test internalrequest(app, HTTP.Request("GET", "/ok/dark")).status == 200
+    @test internalrequest(app, Request("GET", "/ok/dark")).status == 200
 end
 
 @testset "json(req, T) refuses a Symbol-binding T without interning" begin
     k = "nitro306_" * bytes2hex(rand(Random.RandomDevice(), UInt8, 12))
-    req = HTTP.Request("POST", "/", ["Content-Type" => "application/json"], """{"tag":"$k"}""")
+    req = Request("POST", "/", ["Content-Type" => "application/json"], """{"tag":"$k"}""")
     @test_throws ArgumentError json(req, WithSymbol)
     @test_throws ArgumentError json(req, Dict{Symbol,String})
     @test !interned(k)
@@ -384,8 +384,8 @@ urlpatterns(app, "",
     path("/multipart", (req, m::MultipartForm{MAmount}) -> string(m.payload.amount); method = "POST"),
 )
 send(r) = internalrequest(app, r)
-get_(t; headers = Pair{String,String}[]) = send(HTTP.Request("GET", t, headers))
-post(t, ct, body) = send(HTTP.Request("POST", t, ["Content-Type" => ct], body))
+get_(t; headers = Pair{String,String}[]) = send(Request("GET", t, headers))
+post(t, ct, body) = send(Request("POST", t, ["Content-Type" => ct], body))
 const JSON_T = "application/json"
 const FORM = "application/x-www-form-urlencoded"
 
@@ -399,7 +399,7 @@ const FORM = "application/x-www-form-urlencoded"
     # `Cookie{Float64}` answers a non-finite value like any other it cannot parse: a 400.
     @test get_("/cookie"; headers = ["Cookie" => "amount=$bad"]).status == 400
     # `get_cookie` with a numeric default reads it as absent, as it does an unparsable one.
-    req = HTTP.Request("GET", "/", ["Cookie" => "amount=$bad"])
+    req = Request("GET", "/", ["Cookie" => "amount=$bad"])
     @test Nitro.get_cookie(req, "amount", 1.0) === 1.0
 end
 
@@ -465,21 +465,21 @@ urlpatterns(app, "",
     path("/conv/<float:amount>", (req, amount::Float64) -> string(amount)),
 )
 send(r) = internalrequest(app, r)
-@test send(HTTP.Request("GET", "/scalar?amount=2.5")).status == 200
-@test send(HTTP.Request("GET", "/scalar?amount=inf")).status == 400
-@test send(HTTP.Request("GET", "/query?amount=2.5")).status == 200
-@test send(HTTP.Request("POST", "/body", ["Content-Type" => "text/plain"], "2.5")).status == 200
+@test send(Request("GET", "/scalar?amount=2.5")).status == 200
+@test send(Request("GET", "/scalar?amount=inf")).status == 400
+@test send(Request("GET", "/query?amount=2.5")).status == 200
+@test send(Request("POST", "/body", ["Content-Type" => "text/plain"], "2.5")).status == 200
 boundary = "----nitro327union"
 mp = "--$boundary\r\nContent-Disposition: form-data; name=\"amount\"\r\n\r\n2.5\r\n--$boundary--\r\n"
-@test send(HTTP.Request("POST", "/multipart", ["Content-Type" => "multipart/form-data; boundary=$boundary"], mp)).status == 200
+@test send(Request("POST", "/multipart", ["Content-Type" => "multipart/form-data; boundary=$boundary"], mp)).status == 200
 # The `<float:>` route always matches, so a non-finite value is exactly a 400.
-@test send(HTTP.Request("GET", "/conv/nan")).status == 400
+@test send(Request("GET", "/conv/nan")).status == 400
 
 # `json(req, T)` refuses every truthy `allownan`, and a caller `style`.
 struct Reading
     value::Float64
 end
-req = HTTP.Request("POST", "/", ["Content-Type" => "application/json"], """{"value":NaN}""")
+req = Request("POST", "/", ["Content-Type" => "application/json"], """{"value":NaN}""")
 @test_throws ArgumentError json(req, Reading; allownan = true)
 @test_throws ArgumentError json(req, Reading; allownan = 1)
 @test_throws ArgumentError json(req, Reading; style = Nitro.Core.Util.BodyParsers.NITRO_READ_STYLE)
@@ -509,10 +509,10 @@ urlpatterns(app, "",
     path("/q", (req, q::Query{NT}) -> string(q.payload)),
     path("/f", (req, f::Form{NT}) -> string(f.payload); method = "POST"),
 )
-r = internalrequest(app, HTTP.Request("GET", "/q?a=1&b=x"))
+r = internalrequest(app, Request("GET", "/q?a=1&b=x"))
 @test r.status == 200
 @test Nitro.text(r) == string((a = 1, b = "x"))
-r = internalrequest(app, HTTP.Request("POST", "/f", ["Content-Type" => "application/x-www-form-urlencoded"], "a=2&b=y"))
+r = internalrequest(app, Request("POST", "/f", ["Content-Type" => "application/x-www-form-urlencoded"], "a=2&b=y"))
 @test r.status == 200
 @test Nitro.text(r) == string((a = 2, b = "y"))
 
@@ -533,7 +533,7 @@ struct ViaJson
     a::Int
 end
 @test !memoized_for(ViaJson)
-@test json(HTTP.Request("POST", "/", ["Content-Type" => "application/json"], """{"a":1}"""), ViaJson).a == 1
+@test json(Request("POST", "/", ["Content-Type" => "application/json"], """{"a":1}"""), ViaJson).a == 1
 @test memoized_for(ViaJson)
 
 # The walk asks `eltype`, which a type may define as a method of its own: the memo is keyed on the
@@ -634,7 +634,7 @@ end
         path("/j", (req, t::Json{Transfer345}) -> t.payload.to; method = "POST"),
     )
     send(route, body; ct = "text/plain") =
-        internalrequest(app, HTTP.Request("POST", route, ["Content-Type" => ct], body))
+        internalrequest(app, Request("POST", route, ["Content-Type" => ct], body))
     @test Nitro.text(send("/s", "hello")) == "hello"
     @test Nitro.text(send("/a", "hello")) == "hello"
     @test Nitro.text(send("/f", "2.5")) == "2.5"
@@ -804,16 +804,16 @@ function via(T, kind, source)
     n = routename(T)
     seen[] = nothing
     res = if kind === :query
-        internalrequest(app, HTTP.Request("GET", "/q/$n?" * form(source)))
+        internalrequest(app, Request("GET", "/q/$n?" * form(source)))
     elseif kind === :form
-        internalrequest(app, HTTP.Request("POST", "/f/$n", ["Content-Type" => "application/x-www-form-urlencoded"], form(source)))
+        internalrequest(app, Request("POST", "/f/$n", ["Content-Type" => "application/x-www-form-urlencoded"], form(source)))
     elseif kind === :header
-        internalrequest(app, HTTP.Request("GET", "/h/$n", collect(source)))
+        internalrequest(app, Request("GET", "/h/$n", collect(source)))
     elseif kind === :json
-        internalrequest(app, HTTP.Request("POST", "/j/$n", ["Content-Type" => "application/json"],
+        internalrequest(app, Request("POST", "/j/$n", ["Content-Type" => "application/json"],
                                           JSON.json(Dict("frag" => source))))
     else
-        internalrequest(app, HTTP.Request("GET", "/p/$n/$(source["a"])/$(source["b"])/$(source["c"])"))
+        internalrequest(app, Request("GET", "/p/$n/$(source["a"])/$(source["b"])/$(source["c"])"))
     end
     return res.status == 200 ? (:ok, seen[]) : (:refused, res.status)
 end

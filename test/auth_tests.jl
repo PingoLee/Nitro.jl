@@ -20,9 +20,9 @@ using Nitro: BearerAuth, GuardMiddleware, SessionMiddleware, login_required, rol
         login_required(),
         role_required("admin"),
         permission_required("reports:read"),
-    )(req -> HTTP.Response(200, "session-ok"))
+    )(req -> Response(200, "session-ok"))
 
-    req = HTTP.Request("GET", "/secure", ["Cookie" => "auth_session=session-1"])
+    req = Request("GET", "/secure", ["Cookie" => "auth_session=session-1"])
     res = middleware(handler)(req)
     @test res.status == 200
     @test Nitro.text(res) == "session-ok"
@@ -42,9 +42,9 @@ end
     app = middleware(GuardMiddleware(
         role_required("admin"),
         permission_required("reports:read"),
-    )(req -> HTTP.Response(200, "admin-ok")))
+    )(req -> Response(200, "admin-ok")))
 
-    status(sid) = app(HTTP.Request("GET", "/admin", ["Cookie" => "auth_session=$sid"])).status
+    status(sid) = app(Request("GET", "/admin", ["Cookie" => "auth_session=$sid"])).status
     @test status("logged-out") == 403
     @test status("anonymous") == 403
     @test status("logged-in") == 200
@@ -63,9 +63,9 @@ end
         login_required(),
         role_required("admin"),
         permission_required("reports:read"),
-    )(req -> HTTP.Response(200, getuser(req)["sub"])))
+    )(req -> Response(200, getuser(req)["sub"])))
 
-    req = HTTP.Request("GET", "/secure", ["Authorization" => "Bearer $token"])
+    req = Request("GET", "/secure", ["Authorization" => "Bearer $token"])
     res = handler(req)
     @test res.status == 200
     @test Nitro.text(res) == "17"
@@ -102,9 +102,9 @@ end
         role_required("admin"),
         permission_required("reports:read"),
         claim_required("sub", "42"),
-    )(req -> HTTP.Response(200, getuser(req).name)))
+    )(req -> Response(200, getuser(req).name)))
 
-    req = HTTP.Request("GET", "/secure", ["Authorization" => "Bearer $token"])
+    req = Request("GET", "/secure", ["Authorization" => "Bearer $token"])
     res = handler(req)
     @test res.status == 200
     @test Nitro.text(res) == "alice"
@@ -118,8 +118,8 @@ end
     # A claim the token does not carry is still a 403 on the same wiring.
     denied_handler = BearerAuth(validator)(GuardMiddleware(
         role_required("superuser"),
-    )(req -> HTTP.Response(200, "unreachable")))
-    denied = denied_handler(HTTP.Request("GET", "/secure", ["Authorization" => "Bearer $token"]))
+    )(req -> Response(200, "unreachable")))
+    denied = denied_handler(Request("GET", "/secure", ["Authorization" => "Bearer $token"]))
     @test denied.status == 403
 end
 
@@ -134,9 +134,9 @@ end
 
     handler = outer(inner(GuardMiddleware(
         role_required("admin"),
-    )(req -> HTTP.Response(200, "granted"))))
+    )(req -> Response(200, "granted"))))
 
-    req = HTTP.Request("GET", "/secure", [
+    req = Request("GET", "/secure", [
         "Authorization" => "Bearer outer-token",
         "Cookie" => "c=inner-token",
     ])
@@ -150,8 +150,8 @@ end
     nil_claims = Nitro.CookieAuthMiddleware(_ -> ((id = 3,), nothing), cookie_name="c")
     nil_handler = outer(nil_claims(GuardMiddleware(
         role_required("admin"),
-    )(req -> HTTP.Response(200, "granted"))))
-    req_nil = HTTP.Request("GET", "/secure", [
+    )(req -> Response(200, "granted"))))
+    req_nil = Request("GET", "/secure", [
         "Authorization" => "Bearer outer-token",
         "Cookie" => "c=inner-token",
     ])
@@ -166,8 +166,8 @@ end
     )
     replaced_handler = outer(inner_claims(GuardMiddleware(
         role_required("admin"),
-    )(req -> HTTP.Response(200, "granted"))))
-    req_replaced = HTTP.Request("GET", "/secure", [
+    )(req -> Response(200, "granted"))))
+    req_replaced = Request("GET", "/secure", [
         "Authorization" => "Bearer outer-token",
         "Cookie" => "c=inner-token",
     ])
@@ -182,16 +182,16 @@ end
     handler = BearerAuth(validator)(GuardMiddleware(
         login_required(),
         claim_required("action", "reports:generate"),
-    )(req -> HTTP.Response(200, "generated")))
+    )(req -> Response(200, "generated")))
 
-    req = HTTP.Request("GET", "/reports", ["Authorization" => "Bearer $token"])
+    req = Request("GET", "/reports", ["Authorization" => "Bearer $token"])
     @test handler(req).status == 200
 
     # Same token, different capability → 403
     denied_handler = BearerAuth(validator)(GuardMiddleware(
         claim_required("action", "reports:delete"),
-    )(req -> HTTP.Response(200, "never")))
-    req_denied = HTTP.Request("GET", "/reports", ["Authorization" => "Bearer $token"])
+    )(req -> Response(200, "never")))
+    req_denied = Request("GET", "/reports", ["Authorization" => "Bearer $token"])
     @test denied_handler(req_denied).status == 403
 end
 
@@ -201,7 +201,7 @@ end
     # the promise is untested -- and `_handle_validated`'s catch-all is what turns the
     # AuthError into a 401 rather than letting it escape as a 500.
     validator = Nitro.Auth.jwt_validator(jwtkey("jwt-secret"))
-    handler = BearerAuth(validator)(req -> HTTP.Response(200, "reached"))
+    handler = BearerAuth(validator)(req -> Response(200, "reached"))
 
     # Hand-built so the header can lie while the HMAC stays genuinely valid -- the shape
     # `encode_jwt` cannot produce and the shape that used to be accepted.
@@ -214,11 +214,11 @@ end
 
     # Control: identical machinery, honest label -> the request goes through, so a 401
     # below cannot be blamed on the hand-rolled signing.
-    ok = HTTP.Request("GET", "/x", ["Authorization" => "Bearer $(mint("HS256"))"])
+    ok = Request("GET", "/x", ["Authorization" => "Bearer $(mint("HS256"))"])
     @test handler(ok).status == 200
 
     for alg in ("RS256", "none")
-        req = HTTP.Request("GET", "/x", ["Authorization" => "Bearer $(mint(alg))"])
+        req = Request("GET", "/x", ["Authorization" => "Bearer $(mint(alg))"])
         res = handler(req)
         @test (alg, res.status) == (alg, 401)
     end
@@ -232,7 +232,7 @@ end
     #
     # They earn their place anyway: a 500 is what a reader fears from a hand-built token,
     # and nothing else in the suite asserts it cannot happen through the middleware.
-    bad = HTTP.Request("GET", "/x", ["Authorization" => "Bearer W10.W10.x"])
+    bad = Request("GET", "/x", ["Authorization" => "Bearer W10.W10.x"])
     @test handler(bad).status == 401
 
     # A well-formed header and claims with one junk character of signature -- what a
@@ -240,7 +240,7 @@ end
     # exactly three.
     segs = split(mint("HS256"), '.')
     truncated = join([segs[1], segs[2], "x"], '.')
-    bad_sig = HTTP.Request("GET", "/x", ["Authorization" => "Bearer $truncated"])
+    bad_sig = Request("GET", "/x", ["Authorization" => "Bearer $truncated"])
     @test handler(bad_sig).status == 401
 end
 
@@ -251,11 +251,11 @@ end
 
     handler = BearerAuth(validator)(GuardMiddleware(
         kid_required(["service-a"]),
-    )(req -> HTTP.Response(200, getuser(req).id)))
+    )(req -> Response(200, getuser(req).id)))
 
     # Token signed by an allowed key → pass, and the signer is the principal
     token_a = Nitro.Auth.encode_jwt(Dict("action" => "sync"), keyset; expires_in=60)
-    req_a = HTTP.Request("GET", "/sync", ["Authorization" => "Bearer $token_a"])
+    req_a = Request("GET", "/sync", ["Authorization" => "Bearer $token_a"])
     res_a = handler(req_a)
     @test res_a.status == 200
     @test Nitro.text(res_a) == "service-a"
@@ -265,7 +265,7 @@ end
     # Signed AS service-b: a one-key keyset whose signing key is service-b.
     token_b = Nitro.Auth.encode_jwt(Dict("action" => "sync"),
                                     Nitro.Auth.JWTKeyset("service-b" => jwtkey("kb-secret")); expires_in=60)
-    req_b = HTTP.Request("GET", "/sync", ["Authorization" => "Bearer $token_b"])
+    req_b = Request("GET", "/sync", ["Authorization" => "Bearer $token_b"])
     @test handler(req_b).status == 403
 end
 
@@ -274,7 +274,7 @@ end
     token = Nitro.Auth.encode_jwt(Dict("sub" => "17", "role" => "admin"), jwtkey("jwt-secret"); expires_in=60)
 
     handler = BearerAuth(validator)(req -> Nitro.Res.json(getuser(req)))
-    req = HTTP.Request("GET", "/me", ["Authorization" => "Bearer $token"])
+    req = Request("GET", "/me", ["Authorization" => "Bearer $token"])
     res = handler(req)
     @test res.status == 200
     body = JSON.parse(Nitro.text(res))
@@ -288,34 +288,34 @@ end
     # request context, so without it there is nothing to bind to and every mutation is refused.
     store = Nitro.Types.MemoryStore{String, Dict{String,Any}}()
     wrapped = SessionMiddleware(cookie_name="csrf_session", store=store).middleware(
-        CSRFMiddleware("csrf-secret")(req -> (req.method == "GET" && csrf_token!(req); HTTP.Response(200, "ok"))))
+        CSRFMiddleware("csrf-secret")(req -> (req.method == "GET" && csrf_token!(req); Response(200, "ok"))))
 
     set_cookies(res) = join([h.second for h in res.headers if lowercase(h.first) == "set-cookie"], "\n")
     cookie_named(res, name) = String(match(Regex("$(name)=([^;]+)"), set_cookies(res)).captures[1])
 
-    get_res = wrapped(HTTP.Request("GET", "/form"))
+    get_res = wrapped(Request("GET", "/form"))
     session_id = cookie_named(get_res, "csrf_session")
     cookie_value = cookie_named(get_res, "__Host-csrf_token")
     raw_token = split(cookie_value, ".", limit=2)[1]
     jar = "csrf_session=$session_id; __Host-csrf_token=$cookie_value"
 
-    post_req = HTTP.Request("POST", "/form", [
+    post_req = Request("POST", "/form", [
         "Cookie" => jar,
         "X-CSRF-Token" => raw_token,
     ])
     post_res = wrapped(post_req)
     @test post_res.status == 200
 
-    bad_req = HTTP.Request("POST", "/form", ["Cookie" => jar])
+    bad_req = Request("POST", "/form", ["Cookie" => jar])
     bad_res = wrapped(bad_req)
     @test bad_res.status == 403
 
     # The binding itself. A second visitor gets their own session; replaying the FIRST visitor's
     # validly-signed cookie and matching header under it must fail. Every assertion above passes
     # identically against the unbound implementation -- this one is the regression test for #23.
-    other_session = cookie_named(wrapped(HTTP.Request("GET", "/form")), "csrf_session")
+    other_session = cookie_named(wrapped(Request("GET", "/form")), "csrf_session")
     @test other_session != session_id
-    stolen_req = HTTP.Request("POST", "/form", [
+    stolen_req = Request("POST", "/form", [
         "Cookie" => "csrf_session=$other_session; __Host-csrf_token=$cookie_value",
         "X-CSRF-Token" => raw_token,
     ])

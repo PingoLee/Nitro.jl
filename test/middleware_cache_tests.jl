@@ -290,7 +290,7 @@ function tagging_middleware(i::Int)
     return function (handler)
         builds[i] += 1
         yield()                                         # interleave misses during warmup
-        return function (req::HTTP.Request)
+        return function (req::Request)
             yield()
             inner = handler(req)                        # router + serializer for this route
             return Res.send(tag * "|" * text(inner))    # NEW response; never mutate `inner`
@@ -300,7 +300,7 @@ end
 
 ctx = App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/warm/$i", (req::HTTP.Request) -> Res.send("handler-$i"),
+    path("/warm/$i", (req::Request) -> Res.send("handler-$i"),
          middleware = [tagging_middleware(i)])
     for i in 1:K
 ])
@@ -314,7 +314,7 @@ shuffled = targets[randperm(length(targets))]           # interleave misses with
 results = Vector{String}(undef, length(shuffled))
 @sync for (n, (_, target)) in enumerate(shuffled)
     @async begin
-        r = pipeline(HTTP.Request("GET", target))
+        r = pipeline(Request("GET", target))
         results[n] = "$(r.status)|$(text(r))"
     end
 end
@@ -331,7 +331,7 @@ end
     @test all(>=(1), builds)
     warm = copy(builds)
     for _ in 1:M, i in 1:K
-        @test text(pipeline(HTTP.Request("GET", "/warm/$i"))) == "route-$i|handler-$i"
+        @test text(pipeline(Request("GET", "/warm/$i"))) == "route-$i|handler-$i"
     end
     @test builds == warm
 end
@@ -345,11 +345,11 @@ end
 
     ctx2 = App()
     Nitro.Core.Routing.urlpatterns(ctx2, "", Nitro.RouteDefinition[
-        path("/once", (req::HTTP.Request) -> Res.send("ok"), middleware = [counting_mw])
+        path("/once", (req::Request) -> Res.send("ok"), middleware = [counting_mw])
     ])
     p = Nitro.Core.setupmiddleware(ctx2; catch_errors=false)
     for _ in 1:5
-        @test text(p(HTTP.Request("GET", "/once"))) == "ok"
+        @test text(p(Request("GET", "/once"))) == "ok"
     end
     @test factory_calls[] == 1
 end
@@ -362,15 +362,15 @@ end
     # `revise=:lazy|:eager` session (serve injects `ReviseHandler`).
     factory_calls = Ref(0)
     counting_mw = handler -> (factory_calls[] += 1; req -> handler(req))
-    global_mw   = handler -> (req::HTTP.Request -> handler(req))
+    global_mw   = handler -> (req::Request -> handler(req))
 
     ctx3 = App()
     Nitro.Core.Routing.urlpatterns(ctx3, "", Nitro.RouteDefinition[
-        path("/g", (req::HTTP.Request) -> Res.send("ok"), middleware = [counting_mw])
+        path("/g", (req::Request) -> Res.send("ok"), middleware = [counting_mw])
     ])
     p = Nitro.Core.setupmiddleware(ctx3; middleware = [global_mw], catch_errors=false)
     for _ in 1:5
-        @test text(p(HTTP.Request("GET", "/g"))) == "ok"
+        @test text(p(Request("GET", "/g"))) == "ok"
     end
     @test factory_calls[] == 1
 end
@@ -381,15 +381,15 @@ end
     # #79 was, with global middleware in place of the serializer settings.
     ctx4 = App()
     Nitro.Core.Routing.urlpatterns(ctx4, "", Nitro.RouteDefinition[
-        path("/s", (req::HTTP.Request) -> Res.send("h"),
-             middleware = [h -> (req::HTTP.Request -> h(req))])
+        path("/s", (req::Request) -> Res.send("h"),
+             middleware = [h -> (req::Request -> h(req))])
     ])
-    wrap(tag) = h -> (req::HTTP.Request -> Res.send(tag * "|" * text(h(req))))
+    wrap(tag) = h -> (req::Request -> Res.send(tag * "|" * text(h(req))))
     pa = Nitro.Core.setupmiddleware(ctx4; middleware = [wrap("A")], catch_errors=false)
     pb = Nitro.Core.setupmiddleware(ctx4; middleware = [wrap("B")], catch_errors=false)
     for _ in 1:2
-        @test text(pa(HTTP.Request("GET", "/s"))) == "A|h"
-        @test text(pb(HTTP.Request("GET", "/s"))) == "B|h"
+        @test text(pa(Request("GET", "/s"))) == "A|h"
+        @test text(pb(Request("GET", "/s"))) == "B|h"
     end
 end
 end
@@ -421,48 +421,48 @@ using Nitro.Core.Types: snapshot, publish!, RouteChainRecord, RouteEndpoint
 
 ctx = App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/any", (req::HTTP.Request) -> Res.send("any"), method = "*",
-         middleware = [handler -> (req::HTTP.Request -> handler(req))]),
+    path("/any", (req::Request) -> Res.send("any"), method = "*",
+         middleware = [handler -> (req::Request -> handler(req))]),
 ])
 # A bare any-method leaf, registered on the router directly so no `DeclaredMethodHandler` wraps
 # it -- the shape the method guard exists for. It keys on `req.method`, so it has an entry for
 # each method this item sends it. Wrapped the way `registerhandler` wraps every leaf (#718).
 Nitro.Core.Types.register_route!(ctx.service.router, "*", "/raw",
-               RouteEndpoint((req::HTTP.Request) -> HTTP.Response(200, "raw")))
+               RouteEndpoint((req::Request) -> Response(200, "raw")))
 for m in ["POST"; ["X-JUNK-$i" for i in 1:5]]
     Nitro.Core.RouterHOF.publish_route_middleware!(ctx, "$m|/raw",
-        (nothing, Function[handler -> (req::HTTP.Request -> handler(req))]))
+        (nothing, Function[handler -> (req::Request -> handler(req))]))
 end
 p = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
 
 function swap!(key)
     rec = snapshot(ctx.service.route_chains)[key]
     publish!(ctx.service.route_chains, key,
-             RouteChainRecord(rec.entry, RouteEndpoint((req::HTTP.Request) -> HTTP.Response(200, "swapped"))))
+             RouteChainRecord(rec.entry, RouteEndpoint((req::Request) -> Response(200, "swapped"))))
 end
 
 @testset "a \"*\" route caches ONE chain for every method token" begin
-    @test text(p(HTTP.Request("X-JUNK-1", "/any"))) == "any"
+    @test text(p(Request("X-JUNK-1", "/any"))) == "any"
     swap!("*|/any")
     for _ in 1:2, i in 1:5
-        @test text(p(HTTP.Request("X-JUNK-$i", "/any"))) == "any"   # keyed on the declared "*"
+        @test text(p(Request("X-JUNK-$i", "/any"))) == "any"   # keyed on the declared "*"
     end
-    @test text(p(HTTP.Request("POST", "/any"))) == "any"
+    @test text(p(Request("POST", "/any"))) == "any"
 end
 
 @testset "a bare any-method leaf never caches an unknown method" begin
     for i in 1:5
-        @test text(p(HTTP.Request("X-JUNK-$i", "/raw"))) == "raw"
+        @test text(p(Request("X-JUNK-$i", "/raw"))) == "raw"
         swap!("X-JUNK-$i|/raw")
-        @test text(p(HTTP.Request("X-JUNK-$i", "/raw"))) == "swapped"   # looked up again
+        @test text(p(Request("X-JUNK-$i", "/raw"))) == "swapped"   # looked up again
     end
 end
 
 @testset "...but still caches a known one" begin
-    @test text(p(HTTP.Request("POST", "/raw"))) == "raw"
+    @test text(p(Request("POST", "/raw"))) == "raw"
     swap!("POST|/raw")
     for _ in 1:3
-        @test text(p(HTTP.Request("POST", "/raw"))) == "raw"            # served from the cache
+        @test text(p(Request("POST", "/raw"))) == "raw"            # served from the cache
     end
 end
 end
@@ -484,18 +484,18 @@ import Nitro: App, path, text
 # innermost layer (`RouteNext`) continues into the handler of the pipeline running it. The
 # assertions below are about behavior and hold for all three mechanisms.
 
-mw() = handler -> (req::HTTP.Request -> handler(req))
+mw() = handler -> (req::Request -> handler(req))
 
 @testset "a later internalrequest's catch_errors is honoured" begin
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/boom", (req::HTTP.Request) -> error("kaboom"), middleware = [mw()]),
+        path("/boom", (req::Request) -> error("kaboom"), middleware = [mw()]),
     ])
     # Warm the route with catch_errors = true: the thrown error is laundered into a 500.
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/boom"); catch_errors = true)
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/boom"); catch_errors = true)
     @test r.status == 500
     # Against the pre-#79 code this returns a 500 too: the first call's chain was reused.
-    @test_throws Exception Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/boom");
+    @test_throws Exception Nitro.Core.internalrequest(ctx, Request("GET", "/boom");
                                                       catch_errors = false)
 end
 
@@ -503,13 +503,13 @@ end
     # The `serve`-shaped form: both pipelines are built once and warmed, then interleaved.
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/boom", (req::HTTP.Request) -> error("kaboom"), middleware = [mw()]),
+        path("/boom", (req::Request) -> error("kaboom"), middleware = [mw()]),
     ])
     catching = Nitro.Core.setupmiddleware(ctx; catch_errors = true)
     raising  = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
     for _ in 1:2
-        @test catching(HTTP.Request("GET", "/boom")).status == 500
-        @test_throws Exception raising(HTTP.Request("GET", "/boom"))
+        @test catching(Request("GET", "/boom")).status == 500
+        @test_throws Exception raising(Request("GET", "/boom"))
     end
 end
 
@@ -519,27 +519,27 @@ end
     # re-registration, and both must run the new middleware — against an invalidation that
     # matched nothing, both keep answering "h".
     builds = Ref(0)
-    counted = handler -> (builds[] += 1; req::HTTP.Request -> handler(req))
+    counted = handler -> (builds[] += 1; req::Request -> handler(req))
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/other", (req::HTTP.Request) -> Res.send("o"), middleware = [mw()]),
-        path("/v", (req::HTTP.Request) -> Res.send("h"), middleware = [counted]),
+        path("/other", (req::Request) -> Res.send("o"), middleware = [mw()]),
+        path("/v", (req::Request) -> Res.send("h"), middleware = [counted]),
     ])
     p1 = Nitro.Core.setupmiddleware(ctx; catch_errors = true)
     p2 = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
     for _ in 1:2
-        @test text(p1(HTTP.Request("GET", "/v"))) == "h"
-        @test text(p2(HTTP.Request("GET", "/v"))) == "h"
+        @test text(p1(Request("GET", "/v"))) == "h"
+        @test text(p2(Request("GET", "/v"))) == "h"
     end
     @test builds[] == 1              # one fold, at registration, shared by both pipelines (#718)
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/v", (req::HTTP.Request) -> Res.send("h"),
-             middleware = [handler -> (req::HTTP.Request -> Res.send("late|" * text(handler(req))))]),
+        path("/v", (req::Request) -> Res.send("h"),
+             middleware = [handler -> (req::Request -> Res.send("late|" * text(handler(req))))]),
     ])
-    @test text(p1(HTTP.Request("GET", "/v"))) == "late|h"
-    @test text(p2(HTTP.Request("GET", "/v"))) == "late|h"
-    @test text(p1(HTTP.Request("GET", "/other"))) == "o"     # other routes still resolve
+    @test text(p1(Request("GET", "/v"))) == "late|h"
+    @test text(p2(Request("GET", "/v"))) == "late|h"
+    @test text(p1(Request("GET", "/other"))) == "o"     # other routes still resolve
 end
 
 @testset "routes whose paths share a prefix never share a chain" begin
@@ -547,15 +547,15 @@ end
     # `/a` and `/a|x` ever shared a cache entry, one route's chain — and so its guards — would be
     # served for the other.
     ctx = App()
-    tagged(tag) = h -> (req::HTTP.Request -> Res.send(tag * "|" * text(h(req))))
+    tagged(tag) = h -> (req::Request -> Res.send(tag * "|" * text(h(req))))
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/a", (req::HTTP.Request) -> Res.send("plain"), middleware = [tagged("A")]),
-        path("/a|x", (req::HTTP.Request) -> Res.send("pipe"), middleware = [tagged("AX")]),
+        path("/a", (req::Request) -> Res.send("plain"), middleware = [tagged("A")]),
+        path("/a|x", (req::Request) -> Res.send("pipe"), middleware = [tagged("AX")]),
     ])
     p = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
     for _ in 1:2
-        @test text(p(HTTP.Request("GET", "/a"))) == "A|plain"
-        @test text(p(HTTP.Request("GET", "/a|x"))) == "AX|pipe"
+        @test text(p(Request("GET", "/a"))) == "A|plain"
+        @test text(p(Request("GET", "/a|x"))) == "AX|pipe"
     end
 end
 end # @testitem

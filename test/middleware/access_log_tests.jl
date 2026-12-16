@@ -409,14 +409,14 @@ using Nitro.Core: startup, shutdown
 records = AccessRecord[]
 lk = ReentrantLock()
 lf = AccessLog(recs -> lock(() -> append!(records, recs), lk); batch = 100)
-deny = handle -> req -> HTTP.Response(403, "denied")
+deny = handle -> req -> Response(403, "denied")
 
 root = mktempdir()
 write(joinpath(root, "a.txt"), "a")
 app = App(mod = @__MODULE__)
 urlpatterns(app, "",
     path("/real", () -> "ok"),
-    path("/gone", () -> HTTP.Response(404, "no such thing")),
+    path("/gone", () -> Response(404, "no such thing")),
     path("/admin", () -> "secret"; middleware = [deny]),   # a route-level guard refusing
 )
 staticfiles(app, root, "static")
@@ -425,10 +425,10 @@ startup(lf)
 for (method, target) in [("GET", "/real"), ("GET", "/gone"), ("GET", "/.env"),
                          ("GET", "/static/a.txt"), ("GET", "/static/nope"),
                          ("POST", "/static/a.txt"), ("GET", "/admin")]
-    internalrequest(app, HTTP.Request(method, target); middleware = [lf])
+    internalrequest(app, Request(method, target); middleware = [lf])
 end
 # A global middleware after AccessLog refusing before the router runs.
-internalrequest(app, HTTP.Request("PUT", "/real"); middleware = [lf, deny])
+internalrequest(app, Request("PUT", "/real"); middleware = [lf, deny])
 full_stop!(lf)
 
 got = Dict((r.method, r.path) => (r.status, r.matched) for r in records)
@@ -447,7 +447,7 @@ lf2 = AccessLog(recs -> lock(() -> append!(kept, recs), lk); batch = 100,
                 skip = (req, resp) -> route_missed(req))
 startup(lf2)
 for target in ["/real", "/gone", "/.env", "/wp-login.php", "/static/nope", "/admin"]
-    internalrequest(app, HTTP.Request("GET", target); middleware = [lf2])
+    internalrequest(app, Request("GET", target); middleware = [lf2])
 end
 full_stop!(lf2)
 @test sort([r.path for r in kept]) == ["/admin", "/gone", "/real"]
@@ -461,24 +461,24 @@ end
 using HTTP
 using Nitro
 
-strip = Nitro.Core.PrefixStripMiddleware("/api", Nitro.Core.Types.MissResponses(HTTP.Response(404), HTTP.Response(405)))(req -> HTTP.Response(200, "in"))
-outside = HTTP.Request("GET", "/elsewhere")
+strip = Nitro.Core.PrefixStripMiddleware("/api", Nitro.Core.Types.MissResponses(Response(404), Response(405)))(req -> Response(200, "in"))
+outside = Request("GET", "/elsewhere")
 @test strip(outside).status == 404
 @test route_missed(outside)
-inside = HTTP.Request("GET", "/api/x")
+inside = Request("GET", "/api/x")
 @test strip(inside).status == 200
 @test !route_missed(inside)
 
-origin = Nitro.Core.OriginFormMiddleware()(req -> HTTP.Response(200, "in"))
-traversal = HTTP.Request("GET", "/../etc/passwd")
+origin = Nitro.Core.OriginFormMiddleware()(req -> Response(200, "in"))
+traversal = Request("GET", "/../etc/passwd")
 @test origin(traversal).status == 400
 @test route_missed(traversal)
-@test !route_missed(let r = HTTP.Request("GET", "/fine"); origin(r); r end)
+@test !route_missed(let r = Request("GET", "/fine"); origin(r); r end)
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/swap", () -> "ok"))
 urlpatterns(app, "", path("/swap", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"))
-head = HTTP.Request("HEAD", "/swap")
+head = Request("HEAD", "/swap")
 @test internalrequest(app, head).status == 405
 @test route_missed(head)                     # (unpatched: false -- a leaf answered)
 end
@@ -497,10 +497,10 @@ fallback = handle -> req -> begin
     req.target = "/real"
     return handle(req)
 end
-r = HTTP.Request("GET", "/old-link")
+r = Request("GET", "/old-link")
 @test internalrequest(app, r; middleware = [fallback]).status == 200
 @test !route_missed(r)                       # (bare-`true` marker: still true)
-miss = HTTP.Request("GET", "/nowhere")
+miss = Request("GET", "/nowhere")
 @test internalrequest(app, miss).status == 404
 @test route_missed(miss)
 end
@@ -511,7 +511,7 @@ end
 using Nitro
 using HTTP
 
-lines(mw, req, resp = HTTP.Response(200)) = begin
+lines(mw, req, resp = Response(200)) = begin
     logger = Test.TestLogger()
     Base.CoreLogging.with_logger(logger) do
         mw(_req -> resp)(req)
@@ -520,21 +520,21 @@ lines(mw, req, resp = HTTP.Response(200)) = begin
 end
 
 quiet = Nitro.Core.AccessLogMiddleware(skip = (req, resp) -> resp.status == 404)
-@test isempty(lines(quiet, HTTP.Request("GET", "/.env"), HTTP.Response(404)))
-@test length(lines(quiet, HTTP.Request("GET", "/ok"))) == 1
+@test isempty(lines(quiet, Request("GET", "/.env"), Response(404)))
+@test length(lines(quiet, Request("GET", "/ok"))) == 1
 
 # A throwing hook warns and the line is still written.
 msgs = lines(Nitro.Core.AccessLogMiddleware(skip = (req, resp) -> error("hook boom")),
-             HTTP.Request("GET", "/ok"))
+             Request("GET", "/ok"))
 @test any(m -> occursin("access_log_skip hook errored", m), msgs)
 @test any(m -> occursin("\"GET /ok\" 200", m), msgs)
 
 # An interrupt is not a buggy hook: it propagates (#649). An overflow stays a warning, because this
 # layer is outside the error boundary and the warning is the only record HTTP.jl would leave of it.
 @test_throws InterruptException Nitro.Core.AccessLogMiddleware(
-    skip = (req, resp) -> throw(InterruptException()))(_req -> HTTP.Response(200))(HTTP.Request("GET", "/ok"))
+    skip = (req, resp) -> throw(InterruptException()))(_req -> Response(200))(Request("GET", "/ok"))
 msgs = lines(Nitro.Core.AccessLogMiddleware(skip = (req, resp) -> throw(StackOverflowError())),
-             HTTP.Request("GET", "/ok"))
+             Request("GET", "/ok"))
 @test any(m -> occursin("access_log_skip hook errored", m), msgs)
 
 # The old one-argument shape and a non-function are refused before `serve` touches the App.
@@ -722,7 +722,7 @@ end
 # And through the layer: the line still opens with that timestamp.
 logger = Test.TestLogger()
 Base.CoreLogging.with_logger(logger) do
-    Nitro.Core.AccessLogMiddleware()(req -> HTTP.Response(200))(HTTP.Request("GET", "/x"))
+    Nitro.Core.AccessLogMiddleware()(req -> Response(200))(Request("GET", "/x"))
 end
 # No address is spelled `-` (#1009).
 @test occursin(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d - - - \"GET /x\" 200$",
@@ -822,7 +822,7 @@ function outcome(lf)
     startup(lf)
     got = Base.CoreLogging.with_logger(logger) do
         try
-            internalrequest(app, HTTP.Request("GET", "/ok"); middleware = [lf])
+            internalrequest(app, Request("GET", "/ok"); middleware = [lf])
         catch e
             e
         end
@@ -845,7 +845,7 @@ end
 
 @testset "an overflow in the $name hook is the error boundary's 500, not a hook warning" for (name, mk) in hooks
     got, logs = outcome(mk(StackOverflowError()))
-    @test got isa HTTP.Response && got.status == 500
+    @test got isa Response && got.status == 500
     @test !hook_warned(logs)
     @test any(l -> l.level >= Base.CoreLogging.Error, logs)
 end
@@ -857,7 +857,7 @@ end
         AccessLog(recs -> lock(() -> append!(records, recs), lk); skip = (req, resp) -> error("boom")) :
         AccessLog(recs -> lock(() -> append!(records, recs), lk); annotate = req -> error("boom"))
     got, logs = outcome(lf)
-    @test got isa HTTP.Response && got.status == 200
+    @test got isa Response && got.status == 200
     @test hook_warned(logs)
     @test [r.path for r in records] == ["/ok"]
 end
@@ -874,18 +874,18 @@ end
         lock(() -> append!(records, recs), lk)
     end
     lf = AccessLog(sink; batch = 10)
-    handler = lf.middleware(req -> HTTP.Response(200, "ok"))
+    handler = lf.middleware(req -> Response(200, "ok"))
     logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
     messages() = lock(() -> [string(l.message) for l in logger.logs], logger.lock)
     stopped(ms) = count(m -> occursin("interrupt (Ctrl-C) reached the access-log writer", m), ms)
     Base.CoreLogging.with_logger(logger) do
         startup(lf)                                   # the writer inherits this logger
-        handler(HTTP.Request("GET", "/first"))        # its batch meets the interrupt
+        handler(Request("GET", "/first"))        # its batch meets the interrupt
         @test timedwait(() -> stopped(messages()) == 1, 10.0; pollint = 0.05) === :ok
-        handler(HTTP.Request("GET", "/while-stopped"))
+        handler(Request("GET", "/while-stopped"))
         full_stop!(lf)                                  # must not hang on the stopped writer
         startup(lf)
-        handler(HTTP.Request("GET", "/second"))
+        handler(Request("GET", "/second"))
         full_stop!(lf)
     end
     ms = messages()
@@ -906,9 +906,9 @@ end
     using Nitro, HTTP, Dates
     recs = AccessRecord[]
     lf = AccessLog(r -> append!(recs, r); batch = 1)
-    h = lf.middleware(req -> HTTP.Response(200, "ok"))
+    h = lf.middleware(req -> Response(200, "ok"))
     Nitro.Core.startup(lf)
-    h(HTTP.Request("GET", "/"))
+    h(Request("GET", "/"))
     Nitro.Core.Types.shutdown(lf); Nitro.Core.Types.stopped(lf)
     print(Dates.value(recs[1].ts - now(UTC)), " ", Dates.value(now() - now(UTC)))
     """
@@ -998,9 +998,9 @@ end
 # #1009: the request's `ip` / `peer_ip` are read through one total, typed helper each. The two
 # readers that run after the response is built, the console line and `AccessLog`'s capture, read
 # through it. Since #1049 step 5a both are typed fields of the request's state, so a foreign value
-# cannot be stored; one a middleware writes to HTTP.jl's `req.context` under the old key is not
-# read at all, and reaches the logs as no address.
-@testitem "An :ip written to req.context reaches the access logs as no address (#1009, #1049)" tags=[:middleware] setup=[NitroCommon] begin
+# cannot be stored; one a middleware keeps under the old key in its own values (`extensions(req)`,
+# HTTP.jl's `req.context` until step 5b) is not read at all, and reaches the logs as no address.
+@testitem "An :ip kept in the application's own values reaches the access logs as no address (#1009, #1049)" tags=[:middleware] setup=[NitroCommon] begin
 using Nitro
 using HTTP
 using Sockets
@@ -1010,15 +1010,15 @@ full_stop!(lf) = (Nitro.Core.Types.shutdown(lf); Nitro.Core.Types.stopped(lf); n
 lines(mw, req) = begin
     logger = Test.TestLogger(; min_level = Base.CoreLogging.Info)
     Base.CoreLogging.with_logger(logger) do
-        mw(_req -> HTTP.Response(200))(req)
+        mw(_req -> Response(200))(req)
     end
     lock(() -> [string(l.message) for l in logger.logs], logger.lock)
 end
-# An address goes in the request's state; anything else goes where an application used to write
-# it, HTTP.jl's `req.context`, which Nitro no longer reads.
-with_ip(key, value) = (r = HTTP.Request("GET", "/x");
+# An address goes in the request's state; anything else goes in the application's own values
+# (`Nitro.extensions`), which Nitro never reads.
+with_ip(key, value) = (r = Request("GET", "/x");
                        value isa Sockets.IPAddr ? setfield!(Nitro.Core._state(r), key, value) :
-                                                  (r.context[key] = value);
+                                                  (Nitro.extensions(r)[key] = value);
                        r)
 SECRET = "s3cret-1009-7a7a"
 
@@ -1031,18 +1031,18 @@ SECRET = "s3cret-1009-7a7a"
     @test occursin(" - - - \"GET /x\" 200", foreign)
     @test !occursin(SECRET, foreign)
     # An absent address is spelled the same way.
-    @test occursin(" - - - \"GET /x\" 200", only(lines(mw, HTTP.Request("GET", "/x"))))
+    @test occursin(" - - - \"GET /x\" 200", only(lines(mw, Request("GET", "/x"))))
 end
 
 @testset "AccessLog keeps the record, with no address" begin
     records = AccessRecord[]
     lk = ReentrantLock()
     lf = AccessLog(recs -> lock(() -> append!(records, recs), lk); batch = 10)
-    handler = lf.middleware(req -> (req.context[:ip] = SECRET; HTTP.Response(200, "ok")))
+    handler = lf.middleware(req -> (Nitro.extensions(req)[:ip] = SECRET; Response(200, "ok")))
     logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
     Base.CoreLogging.with_logger(logger) do
         startup(lf)
-        handler(HTTP.Request("GET", "/foreign"))
+        handler(Request("GET", "/foreign"))
         full_stop!(lf)
     end
     msgs = lock(() -> [string(l.message) for l in logger.logs], logger.lock)
@@ -1063,10 +1063,10 @@ end
         @test @inferred(Union{IPv4, IPv6, Nothing}, peek_peer(with_ip(:peer_ip, v))) === v
     end
     @test @inferred(Union{IPv4, IPv6, Nothing}, peek(with_ip(:ip, SECRET))) === nothing
-    @test peek(HTTP.Request("GET", "/")) === nothing
+    @test peek(Request("GET", "/")) === nothing
     # `peer_ip` absent falls back to `ip`, as `getpeerip` falls back to `getip`.
     @test peek_peer(with_ip(:ip, IPv4("10.0.0.2"))) === IPv4("10.0.0.2")
-    for R in (Nitro.Core.Types.EmptyRequest, Nitro.Core.Types.BytesRequest)
+    for R in (Request,)            # one request type since #1049 step 5b
         @test isempty(dynamic_calls(peek, (R,)))
         @test isempty(dynamic_calls(peek_peer, (R,)))
     end
@@ -1092,11 +1092,11 @@ end
         end
         return found
     end
-    # At the request types the transport builds (#921): `HTTP.Request` itself is abstract, and a
-    # call that takes one is dynamic for that reason alone.
-    h = Nitro.Core.AccessLogMiddleware()(_req -> HTTP.Response(200))
+    # At the request type the transport builds: one concrete `Request` since #1049 step 5b (until
+    # then HTTP.jl's `Request` was abstract over its body, #921).
+    h = Nitro.Core.AccessLogMiddleware()(_req -> Response(200))
     AL = Nitro.Core.Middleware.StructuredAccessLogMiddleware
-    for R in (Nitro.Core.Types.EmptyRequest, Nitro.Core.Types.BytesRequest)
+    for R in (Request,)
         @test isempty(dynamic_calls(h, (R,)))
         texts = interpolated(h, (R,))
         @test !isempty(texts) && !any(T -> T === Any, texts)

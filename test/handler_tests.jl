@@ -8,16 +8,16 @@ localhost = "http://$HOST:$port"
 
 urlpatterns("",
     path("/noarg", function(;request)
-        @test isa(request, HTTP.Request)
+        @test isa(request, Request)
         return Res.send("Hello World")
     end, method="GET"),
-    path("/params/double/{a}", function(req, a::Float64; request::HTTP.Request)
-        @test isa(request, HTTP.Request)
+    path("/params/double/{a}", function(req, a::Float64; request::Request)
+        @test isa(request, Request)
         return Res.send("$(a*2)")
     end, method="GET"),
     path("/singlearg", function(req; request)
-        @test isa(req, HTTP.Request)
-        @test isa(request, HTTP.Request)
+        @test isa(req, Request)
+        @test isa(request, Request)
         return Res.send("Hello World")
     end, method="GET"),
 )
@@ -29,19 +29,19 @@ serve(port=port, host=HOST, async=true,  show_errors=false, show_banner=false, a
     @testset "Inject request into no arg function" begin
         response = HTTP.get("$localhost/noarg")
         @test response.status == 200
-        @test text(response) == "Hello World"
+        @test text(from_http(response)) == "Hello World"
     end
 
     @testset "Inject request into function with path params" begin
         response = HTTP.get("$localhost/params/double/5")
         @test response.status == 200
-        @test text(response) == "10.0"
+        @test text(from_http(response)) == "10.0"
     end
 
     @testset "Inject request into function with single arg" begin
         response = HTTP.get("$localhost/singlearg")
         @test response.status == 200
-        @test text(response) == "Hello World"
+        @test text(from_http(response)) == "Hello World"
     end
 end
 
@@ -62,7 +62,7 @@ ctx = App()
 h(req, id::Int, name::String, page::Int = 1) = "x"
 parser = create_param_parser(ctx, parse_func_params("/x/{id}", h))
 
-req = HTTP.Request("GET", "/x/7?name=bob&page=3")
+req = Request("GET", "/x/7?name=bob&page=3")
 Nitro.Core._state(req).params = Dict("id" => "7")
 
 @testset "parsed params land in a concrete Tuple, not a Vector{Any}" begin
@@ -81,7 +81,7 @@ end
     # The third slot, a defaulted query param, is a plain `Int` since #984: its literal default is
     # read at registration and bound when the key is absent. Before, an absent key returned the
     # default as `param.default`, and the slot inferred `Union{Nothing, Int}`.
-    inferred = Base.infer_return_type(parser, Tuple{HTTP.Request})
+    inferred = Base.infer_return_type(parser, Tuple{Request})
     @test inferred === Tuple{Int, String, Int}
 end
 
@@ -97,7 +97,7 @@ end
 @testset "a handler with no bindable params parses to an empty tuple" begin
     g(req) = "y"
     p0 = create_param_parser(ctx, parse_func_params("/y", g))
-    @test p0(HTTP.Request("GET", "/y")) === ()
+    @test p0(Request("GET", "/y")) === ()
 end
 end
 
@@ -115,7 +115,7 @@ using Nitro.Types: LazyRequest, pathparams, queryvars
 h(req, id::Int, name::String, page::Int = 1) = "x"
 parser = create_param_parser(App(), parse_func_params("/x/{id}", h))
 strats = only(filter(f -> f isa Tuple, [getfield(parser, i) for i in 1:nfields(parser)]))
-req = HTTP.Request("GET", "/x/7?name=bob&page=3")
+req = Request("GET", "/x/7?name=bob&page=3")
 Nitro.Core._state(req).params = Dict("id" => "7")
 L = typeof(LazyRequest(req))
 
@@ -154,7 +154,7 @@ end
 @testset "a LazyRequest carries its request's concrete type" begin
     @test isconcretetype(fieldtype(L, :req))
     @test LazyRequest(request = req) isa L          # the keyword form is unchanged
-    # `HTTP.Request` alone is a `UnionAll`: the accessors on it then dispatched at run time.
+    # `Request` alone is a `UnionAll`: the accessors on it then dispatched at run time.
     # Static: a resolved `:invoke` of the request method, or that method inlined, which the
     # field-backed caches of #1049 step 5a are small enough to be.
     for f in (pathparams, queryvars, Nitro.Core.Types._header_map)
@@ -195,7 +195,7 @@ urlpatterns(app, "",
     path("/items/<int:id>", item),
     path("/prefs", prefs; cookie_names = (theme = "ui-theme",)),
 )
-get_(t, hdrs = Pair{String,String}[]) = internalrequest(app, HTTP.Request("GET", t, hdrs))
+get_(t, hdrs = Pair{String,String}[]) = internalrequest(app, Request("GET", t, hdrs))
 
 @testset "the issue's example: ?page=5 binds 5" begin
     @test Nitro.json(get_("/search?page=5")) == Dict("page" => 5)
@@ -230,9 +230,9 @@ end
 @testset "the keywords arrive in one concretely typed value" begin
     h(req, a::Int; b::Int = 2, c::String = "x") = a
     parser = create_param_parser(App(), parse_func_params("/k", h))
-    @test Base.infer_return_type(parser, Tuple{HTTP.Request}) ===
+    @test Base.infer_return_type(parser, Tuple{Request}) ===
           Tuple{Int, BoundKeywords{NamedTuple{(:b, :c), Tuple{Int, String}}}}
-    @test parser(HTTP.Request("GET", "/k?a=1&c=y")) ===
+    @test parser(Request("GET", "/k?a=1&c=y")) ===
           (1, BoundKeywords((b = 2, c = "y")))
 end
 end

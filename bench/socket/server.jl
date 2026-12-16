@@ -318,11 +318,11 @@ wall_ns() = round(Int64, time() * 1e9)
 function probe_begin(stream::HTTP.Stream, on_conn_task::Bool)::Union{Nothing, ProbeRec}
     PROBE || return nothing
     req = stream.message
-    c = tryparse(Int64, HTTP.header(req, "X-Conn", ""))
+    c = tryparse(Int64, Nitro.header(req, "X-Conn", ""))
     c === nothing && return nothing
     now = wall_ns()
-    return ProbeRec(c, something(tryparse(Int64, HTTP.header(req, "X-Seq", "")), -1),
-                    something(tryparse(Int64, HTTP.header(req, "X-Sent", "")), 0),
+    return ProbeRec(c, something(tryparse(Int64, Nitro.header(req, "X-Seq", "")), -1),
+                    something(tryparse(Int64, Nitro.header(req, "X-Sent", "")), 0),
                     on_conn_task ? now : 0, now, 0)
 end
 # On the task about to run the handler, which is where `probe_hend!` looks for the record.
@@ -469,44 +469,44 @@ function mix_controller()
 end
 MIX && errormonitor(Threads.@spawn :default mix_controller())
 
-function bare_handler(req::HTTP.Request)::HTTP.Response
+function bare_handler(req::Request)::Response
     target = req.target
-    target == "/plaintext" && return HTTP.Response(200, ["Content-Type" => "text/plain; charset=utf-8"], PLAINTEXT)
-    target == "/json"      && return HTTP.Response(200, ["Content-Type" => "application/json"], json_body())
-    target == "/health"    && return HTTP.Response(200, "ok")
-    target == "/cpu"       && return HTTP.Response(200, cpu_body())
-    target == "/cpu_yield" && return HTTP.Response(200, cpu_yield_body())
-    target == "/lag"       && return HTTP.Response(200, ["Content-Type" => "application/json"], lag_body())
-    target == "/gc"        && return HTTP.Response(200, ["Content-Type" => "application/json"], gc_body())
-    target == "/probe"     && return HTTP.Response(200, ["Content-Type" => "text/tab-separated-values"], probe_body())
-    target == "/mq"        && return HTTP.Response(200, ["Content-Type" => "application/json"], mq_body())
+    target == "/plaintext" && return Response(200, ["Content-Type" => "text/plain; charset=utf-8"], PLAINTEXT)
+    target == "/json"      && return Response(200, ["Content-Type" => "application/json"], json_body())
+    target == "/health"    && return Response(200, "ok")
+    target == "/cpu"       && return Response(200, cpu_body())
+    target == "/cpu_yield" && return Response(200, cpu_yield_body())
+    target == "/lag"       && return Response(200, ["Content-Type" => "application/json"], lag_body())
+    target == "/gc"        && return Response(200, ["Content-Type" => "application/json"], gc_body())
+    target == "/probe"     && return Response(200, ["Content-Type" => "text/tab-separated-values"], probe_body())
+    target == "/mq"        && return Response(200, ["Content-Type" => "application/json"], mq_body())
     if MIX && startswith(target, "/mix")
         reply = Channel{String}(1)
         put!(MIX_CTL, (occursin("on=1", target), reply))
-        return HTTP.Response(200, ["Content-Type" => "application/json"], take!(reply))
+        return Response(200, ["Content-Type" => "application/json"], take!(reply))
     end
     if startswith(target, "/sleep")
         ms = tryparse(Float64, something(get(HTTP.URIs.queryparams(HTTP.URIs.URI(target)), "ms", nothing), ""))
-        (ms === nothing || !(ms > 0)) && return HTTP.Response(400, "bad ms")
+        (ms === nothing || !(ms > 0)) && return Response(400, "bad ms")
         sleep(ms / 1000)
-        return HTTP.Response(200, ["Content-Type" => "text/plain; charset=utf-8"], PLAINTEXT)
+        return Response(200, ["Content-Type" => "text/plain; charset=utf-8"], PLAINTEXT)
     end
     if startswith(target, "/aggregate")
         query = HTTP.URIs.queryparams(HTTP.URIs.URI(target))
         parsed = agg_params(get(query, "n", nothing), get(query, "op", nothing))
         yield_ms = agg_yield_ms(get(query, "yield", nothing))
-        (parsed === nothing || yield_ms === nothing) && return HTTP.Response(400, "bad n, op or yield")
-        return HTTP.Response(200, ["Content-Type" => "application/json"], agg_body(AGG_DATA, parsed..., yield_ms))
+        (parsed === nothing || yield_ms === nothing) && return Response(400, "bad n, op or yield")
+        return Response(200, ["Content-Type" => "application/json"], agg_body(AGG_DATA, parsed..., yield_ms))
     end
     if DB_ROUTES
         resp = BARE_SCOPED ? (@with BENCH_SCOPE => BENCH_SCOPE_VALUE db_bare(target)) : db_bare(target)
         resp === nothing || return resp
     end
-    return HTTP.Response(404)
+    return Response(404)
 end
 
 # `bare_handler` with the probe's `hend` stamp after it (PROBE=1 only).
-function probed_bare_handler(req::HTTP.Request)::HTTP.Response
+function probed_bare_handler(req::Request)::Response
     resp = bare_handler(req)
     probe_hend!()
     return resp

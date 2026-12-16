@@ -37,7 +37,6 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
     ("src/Auth/validators.jl", "_warn_iss") => :B,
     ("src/middleware/csrf_middleware.jl", "_foreign_field_token") => :B,
     ("src/routeendpoint.jl", "_format_unregistered") => :B,
-    ("src/routeendpoint.jl", "_with_unlisted_body") => :B,
     ("src/routerhof.jl", "register_route_lifecycle!") => :B,
     ("src/routerhof.jl", "register_serve_lifecycle!") => :B,
     ("src/routeendpoint.jl", "_trimmed_note") => :B,

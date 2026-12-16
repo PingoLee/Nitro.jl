@@ -1,4 +1,6 @@
 module Auth
+using ..Core.Messages: Response
+using ..Core.Types: Request
 
 using HTTP
 using JSON

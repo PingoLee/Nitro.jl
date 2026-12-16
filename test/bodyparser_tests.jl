@@ -15,8 +15,10 @@ json(req)
     @test queryparams(no_params) == Dict{String, String}()
     @test queryparams(with_params) == Dict("q" => "123", "l" => "345")
 
-    @test queryparams(Response(200; body="", request=with_params)) == Dict("q" => "123", "l" => "345")
-    @test isnothing(queryparams(Response(200; body="")))
+    # A Nitro response links no request (#1049 step 5b), so it has no query to read: HTTP.jl's
+    # `Response` carried the request that produced it, and `queryparams(::Response)` read that.
+    @test !applicable(queryparams, Response(200; body = ""))
+    @test queryparams(Request("GET", "/x?q=123&l=345")) == Dict("q" => "123", "l" => "345")
 end
 
 @testset "formdata() Request struct keyword tests" begin 
@@ -521,7 +523,7 @@ steps = [
 arrays = repeat("[", 512) * repeat("]", 512)
 q = string(Char(34))   # a double quote, spelled without one -- see the raw-string note above
 objects = repeat("{" * q * "a" * q * ":", 512) * "1" * repeat("}", 512)
-jreq(s) = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], s)
+jreq(s) = Request("POST", "/j", ["Content-Type" => "application/json"], s)
 try
     ok = fetch(Threads.@spawn (json(jreq(arrays)) !== nothing &&
                                json(jreq(arrays), Vector{Any}) isa Vector{Any} &&
@@ -535,7 +537,7 @@ end
 
     # 1. The parser itself: too deep is malformed, and malformed is `nothing`.
     ("PARSER", raw"""
-req = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], deep)
+req = Request("POST", "/j", ["Content-Type" => "application/json"], deep)
 try
     println("PARSER=", json(req) === nothing ? "REJECTED" : "PARSED")
 catch e
@@ -545,7 +547,7 @@ end
 
     # 1b. Unclosed -- the shape that overflows in half the bytes, and the one #314 measured.
     ("PARSER_UNCLOSED", raw"""
-req = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], repeat("[", 10_000))
+req = Request("POST", "/j", ["Content-Type" => "application/json"], repeat("[", 10_000))
 try
     println("PARSER_UNCLOSED=", json(req) === nothing ? "REJECTED" : "PARSED")
 catch e
@@ -556,7 +558,7 @@ end
     # 1c. The typed parser: malformed -- too deep included -- is a `ValidationError` wrapping the
     # parser's `ArgumentError` (#326; it was the raw `ArgumentError`), not an overflow.
     ("TYPED", raw"""
-req = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], deep)
+req = Request("POST", "/j", ["Content-Type" => "application/json"], deep)
 try
     json(req, Vector{Any})
     println("TYPED=PARSED")
@@ -567,7 +569,7 @@ end
 
     # 2. The memoizing accessor handlers actually call.
     ("ACCESSOR", raw"""
-req = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], deep)
+req = Request("POST", "/j", ["Content-Type" => "application/json"], deep)
 try
     println("ACCESSOR=", getjson(req) === nothing ? "REJECTED" : "PARSED")
 catch e
@@ -595,7 +597,7 @@ end
     ("SERVED", raw"""
 app, port = start_app(path("/j", req -> Res.json(Dict("parsed" => getjson(req) !== nothing)); method="POST"))
 r = post_json(port, "/j", deep)
-println("SERVED=", r.status, ":", json(r)["parsed"])
+println("SERVED=", r.status, ":", json(Nitro.Response(r.status, r.body))["parsed"])
 println("NEXT=", post_json(port, "/j", "[1]").status)
 terminate(app)
 """, ["SERVED=200:false", "NEXT=200"]),
@@ -613,8 +615,8 @@ terminate(app)
     ("AUTH", raw"""
 token = b64url(deep) * ".ey.AAAA"
 bearer = BearerAuth(t -> Nitro.Auth.decode_jwt(t, "k"^32))(r -> Res.json(Dict("ok" => true)))
-authreq = HTTP.Request("GET", "/")
-HTTP.setheader(authreq, "Authorization" => "Bearer " * token)
+authreq = Request("GET", "/")
+Nitro.setheader!(authreq, "Authorization" => "Bearer " * token)
 try
     println("AUTH=", bearer(authreq).status)
 catch e
@@ -630,7 +632,7 @@ app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/me", req -> "me"; middleware = [BearerAuth(Nitro.Auth.jwt_validator("k"^32))]))
 hdr = "Bearer " * b64url("["^3100) * ".e30.sig"
 try
-    r = fetch(Threads.@spawn internalrequest(app, HTTP.Request("GET", "/me", ["Authorization" => hdr])))
+    r = fetch(Threads.@spawn internalrequest(app, Request("GET", "/me", ["Authorization" => hdr])))
     println("AUTH_REPRO=", ncodeunits(hdr), ":", r.status)
 catch e
     println("AUTH_REPRO=PROPAGATED:", typeof(e))
@@ -643,7 +645,7 @@ end
 token = b64url("["^3100) * ".e30.sig"
 cookieauth = CookieAuthMiddleware(Nitro.Auth.jwt_validator("k"^32))(r -> Res.json(Dict("ok" => true)))
 try
-    println("AUTH_COOKIE=", cookieauth(HTTP.Request("GET", "/", ["Cookie" => "auth_token=" * token])).status)
+    println("AUTH_COOKIE=", cookieauth(Request("GET", "/", ["Cookie" => "auth_token=" * token])).status)
 catch e
     println("AUTH_COOKIE=PROPAGATED:", typeof(e))
 end
@@ -800,7 +802,7 @@ end
 
 # `{"a": nest(d)}` nests `d + 1` deep: 511 binds, 512 is one past the limit.
 body(d) = "{\"a\":" * nest(d) * "}"
-jreq(s) = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], s)
+jreq(s) = Request("POST", "/j", ["Content-Type" => "application/json"], s)
 
 @testset "the bare parsers" begin
     @test json(jreq(body(512))) === nothing
@@ -811,8 +813,8 @@ jreq(s) = HTTP.Request("POST", "/j", ["Content-Type" => "application/json"], s)
     @test_throws ValidationError json(jreq(body(512)), Dict{String, Any})
     @test (try json(jreq(body(512)), Dict{String, Any}); catch e; e.cause; end) isa ArgumentError
     @test json(jreq(body(511)), Dict{String, Any}) isa Dict{String, Any}
-    @test json(HTTP.Response(200; body = body(512))) === nothing
-    @test json(HTTP.Response(200; body = body(511))) isa AbstractDict
+    @test json(Response(200; body = body(512))) === nothing
+    @test json(Response(200; body = body(511))) isa AbstractDict
 end
 
 Base.@kwdef struct DeepWrap
@@ -828,7 +830,7 @@ end
         # A top-level array. This was `Body{Vector{Any}}` until #345 refused a container `Body{T}`
         # at registration; `parseparam`'s own bounded fall-through is pinned by the next testset.
         path("/array", (req, b::Json{Vector{Any}}) -> ok(req, b); method = "POST"))
-    status(route, s) = internalrequest(app, HTTP.Request("POST", route,
+    status(route, s) = internalrequest(app, Request("POST", route,
         ["Content-Type" => "application/json"], s)).status
 
     @test status("/dict", body(512)) == 400
@@ -863,7 +865,7 @@ Base.parse(::Type{DepthBoom}, ::String) = throw(OutOfMemoryError())
 
 @testset "#254's rethrow still stands behind the bound" begin
     @test_throws OutOfMemoryError json(jreq("{\"a\":1}"); dicttype = DepthBoomDict)
-    @test_throws OutOfMemoryError json(HTTP.Response(200; body = "{\"a\":1}"); dicttype = DepthBoomDict)
+    @test_throws OutOfMemoryError json(Response(200; body = "{\"a\":1}"); dicttype = DepthBoomDict)
     # `parseparam`'s own rethrow (before its JSON fall-through), then `parseparam_checked`'s
     # (before it wraps everything else in a `ValidationError`) -- both must hold for this.
     @test_throws OutOfMemoryError Nitro.parseparam_checked(DepthBoom, "x", "n", :query)
@@ -1267,16 +1269,16 @@ end
 using HTTP
 using Nitro
 
-@test json(HTTP.Request("POST", "/j", [], "not json at all")) === nothing
-@test json(HTTP.Request("POST", "/j", [], "{\"a\": ")) === nothing
-@test json(HTTP.Request("POST", "/j", [], "{\"a\":1}")) == Dict("a" => 1)
+@test json(Request("POST", "/j", [], "not json at all")) === nothing
+@test json(Request("POST", "/j", [], "{\"a\": ")) === nothing
+@test json(Request("POST", "/j", [], "{\"a\":1}")) == Dict("a" => 1)
 
-@test formdata(HTTP.Request("POST", "/f", [], "no-equals-sign")) == Dict{String,String}()
-@test formdata(HTTP.Request("POST", "/f", [], "a=1&b=2")) == Dict("a" => "1", "b" => "2")
+@test formdata(Request("POST", "/f", [], "no-equals-sign")) == Dict{String,String}()
+@test formdata(Request("POST", "/f", [], "a=1&b=2")) == Dict("a" => "1", "b" => "2")
 
 # Except multipart (#965): a malformed multipart body is a 400, never an empty form, so a handler
 # cannot read a broken upload as "nothing uploaded". `test/multipart_parser_tests.jl` has the rest.
-@test_throws ValidationError multipart(HTTP.Request("POST", "/m",
+@test_throws ValidationError multipart(Request("POST", "/m",
     ["Content-Type" => "multipart/form-data; boundary=xyz"], "garbage"))
 end
 
@@ -1293,7 +1295,7 @@ end
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/login", req -> (json(req, Login326); "ok"); method = "POST"))
 send(body) = internalrequest(app,
-    HTTP.Request("POST", "/login", ["Content-Type" => "application/json"], body))
+    Request("POST", "/login", ["Content-Type" => "application/json"], body))
 
 logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
 r = Base.CoreLogging.with_logger(logger) do
@@ -1318,11 +1320,11 @@ using Nitro
 # request would see no body. Both storage shapes are covered -- a `String` body (tests, clients)
 # and a `Vector{UInt8}` body (what the server's stream reader builds).
 body = """{"a":1,"b":"x=y"}"""
-for (shape, make) in (("String", () -> HTTP.Request("POST", "/", ["Content-Type" => "application/json"], body)),
-                      ("Vector", () -> HTTP.Request("POST", "/", ["Content-Type" => "application/json"], Vector{UInt8}(body))))
+for (shape, make) in (("String", () -> Request("POST", "/", ["Content-Type" => "application/json"], body)),
+                      ("Vector", () -> Request("POST", "/", ["Content-Type" => "application/json"], Vector{UInt8}(body))))
     @testset "$shape body" begin
         req = make()
-        n = length(req.body.data)
+        n = length(req.body)
         @test text(req) == body
         @test text(req) == body
         @test json(req)["a"] == 1
@@ -1330,14 +1332,14 @@ for (shape, make) in (("String", () -> HTTP.Request("POST", "/", ["Content-Type"
         @test formdata(req) isa Dict
         bytes = binary(req)
         bytes[1] = UInt8('X')                     # the caller owns what `binary` returns
-        @test length(req.body.data) == n
+        @test length(req.body) == n
         @test text(req) == body
         @test payload(req)["a"] == 1
     end
 end
 
 @testset "a Response body is not emptied either" begin
-    res = HTTP.Response(200, Vector{UInt8}("hello=world"))
+    res = Response(200, Vector{UInt8}("hello=world"))
     @test text(res) == "hello=world"
     @test text(res) == "hello=world"
     @test formdata(res) == Dict("hello" => "world")
@@ -1348,12 +1350,13 @@ end
 @testset "text() makes one copy of a byte body, not two" begin
     # Each the minimum of 5 runs (`allocs`, #511).
     big = Vector{UInt8}(repeat("a", 1 << 20))
-    req = HTTP.Request("POST", "/", [], big)
+    req = Request("POST", "/", [], big)
     @testset let bytebody = allocs(() -> text(req))
         @test bytebody.bytes < 1.5 * (1 << 20)
     end
-    # A String body needs no copy at all.
-    sreq = HTTP.Request("POST", "/", [], repeat("a", 1 << 20))
+    # A String body needs no copy at all: a response's, since #1049 step 5b, when a request's body
+    # is its bytes whatever it was built from.
+    sreq = Response(200, repeat("a", 1 << 20))
     @testset let stringbody = allocs(() -> text(sreq))
         @test stringbody.bytes < 1024
     end

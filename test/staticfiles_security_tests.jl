@@ -26,8 +26,8 @@ function bodystr(r)
     b = r.body
     b isa AbstractString        && return String(b)
     b isa AbstractVector{UInt8} && return String(copy(b))
-    b isa HTTP.BytesBody        && return String(copy(b.data))
-    return ""   # HTTP.EmptyBody -- what a bare `Response(404)` carries
+    b isa Nitro.Core.Messages.RangeBody && return String(copy(b.data))
+    return ""   # `EmptyBody` -- what a bare `Response(404)` carries
 end
 
 # `symlink` needs Developer Mode or admin on Windows, and an unprivileged *file* symlink has no
@@ -147,7 +147,7 @@ end
         resetstate()
         try
             staticfiles(root, "static")
-            r = internalrequest(HTTP.Request("GET", "/static/innocent.txt"))
+            r = internalrequest(Request("GET", "/static/innocent.txt"))
             @test r.status == 404
             @test !occursin("hunter2", bodystr(r))
         finally
@@ -218,8 +218,8 @@ end
         @test_throws ArgumentError dynamicfiles(root, "*")
         # `mountdir` is canonicalized before enumeration, so a refusal registers nothing on the way
         # out -- these are the two requests the wildcard mount used to answer.
-        @test internalrequest(HTTP.Request("GET", "/anything")).status == 404
-        @test internalrequest(HTTP.Request("GET", "/x/visible.txt")).status == 404
+        @test internalrequest(Request("GET", "/anything")).status == 404
+        @test internalrequest(Request("GET", "/x/visible.txt")).status == 404
     finally
         resetstate()
     end
@@ -250,7 +250,7 @@ end
     resetstate()
     try
         staticfiles(root, "my%20static")
-        @test internalrequest(HTTP.Request("GET", "/my%20static/visible.txt")).status == 200
+        @test internalrequest(Request("GET", "/my%20static/visible.txt")).status == 200
     finally
         resetstate()
     end
@@ -381,7 +381,7 @@ end
     try
         staticfiles(enc_root, "enc")
         for (name, encoded) in made_encoding
-            resp = internalrequest(HTTP.Request("GET", "/enc/$encoded"))
+            resp = internalrequest(Request("GET", "/enc/$encoded"))
             @test resp.status == 200
             # Not just a 200 -- the *right* file. `my file.txt` and `my%20file.txt` both exist in
             # this tree and their routes are one `%25` apart, so a body check is what proves the
@@ -389,9 +389,9 @@ end
             @test bodystr(resp) == "BODY:" * name
         end
         if has_spaced_dir
-            @test internalrequest(HTTP.Request("GET", "/enc/sub%20dir/x.txt")).status == 200
+            @test internalrequest(Request("GET", "/enc/sub%20dir/x.txt")).status == 200
             # The bare directory route serves the index, through the router.
-            bare = internalrequest(HTTP.Request("GET", "/enc/sub%20dir"))
+            bare = internalrequest(Request("GET", "/enc/sub%20dir"))
             @test bare.status == 200
             @test bodystr(bare) == "BODY:sub dir/index.html"
         end
@@ -418,8 +418,8 @@ end
         # itself, in `test/http_internals_contract_tests.jl` ("router hands over STILL-ENCODED path
         # segments"), rather than indirectly through a mount that no longer depends on it.
         if haskey(made_encoding, "café.txt")
-            encoded = internalrequest(HTTP.Request("GET", "/enc/caf%C3%A9.txt"))
-            raw     = internalrequest(HTTP.Request("GET", "/enc/café.txt"))
+            encoded = internalrequest(Request("GET", "/enc/caf%C3%A9.txt"))
+            raw     = internalrequest(Request("GET", "/enc/café.txt"))
             @test encoded.status == 200
             @test raw.status == 200
             # `bodystr` copies: both spellings resolve to the SAME cached `Response`, and
@@ -494,8 +494,8 @@ end
         resetstate()
         try
             staticfiles(inj, "i")
-            @test String(internalrequest(HTTP.Request("GET", "/i/a%20b.txt")).body)   == "BODY:space"
-            @test String(internalrequest(HTTP.Request("GET", "/i/a%2520b.txt")).body) == "BODY:literal"
+            @test String(internalrequest(Request("GET", "/i/a%20b.txt")).body)   == "BODY:space"
+            @test String(internalrequest(Request("GET", "/i/a%2520b.txt")).body) == "BODY:literal"
         finally
             resetstate()
         end
@@ -540,11 +540,11 @@ end
         resetstate()
         try
             spafiles(spa, "app")
-            resp = internalrequest(HTTP.Request("GET", "/app/caf%C3%A9.txt"))
+            resp = internalrequest(Request("GET", "/app/caf%C3%A9.txt"))
             @test resp.status == 200
             @test bodystr(resp) == "BODY:asset"
             # The fallback itself still works for a genuinely unmatched path.
-            @test String(internalrequest(HTTP.Request("GET", "/app/no/such/route")).body) == "BODY:SHELL"
+            @test String(internalrequest(Request("GET", "/app/no/such/route")).body) == "BODY:SHELL"
         finally
             resetstate()
         end
@@ -715,10 +715,10 @@ end
     resetstate()
     try
         staticfiles(nested, "assets")
-        r = internalrequest(HTTP.Request("GET", "/assets/index.html"))
+        r = internalrequest(Request("GET", "/assets/index.html"))
         @test r.status == 200
         @test bodystr(r) == "<h1>nested</h1>"
-        @test internalrequest(HTTP.Request("GET", "/assets")).status == 404
+        @test internalrequest(Request("GET", "/assets")).status == 404
     finally
         resetstate()
     end
@@ -730,7 +730,7 @@ end
     resetstate()
     try
         @test_logs (:warn, r"no servable 'index.html'") spafiles(nested, "assets")
-        @test internalrequest(HTTP.Request("GET", "/assets/deep/link")).status == 404
+        @test internalrequest(Request("GET", "/assets/deep/link")).status == 404
     finally
         resetstate()
     end
@@ -756,8 +756,8 @@ end
     resetstate()
     try
         staticfiles(tree, "assets")
-        @test String(internalrequest(HTTP.Request("GET", "/assets/index.html.bak")).body) == "<h1>backup</h1>"
-        @test internalrequest(HTTP.Request("GET", "/assets")).status == 404
+        @test String(internalrequest(Request("GET", "/assets/index.html.bak")).body) == "<h1>backup</h1>"
+        @test internalrequest(Request("GET", "/assets")).status == 404
     finally
         resetstate()
     end
@@ -768,8 +768,8 @@ end
     resetstate()
     try
         staticfiles(root, "")
-        @test internalrequest(HTTP.Request("GET", "/visible.txt")).status == 200
-        @test internalrequest(HTTP.Request("GET", "/.env")).status == 404
+        @test internalrequest(Request("GET", "/visible.txt")).status == 200
+        @test internalrequest(Request("GET", "/.env")).status == 404
     finally
         resetstate()
     end
@@ -779,8 +779,8 @@ end
     resetstate()
     try
         dynamicfiles(root, "")
-        @test internalrequest(HTTP.Request("GET", "/visible.txt")).status == 200
-        @test internalrequest(HTTP.Request("GET", "/.env")).status == 404
+        @test internalrequest(Request("GET", "/visible.txt")).status == 200
+        @test internalrequest(Request("GET", "/.env")).status == 404
     finally
         resetstate()
     end
@@ -790,8 +790,8 @@ end
     resetstate()
     try
         spafiles(root, "")
-        @test internalrequest(HTTP.Request("GET", "/visible.txt")).status == 200
-        @test internalrequest(HTTP.Request("GET", "/index.html")).status == 200
+        @test internalrequest(Request("GET", "/visible.txt")).status == 200
+        @test internalrequest(Request("GET", "/index.html")).status == 200
     finally
         resetstate()
     end
@@ -804,9 +804,9 @@ end
         resetstate()
         try
             staticfiles(root, mountdir)
-            @test internalrequest(HTTP.Request("GET", "/assets/visible.txt")).status == 200
-            @test internalrequest(HTTP.Request("GET", "/assets")).status == 200   # bare index.html
-            @test internalrequest(HTTP.Request("GET", "/assets/.env")).status == 404
+            @test internalrequest(Request("GET", "/assets/visible.txt")).status == 200
+            @test internalrequest(Request("GET", "/assets")).status == 200   # bare index.html
+            @test internalrequest(Request("GET", "/assets/.env")).status == 404
         finally
             resetstate()
         end
@@ -818,13 +818,13 @@ end
     try
         staticfiles(root, "static")
 
-        @test internalrequest(HTTP.Request("GET", "/static/visible.txt")).status == 200
-        @test internalrequest(HTTP.Request("GET", "/static/.env")).status == 404
-        @test internalrequest(HTTP.Request("GET", "/static/.git/config")).status == 404
-        @test internalrequest(HTTP.Request("GET", "/static/{id}.txt")).status == 404
+        @test internalrequest(Request("GET", "/static/visible.txt")).status == 200
+        @test internalrequest(Request("GET", "/static/.env")).status == 404
+        @test internalrequest(Request("GET", "/static/.git/config")).status == 404
+        @test internalrequest(Request("GET", "/static/{id}.txt")).status == 404
 
         if has_escape_file
-            r = internalrequest(HTTP.Request("GET", "/static/escape.csv"))
+            r = internalrequest(Request("GET", "/static/escape.csv"))
             @test r.status == 404
             @test !occursin("TOP SECRET", bodystr(r))
         end
@@ -860,7 +860,7 @@ end
                            "/static/sub%2Fnested.txt",   # encoded separator must not cross a level
                            "/static/sub%5Cnested.txt",   # ... nor a Windows one
                            "/static/%00visible.txt")
-                r = internalrequest(HTTP.Request("GET", target))
+                r = internalrequest(Request("GET", target))
                 @test r.status == 404
                 @test !occursin("TOP SECRET", bodystr(r))
                 @test !occursin("hunter2", bodystr(r))
@@ -869,14 +869,14 @@ end
             # request target is refused with a 400 before routing, as `//` is (#341). They were
             # 404s here before; either way nothing is served.
             for target in ("/static/../../etc/passwd", "/static/%2e%2e/%2e%2e/etc")
-                r = internalrequest(HTTP.Request("GET", target))
+                r = internalrequest(Request("GET", target))
                 @test r.status == 400
                 @test !occursin("TOP SECRET", bodystr(r))
                 @test !occursin("hunter2", bodystr(r))
             end
             # The nested file IS reachable by its honest spelling -- otherwise the assertions
             # above would pass on a mount that simply serves nothing.
-            @test internalrequest(HTTP.Request("GET", "/static/sub/nested.txt")).status == 200
+            @test internalrequest(Request("GET", "/static/sub/nested.txt")).status == 200
         end
 
         @testset "a malformed escape is a 400, not a 500 or a silent 404" begin
@@ -884,15 +884,15 @@ end
             # answer Express's `send` gives. A silent 404 would be the wrong report: the request
             # is not naming a missing file, it is not a well-formed request target.
             for target in ("/static/%ZZ.txt", "/static/%.txt", "/static/visible%.txt")
-                @test internalrequest(HTTP.Request("GET", target)).status == 400
+                @test internalrequest(Request("GET", target)).status == 400
             end
             # Invalid UTF-8 that `unescapeuri` accepts without throwing is refused too, rather
             # than being allowed to miss quietly against a `Dict` keyed by valid Strings.
-            @test internalrequest(HTTP.Request("GET", "/static/%80.txt")).status == 400
+            @test internalrequest(Request("GET", "/static/%80.txt")).status == 400
         end
 
         @testset "the query string is not part of the key" begin
-            r = internalrequest(HTTP.Request("GET", "/static/visible.txt?v=deadbeef&x=1"))
+            r = internalrequest(Request("GET", "/static/visible.txt?v=deadbeef&x=1"))
             @test r.status == 200
             @test bodystr(r) == "visible"
         end
@@ -902,28 +902,28 @@ end
             # -- not the router -- decides what a miss returns. It must defer rather than invent
             # a response, or an app that set `App(not_found = …)` would find it silently
             # disabled underneath every mount.
-            @test internalrequest(HTTP.Request("GET", "/static/nope.txt")).status == 404
+            @test internalrequest(Request("GET", "/static/nope.txt")).status == 404
             # ... and a path outside the mount is untouched by any of this.
-            @test internalrequest(HTTP.Request("GET", "/elsewhere/nope.txt")).status == 404
+            @test internalrequest(Request("GET", "/elsewhere/nope.txt")).status == 404
 
             # Asserting `status == 404` alone is NOT the property: a hardcoded
-            # `HTTP.Response(404)` in the mount handler satisfies it while silently disabling the
+            # `Response(404)` in the mount handler satisfies it while silently disabling the
             # app's own response. Give the app a custom 404 with a recognisable body and
             # require the mount's miss to carry it.
-            custom = Nitro.Core.App(not_found = HTTP.Response(404, "CUSTOM-NOT-FOUND"))
+            custom = Nitro.Core.App(not_found = Response(404, "CUSTOM-NOT-FOUND"))
             staticfiles(custom, root, "static")
-            miss = internalrequest(custom, HTTP.Request("GET", "/static/nope.txt"))
+            miss = internalrequest(custom, Request("GET", "/static/nope.txt"))
             @test miss.status == 404
             @test bodystr(miss) == "CUSTOM-NOT-FOUND"
             # A hit is unaffected.
-            @test bodystr(internalrequest(custom, HTTP.Request("GET", "/static/visible.txt"))) == "visible"
+            @test bodystr(internalrequest(custom, Request("GET", "/static/visible.txt"))) == "visible"
 
             # The other two mounts build their own miss closures (#625). For `spafiles` a GET
             # miss is the history fallback, so its miss is a non-GET one.
             for (mount, method) in ((dynamicfiles, "GET"), (spafiles, "POST"))
-                app = Nitro.Core.App(not_found = HTTP.Response(404, "CUSTOM-NOT-FOUND"))
+                app = Nitro.Core.App(not_found = Response(404, "CUSTOM-NOT-FOUND"))
                 mount(app, root, "m")
-                miss = internalrequest(app, HTTP.Request(method, "/m/nope.txt"))
+                miss = internalrequest(app, Request(method, "/m/nope.txt"))
                 @test miss.status == 404
                 @test bodystr(miss) == "CUSTOM-NOT-FOUND"
             end
@@ -934,7 +934,7 @@ end
             # doublestar), which is what keeps a catch-all mount from swallowing app routes that
             # live under its prefix.
             urlpatterns("", [path("/static/api/ping", req -> Res.json(Dict("pong" => true)))])
-            r = internalrequest(HTTP.Request("GET", "/static/api/ping"))
+            r = internalrequest(Request("GET", "/static/api/ping"))
             @test r.status == 200
             @test occursin("pong", bodystr(r))
         end
@@ -948,32 +948,32 @@ end
     try
         staticfiles(root, "static"; cache_control = "public, max-age=60")
 
-        r = internalrequest(HTTP.Request("GET", "/static/visible.txt"))
-        etag, lastmod = HTTP.header(r, "ETag"), HTTP.header(r, "Last-Modified")
+        r = internalrequest(Request("GET", "/static/visible.txt"))
+        etag, lastmod = Nitro.header(r, "ETag"), Nitro.header(r, "Last-Modified")
         @test r.status == 200
         @test bodystr(r) == "visible"
         @test !isempty(etag)
         @test !isempty(lastmod)
-        @test HTTP.header(r, "Accept-Ranges") == "bytes"
-        @test HTTP.header(r, "Cache-Control") == "public, max-age=60"
+        @test Nitro.header(r, "Accept-Ranges") == "bytes"
+        @test Nitro.header(r, "Cache-Control") == "public, max-age=60"
 
-        fresh = internalrequest(HTTP.Request("GET", "/static/visible.txt", ["If-None-Match" => etag]))
+        fresh = internalrequest(Request("GET", "/static/visible.txt", ["If-None-Match" => etag]))
         @test fresh.status == 304
         @test isempty(bodystr(fresh))
 
-        @test internalrequest(HTTP.Request("GET", "/static/visible.txt",
+        @test internalrequest(Request("GET", "/static/visible.txt",
                                            ["If-Modified-Since" => lastmod])).status == 304
         # A non-matching validator must still send the body, or "always 304" would satisfy the
         # assertions above.
-        stale = internalrequest(HTTP.Request("GET", "/static/visible.txt",
+        stale = internalrequest(Request("GET", "/static/visible.txt",
                                              ["If-None-Match" => "\"nope\""]))
         @test stale.status == 200
         @test bodystr(stale) == "visible"
 
-        part = internalrequest(HTTP.Request("GET", "/static/visible.txt", ["Range" => "bytes=0-2"]))
+        part = internalrequest(Request("GET", "/static/visible.txt", ["Range" => "bytes=0-2"]))
         @test part.status == 206
         @test bodystr(part) == "vis"
-        @test internalrequest(HTTP.Request("GET", "/static/visible.txt",
+        @test internalrequest(Request("GET", "/static/visible.txt",
                                            ["Range" => "bytes=900-"])).status == 416
     finally
         resetstate()
@@ -984,7 +984,7 @@ end
     resetstate()
     try
         staticfiles(root, "static")
-        @test HTTP.header(internalrequest(HTTP.Request("GET", "/static/visible.txt")),
+        @test Nitro.header(internalrequest(Request("GET", "/static/visible.txt")),
                           "Cache-Control", "") == ""
     finally
         resetstate()
@@ -998,19 +998,20 @@ end
         write(p, repeat("a", 2048))
         policy = C.MountPolicy(:eager, C.Constants.FILE_STREAM_THRESHOLD, C.MOUNT_CACHE_MAX_BYTES, :weak_stat)
         mf = C.MountedFile(p, policy; loadfile = nothing)
-        req = HTTP.Request("GET", "/static/a.weird")
+        req = Request("GET", "/static/a.weird")
+        hreq = to_http(req)                   # the same request for `HTTP.servecontent`, the baseline
         none = Any[]
         for cc in (nothing, "public, max-age=60")
             # What every hit did before #549: a `basename` for `servecontent`'s `name`, which it
             # reads only when no `content_type` is given, and a `Vector` it converts to `Headers`.
-            before() = HTTP.servecontent(req, mf.bytes; name = basename(mf.path), modtime = mf.modtime,
+            before() = HTTP.servecontent(hreq, mf.bytes; name = basename(mf.path), modtime = mf.modtime,
                                          content_type = mf.content_type, etag = mf.etag,
                                          headers = cc === nothing ? Pair{String,String}[] :
                                                    Pair{String,String}["Cache-Control" => cc])
             ours() = C._serve_mounted(req, mf, policy, nothing, none, nothing, cc)
             # Same response: the type still comes from the mount, not from the name.
             @test ours().headers.entries == before().headers.entries
-            @test HTTP.header(ours(), "Content-Type") == "application/octet-stream"
+            @test Nitro.header(ours(), "Content-Type") == "application/octet-stream"
             @testset let ours = allocs(ours; calls = 1000), before = allocs(before; calls = 1000)
                 @test ours.count + 8 <= before.count
             end
@@ -1018,10 +1019,10 @@ end
 
         # `Res.file(req, path)` dropped the same `name`; its type is still the path's.
         resp = Res.file(req, p)
-        @test HTTP.header(resp, "Content-Type") == "application/octet-stream"
+        @test Nitro.header(resp, "Content-Type") == "application/octet-stream"
         # Both default to `:weak_stat`, so the mount's frozen validators are this call's too.
         @test resp.headers.entries ==
-              HTTP.servecontent(req, read(p); name = basename(p), modtime = mf.modtime,
+              HTTP.servecontent(to_http(req), read(p); name = basename(p), modtime = mf.modtime,
                                 content_type = "application/octet-stream", etag = mf.etag).headers.entries
     end
 end
@@ -1035,18 +1036,18 @@ end
     resetstate()
     try
         spafiles(spa, "app")
-        deep = internalrequest(HTTP.Request("GET", "/app/some/client/route"))
-        etag = HTTP.header(deep, "ETag")
+        deep = internalrequest(Request("GET", "/app/some/client/route"))
+        etag = Nitro.header(deep, "ETag")
         @test deep.status == 200
         @test bodystr(deep) == "SHELL"
         @test !isempty(etag)
 
-        @test internalrequest(HTTP.Request("GET", "/app/other/route",
+        @test internalrequest(Request("GET", "/app/other/route",
                                            ["If-None-Match" => etag])).status == 304
         # The fallback and the direct index route describe the same file, so they must agree on
         # its validator -- otherwise a client revalidating a deep link would refetch the shell.
-        direct = internalrequest(HTTP.Request("GET", "/app/index.html"))
-        @test HTTP.header(direct, "ETag") == etag
+        direct = internalrequest(Request("GET", "/app/index.html"))
+        @test Nitro.header(direct, "ETag") == etag
     finally
         resetstate()
     end
@@ -1079,34 +1080,34 @@ end
             staticfiles(big_dir, "big"; stream_threshold = 100_000)
             tbl = nothing   # reach the mount table only through behaviour, not internals
 
-            r = internalrequest(HTTP.Request("GET", "/big/big.bin"))
+            r = internalrequest(Request("GET", "/big/big.bin"))
             @test r.status == 200
             # The body is a streaming cursor, not a byte buffer -- that IS the observable
             # difference. Drain it the way the write path does.
-            @test r.body isa HTTP.AbstractBody
-            @test !(r.body isa HTTP.BytesBody)
+            @test r.body isa Nitro.Core.Types.StreamedFileBody
+            @test !(r.body isa Nitro.Core.Messages.RangeBody)
             buf = UInt8[]
             chunk = Vector{UInt8}(undef, 64 * 1024)
-            while !HTTP.body_closed(r.body)
-                n = HTTP.body_read!(r.body, chunk)
+            while !Nitro.Core.Messages.body_closed(r.body)
+                n = Nitro.Core.Messages.body_read!(r.body, chunk)
                 n == 0 && break
                 append!(buf, @view(chunk[1:n]))
             end
             @test buf == big_bytes
-            @test HTTP.header(r, "Content-Length") == string(length(big_bytes))
+            @test Nitro.header(r, "Content-Length") == string(length(big_bytes))
 
             # A small file under the same mount is still buffered.
-            s = internalrequest(HTTP.Request("GET", "/big/small.txt"))
+            s = internalrequest(Request("GET", "/big/small.txt"))
             @test s.status == 200
-            @test !(s.body isa HTTP.AbstractBody) || s.body isa HTTP.BytesBody
+            @test !(s.body isa Nitro.Core.Types.StreamedFileBody)
             @test bodystr(s) == "small"
 
             # A streamed file still answers conditional GETs -- the 304 path carries no body at
             # all, which is where a leaked handle would otherwise accumulate fastest.
-            etag = HTTP.header(r, "ETag")
+            etag = Nitro.header(r, "ETag")
             @test !isempty(etag)
             for _ in 1:5
-                @test internalrequest(HTTP.Request("GET", "/big/big.bin",
+                @test internalrequest(Request("GET", "/big/big.bin",
                                                    ["If-None-Match" => etag])).status == 304
             end
         finally
@@ -1118,9 +1119,9 @@ end
         resetstate()
         try
             staticfiles(big_dir, "big"; stream_threshold = 0)
-            r = internalrequest(HTTP.Request("GET", "/big/big.bin"))
+            r = internalrequest(Request("GET", "/big/big.bin"))
             @test r.status == 200
-            @test !(r.body isa HTTP.AbstractBody) || r.body isa HTTP.BytesBody
+            @test !(r.body isa Nitro.Core.Types.StreamedFileBody)
         finally
             resetstate()
         end
@@ -1142,7 +1143,7 @@ end
             @test isempty(reads)
 
             for _ in 1:3
-                @test bodystr(internalrequest(HTTP.Request("GET", "/big/small.txt"))) == "small"
+                @test bodystr(internalrequest(Request("GET", "/big/small.txt"))) == "small"
             end
             # Read ONCE across three hits: the cache is real.
             @test reads["small.txt"] == 1
@@ -1152,7 +1153,7 @@ end
             # intact -- so this is the "oversized entry cannot wedge the cache" case: it is
             # served correctly, re-read every time, and small.txt keeps its slot.
             for _ in 1:2
-                r = internalrequest(HTTP.Request("GET", "/big/big.bin"))
+                r = internalrequest(Request("GET", "/big/big.bin"))
                 @test r.status == 200
                 @test length(r.body) == length(big_bytes)
             end
@@ -1178,13 +1179,13 @@ end
         try
             staticfiles(evict_dir, "ev"; cache = :lazy, stream_threshold = 0,
                         cache_max_bytes = 80_000, loadfile = counting2)
-            internalrequest(HTTP.Request("GET", "/ev/a.bin"))
-            internalrequest(HTTP.Request("GET", "/ev/a.bin"))
+            internalrequest(Request("GET", "/ev/a.bin"))
+            internalrequest(Request("GET", "/ev/a.bin"))
             @test reads2["a.bin"] == 1                  # cached
 
-            tag_a = HTTP.header(internalrequest(HTTP.Request("GET", "/ev/a.bin")), "ETag")
+            tag_a = Nitro.header(internalrequest(Request("GET", "/ev/a.bin")), "ETag")
 
-            internalrequest(HTTP.Request("GET", "/ev/b.bin"))   # 100 KB > 80 KB budget
+            internalrequest(Request("GET", "/ev/b.bin"))   # 100 KB > 80 KB budget
             # a.bin was evicted to make room for b.bin. Change it on disk BEFORE the re-read, so
             # the re-read produces different bytes than the first one did. This is the exact
             # scenario `CachedBody` exists for: a tag derived from a `stat` rather than from the
@@ -1192,7 +1193,7 @@ end
             sleep(1.1)
             write(joinpath(evict_dir, "a.bin"), rand(UInt8, 70_000))
 
-            r_a = internalrequest(HTTP.Request("GET", "/ev/a.bin"))
+            r_a = internalrequest(Request("GET", "/ev/a.bin"))
             # It had to be read again -- a COUNT-based bound of two entries would have kept both
             # and left this at 1, which is what distinguishes a byte budget from an entry count.
             @test reads2["a.bin"] == 2
@@ -1201,14 +1202,14 @@ end
             # The tag describes the BODY in hand -- not the one cached before, and not the file on
             # disk. `70004` vs `70000` is what separates a tag built from the cached bytes from one
             # built from a `stat`; they are indistinguishable whenever the two sizes agree.
-            @test HTTP.header(r_a, "ETag") != tag_a
-            @test occursin("70004", HTTP.header(r_a, "ETag"))
-            @test !occursin("70000-", HTTP.header(r_a, "ETag"))
+            @test Nitro.header(r_a, "ETag") != tag_a
+            @test occursin("70004", Nitro.header(r_a, "ETag"))
+            @test !occursin("70000-", Nitro.header(r_a, "ETag"))
             # ... and the pre-eviction tag no longer short-circuits, while the current one does.
-            @test internalrequest(HTTP.Request("GET", "/ev/a.bin",
+            @test internalrequest(Request("GET", "/ev/a.bin",
                                                ["If-None-Match" => tag_a])).status == 200
-            @test internalrequest(HTTP.Request("GET", "/ev/a.bin",
-                                   ["If-None-Match" => HTTP.header(r_a, "ETag")])).status == 304
+            @test internalrequest(Request("GET", "/ev/a.bin",
+                                   ["If-None-Match" => Nitro.header(r_a, "ETag")])).status == 304
         finally
             resetstate()
         end
@@ -1224,24 +1225,24 @@ end
         resetstate()
         try
             staticfiles(d, "m"; cache = :none, stream_threshold = 0)
-            r1 = internalrequest(HTTP.Request("GET", "/m/page.txt"))
-            tag1 = HTTP.header(r1, "ETag")
+            r1 = internalrequest(Request("GET", "/m/page.txt"))
+            tag1 = Nitro.header(r1, "ETag")
             @test bodystr(r1) == "first"
             @test !isempty(tag1)
 
             sleep(1.1)                                       # mtime granularity
             write(f, "second-much-longer-content")
-            r2 = internalrequest(HTTP.Request("GET", "/m/page.txt"))
+            r2 = internalrequest(Request("GET", "/m/page.txt"))
             @test bodystr(r2) == "second-much-longer-content"
             # The tag MOVED with the content. Without this, the assertion below is the bug.
-            @test HTTP.header(r2, "ETag") != tag1
+            @test Nitro.header(r2, "ETag") != tag1
             # The stale validator no longer short-circuits -- this is the regression that would
             # otherwise pin a client to content the server no longer has.
-            @test internalrequest(HTTP.Request("GET", "/m/page.txt",
+            @test internalrequest(Request("GET", "/m/page.txt",
                                                ["If-None-Match" => tag1])).status == 200
             # ... while the CURRENT tag still does, or conditional GET would be broken outright.
-            @test internalrequest(HTTP.Request("GET", "/m/page.txt",
-                                   ["If-None-Match" => HTTP.header(r2, "ETag")])).status == 304
+            @test internalrequest(Request("GET", "/m/page.txt",
+                                   ["If-None-Match" => Nitro.header(r2, "ETag")])).status == 304
         finally
             resetstate()
         end
@@ -1256,17 +1257,17 @@ end
             resetstate()
             try
                 staticfiles(d2, "e"; cache = policy, stream_threshold = 0)
-                r0 = internalrequest(HTTP.Request("GET", "/e/page.txt"))
-                tag = HTTP.header(r0, "ETag")
+                r0 = internalrequest(Request("GET", "/e/page.txt"))
+                tag = Nitro.header(r0, "ETag")
                 @test bodystr(r0) == "first"
 
                 sleep(1.1); write(f2, "changed on disk")
-                r = internalrequest(HTTP.Request("GET", "/e/page.txt"))
+                r = internalrequest(Request("GET", "/e/page.txt"))
                 @test bodystr(r) == "first"                  # snapshot, by design
-                @test HTTP.header(r, "ETag") == tag          # ... and the tag agrees with it
+                @test Nitro.header(r, "ETag") == tag          # ... and the tag agrees with it
                 # The tag it emits is the one that revalidates. A tag describing the file on
                 # disk rather than the body in hand would fail here.
-                @test internalrequest(HTTP.Request("GET", "/e/page.txt",
+                @test internalrequest(Request("GET", "/e/page.txt",
                                        ["If-None-Match" => tag])).status == 304
             finally
                 resetstate()
@@ -1287,10 +1288,10 @@ end
             try
                 staticfiles(d, "s"; cache = policy, etag = :strong,
                             loadfile = _ -> "TRANSFORMED")
-                r = internalrequest(HTTP.Request("GET", "/s/a.txt"))
+                r = internalrequest(Request("GET", "/s/a.txt"))
                 @test bodystr(r) == "TRANSFORMED"
-                @test HTTP.header(r, "ETag") == want
-                @test HTTP.header(r, "ETag") != raw
+                @test Nitro.header(r, "ETag") == want
+                @test Nitro.header(r, "ETag") != raw
             finally
                 resetstate()
             end
@@ -1304,14 +1305,14 @@ end
         resetstate()
         try
             staticfiles(d, "s"; cache = :none)
-            @test bodystr(internalrequest(HTTP.Request("GET", "/s/changing.txt"))) == "first"
+            @test bodystr(internalrequest(Request("GET", "/s/changing.txt"))) == "first"
             write(f, "second")
-            @test bodystr(internalrequest(HTTP.Request("GET", "/s/changing.txt"))) == "second"
+            @test bodystr(internalrequest(Request("GET", "/s/changing.txt"))) == "second"
             # :eager is the opposite, and still the default -- the mount serves its snapshot.
             resetstate()
             staticfiles(d, "e")
             write(f, "third")
-            @test bodystr(internalrequest(HTTP.Request("GET", "/e/changing.txt"))) == "second"
+            @test bodystr(internalrequest(Request("GET", "/e/changing.txt"))) == "second"
         finally
             resetstate()
         end
@@ -1374,25 +1375,25 @@ end
         staticfiles(root, "static")
         urlpatterns("", [path("/static/api/ping", req -> Res.json(Dict("ok" => true)), method = "POST")])
 
-        @test internalrequest(HTTP.Request("GET",  "/static/visible.txt")).status == 200
+        @test internalrequest(Request("GET",  "/static/visible.txt")).status == 200
         # A path naming a real file answers 405 WITH `Allow` -- more informative than falling
         # through to a 404, which is what Express does by default even for a file that exists.
-        mna = internalrequest(HTTP.Request("POST", "/static/visible.txt"))
+        mna = internalrequest(Request("POST", "/static/visible.txt"))
         @test mna.status == 405
-        @test HTTP.header(mna, "Allow") == "GET, HEAD"
+        @test Nitro.header(mna, "Allow") == "GET, HEAD"
         # A path naming NOTHING defers to the app's not-found handler, whatever the method. This
         # is the assertion that fails if the catch-all goes back to being GET-only.
-        @test internalrequest(HTTP.Request("POST",   "/static/nope.txt")).status == 404
-        @test internalrequest(HTTP.Request("PUT",    "/static/nope.txt")).status == 404
-        @test internalrequest(HTTP.Request("DELETE", "/static/nope.txt")).status == 404
+        @test internalrequest(Request("POST",   "/static/nope.txt")).status == 404
+        @test internalrequest(Request("PUT",    "/static/nope.txt")).status == 404
+        @test internalrequest(Request("DELETE", "/static/nope.txt")).status == 404
         # An application route under the prefix still wins, on its own method.
-        @test internalrequest(HTTP.Request("POST", "/static/api/ping")).status == 200
+        @test internalrequest(Request("POST", "/static/api/ping")).status == 200
 
         # HEAD is served, and keeps its Content-Length. `servecontent` sets the header explicitly,
         # which is why this does not hit #146 (where builders that omit it lose it on HEAD).
-        head = internalrequest(HTTP.Request("HEAD", "/static/visible.txt"))
+        head = internalrequest(Request("HEAD", "/static/visible.txt"))
         @test head.status == 200
-        @test HTTP.header(head, "Content-Length") == string(sizeof("visible"))
+        @test Nitro.header(head, "Content-Length") == string(sizeof("visible"))
     finally
         resetstate()
     end
@@ -1405,11 +1406,11 @@ end
             staticfiles(root, "")
             urlpatterns("", [path("/api/thing", req -> Res.json(Dict("ok" => true)), method = "POST")])
             for m in ("POST", "PUT", "DELETE", "PATCH")
-                @test internalrequest(HTTP.Request(m, "/api/unrouted")).status == 404
+                @test internalrequest(Request(m, "/api/unrouted")).status == 404
             end
-            @test internalrequest(HTTP.Request("POST", "/api/thing")).status == 200
-            @test internalrequest(HTTP.Request("GET",  "/visible.txt")).status == 200
-            @test internalrequest(HTTP.Request("POST", "/visible.txt")).status == 405
+            @test internalrequest(Request("POST", "/api/thing")).status == 200
+            @test internalrequest(Request("GET",  "/visible.txt")).status == 200
+            @test internalrequest(Request("POST", "/visible.txt")).status == 405
         finally
             resetstate()
         end
@@ -1423,11 +1424,11 @@ end
         try
             spafiles(spa, "app")
             # A navigation gets the shell ...
-            @test bodystr(internalrequest(HTTP.Request("GET", "/app/users/1"))) == "SHELL"
+            @test bodystr(internalrequest(Request("GET", "/app/users/1"))) == "SHELL"
             # ... a POST to the same client route does not. Answering it with HTML and a 200
             # would tell a form post that it succeeded.
-            @test internalrequest(HTTP.Request("POST", "/app/users/1")).status == 404
-            @test internalrequest(HTTP.Request("POST", "/app/app.js")).status == 405
+            @test internalrequest(Request("POST", "/app/users/1")).status == 404
+            @test internalrequest(Request("POST", "/app/app.js")).status == 405
         finally
             resetstate()
         end
@@ -1443,13 +1444,13 @@ end
         try
             spafiles(spa, "")
             urlpatterns("", [path("/api/users", req -> Res.json(Dict("users" => 1)))])
-            got  = internalrequest(HTTP.Request("GET",  "/api/users"))
-            head = internalrequest(HTTP.Request("HEAD", "/api/users"))
+            got  = internalrequest(Request("GET",  "/api/users"))
+            head = internalrequest(Request("HEAD", "/api/users"))
             @test head.status == got.status == 200
-            @test startswith(HTTP.header(head, "Content-Type"), "application/json")
-            @test HTTP.header(head, "Content-Type") == HTTP.header(got, "Content-Type")
+            @test startswith(Nitro.header(head, "Content-Type"), "application/json")
+            @test Nitro.header(head, "Content-Type") == Nitro.header(got, "Content-Type")
             # Client routes still get the shell on HEAD, as on GET.
-            @test startswith(HTTP.header(internalrequest(HTTP.Request("HEAD", "/users/1")), "Content-Type"), "text/html")
+            @test startswith(Nitro.header(internalrequest(Request("HEAD", "/users/1")), "Content-Type"), "text/html")
         finally
             resetstate()
         end
@@ -1457,8 +1458,8 @@ end
 
     @testset "a mount answers what the rest of the router does, not a 404 or a fixed Allow (#284)" begin
         # A local `App` per case, so nothing here touches the global router.
-        send(app, m, t) = internalrequest(app, HTTP.Request(m, t))
-        allow(r) = HTTP.header(r, "Allow", nothing)
+        send(app, m, t) = internalrequest(app, Request(m, t))
+        allow(r) = Nitro.header(r, "Allow", nothing)
         ok      = req -> Res.status(200)
         created = req -> Res.status(201)
         spa = mktempdir()
@@ -1549,7 +1550,7 @@ end
 
         # Both answers go through the app's own `method_not_allowed`, as the misses already went
         # through its `not_found`, so a custom one decides the response and still gets `Allow`.
-        app = App(method_not_allowed = HTTP.Response(418))
+        app = App(method_not_allowed = Response(418))
         staticfiles(app, root, "")
         urlpatterns(app, "", path("/api/items", ok))
         for target in ("/visible.txt", "/api/items")
@@ -1575,27 +1576,30 @@ end
     release = Nitro.Core._release_response_body!
 
     @testset "buffered bodies are NOT closed -- that would break shared responses" begin
-        # Load-bearing exclusion: `body_close!` on a `BytesBody` sets `closed`, and HTTP 2.7's
-        # pre-send check then answers 500 the next time a shared response is sent.
-        bb = HTTP.BytesBody(Vector{UInt8}("shared"))
-        release(bb)
-        @test !HTTP.body_closed(bb)
-        @test HTTP._check_response_body_unsent(HTTP.Response(200, bb)) === nothing
-        release(HTTP.EmptyBody())            # must not throw
-        release(Vector{UInt8}("plain"))      # nor for a raw body
-        release("a string")
+        # Load-bearing exclusion: a buffer is sent again by every request that returns a shared
+        # response, so releasing one must leave it whole (a range included: since #1049 step 5b a
+        # `RangeBody` view, where HTTP.jl's `BytesBody` had a cursor its pre-send check refused).
+        shared = Vector{UInt8}("shared")
+        rb = Nitro.Core.Messages.RangeBody(view(shared, 1:6))
+        ranged = Response(206, rb)
+        release(ranged)
+        @test ranged.body === rb && String(copy(rb.data)) == "shared"
+        @test Nitro.Core._is_streaming_body(ranged.body) === false
+        release(Response(204))               # must not throw
+        release(Response(200, Vector{UInt8}("plain")))   # nor for a raw body
+        release(Response(200, "a string"))
     end
 
     @testset "a streaming body IS closed, and its handle released" begin
         io = open(big, "r")
         # The body owns the handle (#1049 step 3), as a mount's and `Res.file`'s do.
-        resp = Nitro.Res._servecontent(HTTP.Request("GET", "/x"), io; name = "big.bin")
+        resp = Nitro.Res._servecontent(Request("GET", "/x"), io; name = "big.bin")
         @test isopen(io)
-        release(resp.body)                   # what the server's write `finally` does
-        @test HTTP.body_closed(resp.body)
+        release(resp)                        # what the server's write `finally` does
+        @test Nitro.Core.Messages.body_closed(resp.body)
         @test !isopen(io)
         # Idempotent: the write path usually closes first, and the net runs anyway.
-        release(resp.body)
+        release(resp)
         @test !isopen(io)
     end
 
@@ -1603,12 +1607,12 @@ end
         resetstate()
         try
             staticfiles(d, "big"; stream_threshold = 100_000)
-            first = internalrequest(HTTP.Request("GET", "/big/big.bin"))
-            etag  = HTTP.header(first, "ETag")
-            HTTP.body_close!(first.body)     # `internalrequest` never reaches the write path
+            first = internalrequest(Request("GET", "/big/big.bin"))
+            etag  = Nitro.header(first, "ETag")
+            Nitro.Core.Messages.body_close!(first.body)   # `internalrequest` never reaches the write path
             # A 304 carries no body at all, so nothing would ever drain it.
             for _ in 1:20
-                r = internalrequest(HTTP.Request("GET", "/big/big.bin", ["If-None-Match" => etag]))
+                r = internalrequest(Request("GET", "/big/big.bin", ["If-None-Match" => etag]))
                 @test r.status == 304
             end
             # If any of those 20 held a handle, Windows would refuse this.
@@ -1624,7 +1628,7 @@ end
     resetstate()
     try
         staticfiles(root, "static"; include_hidden=true)
-        r = internalrequest(HTTP.Request("GET", "/static/.env"))
+        r = internalrequest(Request("GET", "/static/.env"))
         @test r.status == 200
         @test occursin("hunter2", bodystr(r))
     finally
@@ -1645,14 +1649,14 @@ end
     try
         dynamicfiles(live, "media")
 
-        r = internalrequest(HTTP.Request("GET", "/media/page.txt"))
+        r = internalrequest(Request("GET", "/media/page.txt"))
         @test r.status == 200
         @test bodystr(r) == "first"
 
         write(joinpath(live, "page.txt"), "second")
-        @test String(internalrequest(HTTP.Request("GET", "/media/page.txt")).body) == "second"
+        @test String(internalrequest(Request("GET", "/media/page.txt")).body) == "second"
 
-        @test internalrequest(HTTP.Request("GET", "/media/.env")).status == 404
+        @test internalrequest(Request("GET", "/media/.env")).status == 404
     finally
         resetstate()
     end
@@ -1668,8 +1672,8 @@ end
             spafiles(spa, "app")
             # The mount refuses the index, so the history-mode catch-all must not be registered —
             # otherwise the refused file is served on *every* unmatched path under the mount.
-            @test internalrequest(HTTP.Request("GET", "/app/index.html")).status == 404
-            r = internalrequest(HTTP.Request("GET", "/app/deep/link"))
+            @test internalrequest(Request("GET", "/app/index.html")).status == 404
+            r = internalrequest(Request("GET", "/app/deep/link"))
             @test r.status == 404
             @test !occursin("TOP SECRET", bodystr(r))
         finally
@@ -1685,7 +1689,7 @@ end
     resetstate()
     try
         spafiles(ok, "app2")
-        r = internalrequest(HTTP.Request("GET", "/app2/deep/link"))
+        r = internalrequest(Request("GET", "/app2/deep/link"))
         @test r.status == 200
         @test occursin("spa", bodystr(r))
     finally

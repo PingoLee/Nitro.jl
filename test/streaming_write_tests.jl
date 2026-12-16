@@ -104,38 +104,34 @@ const SECOND = fill(UInt8('b'), 5000)
 # Under that limit: held with the head until `closewrite`, so a failure is still answerable.
 const SMALL  = fill(UInt8('c'), 1000)
 
+# Since #1049 step 5b a response's body is one of the bodies Nitro builds, so these streamed bodies
+# are `Res.stream` producers with a declared `Content-Length` (they were `HTTP.CallbackBody`s, an
+# application's own body type, until then). A producer that fails ends its stream short, which
+# the writer answers as a body that did not match its length; the producer's runner logs the
+# failure. `drained` waits until the writer has read what was written, so a second write is never
+# coalesced into the first read.
+drained(body) = timedwait(() -> bytesavailable(body.buffer) == 0 || !isopen(body), 30.0; pollint = 0.001)
+
 function gated_response(release::Base.Event, fail_second::Bool)
-    calls = Ref(0)
-    body = HTTP.CallbackBody(function (dst)
-        calls[] += 1
-        if calls[] == 1
-            copyto!(dst, FIRST)
-            return length(FIRST)
-        elseif calls[] == 2
-            wait(release)
-            fail_second && error("producer failed mid-body")
-            copyto!(dst, SECOND)
-            return length(SECOND)
-        end
-        return 0
-    end, () -> nothing)
-    return HTTP.Response(200, ["Content-Type" => "application/octet-stream",
-                               "Content-Length" => string(length(FIRST) + length(SECOND))], body)
+    return Res.stream(; headers = ["Content-Type" => "application/octet-stream",
+                                   "Content-Length" => string(length(FIRST) + length(SECOND))]) do body
+        write(body, FIRST)
+        wait(release)
+        fail_second && error("producer failed mid-body")
+        write(body, SECOND)
+    end
 end
 
-# A body that lies about its length: `FIRST` then `SECOND` against a declared `declared` bytes.
-# Short (10000 declared, 5000 sent) and long (7500 declared, 10000 produced) both have to end the
-# response by closing the connection, or the next response on it is read out of step.
+# A body that lies about its length: `chunks` against a declared `declared` bytes. Short (10000
+# declared, 5000 sent) and long (7500 declared, 10000 produced) both have to end the response by
+# closing the connection, or the next response on it is read out of step.
 function lying_response(declared::Int, chunks::Vector{Vector{UInt8}})
-    next = Ref(1)
-    body = HTTP.CallbackBody(function (dst)
-        next[] > length(chunks) && return 0
-        chunk = chunks[next[]]
-        next[] += 1
-        copyto!(dst, chunk)
-        return length(chunk)
-    end, () -> nothing)
-    return HTTP.Response(200, ["Content-Length" => string(declared)], body)
+    return Res.stream(; headers = ["Content-Length" => string(declared)]) do body
+        for (i, chunk) in enumerate(chunks)
+            i > 1 && drained(body)
+            write(body, chunk)
+        end
+    end
 end
 
 # Only an `Int` will do, so a call with the sentinel raises a `MethodError` that holds it (#648).
@@ -143,15 +139,10 @@ needs_int_chunk(::Int) = 0
 const LEAK_SENTINEL = "S3NT1NEL-streamed-body"
 
 # A body declaring 2000 bytes that produces SMALL and then throws.
-function small_broken_response()
-    calls = Ref(0)
-    body = HTTP.CallbackBody(function (dst)
-        calls[] += 1
-        calls[] == 1 || error("producer failed mid-body")
-        copyto!(dst, SMALL)
-        return length(SMALL)
-    end, () -> nothing)
-    return HTTP.Response(200, ["Content-Length" => "2000"], body)
+small_broken_response() = Res.stream(; headers = ["Content-Length" => "2000"]) do body
+    write(body, SMALL)
+    drained(body)
+    error("producer failed mid-body")
 end
 
 const FILE_BYTES = rand(Random.RandomDevice(), UInt8, 3 * 1024 * 1024 + 17)   # 49 chunks, a short last one
@@ -161,42 +152,42 @@ write(FILE_PATH, FILE_BYTES)
 function streaming_app(release::Base.Event)
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/gated",  (req::HTTP.Request) -> gated_response(release, false)),
-        path("/broken", (req::HTTP.Request) -> gated_response(release, true)),
-        path("/short",  (req::HTTP.Request) -> lying_response(10000, [FIRST])),
-        path("/long",   (req::HTTP.Request) -> lying_response(7500, [FIRST, SECOND])),
+        path("/gated",  (req::Request) -> gated_response(release, false)),
+        path("/broken", (req::Request) -> gated_response(release, true)),
+        path("/short",  (req::Request) -> lying_response(10000, [FIRST])),
+        path("/long",   (req::Request) -> lying_response(7500, [FIRST, SECOND])),
         # Wrong only after the first chunk, but small enough that HTTP still holds the head.
-        path("/small-short",  (req::HTTP.Request) -> lying_response(2000, [SMALL])),
-        path("/small-broken", (req::HTTP.Request) -> small_broken_response()),
+        path("/small-short",  (req::Request) -> lying_response(2000, [SMALL])),
+        path("/small-broken", (req::Request) -> small_broken_response()),
         # Both framings declared: HTTP frames it CHUNKED (Transfer-Encoding wins), so there is no
         # length to hold it to, and the body must go out whole rather than be refused.
-        path("/te-and-cl", (req::HTTP.Request) -> HTTP.Response(200,
-             ["Transfer-Encoding" => "chunked", "Content-Length" => "7"],
-             HTTP.CallbackBody(let sent = Ref(false)
-                 dst -> sent[] ? 0 : (sent[] = true; copyto!(dst, FIRST); length(FIRST))
-             end, () -> nothing))),
+        path("/te-and-cl", (req::Request) -> Res.stream(; headers = ["Transfer-Encoding" => "chunked",
+                                                                     "Content-Length" => "7"]) do body
+             write(body, FIRST)
+         end),
         # Wrong before a byte is sent: known from the first read, so refused before the head.
-        path("/overrun-first",  (req::HTTP.Request) -> lying_response(500, [FIRST])),
-        path("/empty-declared", (req::HTTP.Request) -> lying_response(100, Vector{UInt8}[])),
-        path("/firstfail", (req::HTTP.Request) -> HTTP.Response(200, ["Content-Length" => "10"],
-             HTTP.CallbackBody(dst -> error("cannot read the source"), () -> nothing))),
-        # An application body that throws over a value it holds (#648): the `MethodError` carries
-        # the value, and the warning must not. It fails on its SECOND read, as `/small-broken`
-        # does: a failure on the first read is answered 500 before Nitro's writer runs, unlogged.
-        path("/leaky", (req::HTTP.Request) -> HTTP.Response(200, ["Content-Length" => "2000"],
-             HTTP.CallbackBody(let calls = Ref(0)
-                 dst -> (calls[] += 1) == 1 ? (copyto!(dst, SMALL); length(SMALL)) :
-                                              needs_int_chunk(LEAK_SENTINEL)
-             end, () -> nothing))),
-        # The same failure on the chunked path, which declares no length: nothing in the write
-        # path logs it, so it escapes the write unreported, and the request task logs it once
-        # (`_h1_report_escaped`; under HTTP.jl's server, until #1021 step 9, `parallel_stream_handler`).
-        path("/chunked-leaky", (req::HTTP.Request) -> HTTP.Response(200,
-             HTTP.CallbackBody(let calls = Ref(0)
-                 dst -> (calls[] += 1) == 1 ? (copyto!(dst, SMALL); length(SMALL)) :
-                                              needs_int_chunk(LEAK_SENTINEL)
-             end, () -> nothing))),
-        path("/file",   (req::HTTP.Request) -> Res.file(req, FILE_PATH; stream = true);
+        path("/overrun-first",  (req::Request) -> lying_response(500, [FIRST])),
+        path("/empty-declared", (req::Request) -> lying_response(100, Vector{UInt8}[])),
+        path("/firstfail", (req::Request) -> Res.stream(; headers = ["Content-Length" => "10"]) do body
+             error("cannot read the source")
+         end),
+        # A producer that throws over a value it holds (#648): the `MethodError` carries the value,
+        # and no record may. It fails after its first write, as `/small-broken` does.
+        path("/leaky", (req::Request) -> Res.stream(; headers = ["Content-Length" => "2000"]) do body
+             write(body, SMALL)
+             drained(body)
+             needs_int_chunk(LEAK_SENTINEL)
+         end),
+        # The same failure on the chunked path, which declares no length: the producer's runner logs
+        # it once, and the stream ends (`_run_stream_producer`). Until #1049 step 5b this was an
+        # application body whose read threw, which escaped the write and the request task logged
+        # (`_h1_report_escaped`); no body Nitro builds throws from a read it does not own.
+        path("/chunked-leaky", (req::Request) -> Res.stream() do body
+             write(body, SMALL)
+             drained(body)
+             needs_int_chunk(LEAK_SENTINEL)
+         end),
+        path("/file",   (req::Request) -> Res.file(req, FILE_PATH; stream = true);
              methods = ["GET", "HEAD"]),
     ])
     return ctx
@@ -440,46 +431,51 @@ for cap in (nothing, 4)
             end
         end
 
-        @testset "cap=$cap: a failed body's warning never carries the value it threw over (#648)" begin
+        @testset "cap=$cap: a failed producer's record never carries the value it threw over (#648)" begin
             # A sink that `show`s the record printed a `MethodError`'s arguments: here the
-            # application's own value, as a handler's would be (#613). The warning carries the
-            # console's text instead, which names the argument's type only.
+            # application's own value, as a handler's would be (#613). The producer's runner logs
+            # the console's text instead, which names the argument's type only. (Until #1049 step 5b
+            # this was an application body whose read threw, logged by the writer.)
             lock(() -> empty!(logger.logs), logger.lock)
             (; bytes, ended) = one_shot(port, "/leaky?token=$QUERY_SENTINEL")
             @test ended != "open"
             @test startswith(String(copy(bytes)), "HTTP/1.1 500")
-            failed(r) = occursin("Streamed response body failed", string(r.message))
-            @test timedwait(() -> any(failed, warnings(logger)), 10.0; pollint = 0.05) === :ok
-            record = only(filter(failed, warnings(logger)))
+            failed(r) = occursin("Nitro.Res.stream: the producer failed", string(r.message))
+            @test timedwait(() -> any(failed, records(logger)), 10.0; pollint = 0.05) === :ok
+            record = only(filter(failed, records(logger)))
             ex = first(record.kwargs[:exception])
             @test ex isa Nitro.Errors.LoggedException
             @test occursin("no method matching needs_int_chunk(::String)", sprint(showerror, ex))
-            # The ONLY record, at every level kept. HTTP.jl 2.11 logs a stream handler's error itself,
-            # with the live exception and the whole target (JuliaWeb/HTTP.jl#1425), so this one used
-            # to be followed by an HTTP `@error` that printed both sentinels. HTTP logs before it
-            # answers, so by the time the connection ended above its record would be here.
-            @test only(records(logger)) === record
+            # The only record that carries the exception; the writer's own, if any, is the short
+            # body's, by its lengths.
+            @test count(r -> occursin("needs_int_chunk", rendered(r)), records(logger)) == 1
             @test !any(r -> occursin("S3NT1NEL", rendered(r)), records(logger))
             @test !any(r -> occursin(QUERY_SENTINEL, rendered(r)), records(logger))
         end
 
-        @testset "cap=$cap: a failure no write path reports is logged once, by Nitro (HTTP 2.11)" begin
-            # A chunked body that throws after its head: nothing in the write path logs it, so it
-            # leaves the request's task unreported. `_report_escaped!` logs it as a
-            # `LoggedException`, without the target, and marks it so HTTP does not log it again.
+        @testset "cap=$cap: a chunked stream whose producer fails is logged once, by its runner" begin
+            # The producer's runner logs the failure as a `LoggedException`, without the target,
+            # and closes the stream, which ends the response: the write path sees a stream that
+            # ended, so nothing else logs. (Until #1049 step 5b this was an application body whose
+            # read threw after its head, which the request task logged as escaped, and the client
+            # got no last chunk. A failed `Res.stream` producer ends its chunked body cleanly, as it
+            # did before: the client cannot tell it from one that returned.)
             lock(() -> empty!(logger.logs), logger.lock)
-            (; bytes, ended) = one_shot(port, "/chunked-leaky?token=$QUERY_SENTINEL")
-            @test ended != "open"
-            text = String(copy(bytes))
-            @test startswith(text, "HTTP/1.1 200")
-            @test !endswith(text, "0\r\n\r\n")   # no last chunk: the client can tell it was cut
-            escaped(r) = r.message == "Request failed outside the error handler"
-            @test timedwait(() -> any(escaped, records(logger)), 10.0; pollint = 0.05) === :ok
+            c = RawConn(port)
+            try
+                send!(c, "GET /chunked-leaky?token=$QUERY_SENTINEL HTTP/1.1\r\nHost: $HOST\r\nConnection: close\r\n\r\n")
+                @test timedwait(() -> c.eof, 10.0) === :ok
+                text = String(copy(received(c)))
+                @test startswith(text, "HTTP/1.1 200")
+                @test endswith(text, "0\r\n\r\n")
+            finally
+                close(c)
+            end
+            failed(r) = occursin("Nitro.Res.stream: the producer failed", string(r.message))
+            @test timedwait(() -> any(failed, records(logger)), 10.0; pollint = 0.05) === :ok
             record = only(records(logger))
-            @test escaped(record)
+            @test failed(record)
             @test record.level == Base.CoreLogging.Error
-            @test record._module === Nitro.Core
-            @test record.kwargs[:head_sent] === true
             ex = first(record.kwargs[:exception])
             @test ex isa Nitro.Errors.LoggedException
             @test occursin("no method matching needs_int_chunk(::String)", sprint(showerror, ex))

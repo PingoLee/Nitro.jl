@@ -52,7 +52,7 @@ serve(host=HOST, port=port, async=true, show_banner=false, access_log=nothing)
     r = HTTP.get("$localhost/time/2025-02-02T22:25:31.035+07:00")
     @test r.status == 200
     @test HTTP.header(r, "Content-Type") == "text/plain; charset=utf-8"
-    @test text(r) == "current date: 2025-02-02T22:25:31.035+07:00"
+    @test text(from_http(r)) == "current date: 2025-02-02T22:25:31.035+07:00"
 end
 
 @testset "Test ZonedDateTime within a json body" begin 
@@ -60,7 +60,7 @@ end
                   JSON.json(Dict("time" => "2025-02-02T22:25:31.035+07:00")))
     @test r.status == 200
     @test HTTP.header(r, "Content-Type") == "text/plain; charset=utf-8"
-    @test text(r) == "The date is 2025-02-02T22:25:31.035+07:00"
+    @test text(from_http(r)) == "The date is 2025-02-02T22:25:31.035+07:00"
 end
 
 terminate()

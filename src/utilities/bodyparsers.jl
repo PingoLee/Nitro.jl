@@ -7,6 +7,7 @@ using Dates: Dates
 using UUIDs: UUID
 using ..Util
 import ...Messages
+using ...Messages: Response, AbstractRequest, EmptyBody, RangeBody
 using ..Util: TypeMemo, memoized, reset!
 using ..Util: multipart_parts, MultipartTooManyParts, MultipartMalformed, MultipartHeaderTooLarge
 using ...Errors: is_unrecoverable, ValidationError
@@ -183,11 +184,10 @@ function binds_from_text(@nospecialize(T)) :: Bool
     return isconcretetype(T) && hasmethod(parse, Tuple{Type{T}, String})
 end
 
-# HTTP.jl v2 replaced the raw `Vector{UInt8}` request body (and `HTTP.payload`) with the
-# `AbstractBody` hierarchy. Read the bytes without consuming the body cursor so the
-# same request body can be read more than once (e.g. `.json` and `.form`). Responses may
-# additionally retain their body as a raw `Vector{UInt8}` or `String` (v2 keeps byte/string
-# bodies as-is so fixtures can inspect `response.body` directly), so handle those too.
+# A request's body is its bytes, a `Vector{UInt8}` (#1049 step 5b; HTTP.jl's `BytesBody` until
+# then). A response's is a `ResponseBody`: a `String` or bytes as given, `EmptyBody` or a `RangeBody` view,
+# which these read too, so a test can parse a response a handler built. A streamed body has no bytes
+# to read here.
 #
 # A VIEW of the body's bytes, never a copy (#327). Every reader used to start from its own
 # `Vector{UInt8}` copy, and `text` made a second, so `payload(req)` -- or CSRF reading the form
@@ -197,8 +197,8 @@ end
 # It must never reach `String(::Vector{UInt8})`: that constructor takes over the vector's memory
 # and leaves the vector EMPTY, which here would erase the request body for every later reader.
 # `_view_string` is the one sanctioned way to a `String`.
-_body_view(::HTTP.EmptyBody) = UInt8[]
-_body_view(body::HTTP.BytesBody) = body.data
+_body_view(::EmptyBody) = UInt8[]
+_body_view(body::RangeBody) = body.data
 _body_view(::Nothing) = UInt8[]
 _body_view(body::AbstractVector{UInt8}) = body
 _body_view(body::AbstractString) = codeunits(body)
@@ -210,12 +210,12 @@ _view_string(bytes::Base.CodeUnits{UInt8, String}) = bytes.s
 _view_string(bytes::DenseVector{UInt8}) = GC.@preserve bytes unsafe_string(pointer(bytes), length(bytes))
 _view_string(bytes::AbstractVector{UInt8}) = String(collect(bytes))
 
-function _request_payload(req::HTTP.Request)
+function _request_payload(req::AbstractRequest)
     payload = _body_view(req.body)
     return isempty(payload) ? nothing : payload
 end
 
-function _request_payload(res::HTTP.Response)
+function _request_payload(res::Response)
     payload = _body_view(res.body)
     return isempty(payload) ? nothing : payload
 end
@@ -298,7 +298,7 @@ is_multipart_form_media_type(content_type::AbstractString) :: Bool =
 
 Whether a request with this `Content-Type` may carry an urlencoded form: the type is
 `application/x-www-form-urlencoded` (case-insensitive, parameters ignored) or there is no type at
-all (#345). The absent case keeps hand-built `HTTP.Request`s and untyped clients working; any
+all (#345). The absent case keeps hand-built `Request`s and untyped clients working; any
 declared type other than a form -- `text/plain`, XML, HTML, JSON, multipart -- is not a form.
 """
 function is_form_media_type(content_type::AbstractString) :: Bool
@@ -715,7 +715,7 @@ Throws `ArgumentError` for a too-deep document, like any other malformed one.
 
 The same pass caps the document's object keys at `max_fields` -- the request's
 `serve(max_fields = …)` by default, `0` for none -- throwing a `ValidationError` past it (#327).
-The `HTTP.Response` parsers pass `0`: a response is not client input.
+The `Response` parsers pass `0`: a response is not client input.
 """
 function _parse_json_bounded(buf::Union{AbstractVector{UInt8}, AbstractString}, ::Type{T} = Any;
                              max_fields::Integer = request_max_fields(), kwargs...) where {T}
@@ -742,28 +742,28 @@ _parse_json_dict_bounded(buf::Union{AbstractVector{UInt8}, AbstractString};
                          max_fields::Integer = request_max_fields()) =
     Core.kwcall(_DICT_STRING_ANY((Int(max_fields), Dict{String, Any})), _parse_json_bounded, buf, Any)
 
-### Helper functions used to parse the body of a HTTP.Request object
+### Helper functions used to parse the body of a Request object
 
 """
-    text(request::HTTP.Request)
+    text(request::Request)
 
-Read the body of a HTTP.Request as a String
+Read the body of a Request as a String
 """
-function text(req::HTTP.Request) :: String
+function text(req::AbstractRequest) :: String
     return _view_string(_body_view(req.body))
 end
 
-function text(res::HTTP.Response) :: String
+function text(res::Response) :: String
     return _view_string(_body_view(res.body))
 end
 
 
 """
-    formdata(request::HTTP.Request)
+    formdata(request::Request)
 
-Read the html form data from the body of a HTTP.Request
+Read the html form data from the body of a Request
 """
-function formdata(req::HTTP.Request) :: Dict{String,String}
+function formdata(req::AbstractRequest) :: Dict{String,String}
     # Only a body that says it is a form, or says nothing, is parsed as one (#345). `payload(req)`
     # reads the form of every request, so any other body that happened to hold `=` -- JSON whose
     # strings carry HTML (#327), `application/xml`, `text/plain`, `text/html` -- used to merge its
@@ -787,7 +787,7 @@ function formdata(req::HTTP.Request) :: Dict{String,String}
     end
 end
 
-function formdata(res::HTTP.Response) :: Dict{String,String}
+function formdata(res::Response) :: Dict{String,String}
     body = text(res)
     if isempty(body) || !occursin('=', body)
         return copy(EMPTY_FORM_DATA)
@@ -803,31 +803,31 @@ end
 
 
 """
-    binary(request::HTTP.Request)
+    binary(request::Request)
 
-Read the body of a HTTP.Request as a Vector{UInt8}
+Read the body of a Request as a Vector{UInt8}
 """
-function binary(req::HTTP.Request) :: Vector{UInt8}
+function binary(req::AbstractRequest) :: Vector{UInt8}
     # A fresh vector the caller owns: mutating it never touches the body other readers see.
     return Vector{UInt8}(_body_view(req.body))
 end
 
-function binary(res::HTTP.Response) :: Vector{UInt8}
+function binary(res::Response) :: Vector{UInt8}
     return Vector{UInt8}(_body_view(res.body))
 end
 
 
 """
-    json(request::HTTP.Request; keyword_arguments...)
+    json(request::Request; keyword_arguments...)
 
-Read the body of a HTTP.Request as JSON with additional arguments for the read/serializer.
+Read the body of a Request as JSON with additional arguments for the read/serializer.
 
 Returns `nothing` when the body is empty or is not JSON -- including a document nested deeper
 than 512 arrays/objects, which is rejected before parsing (#314). A document with more object keys
 than `serve(max_fields = …)` allows is not "not JSON" but a refused request: a `ValidationError`,
 answered `400` (#327).
 """
-function json(req::HTTP.Request; kwargs...)
+function json(req::AbstractRequest; kwargs...)
     payload = _request_payload(req)
     if isnothing(payload)
         return nothing
@@ -850,7 +850,7 @@ function json(req::HTTP.Request; kwargs...)
     end
 end
 
-function json(res::HTTP.Response; kwargs...)
+function json(res::Response; kwargs...)
     payload = _request_payload(res)
     if isnothing(payload)
         return nothing
@@ -868,14 +868,14 @@ function json(res::HTTP.Response; kwargs...)
 end
 
 """
-    json(request::HTTP.Request, class_type::Type{T}; keyword_arguments...)
+    json(request::Request, class_type::Type{T}; keyword_arguments...)
 
-Read the body of a HTTP.Request as JSON with additional arguments for the read/serializer into a custom struct.
+Read the body of a Request as JSON with additional arguments for the read/serializer into a custom struct.
 
 Throws a `ValidationError` -- a `400` when raised in a handler -- when the body does not bind as
 a `T`: not JSON, nested deeper than 512 arrays/objects (#314), or the wrong shape (#326). Its
 message never quotes the body; the parse error is kept on `.cause`. Calling this on an
-`HTTP.Response` is unchanged and rethrows the parse error itself: a response is not client input.
+`Response` is unchanged and rethrows the parse error itself: a response is not client input.
 
 The body is client input, so it is always parsed with Nitro's read style, which never interns a
 client string as a `Symbol` (#306): an enum field binds by name or by integer. A float field
@@ -884,7 +884,7 @@ rejected. A `T` that would bind a `Symbol` anywhere (see
 `interns_client_strings`) is refused, and so is passing `style` or `allownan = true`; all three
 are an `ArgumentError`.
 """
-function json(req::HTTP.Request, class_type::Type{T}; kwargs...) where {T}
+function json(req::AbstractRequest, class_type::Type{T}; kwargs...) where {T}
     haskey(kwargs, :style) && throw(ArgumentError(
         "json(req, T) parses client input with Nitro's read style (#306); `style` cannot be overridden"))
     # JSON.jl returns a `Float64` field straight from its number reader, without `lift`, so the
@@ -910,7 +910,7 @@ function json(req::HTTP.Request, class_type::Type{T}; kwargs...) where {T}
     end
 end
 
-function json(res::HTTP.Response, class_type::Type{T}; kwargs...) where {T}
+function json(res::Response, class_type::Type{T}; kwargs...) where {T}
     payload = _request_payload(res)
     if isnothing(payload)
         return nothing
@@ -940,7 +940,7 @@ function _copy_part(bytes::AbstractVector{UInt8}, range::UnitRange{Int})::Vector
 end
 
 """
-    multipart(request::HTTP.Request) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
+    multipart(request::Request) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
 
 Parse a `multipart/form-data` request body and return a `Dict` mapping field names
 to their values.
@@ -976,7 +976,7 @@ function upload_handler(req)
 end
 ```
 """
-function multipart(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
+function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
     result = Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}()
 
     # The boundary is read here rather than by `HTTP.parse_multipart_form`, whose pattern accepts

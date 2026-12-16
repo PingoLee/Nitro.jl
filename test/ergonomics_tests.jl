@@ -10,7 +10,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
 
 @testset "Request ergonomics" begin
     @testset "request accessor caching" begin
-        req = HTTP.Request("POST", "/items?source=query", JSON_CT, "{\"source\":\"json\",\"count\":1}")
+        req = Request("POST", "/items?source=query", JSON_CT, "{\"source\":\"json\",\"count\":1}")
 
         first_json = getjson(req)
         second_json = getjson(req)
@@ -24,7 +24,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
     end
 
     @testset "query, params and headers are cached per request (#38)" begin
-        req = HTTP.Request("GET", "/items/7?a=1&b=2", ["X-Trace" => "abc"])
+        req = Request("GET", "/items/7?a=1&b=2", ["X-Trace" => "abc"])
         Nitro.Core._state(req).params = Dict("id" => "7")
 
         # Identity, not equality: these three used to rebuild their Dict on every call,
@@ -50,7 +50,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
         # would poison the request: the path binder would later index into `nothing` and
         # 500 every parameterized route. So `nothing` is returned uncached, and the value
         # starts being cached only once the router has actually populated the slot.
-        req = HTTP.Request("GET", "/never-routed")
+        req = Request("GET", "/never-routed")
         @test getparams(req) === nothing
         @test Nitro.Core._state(req).pathparams === nothing
 
@@ -65,14 +65,14 @@ const JSON_CT = ["Content-Type" => "application/json"]
         # `queryvars` raises `ValidationError` so the error handler can turn it into a 400.
         # A cache that stored the *failure* would be the wrong shape for that, so a throwing
         # builder must cache nothing and rethrow on the next touch.
-        req = HTTP.Request("GET", "/x?v=%ZZ")
+        req = Request("GET", "/x?v=%ZZ")
         @test_throws Nitro.ValidationError getquery(req)
         @test Nitro.Core._state(req).query === nothing
         @test_throws Nitro.ValidationError getquery(req)
     end
 
     @testset "query and merged input" begin
-        req = HTTP.Request("POST", "/users/42?shared=query&only_query=1", JSON_CT, "{\"shared\":\"json\",\"only_json\":2}")
+        req = Request("POST", "/users/42?shared=query&only_query=1", JSON_CT, "{\"shared\":\"json\",\"only_json\":2}")
         Nitro.Core._state(req).params = Dict("shared" => "path", "id" => "42")
 
         @test getquery(req) == Dict("shared" => "query", "only_query" => "1")
@@ -84,7 +84,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
     end
 
     @testset "form overrides query" begin
-        req = HTTP.Request("POST", "/submit?shared=query&only_query=1", [], "shared=form&only_form=2")
+        req = Request("POST", "/submit?shared=query&only_query=1", [], "shared=form&only_form=2")
 
         @test getform(req) == Dict("shared" => "form", "only_form" => "2")
         @test payload(req)["shared"] == "form"
@@ -93,9 +93,9 @@ const JSON_CT = ["Content-Type" => "application/json"]
     end
 
     @testset "empty and malformed bodies degrade gracefully" begin
-        empty_req = HTTP.Request("POST", "/empty", [], "")
-        bad_json_req = HTTP.Request("POST", "/bad-json", JSON_CT, "{not-json")
-        plain_text_req = HTTP.Request("POST", "/plain", [], "hello world")
+        empty_req = Request("POST", "/empty", [], "")
+        bad_json_req = Request("POST", "/bad-json", JSON_CT, "{not-json")
+        plain_text_req = Request("POST", "/plain", [], "hello world")
 
         @test isnothing(getjson(empty_req))
         @test getform(empty_req) == Dict{String,String}()
@@ -114,25 +114,25 @@ const JSON_CT = ["Content-Type" => "application/json"]
         body = "{\"role\":\"admin\"}"
         for headers in ([], ["Content-Type" => "text/plain"],
                         ["Content-Type" => "application/x-www-form-urlencoded"])
-            req = HTTP.Request("POST", "/items", headers, body)
+            req = Request("POST", "/items", headers, body)
             @test isnothing(getjson(req))
             @test !haskey(payload(req), "role")
         end
         for ct in ("application/json", "application/json; charset=utf-8", "APPLICATION/JSON",
                    "application/vnd.api+json", "application/problem+json")
-            req = HTTP.Request("POST", "/items", ["Content-Type" => ct], body)
+            req = Request("POST", "/items", ["Content-Type" => ct], body)
             @test getjson(req)["role"] == "admin"
             @test payload(req)["role"] == "admin"
         end
         # `application/jsonp` and `text/json` are not JSON media types.
         for ct in ("application/jsonp", "text/json", "application/json-seq")
-            @test isnothing(getjson(HTTP.Request("POST", "/items", ["Content-Type" => ct], body)))
+            @test isnothing(getjson(Request("POST", "/items", ["Content-Type" => ct], body)))
         end
     end
 
     @testset "concurrent requests keep isolated caches" begin
         tasks = [Threads.@spawn begin
-            req = HTTP.Request("POST", "/items?request=$(index)", JSON_CT, "{\"request\":$(index),\"payload\":\"$(repeat('x', 128))\"}")
+            req = Request("POST", "/items?request=$(index)", JSON_CT, "{\"request\":$(index),\"payload\":\"$(repeat('x', 128))\"}")
             Nitro.Core._state(req).params = Dict("request" => string(index))
             return payload(req)["request"] => getjson(req)["payload"]
         end for index in 1:8]
@@ -145,7 +145,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
 
     @testset "large payloads are cached" begin
         blob = repeat("a", 100_000)
-        req = HTTP.Request("POST", "/large", JSON_CT, "{\"blob\":\"$(blob)\"}")
+        req = Request("POST", "/large", JSON_CT, "{\"blob\":\"$(blob)\"}")
 
         first_json = getjson(req)
         second_json = getjson(req)
@@ -179,7 +179,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
             Dict(:name => "file1_id", :filename => "data.dbf", :data => "dbf bytes"),
             Dict(:name => "cruzamento", :data => "yes"),
         ])
-        req = HTTP.Request("POST", "/upload", ["Content-Type" => ct], body)
+        req = Request("POST", "/upload", ["Content-Type" => ct], body)
 
         # getfiles(req) — Django request.FILES: only the file parts.
         files = getfiles(req)
@@ -207,7 +207,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
     end
 
     @testset "non-multipart requests degrade gracefully" begin
-        req = HTTP.Request("POST", "/plain", [], "shared=form")
+        req = Request("POST", "/plain", [], "shared=form")
 
         @test getfiles(req) == Dict{String, Union{FormFile, Vector{FormFile}}}()
         @test getpost(req) == Dict{String, Union{String, Vector{String}}}()
@@ -241,7 +241,7 @@ for ct in ("application/json", "application/problem+json", "APPLICATION/JSON; ch
     body in (JSONBODY, FORMBODY, MP, "")
     push!(cases, (ct, body))
 end
-mkreq(target, ct, body) = HTTP.Request("POST", target, isnothing(ct) ? [] : ["Content-Type" => ct], body)
+mkreq(target, ct, body) = Request("POST", target, isnothing(ct) ? [] : ["Content-Type" => ct], body)
 # A JSON or urlencoded body under a multipart type that names a boundary is a malformed multipart
 # body: since #965 it is refused with a ValidationError (a 400), where it used to read as no form.
 malformed_multipart(ct, body) = !isnothing(ct) && occursin("boundary=b", ct) && body in (JSONBODY, FORMBODY)
@@ -283,7 +283,7 @@ end
 @testset "a JSON POST no longer pays for the form and multipart parsers" begin
     hdrs() = Pair{String, String}["Host" => "example.test", "Accept" => "application/json",
         "Content-Length" => "7", "Content-Type" => "application/json"]
-    fresh() = HTTP.Request("POST", "/x", hdrs(), "{\"a\":1}")
+    fresh() = Request("POST", "/x", hdrs(), "{\"a\":1}")
     # Every measurement builds the same fresh request, so differences of totals cancel it out.
     @testset let json = allocs(() -> getjson(fresh()); calls = 200),
                  merged = allocs(() -> payload(fresh()); calls = 200),
@@ -307,7 +307,7 @@ end
     # were calls on a `Union` that included `String` (resp. `FormFile`); and both returned the
     # request cache's `Any`. The JIT dispatched both at run time. A `juliac --trim` image had
     # compiled neither, so a well-formed multipart body answered 500 (a `MethodError`) there.
-    for R in (T.EmptyRequest, T.BytesRequest)
+    for R in (Request,)            # one request type since #1049 step 5b
         @test Base.infer_return_type(getfiles, Tuple{R}) === Dict{String, Union{FormFile, Vector{FormFile}}}
         @test Base.infer_return_type(getpost, Tuple{R}) === Dict{String, Union{String, Vector{String}}}
         @test isempty(dynamic_calls(getfiles, (R,)))
@@ -328,8 +328,8 @@ end
            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nx\r\n" *
            "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"b.txt\"\r\n\r\ny\r\n" *
            "--b\r\nContent-Disposition: form-data; name=\"one\"; filename=\"c.txt\"\r\n\r\nz\r\n--b--\r\n"
-    req = HTTP.Request("POST", "/u", ["Content-Type" => "multipart/form-data; boundary=b"], Vector{UInt8}(body))
-    @test req isa T.BytesRequest
+    req = Request("POST", "/u", ["Content-Type" => "multipart/form-data; boundary=b"], Vector{UInt8}(body))
+    @test req isa Request && !isempty(req.body)
     files = getfiles(req)
     post = getpost(req)
     @test files["f"] isa Vector{FormFile}
@@ -342,9 +342,9 @@ end
     @test post["t"] == parsed["t"] && post["t"] !== parsed["t"]
 
     # `getform` on a urlencoded body: the cache miss and the cache hit both pass the assertion.
-    freq = HTTP.Request("POST", "/f", ["Content-Type" => "application/x-www-form-urlencoded"],
+    freq = Request("POST", "/f", ["Content-Type" => "application/x-www-form-urlencoded"],
                         Vector{UInt8}("a=1&b=2"))
-    @test freq isa T.BytesRequest
+    @test freq isa Request && !isempty(freq.body)
     form = getform(freq)
     @test form == Dict("a" => "1", "b" => "2")
     @test getform(freq) === form
@@ -360,7 +360,7 @@ end
     # handler's `getsession(req)["cart"]` or `getip(req)` was a dynamic call, which a
     # `juliac --trim` image may not have compiled (the #983 shape). The setters now take only the
     # types Nitro itself stores, so the reads can say so.
-    for R in (T.EmptyRequest, T.BytesRequest)
+    for R in (Request,)            # one request type since #1049 step 5b
         @test Base.infer_return_type(getsession, Tuple{R}) === Union{Dict{String,Any}, Nothing}
         @test Base.infer_return_type(getip, Tuple{R}) === Union{IPv4, IPv6, Nothing}
         @test Base.infer_return_type(getpeerip, Tuple{R}) === Union{IPv4, IPv6, Nothing}
@@ -375,7 +375,7 @@ end
 
     # The setters refuse anything else, at the call: a session of another value or key type, and
     # an address that is not an `IPv4`/`IPv6` (a `String` included).
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     @test_throws MethodError setsession!(req, Dict("user_id" => 123))
     @test_throws MethodError setsession!(req, Dict{Symbol,Any}(:user_id => 123))
     @test_throws MethodError setsession!(req, nothing)
@@ -396,12 +396,13 @@ end
 
     # Since #1049 step 5a the three are typed fields of the request's state, so a value of another
     # type cannot be stored at all: the refusal on read (#1001's) has nothing left to refuse. A
-    # value written to HTTP.jl's `req.context` under the old key is not read by Nitro any more.
+    # value an application keeps under the old key's name (`extensions(req)[:ip]`, the place of
+    # HTTP.jl's `req.context` since #1049 step 5b) is not read by Nitro.
     RS = T.RequestState
     @test fieldtype(RS, :session) === Union{Nothing, Dict{String,Any}}
     @test fieldtype(RS, :ip) === Union{Nothing, IPv4, IPv6}
     @test fieldtype(RS, :peer_ip) === Union{Nothing, IPv4, IPv6}
-    bad = HTTP.Request("GET", "/")
+    bad = Request("GET", "/")
     # Refused at the write, by `convert`, and the error names the types, never the value (#1001).
     for write! in (() -> (T._state(bad).ip = "s3cret-424242"),
                    () -> (T._state(bad).session = Dict(:token => "s3cret-424242")))
@@ -410,6 +411,6 @@ end
         @test !occursin("s3cret", sprint(showerror, err))
     end
     @test T._state(bad).ip === nothing && T._state(bad).session === nothing
-    bad.context[:ip] = IPv4("203.0.113.9")
+    Nitro.extensions(bad)[:ip] = IPv4("203.0.113.9")
     @test getip(bad) === nothing
 end

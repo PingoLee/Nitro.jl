@@ -20,20 +20,20 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
         # A handler that finds an empty session and writes to it. Writing is what creates the
         # session since #317; the read-only case is the next testset.
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             session = getsession(req)
             @test !isnothing(session)       # session should be injected
             @test session isa Dict{String,Any}
             @test isempty(session)           # new session should be empty
             session["visited"] = true
-            return HTTP.Response(200, "OK")
+            return Response(200, "OK")
         end
 
         # Compose middleware with handler
         wrapped = mw(handler)
         
         # Create a request without any session cookie
-        req = HTTP.Request("GET", "/test")
+        req = Request("GET", "/test")
         response = wrapped(req)
         
         @test response.status == 200
@@ -59,14 +59,14 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="lazy_session", max_age=3600, store=store).middleware
 
         seen_id = Ref{Any}(nothing)
-        handler = mw(function (req::HTTP.Request)
+        handler = mw(function (req::Request)
             seen_id[] = Nitro.Core._state(req).session_id      # an id exists for the whole request...
             _ = get(getsession(req), "user_id", nothing)
-            return HTTP.Response(200, "OK")
+            return Response(200, "OK")
         end)
 
         for _ in 1:50                                 # a cookieless health-check loop
-            response = handler(HTTP.Request("GET", "/health"))
+            response = handler(Request("GET", "/health"))
             @test response.status == 200
             @test isempty(filter(h -> lowercase(h.first) == "set-cookie", response.headers))
         end
@@ -77,26 +77,26 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
     @testset "`:session_modified` saves a new session and refreshes an existing one (#317)" begin
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="pinned", max_age=3600, store=store, secure=false).middleware
-        pin = mw(function (req::HTTP.Request)
+        pin = mw(function (req::Request)
             Nitro.Core._state(req).session_modified = true
-            return HTTP.Response(200, "OK")
+            return Response(200, "OK")
         end)
 
         # New and still empty, but marked: saved, and the cookie is set.
-        response = pin(HTTP.Request("GET", "/"))
-        sid = String(match(r"pinned=([^;]+)", HTTP.header(response, "Set-Cookie")).captures[1])
+        response = pin(Request("GET", "/"))
+        sid = String(match(r"pinned=([^;]+)", Nitro.header(response, "Set-Cookie")).captures[1])
         @test Base.get(store, sid, nothing).data == Dict{String,Any}()
 
         # Existing and unchanged, but marked: written back, which moves its expiry forward.
         lock(store.lock) do
             store.data[sid] = SessionPayload(Dict{String,Any}(), Dates.now(Dates.UTC) + Dates.Second(5), Dates.now(Dates.UTC))
         end
-        response = pin(HTTP.Request("GET", "/", ["Cookie" => "pinned=$sid"]))
-        @test occursin("pinned=$sid", HTTP.header(response, "Set-Cookie"))
+        response = pin(Request("GET", "/", ["Cookie" => "pinned=$sid"]))
+        @test occursin("pinned=$sid", Nitro.header(response, "Set-Cookie"))
         @test Base.get(store, sid, nothing).expires > Dates.now(Dates.UTC) + Dates.Second(3000)
         # The update path marks its response private too, not only the insert path.
-        @test HTTP.header(response, "Cache-Control") == "private"
-        @test HTTP.header(response, "Vary") == "Cookie"
+        @test Nitro.header(response, "Cache-Control") == "private"
+        @test Nitro.header(response, "Vary") == "Cookie"
     end
 
     @testset "a response that sets the session cookie is never publicly cacheable (#317)" begin
@@ -104,29 +104,29 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="cache_session", max_age=3600, store=store, secure=false).middleware
 
         headers_of(res, name) = [h.second for h in res.headers if lowercase(h.first) == lowercase(name)]
-        writing(headers) = mw(function (req::HTTP.Request)
+        writing(headers) = mw(function (req::Request)
             getsession(req)["seen"] = true
-            return HTTP.Response(200, headers, "asset")
+            return Response(200, headers, "asset")
         end)
 
         # The issue's case: an immutable static asset under a global SessionMiddleware.
         immutable = ["Cache-Control" => "public, max-age=31536000, immutable"]
-        res = writing(immutable)(HTTP.Request("GET", "/app.js"))
+        res = writing(immutable)(Request("GET", "/app.js"))
         @test headers_of(res, "Cache-Control") == ["private, max-age=31536000, immutable"]
         @test headers_of(res, "Vary") == ["Cookie"]
 
         # No Cache-Control at all: `private` is added, not left to a heuristic freshness guess.
-        res = writing(Pair{String,String}[])(HTTP.Request("GET", "/"))
+        res = writing(Pair{String,String}[])(Request("GET", "/"))
         @test headers_of(res, "Cache-Control") == ["private"]
 
         # An existing `Vary` is kept and `Cookie` is added beside it; one naming it already, or
         # `*`, is left alone. Same for a response already `private` or `no-store`.
-        res = writing(["Vary" => "Origin"])(HTTP.Request("GET", "/"))
+        res = writing(["Vary" => "Origin"])(Request("GET", "/"))
         @test sort(headers_of(res, "Vary")) == ["Cookie", "Origin"]
-        res = writing(["Vary" => "Accept-Encoding, cookie", "Cache-Control" => "no-store"])(HTTP.Request("GET", "/"))
+        res = writing(["Vary" => "Accept-Encoding, cookie", "Cache-Control" => "no-store"])(Request("GET", "/"))
         @test headers_of(res, "Vary") == ["Accept-Encoding, cookie"]
         @test headers_of(res, "Cache-Control") == ["no-store"]
-        res = writing(["Vary" => "*", "Cache-Control" => "private, max-age=60"])(HTTP.Request("GET", "/"))
+        res = writing(["Vary" => "*", "Cache-Control" => "private, max-age=60"])(Request("GET", "/"))
         @test headers_of(res, "Vary") == ["*"]
         @test headers_of(res, "Cache-Control") == ["private, max-age=60"]
 
@@ -135,56 +135,56 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # The `X-Other` between them is load-bearing: HTTP.jl merges ADJACENT same-name headers
         # into one entry when it builds a response, so without it the middleware would only
         # ever see one line.
-        res = writing(["Cache-Control" => "PUBLIC, max-age=60"])(HTTP.Request("GET", "/"))
+        res = writing(["Cache-Control" => "PUBLIC, max-age=60"])(Request("GET", "/"))
         @test headers_of(res, "Cache-Control") == ["private, max-age=60"]
         two_lines = ["Cache-Control" => "max-age=60", "X-Other" => "1", "Cache-Control" => "public, immutable"]
-        @test count(h -> lowercase(h.first) == "cache-control", HTTP.Response(200, two_lines, "").headers) == 2
-        res = writing(two_lines)(HTTP.Request("GET", "/"))
+        @test count(h -> lowercase(h.first) == "cache-control", Response(200, two_lines, "").headers) == 2
+        res = writing(two_lines)(Request("GET", "/"))
         @test headers_of(res, "Cache-Control") == ["private, max-age=60, immutable"]
 
         # A `private` inside a quoted argument is not the directive, and a qualified `private="…"`
         # still lets a shared cache store the cookie (#697).
-        res = writing(["Cache-Control" => "public, no-cache=\"a, private, b\""])(HTTP.Request("GET", "/"))
+        res = writing(["Cache-Control" => "public, no-cache=\"a, private, b\""])(Request("GET", "/"))
         @test headers_of(res, "Cache-Control") == ["private, no-cache=\"a, private, b\""]
-        res = writing(["Cache-Control" => "public, private=\"X-Debug\", max-age=60"])(HTTP.Request("GET", "/"))
+        res = writing(["Cache-Control" => "public, private=\"X-Debug\", max-age=60"])(Request("GET", "/"))
         @test headers_of(res, "Cache-Control") == ["private, max-age=60"]
 
         # The rotation path too: a handler-driven `regenerate_session!` on an existing session.
         sid0 = String(match(r"cache_session=([^;]+)",
-                            HTTP.header(writing(Pair{String,String}[])(HTTP.Request("GET", "/")), "Set-Cookie")).captures[1])
-        rotating = mw(function (req::HTTP.Request)
+                            Nitro.header(writing(Pair{String,String}[])(Request("GET", "/")), "Set-Cookie")).captures[1])
+        rotating = mw(function (req::Request)
             Nitro.regenerate_session!(req, store; ttl=3600)
-            return HTTP.Response(200, ["Cache-Control" => "public, max-age=60"], "rotated")
+            return Response(200, ["Cache-Control" => "public, max-age=60"], "rotated")
         end)
-        res = rotating(HTTP.Request("GET", "/", ["Cookie" => "cache_session=$sid0"]))
-        @test occursin("cache_session=", HTTP.header(res, "Set-Cookie"))     # a cookie IS set...
-        @test !occursin("cache_session=$sid0", HTTP.header(res, "Set-Cookie"))   # ...for the new id
+        res = rotating(Request("GET", "/", ["Cookie" => "cache_session=$sid0"]))
+        @test occursin("cache_session=", Nitro.header(res, "Set-Cookie"))     # a cookie IS set...
+        @test !occursin("cache_session=$sid0", Nitro.header(res, "Set-Cookie"))   # ...for the new id
         @test headers_of(res, "Cache-Control") == ["private, max-age=60"]
         @test headers_of(res, "Vary") == ["Cookie"]
 
         # A response that sets NO session cookie is not touched: an existing visitor reading a
         # public asset keeps it publicly cacheable.
         sid = String(match(r"cache_session=([^;]+)",
-                           HTTP.header(writing(immutable)(HTTP.Request("GET", "/")), "Set-Cookie")).captures[1])
-        reader = mw(req -> HTTP.Response(200, immutable, "asset"))
+                           Nitro.header(writing(immutable)(Request("GET", "/")), "Set-Cookie")).captures[1])
+        reader = mw(req -> Response(200, immutable, "asset"))
         # The visitor's FIRST request back confirms the new anonymous session (#440): one write,
         # whose response carries the session cookie and is therefore private like any other.
         # Every request after that is the "existing visitor" this testset is about.
-        res = reader(HTTP.Request("GET", "/app.js", ["Cookie" => "cache_session=$sid"]))
-        @test occursin("cache_session=$sid", HTTP.header(res, "Set-Cookie"))
+        res = reader(Request("GET", "/app.js", ["Cookie" => "cache_session=$sid"]))
+        @test occursin("cache_session=$sid", Nitro.header(res, "Set-Cookie"))
         @test headers_of(res, "Cache-Control") == ["private, max-age=31536000, immutable"]
-        res = reader(HTTP.Request("GET", "/app.js", ["Cookie" => "cache_session=$sid"]))
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        res = reader(Request("GET", "/app.js", ["Cookie" => "cache_session=$sid"]))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
         @test headers_of(res, "Cache-Control") == ["public, max-age=31536000, immutable"]
         @test isempty(headers_of(res, "Vary"))
 
         # And the rewrite happens on the middleware's OWN copy: a shared `const` response the
         # handler returns is not mutated (nitro-core §4).
-        shared = HTTP.Response(200, ["Cache-Control" => "public, max-age=60"], "shared")
-        res = mw(function (req::HTTP.Request)
+        shared = Response(200, ["Cache-Control" => "public, max-age=60"], "shared")
+        res = mw(function (req::Request)
             getsession(req)["x"] = 1
             return shared
-        end)(HTTP.Request("GET", "/"))
+        end)(Request("GET", "/"))
         @test headers_of(res, "Cache-Control") == ["private, max-age=60"]
         @test headers_of(shared, "Cache-Control") == ["public, max-age=60"]
         @test isempty(headers_of(shared, "Vary"))
@@ -202,12 +202,12 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
             samesite="Strict"
         ).middleware
 
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             getsession(req)["mode"] = "dev"
-            return HTTP.Response(200, "OK")
+            return Response(200, "OK")
         end
 
-        response = mw(handler)(HTTP.Request("GET", "/test"))
+        response = mw(handler)(Request("GET", "/test"))
 
         @test response.status == 200
 
@@ -231,14 +231,14 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         ).middleware
 
         # Handler that sets session data
-        set_handler = function(req::HTTP.Request)
+        set_handler = function(req::Request)
             getsession(req)["user_id"] = 42
             getsession(req)["username"] = "testuser"
-            return HTTP.Response(200, "set")
+            return Response(200, "set")
         end
 
         wrapped_set = mw(set_handler)
-        req1 = HTTP.Request("GET", "/set")
+        req1 = Request("GET", "/set")
         response1 = wrapped_set(req1)
 
         @test response1.status == 200
@@ -267,14 +267,14 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
             secure=false,
         ).middleware
 
-        handler = function(req::HTTP.Request)
-            response = HTTP.Response(200, "OK")
+        handler = function(req::Request)
+            response = Response(200, "OK")
             set_cookie!(response, "flash", "saved"; encrypted=false, secure=false)
             getsession(req)["user_id"] = 42
             return response
         end
 
-        response = mw(handler)(HTTP.Request("GET", "/stacked"))
+        response = mw(handler)(Request("GET", "/stacked"))
         set_cookie_headers = [header.second for header in response.headers if lowercase(header.first) == "set-cookie"]
 
         @test length(set_cookie_headers) == 2
@@ -294,13 +294,13 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
             secure=false,
         ).middleware
 
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             getsession(req)["user_id"] = 99
-            return HTTP.Response(200, "OK")
+            return Response(200, "OK")
         end
 
-        response = mw(handler)(HTTP.Request("GET", "/login", ["Cookie" => "auth_session=$original_session_id"]))
-        cookie_header = HTTP.header(response, "Set-Cookie")
+        response = mw(handler)(Request("GET", "/login", ["Cookie" => "auth_session=$original_session_id"]))
+        cookie_header = Nitro.header(response, "Set-Cookie")
         rotated_session_id = String(match(r"auth_session=([^;]+)", cookie_header).captures[1])
 
         @test rotated_session_id != original_session_id
@@ -327,18 +327,18 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         ).middleware
 
         # Handler that reads the session
-        read_handler = function(req::HTTP.Request)
+        read_handler = function(req::Request)
             session = getsession(req)
             @test session["user_id"] == 99
             @test session["role"] == "admin"
             # Note: SessionMiddleware populates the session, not the user (getuser stays nothing)
-            return HTTP.Response(200, "read")
+            return Response(200, "read")
         end
 
         wrapped_read = mw(read_handler)
         
         # Create a request with the session cookie
-        req = HTTP.Request("GET", "/read", ["Cookie" => "retrieve_session=$session_id"])
+        req = Request("GET", "/read", ["Cookie" => "retrieve_session=$session_id"])
         response = wrapped_read(req)
         
         @test response.status == 200
@@ -363,15 +363,15 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
         # Handler checks session is fresh (empty), then writes to it -- a new session is saved
         # only once it is used (#317).
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             session = getsession(req)
             @test isempty(session)  # expired session should yield a new empty session
             session["fresh"] = true
-            return HTTP.Response(200, "fresh")
+            return Response(200, "fresh")
         end
 
         wrapped = mw(handler)
-        req = HTTP.Request("GET", "/test", ["Cookie" => "exp_session=$expired_id"])
+        req = Request("GET", "/test", ["Cookie" => "exp_session=$expired_id"])
         response = wrapped(req)
 
         @test response.status == 200
@@ -396,13 +396,13 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         ).middleware
 
         # Handler that doesn't modify the session
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             _ = getsession(req)  # read but don't modify
-            return HTTP.Response(200, "no-change")
+            return Response(200, "no-change")
         end
 
         wrapped = mw(handler)
-        req = HTTP.Request("GET", "/test", ["Cookie" => "nomod_session=$session_id"])
+        req = Request("GET", "/test", ["Cookie" => "nomod_session=$session_id"])
         response = wrapped(req)
 
         @test response.status == 200
@@ -442,13 +442,13 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
             store=store,
         ).middleware
 
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             getsession(req)["custom_backend"] = true
-            return HTTP.Response(200, "custom")
+            return Response(200, "custom")
         end
 
         wrapped = mw(handler)
-        req = HTTP.Request("GET", "/custom")
+        req = Request("GET", "/custom")
         response = wrapped(req)
 
         @test response.status == 200
@@ -482,8 +482,8 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = MemoryStore()
         mw = SessionMiddleware(store = store, cookie_name = "plain",
                                config = CookieConfig(secure = false)).middleware
-        res = mw(req -> (getsession(req)["x"] = 1; HTTP.Response(200, "ok")))(HTTP.Request("GET", "/"))
-        sid = String(match(r"plain=([^;]+)", HTTP.header(res, "Set-Cookie")).captures[1])
+        res = mw(req -> (getsession(req)["x"] = 1; Response(200, "ok")))(Request("GET", "/"))
+        sid = String(match(r"plain=([^;]+)", Nitro.header(res, "Set-Cookie")).captures[1])
         @test Base.get(store, sid, nothing) !== nothing
     end
 
@@ -500,22 +500,22 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
 
         # B: the documented logout -- clear the payload, then rotate the id.
-        logout = mw(function (req::HTTP.Request)
+        logout = mw(function (req::Request)
             empty!(getsession(req))
             Nitro.regenerate_session!(req, store; ttl=3600)
-            return HTTP.Response(200, "bye")
+            return Response(200, "bye")
         end)
 
-        logout_response = Ref{HTTP.Response}()
+        logout_response = Ref{Response}()
         # A: a slow request on the same session, still running when B logs out, that then writes
         # to the session (a flash message after an upload, in the issue's words).
-        slow = mw(function (req::HTTP.Request)
-            logout_response[] = logout(HTTP.Request("POST", "/logout", ["Cookie" => "sid=$stolen"]))
+        slow = mw(function (req::Request)
+            logout_response[] = logout(Request("POST", "/logout", ["Cookie" => "sid=$stolen"]))
             getsession(req)["flash"] = "upload done"
-            return HTTP.Response(200, "uploaded")
+            return Response(200, "uploaded")
         end)
 
-        response = slow(HTTP.Request("POST", "/upload", ["Cookie" => "sid=$stolen"]))
+        response = slow(Request("POST", "/upload", ["Cookie" => "sid=$stolen"]))
         @test response.status == 200
 
         # The logged-out session stays dead: not re-created in the store, and not handed back to
@@ -525,7 +525,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         @test isempty(filter(h -> lowercase(h.first) == "set-cookie", response.headers))
 
         # B's own outcome is untouched: a fresh, empty session under a new id.
-        fresh = String(match(r"sid=([^;]+)", HTTP.header(logout_response[], "Set-Cookie")).captures[1])
+        fresh = String(match(r"sid=([^;]+)", Nitro.header(logout_response[], "Set-Cookie")).captures[1])
         @test fresh != stolen
         @test Base.get(store, fresh, nothing).data == Dict{String,Any}()
     end
@@ -549,21 +549,21 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
                 mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
 
-                logout = mw(function (req::HTTP.Request)
+                logout = mw(function (req::Request)
                     empty!(getsession(req))
                     Nitro.regenerate_session!(req, store; ttl=3600)
-                    return HTTP.Response(200, "bye")
+                    return Response(200, "bye")
                 end)
 
-                logout_response = Ref{HTTP.Response}()
+                logout_response = Ref{Response}()
                 # A loaded `stolen` (user_id = 42); B logs out before A rotates.
-                slow = mw(function (req::HTTP.Request)
-                    logout_response[] = logout(HTTP.Request("POST", "/logout", ["Cookie" => "sid=$stolen"]))
+                slow = mw(function (req::Request)
+                    logout_response[] = logout(Request("POST", "/logout", ["Cookie" => "sid=$stolen"]))
                     rotate!(req, store)
-                    return HTTP.Response(200, "rotated")
+                    return Response(200, "rotated")
                 end)
 
-                response = slow(HTTP.Request("POST", "/elevate", ["Cookie" => "sid=$stolen"]))
+                response = slow(Request("POST", "/elevate", ["Cookie" => "sid=$stolen"]))
                 @test response.status == 200
 
                 # No cookie for any id: neither `stolen` nor a fresh one carrying its data.
@@ -571,7 +571,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
                 # The only session left is B's fresh, empty one. Nothing carries user 42 (or the
                 # user A switched to) -- before #361 a second row did, under the rotated id.
-                fresh = String(match(r"sid=([^;]+)", HTTP.header(logout_response[], "Set-Cookie")).captures[1])
+                fresh = String(match(r"sid=([^;]+)", Nitro.header(logout_response[], "Set-Cookie")).captures[1])
                 @test collect(keys(store.data)) == [fresh]
                 @test Base.get(store, fresh, nothing).data == Dict{String,Any}()
             end
@@ -584,12 +584,12 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = MemoryStore()
         storesession!(store, "S", Dict{String,Any}("user_id" => 42); ttl=3600)
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
-        res = mw(function (req::HTTP.Request)
+        res = mw(function (req::Request)
             Nitro.regenerate_session!(req, store; ttl=3600)
             getsession(req)["elevated"] = true
-            return HTTP.Response(200, "ok")
-        end)(HTTP.Request("POST", "/sudo", ["Cookie" => "sid=S"]))
-        rotated = String(match(r"sid=([^;]+)", HTTP.header(res, "Set-Cookie")).captures[1])
+            return Response(200, "ok")
+        end)(Request("POST", "/sudo", ["Cookie" => "sid=S"]))
+        rotated = String(match(r"sid=([^;]+)", Nitro.header(res, "Set-Cookie")).captures[1])
         @test rotated != "S"
         @test Base.get(store, "S", nothing) === nothing
         @test Base.get(store, rotated, nothing).data == Dict{String,Any}("user_id" => 42, "elevated" => true)
@@ -601,21 +601,21 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         storesession!(store, sid, Dict{String,Any}("cart" => [1]); ttl=3600)
 
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
-        add_to_cart(item) = mw(function (req::HTTP.Request)
+        add_to_cart(item) = mw(function (req::Request)
             push!(getsession(req)["cart"], item)       # the docs' cart pattern, mutating in place
-            return HTTP.Response(200, "added")
+            return Response(200, "added")
         end)
 
         seen_by_first = Ref{Vector{Int}}()
-        first_request = mw(function (req::HTTP.Request)
+        first_request = mw(function (req::Request)
             cart = getsession(req)["cart"]
-            add_to_cart(2)(HTTP.Request("GET", "/add", ["Cookie" => "sid=$sid"]))
+            add_to_cart(2)(Request("GET", "/add", ["Cookie" => "sid=$sid"]))
             # A shallow copy on load made this the SAME vector the other request just pushed to.
             seen_by_first[] = copy(cart)
-            return HTTP.Response(200, "read")
+            return Response(200, "read")
         end)
 
-        first_request(HTTP.Request("GET", "/cart", ["Cookie" => "sid=$sid"]))
+        first_request(Request("GET", "/cart", ["Cookie" => "sid=$sid"]))
         @test seen_by_first[] == [1]
         @test Base.get(store, sid, nothing).data["cart"] == [1, 2]
     end
@@ -631,14 +631,14 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         storesession!(store, sid, Dict{String,Any}("cart" => Int[]); ttl=3600)
 
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
-        handler = mw(function (req::HTTP.Request)
+        handler = mw(function (req::Request)
             cart = get(getsession(req), "cart", Int[])
-            push!(cart, parse(Int, HTTP.header(req, "X-Item")))
+            push!(cart, parse(Int, Nitro.header(req, "X-Item")))
             getsession(req)["cart"] = cart
-            return HTTP.Response(200, "ok")
+            return Response(200, "ok")
         end)
 
-        tasks = [Threads.@spawn handler(HTTP.Request("GET", "/add",
+        tasks = [Threads.@spawn handler(Request("GET", "/add",
                      ["Cookie" => "sid=$sid", "X-Item" => string(i)])) for i in 1:500]
         statuses = [fetch(t).status for t in tasks]
         @test all(==(200), statuses)
@@ -668,25 +668,25 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         lock(store.lock) do
             store.data[sid] = SessionPayload(data, expires, created)
         end
-    cookie_of(res, name) = (m = match(Regex("$name=([^;]+)"), HTTP.header(res, "Set-Cookie"));
+    cookie_of(res, name) = (m = match(Regex("$name=([^;]+)"), Nitro.header(res, "Set-Cookie"));
                             m === nothing ? nothing : String(m.captures[1]))
-    max_age_of(res) = parse(Int, match(r"Max-Age=(\d+)", HTTP.header(res, "Set-Cookie")).captures[1])
+    max_age_of(res) = parse(Int, match(r"Max-Age=(\d+)", Nitro.header(res, "Set-Cookie")).captures[1])
 
     @testset "the default cap is seven days (#362)" begin
         @test Nitro.Core.Middleware.SessionMiddleware_.DEFAULT_ABSOLUTE_MAX_AGE == 7 * 86400
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        reader = mw(req -> HTTP.Response(200, string(get(getsession(req), "user_id", "none"))))
+        reader = mw(req -> Response(200, string(get(getsession(req), "user_id", "none"))))
 
         # Just inside: served, however long ago it was created.
         seed!(store, "young", Dict{String,Any}("user_id" => 1);
               created = Dates.now(Dates.UTC) - Dates.Day(7) + Dates.Minute(5))
-        @test String(reader(HTTP.Request("GET", "/", ["Cookie" => "sid=young"])).body) == "1"
+        @test String(reader(Request("GET", "/", ["Cookie" => "sid=young"])).body) == "1"
 
         # Just past: absent, although its sliding expiry is an hour away.
         seed!(store, "old", Dict{String,Any}("user_id" => 2);
               created = Dates.now(Dates.UTC) - Dates.Day(7) - Dates.Second(1))
-        @test String(reader(HTTP.Request("GET", "/", ["Cookie" => "sid=old"])).body) == "none"
+        @test String(reader(Request("GET", "/", ["Cookie" => "sid=old"])).body) == "none"
     end
 
     @testset "a session past its absolute lifetime is refused and removed (#362)" begin
@@ -695,11 +695,11 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
               created = Dates.now(Dates.UTC) - Dates.Day(8))
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
 
-        res = mw(function (req::HTTP.Request)
+        res = mw(function (req::Request)
             @test isempty(getsession(req))            # absent, like an expired session
             getsession(req)["fresh"] = true
-            return HTTP.Response(200, "ok")
-        end)(HTTP.Request("GET", "/", ["Cookie" => "sid=stolen"]))
+            return Response(200, "ok")
+        end)(Request("GET", "/", ["Cookie" => "sid=stolen"]))
 
         fresh = cookie_of(res, "sid")
         @test fresh !== nothing && fresh != "stolen"
@@ -717,8 +717,8 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         seed!(store, "S", Dict{String,Any}("user_id" => 1); created = born)
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
 
-        res = mw(req -> (getsession(req)["n"] = 1; HTTP.Response(200, "ok")))(
-            HTTP.Request("GET", "/", ["Cookie" => "sid=S"]))
+        res = mw(req -> (getsession(req)["n"] = 1; Response(200, "ok")))(
+            Request("GET", "/", ["Cookie" => "sid=S"]))
 
         payload = Base.get(store, "S", nothing)
         deadline = born + Dates.Second(cap)
@@ -733,7 +733,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # A new session gets `min(max_age, absolute_max_age)`.
         short = SessionMiddleware(cookie_name="sid", max_age=3600, absolute_max_age=60,
                                   store=store, secure=false).middleware
-        res = short(req -> (getsession(req)["n"] = 1; HTTP.Response(200, "ok")))(HTTP.Request("GET", "/"))
+        res = short(req -> (getsession(req)["n"] = 1; Response(200, "ok")))(Request("GET", "/"))
         @test max_age_of(res) == 60
         @test Base.get(store, cookie_of(res, "sid"), nothing).expires <= Dates.now(Dates.UTC) + Dates.Second(60)
     end
@@ -745,13 +745,13 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
 
         # `rotate_on_auth` on login, and an explicit `regenerate_session!` on the new id.
-        login = mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "in")))
-        rotated = cookie_of(login(HTTP.Request("POST", "/login", ["Cookie" => "sid=anon"])), "sid")
+        login = mw(req -> (getsession(req)["user_id"] = 7; Response(200, "in")))
+        rotated = cookie_of(login(Request("POST", "/login", ["Cookie" => "sid=anon"])), "sid")
         @test rotated != "anon"
         @test Base.get(store, rotated, nothing).created == born
 
-        sudo = mw(req -> (Nitro.regenerate_session!(req, store; ttl=86400); HTTP.Response(200, "ok")))
-        res = sudo(HTTP.Request("POST", "/sudo", ["Cookie" => "sid=$rotated"]))
+        sudo = mw(req -> (Nitro.regenerate_session!(req, store; ttl=86400); Response(200, "ok")))
+        res = sudo(Request("POST", "/sudo", ["Cookie" => "sid=$rotated"]))
         again = cookie_of(res, "sid")
         @test again != rotated
         @test Base.get(store, again, nothing).created == born
@@ -768,18 +768,18 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         seed!(store, "S", Dict{String,Any}("user_id" => 7, "cart" => [1]); created = born)
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false).middleware
 
-        logout = mw(function (req::HTTP.Request)
+        logout = mw(function (req::Request)
             empty!(getsession(req))
             Nitro.regenerate_session!(req, store; ttl=3600)
-            return HTTP.Response(200, "bye")
+            return Response(200, "bye")
         end)
         before = Dates.now(Dates.UTC)
-        anon = cookie_of(logout(HTTP.Request("POST", "/logout", ["Cookie" => "sid=S"])), "sid")
+        anon = cookie_of(logout(Request("POST", "/logout", ["Cookie" => "sid=S"])), "sid")
         @test anon != "S" && Base.get(store, "S", nothing) === nothing
         @test Base.get(store, anon, nothing).created >= before
 
-        login = mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "in")))
-        back = cookie_of(login(HTTP.Request("POST", "/login", ["Cookie" => "sid=$anon"])), "sid")
+        login = mw(req -> (getsession(req)["user_id"] = 7; Response(200, "in")))
+        back = cookie_of(login(Request("POST", "/login", ["Cookie" => "sid=$anon"])), "sid")
         @test back != anon
         @test Base.get(store, back, nothing).created >= before   # the new clock, carried
 
@@ -787,14 +787,14 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # rotates, then puts the identity back -- a "reset but stay signed in" -- keeps the old
         # clock; deciding at rotation time handed such a session a fresh week.
         seed!(store, "T", Dict{String,Any}("user_id" => 7, "theme" => "dark"); created = born)
-        reset = mw(function (req::HTTP.Request)
+        reset = mw(function (req::Request)
             uid = getsession(req)["user_id"]
             empty!(getsession(req))
             Nitro.regenerate_session!(req, store; ttl=3600)
             getsession(req)["user_id"] = uid
-            return HTTP.Response(200, "reset")
+            return Response(200, "reset")
         end)
-        kept = cookie_of(reset(HTTP.Request("POST", "/reset", ["Cookie" => "sid=T"])), "sid")
+        kept = cookie_of(reset(Request("POST", "/reset", ["Cookie" => "sid=T"])), "sid")
         @test kept != "T"
         @test Base.get(store, kept, nothing).created == born
 
@@ -805,8 +805,8 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         by_id = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false,
                                   validator = (sid, data) -> "user-9").middleware
         rotated = cookie_of(by_id(req -> (Nitro.regenerate_session!(req, store; ttl=3600);
-                                          HTTP.Response(200, "ok")))(
-            HTTP.Request("POST", "/sudo", ["Cookie" => "sid=V"])), "sid")
+                                          Response(200, "ok")))(
+            Request("POST", "/sudo", ["Cookie" => "sid=V"])), "sid")
         @test rotated != "V"
         @test Base.get(store, rotated, nothing).created == born
     end
@@ -818,8 +818,8 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, absolute_max_age=nothing,
                                store=store, secure=false).middleware
         res = mw(req -> (getsession(req)["seen"] = true;
-                         HTTP.Response(200, string(getsession(req)["user_id"]))))(
-            HTTP.Request("GET", "/", ["Cookie" => "sid=ancient"]))
+                         Response(200, string(getsession(req)["user_id"]))))(
+            Request("GET", "/", ["Cookie" => "sid=ancient"]))
         @test String(res.body) == "9"
         @test max_age_of(res) == 3600
     end
@@ -855,15 +855,15 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
                 cap = 3600
                 mw = SessionMiddleware(cookie_name="sid", max_age=600, absolute_max_age=cap,
                                        store=store, secure=false).middleware
-                wrapped = mw(req -> (write!(getsession(req)); slow[] && sleep(1.7); HTTP.Response(200, "ok")))
+                wrapped = mw(req -> (write!(getsession(req)); slow[] && sleep(1.7); Response(200, "ok")))
                 slow[] = false
-                wrapped(HTTP.Request("POST", "/", ["Cookie" => "sid=warm"]))   # warm-up, discarded
+                wrapped(Request("POST", "/", ["Cookie" => "sid=warm"]))   # warm-up, discarded
                 empty!(store.data)
 
                 seed!(store, "S", Dict{String,Any}("cart" => [1]);
                       created = Dates.now(Dates.UTC) - Dates.Second(cap) + Dates.Millisecond(1500))
                 slow[] = true
-                res = wrapped(HTTP.Request("POST", "/", ["Cookie" => "sid=S"]))
+                res = wrapped(Request("POST", "/", ["Cookie" => "sid=S"]))
                 slow[] = false
                 @test res.status == 200
                 @test isempty(filter(h -> lowercase(h.first) == "set-cookie", res.headers))
@@ -886,10 +886,10 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = DeleteFailingStore(MemoryStore())
         seed!(store.inner, "S", Dict{String,Any}("user_id" => 42); created = Dates.now(Dates.UTC) - Dates.Day(8))
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        reader = mw(req -> HTTP.Response(200, string(get(getsession(req), "user_id", "none"))))
+        reader = mw(req -> Response(200, string(get(getsession(req), "user_id", "none"))))
         logger = Test.TestLogger()
         res = Base.CoreLogging.with_logger(logger) do
-            reader(HTTP.Request("GET", "/", ["Cookie" => "sid=S"]))
+            reader(Request("GET", "/", ["Cookie" => "sid=S"]))
         end
         @test res.status == 200
         @test String(res.body) == "none"
@@ -900,7 +900,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
         # An unrecoverable error is not swallowed (#254).
         Nitro.Core.Types.delete_session!(::DeleteFailingStore, ::String) = throw(InterruptException())
-        @test_throws InterruptException reader(HTTP.Request("GET", "/", ["Cookie" => "sid=S"]))
+        @test_throws InterruptException reader(Request("GET", "/", ["Cookie" => "sid=S"]))
     end
 
     @testset "a store that cannot say when a session was created fails closed under a cap (#362)" begin
@@ -909,8 +909,8 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         struct BareDataStore <: Nitro.Core.Types.AbstractSessionStore{String, Dict{String,Any}} end
         Base.get(::BareDataStore, ::String, default) = Dict{String,Any}("user_id" => 5)
 
-        reader(mw) = mw(req -> HTTP.Response(200, string(get(getsession(req), "user_id", "none"))))
-        req() = HTTP.Request("GET", "/", ["Cookie" => "sid=any"])
+        reader(mw) = mw(req -> Response(200, string(get(getsession(req), "user_id", "none"))))
+        req() = Request("GET", "/", ["Cookie" => "sid=any"])
 
         capped = SessionMiddleware(cookie_name="sid", store=BareDataStore(), secure=false).middleware
         res = @test_logs (:warn, r"SessionPayload") reader(capped)(req())
@@ -938,10 +938,10 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
                                session_auth_hash=hook).middleware
         return store, versions, calls, mw
     end
-    send_as(mw, handler, sid) = mw(handler)(HTTP.Request("POST", "/",
+    send_as(mw, handler, sid) = mw(handler)(Request("POST", "/",
         sid === nothing ? Pair{String,String}[] : ["Cookie" => "sid=$sid"]))
-    sign_in(uid) = req -> (getsession(req)["user_id"] = uid; HTTP.Response(200, "in"))
-    whoami = req -> HTTP.Response(200, string(get(getsession(req), "user_id", "anon")))
+    sign_in(uid) = req -> (getsession(req)["user_id"] = uid; Response(200, "in"))
+    whoami = req -> Response(200, string(get(getsession(req), "user_id", "anon")))
     who(mw, sid) = String(send_as(mw, whoami, sid).body)
     stamp_of(store, sid) = get(Base.get(store, sid, nothing).data, "_nitro_auth_hash", nothing)
 
@@ -953,7 +953,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
         # Signing out while keeping the cart: the identity goes, and so does its stamp.
         res = send_as(mw, req -> (delete!(getsession(req), "user_id");
-                                  getsession(req)["cart"] = [1]; HTTP.Response(200, "out")), sid)
+                                  getsession(req)["cart"] = [1]; Response(200, "out")), sid)
         anon = cookie_of(res, "sid")
         @test Base.get(store, anon, nothing).data == Dict{String,Any}("cart" => [1])
     end
@@ -963,10 +963,10 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         born = Dates.now(Dates.UTC) - Dates.Day(6)
         seed!(store, "S", Dict{String,Any}("user_id" => 42, "_nitro_auth_hash" => "v1"); created = born)
         before = Dates.now(Dates.UTC)
-        anon = cookie_of(send_as(mw, function (req::HTTP.Request)
+        anon = cookie_of(send_as(mw, function (req::Request)
             empty!(getsession(req))
             Nitro.regenerate_session!(req, store; ttl=3600)
-            return HTTP.Response(200, "bye")
+            return Response(200, "bye")
         end, "S"), "sid")
         @test Base.get(store, anon, nothing).data == Dict{String,Any}()
         @test Base.get(store, anon, nothing).created >= before
@@ -992,17 +992,17 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
     @testset "the rotation-before-logout residual is closed (#391)" begin
         # A rotates S → N and commits FIRST. B's logout then targets S, which is gone. The
         # browser holds N. With a per-session logout N stays signed in; the control shows that.
-        logout_everywhere(store, versions) = function (req::HTTP.Request)
+        logout_everywhere(store, versions) = function (req::Request)
             versions[42] += 1
             empty!(getsession(req))
             Nitro.regenerate_session!(req, store; ttl=3600)
-            return HTTP.Response(200, "bye")
+            return Response(200, "bye")
         end
         # (label, who S is signed in as, S's stamp, A's handler). The `rotate_on_auth` case is A
         # switching S from user 43 to 42, so N is also a fresh login that the logout must end.
         for (label, uid, stamp, rotate_A!) in (
                 ("explicit regenerate_session!", 42, "v1",
-                    store -> (req -> (Nitro.regenerate_session!(req, store; ttl=3600); HTTP.Response(200, "A")))),
+                    store -> (req -> (Nitro.regenerate_session!(req, store; ttl=3600); Response(200, "A")))),
                 ("rotate_on_auth on a user switch", 43, "v7", store -> sign_in(42)))
             @testset "$label" begin
                 # Control: no hook. The residual #391 describes.
@@ -1031,10 +1031,10 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # refreshed on rotation, N would carry the post-logout value and survive it.
         store, versions, calls, mw = auth_hash_fixture()
         storesession!(store, "S", Dict{String,Any}("user_id" => 42, "_nitro_auth_hash" => "v1"); ttl=3600)
-        N = cookie_of(send_as(mw, function (req::HTTP.Request)
+        N = cookie_of(send_as(mw, function (req::Request)
             versions[42] += 1
             Nitro.regenerate_session!(req, store; ttl=3600)
-            return HTTP.Response(200, "A")
+            return Response(200, "A")
         end, "S"), "sid")
         @test N !== nothing && N != "S"
         @test stamp_of(store, N) == "v1"
@@ -1049,15 +1049,15 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         @test Base.get(store, "legacy", nothing) === nothing
         # Anonymous sessions are untouched, and cost no hook call.
         before = calls[]
-        @test String(send_as(mw, req -> HTTP.Response(200, string(getsession(req)["cart"])), "cart").body) == "[1]"
+        @test String(send_as(mw, req -> Response(200, string(getsession(req)["cart"])), "cart").body) == "[1]"
         @test calls[] == before
     end
 
     @testset "anonymous sessions never call the hook (#391)" begin
         store, versions, calls, mw = auth_hash_fixture()
-        sid = cookie_of(send_as(mw, req -> (getsession(req)["cart"] = [1]; HTTP.Response(200, "ok")), nothing), "sid")
+        sid = cookie_of(send_as(mw, req -> (getsession(req)["cart"] = [1]; Response(200, "ok")), nothing), "sid")
         for _ in 1:3
-            send_as(mw, req -> (push!(getsession(req)["cart"], 2); HTTP.Response(200, "ok")), sid)
+            send_as(mw, req -> (push!(getsession(req)["cart"], 2); Response(200, "ok")), sid)
         end
         @test calls[] == 0
         @test !haskey(Base.get(store, sid, nothing).data, "_nitro_auth_hash")
@@ -1108,9 +1108,9 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="sid", max_age=3600, store=store, secure=false,
                                validator=Nitro.Auth.session_user_validator(store; user_key="uid"),
                                session_auth_hash=hook).middleware
-        sid = cookie_of(send_as(mw, req -> (getsession(req)["uid"] = 42; HTTP.Response(200, "in")), nothing), "sid")
+        sid = cookie_of(send_as(mw, req -> (getsession(req)["uid"] = 42; Response(200, "in")), nothing), "sid")
         @test stamp_of(store, sid) == "v1"
-        uid_of = req -> HTTP.Response(200, string(get(getsession(req), "uid", "anon")))
+        uid_of = req -> Response(200, string(get(getsession(req), "uid", "anon")))
         @test String(send_as(mw, uid_of, sid).body) == "42"
         versions[42] += 1
         @test String(send_as(mw, uid_of, sid).body) == "anon"
@@ -1133,20 +1133,20 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         elsewhere = cookie_of(send_as(mw, sign_in(42), nothing), "sid")
 
         # "Sign out my other devices": bump, and keep this one.
-        res = send_as(mw, req -> (versions[42] += 1; Nitro.rehash_session!(req); HTTP.Response(200, "ok")), here)
+        res = send_as(mw, req -> (versions[42] += 1; Nitro.rehash_session!(req); Response(200, "ok")), here)
         @test stamp_of(store, here) == "v2"
         @test who(mw, here) == "42"
         @test who(mw, elsewhere) == "anon"
 
         # The same change without it signs this session out too.
-        res = send_as(mw, req -> (versions[42] += 1; HTTP.Response(200, "ok")), here)
+        res = send_as(mw, req -> (versions[42] += 1; Response(200, "ok")), here)
         @test who(mw, here) == "anon"
 
         # A flag, nothing more: without the hook it changes nothing.
         plain_store = MemoryStore()
         plain = SessionMiddleware(cookie_name="sid", store=plain_store, secure=false).middleware
         sid = cookie_of(send_as(plain, sign_in(42), nothing), "sid")
-        send_as(plain, req -> (Nitro.rehash_session!(req); HTTP.Response(200, "ok")), sid)
+        send_as(plain, req -> (Nitro.rehash_session!(req); Response(200, "ok")), sid)
         @test Base.get(plain_store, sid, nothing).data == Dict{String,Any}("user_id" => 42)
     end
 
@@ -1182,11 +1182,11 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # Two middlewares built the way an app with two `App`s would build them.
         storeA, storeB = MemoryStore(), MemoryStore()
         write_session(mw, marker) = begin
-            wrapped = mw.middleware(function (req::HTTP.Request)
+            wrapped = mw.middleware(function (req::Request)
                 getsession(req)["marker"] = marker
-                return HTTP.Response(200, "ok")
+                return Response(200, "ok")
             end)
-            wrapped(HTTP.Request("GET", "/"))
+            wrapped(Request("GET", "/"))
         end
 
         write_session(SessionMiddleware(cookie_name="app_a", store=storeA), "A")
@@ -1229,15 +1229,15 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
     total_writes(s::CountingStore) = sum(values(s.writes); init = 0)
     lifetime_of(store, sid) = (p = Base.get(store, sid, nothing);
                                Dates.value(p.expires - p.created) ÷ 1000)
-    cart_writer(mw) = mw(req -> (push!(get!(getsession(req), "cart", Any[]), 1); HTTP.Response(200, "ok")))
-    session_reader(mw) = mw(req -> HTTP.Response(200, string(length(getsession(req)))))
+    cart_writer(mw) = mw(req -> (push!(get!(getsession(req), "cart", Any[]), 1); Response(200, "ok")))
+    session_reader(mw) = mw(req -> Response(200, string(length(getsession(req)))))
 
     @testset "a new anonymous session is saved unconfirmed (#440)" begin
         @test Nitro.Core.Middleware.SessionMiddleware_.DEFAULT_UNCONFIRMED_MAX_AGE == 3600
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware   # max_age 1 day
 
-        res = cart_writer(mw)(HTTP.Request("GET", "/add"))
+        res = cart_writer(mw)(Request("GET", "/add"))
         sid = cookie_of(res, "sid")
         @test sid !== nothing
         # An hour, not the day `max_age` gives: in the store and in the cookie alike.
@@ -1248,13 +1248,13 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
     @testset "its cookie coming back confirms it, with exactly one write (#440)" begin
         store = CountingStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        sid = cookie_of(cart_writer(mw)(HTTP.Request("GET", "/add")), "sid")
+        sid = cookie_of(cart_writer(mw)(Request("GET", "/add")), "sid")
         born = Base.get(store, sid, nothing).created
         @test store.writes == Dict(:set => 1)
 
         # The browser's next request -- a read, an asset -- is the confirmation: one update to the
         # full lifetime, the cookie re-set to match, the creation instant kept.
-        res = session_reader(mw)(HTTP.Request("GET", "/page", ["Cookie" => "sid=$sid"]))
+        res = session_reader(mw)(Request("GET", "/page", ["Cookie" => "sid=$sid"]))
         @test String(res.body) == "1"                      # the cart survived
         @test store.writes == Dict(:set => 1, :update => 1)
         @test cookie_of(res, "sid") == sid
@@ -1263,9 +1263,9 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         @test Base.get(store, sid, nothing).created == born
 
         # Confirmed: a read writes nothing from here on.
-        res = session_reader(mw)(HTTP.Request("GET", "/page", ["Cookie" => "sid=$sid"]))
+        res = session_reader(mw)(Request("GET", "/page", ["Cookie" => "sid=$sid"]))
         @test store.writes == Dict(:set => 1, :update => 1)
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
     end
 
     @testset "an unconfirmed session that is never returned lapses at its short lifetime (#440)" begin
@@ -1273,7 +1273,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # janitor's prune deletes it. Staged with a past `expires` rather than waited out.
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        sid = cookie_of(cart_writer(mw)(HTTP.Request("GET", "/add")), "sid")
+        sid = cookie_of(cart_writer(mw)(Request("GET", "/add")), "sid")
         p = Base.get(store, sid, nothing)
         @test p.expires <= Dates.now(Dates.UTC) + Dates.Second(3600)
         seed!(store, sid, p.data; created = p.created - Dates.Hour(2), expires = p.expires - Dates.Hour(2))
@@ -1285,16 +1285,16 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
         # A login from a cookieless client: the session is new and ends the request with an identity.
-        res = mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "in")))(
-            HTTP.Request("POST", "/login"))
+        res = mw(req -> (getsession(req)["user_id"] = 7; Response(200, "in")))(
+            Request("POST", "/login"))
         @test max_age_of(res) == 86400
         @test lifetime_of(store, cookie_of(res, "sid")) == 86400
 
         # So does an identity found by `validator`, not `auth_key`.
         vmw = SessionMiddleware(cookie_name="sid", store=store, secure=false,
                                 validator = (sid, data) -> get(data, "account", nothing)).middleware
-        res = vmw(req -> (getsession(req)["account"] = "a-1"; HTTP.Response(200, "in")))(
-            HTTP.Request("POST", "/login"))
+        res = vmw(req -> (getsession(req)["account"] = "a-1"; Response(200, "in")))(
+            Request("POST", "/login"))
         @test max_age_of(res) == 86400
     end
 
@@ -1303,11 +1303,11 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         seed!(store, "in", Dict{String,Any}("user_id" => 7); created = Dates.now(Dates.UTC) - Dates.Hour(1),
               expires = Dates.now(Dates.UTC) + Dates.Hour(23))
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        res = mw(function (req::HTTP.Request)
+        res = mw(function (req::Request)
             empty!(getsession(req))
             Nitro.regenerate_session!(req, store)
-            return HTTP.Response(200, "out")
-        end)(HTTP.Request("POST", "/logout", ["Cookie" => "sid=in"]))
+            return Response(200, "out")
+        end)(Request("POST", "/logout", ["Cookie" => "sid=in"]))
         @test max_age_of(res) == 86400
         @test lifetime_of(store, cookie_of(res, "sid")) == 86400
     end
@@ -1316,17 +1316,17 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = CountingStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false,
                                unconfirmed_max_age=nothing).middleware
-        res = cart_writer(mw)(HTTP.Request("GET", "/add"))
+        res = cart_writer(mw)(Request("GET", "/add"))
         sid = cookie_of(res, "sid")
         @test max_age_of(res) == 86400
-        res = session_reader(mw)(HTTP.Request("GET", "/page", ["Cookie" => "sid=$sid"]))
+        res = session_reader(mw)(Request("GET", "/page", ["Cookie" => "sid=$sid"]))
         @test store.writes == Dict(:set => 1)                # no confirmation write
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
     end
 
     @testset "the default follows the full lifetime, and bad values are refused (#440)" begin
         new_max_age(; kw...) = max_age_of(cart_writer(SessionMiddleware(;
-            cookie_name="sid", store=MemoryStore(), secure=false, kw...).middleware)(HTTP.Request("GET", "/")))
+            cookie_name="sid", store=MemoryStore(), secure=false, kw...).middleware)(Request("GET", "/")))
         @test new_max_age() == 3600
         @test new_max_age(max_age = 3600) == 1800                    # half the full lifetime
         @test new_max_age(absolute_max_age = 1000) == 500            # the cap shortens it too
@@ -1347,7 +1347,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = CountingStore()
         Nitro.Core.Types.set_session!(store.inner, "short", Dict{String,Any}("k" => 1); ttl = 600)
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        res = session_reader(mw)(HTTP.Request("GET", "/", ["Cookie" => "sid=short"]))
+        res = session_reader(mw)(Request("GET", "/", ["Cookie" => "sid=short"]))
         @test String(res.body) == "1"
         @test total_writes(store) == 0
         @test lifetime_of(store, "short") == 600
@@ -1358,27 +1358,27 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
 
         # Refused: no row, no cookie, one warning -- and the request still succeeds.
-        res = @test_logs (:warn, r"session store is full") cart_writer(mw)(HTTP.Request("GET", "/add"))
+        res = @test_logs (:warn, r"session store is full") cart_writer(mw)(Request("GET", "/add"))
         @test res.status == 200
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
         @test total_writes(store) == 0
         # Once per middleware, not per refusal: a flood does not become a log flood.
-        res = @test_logs min_level=Base.CoreLogging.Warn cart_writer(mw)(HTTP.Request("GET", "/add"))
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        res = @test_logs min_level=Base.CoreLogging.Warn cart_writer(mw)(Request("GET", "/add"))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
 
         # A cookieless login is never refused: a full store must not lock new users out of signing in.
-        res = mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "in")))(
-            HTTP.Request("POST", "/login"))
+        res = mw(req -> (getsession(req)["user_id"] = 7; Response(200, "in")))(
+            Request("POST", "/login"))
         @test cookie_of(res, "sid") !== nothing
         @test store.writes[:set] == 1
 
         # An existing session keeps being written, and its rotation on login goes through.
         Nitro.Core.Types.set_session!(store.inner, "anon", Dict{String,Any}("cart" => [1]); ttl = 86400)
-        mw(req -> (push!(getsession(req)["cart"], 2); HTTP.Response(200, "ok")))(
-            HTTP.Request("GET", "/add", ["Cookie" => "sid=anon"]))
+        mw(req -> (push!(getsession(req)["cart"], 2); Response(200, "ok")))(
+            Request("GET", "/add", ["Cookie" => "sid=anon"]))
         @test store.writes[:update] == 1
-        res = mw(req -> (getsession(req)["user_id"] = 8; HTTP.Response(200, "in")))(
-            HTTP.Request("POST", "/login", ["Cookie" => "sid=anon"]))
+        res = mw(req -> (getsession(req)["user_id"] = 8; Response(200, "in")))(
+            Request("POST", "/login", ["Cookie" => "sid=anon"]))
         @test store.writes[:rotate] == 1
         @test cookie_of(res, "sid") ∉ (nothing, "anon")
 
@@ -1392,11 +1392,11 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # at once, and re-arming on that accepted save made the warning rate the logout rate.
         store = CountingStore(full = true)
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware   # 10 min
-        @test_logs (:warn, r"session store is full") cart_writer(mw)(HTTP.Request("GET", "/"))
+        @test_logs (:warn, r"session store is full") cart_writer(mw)(Request("GET", "/"))
         store.full[] = false                                   # a slot frees...
-        cart_writer(mw)(HTTP.Request("GET", "/"))              # ...and the flood takes it
+        cart_writer(mw)(Request("GET", "/"))              # ...and the flood takes it
         store.full[] = true
-        @test_logs min_level=Base.CoreLogging.Warn cart_writer(mw)(HTTP.Request("GET", "/"))
+        @test_logs min_level=Base.CoreLogging.Warn cart_writer(mw)(Request("GET", "/"))
 
         # The interval itself, driven directly with an explicit clock window rather than slept
         # out: a sleep-based check is a flake on a slow runner.
@@ -1417,10 +1417,10 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
     @testset "a sign-in on an unconfirmed session confirms it through the rotation (#440)" begin
         store = CountingStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false).middleware
-        sid = cookie_of(cart_writer(mw)(HTTP.Request("GET", "/add")), "sid")
+        sid = cookie_of(cart_writer(mw)(Request("GET", "/add")), "sid")
         born = Base.get(store, sid, nothing).created
-        res = mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "in")))(
-            HTTP.Request("POST", "/login", ["Cookie" => "sid=$sid"]))
+        res = mw(req -> (getsession(req)["user_id"] = 7; Response(200, "in")))(
+            Request("POST", "/login", ["Cookie" => "sid=$sid"]))
         rotated = cookie_of(res, "sid")
         @test rotated ∉ (nothing, sid)
         @test max_age_of(res) == 86400
@@ -1435,13 +1435,13 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="sid", store=store, secure=false,
                                max_age=86400, absolute_max_age=4 * 3600).middleware   # unconfirmed: 1 h
-        sid = cookie_of(cart_writer(mw)(HTTP.Request("GET", "/")), "sid")
+        sid = cookie_of(cart_writer(mw)(Request("GET", "/")), "sid")
         p = Base.get(store, sid, nothing)
         # Re-dated 30 minutes back, still unconfirmed (a lifetime of exactly 1 h) and still live:
         # 3 h 30 min of absolute lifetime left, far less than the day `max_age` would give.
         born = Dates.now(Dates.UTC) - Dates.Minute(30)
         seed!(store, sid, p.data; created = born, expires = born + Dates.Second(3600))
-        res = session_reader(mw)(HTTP.Request("GET", "/", ["Cookie" => "sid=$sid"]))
+        res = session_reader(mw)(Request("GET", "/", ["Cookie" => "sid=$sid"]))
         deadline = born + Dates.Hour(4)
         q = Base.get(store, sid, nothing)
         @test deadline - Dates.Second(5) <= q.expires <= deadline   # confirmed up to the deadline
@@ -1456,14 +1456,14 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         Base.get(::BareStore440, ::String, default) = Dict{String,Any}("cart" => [1])
         reader = session_reader(SessionMiddleware(cookie_name="sid", store=BareStore440(), secure=false,
                                                   absolute_max_age=nothing).middleware)
-        res = @test_logs (:warn, r"never be confirmed") reader(HTTP.Request("GET", "/", ["Cookie" => "sid=x"]))
+        res = @test_logs (:warn, r"never be confirmed") reader(Request("GET", "/", ["Cookie" => "sid=x"]))
         @test String(res.body) == "1"
         # Once per middleware, by its own flag: the next load does not reach the logger at all.
-        @test_logs min_level=Base.CoreLogging.Warn reader(HTTP.Request("GET", "/", ["Cookie" => "sid=x"]))
+        @test_logs min_level=Base.CoreLogging.Warn reader(Request("GET", "/", ["Cookie" => "sid=x"]))
         # Off: no warning, nothing to confirm.
         quiet = session_reader(SessionMiddleware(cookie_name="sid", store=BareStore440(), secure=false,
                                                  absolute_max_age=nothing, unconfirmed_max_age=nothing).middleware)
-        @test_logs min_level=Base.CoreLogging.Warn quiet(HTTP.Request("GET", "/", ["Cookie" => "sid=x"]))
+        @test_logs min_level=Base.CoreLogging.Warn quiet(Request("GET", "/", ["Cookie" => "sid=x"]))
     end
 
     # #452 asked whether every request that touches a session costs a store write -- an UPDATE
@@ -1479,20 +1479,20 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         # Read-only, repeatedly: no write, no cookie, and so no expiry slide.
         expires = Base.get(store, "s1", nothing).expires
         for _ in 1:3
-            res = mw(req -> HTTP.Response(200, string(getsession(req)["user_id"])))(
-                HTTP.Request("GET", "/", ["Cookie" => "sid=s1"]))
+            res = mw(req -> Response(200, string(getsession(req)["user_id"])))(
+                Request("GET", "/", ["Cookie" => "sid=s1"]))
             @test String(res.body) == "7"
-            @test isempty(HTTP.header(res, "Set-Cookie"))
+            @test isempty(Nitro.header(res, "Set-Cookie"))
         end
         # Writing back the same value is no change either.
-        mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "ok")))(
-            HTTP.Request("GET", "/", ["Cookie" => "sid=s1"]))
+        mw(req -> (getsession(req)["user_id"] = 7; Response(200, "ok")))(
+            Request("GET", "/", ["Cookie" => "sid=s1"]))
         @test total_writes(store) == 0
         @test Base.get(store, "s1", nothing).expires == expires
 
         # A real change is one write.
-        mw(req -> (getsession(req)["theme"] = "dark"; HTTP.Response(200, "ok")))(
-            HTTP.Request("GET", "/", ["Cookie" => "sid=s1"]))
+        mw(req -> (getsession(req)["theme"] = "dark"; Response(200, "ok")))(
+            Request("GET", "/", ["Cookie" => "sid=s1"]))
         @test store.writes == Dict(:update => 1)
     end
 
@@ -1509,23 +1509,23 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
             jar[m[1]] = m[2]
         end
         with_jar(method; headers = Pair{String,String}[]) =
-            HTTP.Request(method, "/", [headers; "Cookie" => join(("$k=$v" for (k, v) in jar), "; ")])
+            Request(method, "/", [headers; "Cookie" => join(("$k=$v" for (k, v) in jar), "; ")])
 
         # A form page: a new session, kept for the token it is handed (one insert).
-        remember!(stack(req -> (given[] = Nitro.csrf_token!(req); HTTP.Response(200, "form")))(
-            HTTP.Request("GET", "/form")))
+        remember!(stack(req -> (given[] = Nitro.csrf_token!(req); Response(200, "form")))(
+            Request("GET", "/form")))
         @test store.writes == Dict(:set => 1)
         # The next request confirms it (#440): one update.
-        remember!(stack(req -> HTTP.Response(200, "page"))(with_jar("GET")))
+        remember!(stack(req -> Response(200, "page"))(with_jar("GET")))
         @test store.writes == Dict(:set => 1, :update => 1)
 
         # From here, safe and unsafe requests carrying a valid token write nothing.
-        reader = stack(req -> HTTP.Response(200, "ok"))
+        reader = stack(req -> Response(200, "ok"))
         for _ in 1:2
             @test reader(with_jar("GET")).status == 200
             res = reader(with_jar("POST"; headers = ["X-CSRF-Token" => given[]]))
             @test res.status == 200
-            @test isempty(HTTP.header(res, "Set-Cookie"))
+            @test isempty(Nitro.header(res, "Set-Cookie"))
         end
         @test store.writes == Dict(:set => 1, :update => 1)
     end
@@ -1561,7 +1561,7 @@ function seeded(sid, data)
     return store
 end
 mw(store; kw...) = [SessionMiddleware(; cookie_name = "sid", secure = false, store, kw...)]
-get_(target, sid) = HTTP.Request("GET", target, sid === nothing ? Pair{String,String}[] : ["Cookie" => "sid=$sid"])
+get_(target, sid) = Request("GET", target, sid === nothing ? Pair{String,String}[] : ["Cookie" => "sid=$sid"])
 
 # Everything a log sink could render: the message, every kwarg as `show` prints it, and an
 # `exception=(e, bt)` kwarg the way ConsoleLogger prints it.
@@ -1651,7 +1651,7 @@ end
         middleware = mw(store; validator = (sid, data) -> get(data, "who", nothing),
                         session_auth_hash = uid -> first(split("v1 extra"))))
     @test r.status == 200
-    new_sid = match(r"sid=([^;]+)", HTTP.header(r, "Set-Cookie")).captures[1]
+    new_sid = match(r"sid=([^;]+)", Nitro.header(r, "Set-Cookie")).captures[1]
     @test new_sid != sid_sentinel                       # rotate_on_auth moved it
     @test Base.get(store, new_sid, nothing).data["_nitro_auth_hash"] === "v1"
 end
@@ -1720,7 +1720,7 @@ urlpatterns(app, "",
     path("/signin", req -> (getsession(req)["user_id"] = sentinel; "ok")),
 )
 mw(store) = [SessionMiddleware(; cookie_name = "sid", secure = false, store)]
-get_(target, sid) = HTTP.Request("GET", target, sid === nothing ? Pair{String,String}[] : ["Cookie" => "sid=$sid"])
+get_(target, sid) = Request("GET", target, sid === nothing ? Pair{String,String}[] : ["Cookie" => "sid=$sid"])
 
 # Everything a log sink could render: the message, every kwarg as `show` prints it, and an
 # `exception=(e, bt)` kwarg the way ConsoleLogger prints it.
@@ -1803,7 +1803,7 @@ end
         @test !leaks(sprint(show, err)) && !leaks(sprint(showerror, err))
 
         # No session yet: `regenerate_session!` creates one with `set_session!`.
-        req = HTTP.Request("GET", "/")
+        req = Request("GET", "/")
         Nitro.Core._state(req).session = Dict{String,Any}("who" => sentinel)
         err = try regenerate_session!(req, FaultyStore(set_session!, how)); nothing catch e; e end
         @test err isa Nitro.Errors.SessionStoreFault
@@ -1841,7 +1841,7 @@ end
     store = seeded(delete_session!, :x, "cart" => 1)      # `delete_session!` is never broken
     r = internalrequest(app, get_("/signin", sid_sentinel); middleware = mw(store))
     @test r.status == 200
-    new_sid = String(match(r"sid=([^;]+)", HTTP.header(r, "Set-Cookie")).captures[1])
+    new_sid = String(match(r"sid=([^;]+)", Nitro.header(r, "Set-Cookie")).captures[1])
     @test new_sid != sid_sentinel
     @test Base.get(store.inner, new_sid, nothing).data["user_id"] == sentinel
     @test get_session(store, new_sid)["cart"] == 1
@@ -1883,7 +1883,7 @@ function update_session!(s::InPlaceStore, id::String, v::Dict{String,Any}; ttl::
 end
 delete_session!(s::InPlaceStore, id::String) = (delete!(s.data, id); nothing)
 
-request() = HTTP.Request("GET", "/", ["Cookie" => "sid=$SID"])
+request() = Request("GET", "/", ["Cookie" => "sid=$SID"])
 
 @testset "a request that changed nothing never writes back over a concurrent update ($(nameof(typeof(store))))" for store in
         (MemoryStore{String, Dict{String,Any}}(), InPlaceStore())
@@ -1891,7 +1891,7 @@ request() = HTTP.Request("GET", "/", ["Cookie" => "sid=$SID"])
     # The handler reads the session and changes nothing; meanwhile another request of the same
     # session adds to the cart. This request must not write its stale copy back.
     reader(req) = (getsession(req); update_session!(store, SID, Dict{String,Any}("cart" => Any[1, 2]); ttl = TTL);
-                   HTTP.Response(200, "ok"))
+                   Response(200, "ok"))
     layer = SessionMiddleware(cookie_name = "sid", store = store).middleware(reader)
     @test layer(request()).status == 200
     @test Base.get(store, SID, nothing).data["cart"] == [1, 2]
@@ -1900,20 +1900,22 @@ end
 @testset "a nested change is still detected and written (#452)" begin
     store = MemoryStore{String, Dict{String,Any}}()
     set_session!(store, SID, Dict{String,Any}("cart" => Any[1]); ttl = TTL)
-    pusher(req) = (push!(getsession(req)["cart"], 2); HTTP.Response(200, "ok"))
+    pusher(req) = (push!(getsession(req)["cart"], 2); Response(200, "ok"))
     layer = SessionMiddleware(cookie_name = "sid", store = store).middleware(pusher)
     layer(request())
     @test Base.get(store, SID, nothing).data["cart"] == [1, 2]
 end
 
 @testset "one deep copy per loaded MemoryStore session" begin
-    # The handler's copy and a second snapshot to compare it against cost ~19 (`-O2`) to ~24
+    # The handler's copy and a second snapshot to compare it against cost ~19 (`-O2`) to ~20
     # (`-O0`) allocations each on this session; the snapshot is now the store's own private
-    # payload. Measured 35 at `-O2` and 40 at `-O0`; 54 and 64 before. The positive control
-    # prices the copy that went away.
+    # payload. Measured 24 at `-O2` and 25 at `-O0` since the request's state became a field of
+    # the request (#1049 step 5b: no context `Dict` or state built on first use inside the layer);
+    # 35 and 40 before that; 54 and 64 before the snapshot. The positive control prices the copy
+    # that went away.
     store = MemoryStore{String, Dict{String,Any}}()
     set_session!(store, SID, Dict{String,Any}("cart" => Any[1, 2, 3], "user_id" => 7); ttl = TTL)
-    layer = SessionMiddleware(cookie_name = "sid", store = store).middleware(req -> HTTP.Response(200, "ok"))
+    layer = SessionMiddleware(cookie_name = "sid", store = store).middleware(req -> Response(200, "ok"))
     @test layer(request()).status == 200
     reqs = [request() for _ in 1:11]       # a fresh request per call: `allocs` makes 11
     next = Ref(0)
@@ -1921,8 +1923,8 @@ end
                  copy = let d = Base.get(store, SID, nothing).data
                      allocs(() -> deepcopy(d))
                  end
-        @test loaded.count <= 50
-        @test loaded.count + copy.count > 50
+        @test loaded.count <= 30
+        @test loaded.count + copy.count > 30
     end
 end
 end
@@ -1936,7 +1938,7 @@ using HTTP
 using Test
 using Nitro.Util: _mark_private!
 
-marked(headers...) = [string(k, ": ", v) for (k, v) in _mark_private!(HTTP.Response(200, collect(Pair{String,String}, headers))).headers]
+marked(headers...) = [string(k, ": ", v) for (k, v) in _mark_private!(Response(200, collect(Pair{String,String}, headers))).headers]
 
 @testset "the headers it writes are the ones the list-building version wrote" begin
     # Each expected list is what main (23a86dce) produced for the same headers.
@@ -1954,7 +1956,7 @@ marked(headers...) = [string(k, ": ", v) for (k, v) in _mark_private!(HTTP.Respo
     # cache (RFC 9111 §5.2.2.7), so it is no longer read as private already (#697).
     @test marked("Cache-Control" => "private=\"x\"") == ["Cache-Control: private", "Vary: Cookie"]
     # Several Cache-Control lines collapse into one `private` line in order (`setheader`).
-    response = HTTP.Response(200, ["Cache-Control" => "max-age=0"])
+    response = Response(200, ["Cache-Control" => "max-age=0"])
     push!(response.headers, "X-Other" => "1", "cache-control" => "Public , s-maxage=5")
     _mark_private!(response)
     @test [h for h in response.headers if lowercase(h.first) == "cache-control"] ==
@@ -1976,9 +1978,9 @@ end
 
 @testset "a response that needs both lines costs only those lines" begin
     # The positive control is the old walk: a `lowercase` per header.
-    @testset let fresh = allocs(() -> HTTP.Response(200, ["Content-Type" => "text/plain", "Content-Length" => "5",
+    @testset let fresh = allocs(() -> Response(200, ["Content-Type" => "text/plain", "Content-Length" => "5",
                                                          "Date" => "x", "X-Request-Id" => "y"])),
-                 mark = allocs(() -> _mark_private!(HTTP.Response(200, ["Content-Type" => "text/plain", "Content-Length" => "5",
+                 mark = allocs(() -> _mark_private!(Response(200, ["Content-Type" => "text/plain", "Content-Length" => "5",
                                                                       "Date" => "x", "X-Request-Id" => "y"]))),
                  control = allocs(() -> count(h -> lowercase(h.first) == "vary",
                                               ["Content-Type" => "text/plain", "Content-Length" => "5", "Date" => "x", "X-Request-Id" => "y"]))
@@ -1997,7 +1999,7 @@ using HTTP
 using Test
 using Nitro.Util: _mark_private!
 
-cache_control(value) = HTTP.header(_mark_private!(HTTP.Response(200, ["Cache-Control" => value])), "Cache-Control")
+cache_control(value) = Nitro.header(_mark_private!(Response(200, ["Cache-Control" => value])), "Cache-Control")
 
 @testset "a comma inside a quoted argument does not end the directive" begin
     # The issue's case: `public` goes, `private` comes first, and the argument is kept intact.
@@ -2037,15 +2039,15 @@ end
     @test cache_control("public, a = \"x, private, y\"") == "private"
     # Two lines: a cache that joins them (RFC 9110 §5.3) lets the first one's open quote swallow
     # the second. The `X-Other` keeps HTTP.jl from folding the adjacent lines into one.
-    response = HTTP.Response(200, ["Cache-Control" => "public, no-cache=\"x", "X-Other" => "1", "Cache-Control" => "private"])
+    response = Response(200, ["Cache-Control" => "public, no-cache=\"x", "X-Other" => "1", "Cache-Control" => "private"])
     _mark_private!(response)
     @test [h.second for h in response.headers if lowercase(h.first) == "cache-control"] == ["private"]
 end
 
 @testset "reading a Cache-Control that is already private allocates nothing" begin
     headers() = ["Vary" => "Cookie", "Cache-Control" => "private, no-cache=\"a, b\", max-age=60"]
-    @testset let fresh = allocs(() -> HTTP.Response(200, headers())),
-                 mark = allocs(() -> _mark_private!(HTTP.Response(200, headers())))
+    @testset let fresh = allocs(() -> Response(200, headers())),
+                 mark = allocs(() -> _mark_private!(Response(200, headers())))
         @test mark.count == fresh.count
     end
 end

@@ -39,7 +39,7 @@ function _app_context_seed(ctx::App)
     scope = Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[])
     cell = ctx.app_context
     return function(handler::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             _seed_app_context!(req, cell[])
             return @with Constants.REQUEST_SCOPE => scope handler(req)
         end
@@ -94,7 +94,7 @@ The guard is `(router, method, target)` — every input `gethandler` reads — a
 to know which application it belongs to. `misses` is that application's `not_found` and
 `method_not_allowed` (#625), which a miss on either path below answers with.
 """
-function _dispatch_resolved(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
+function _dispatch_resolved(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
                             fmt::Val = Val(false))
     st = _state(req)
     res = st.route_resolution
@@ -150,7 +150,7 @@ why. The log names both routes by their **patterns** and their **declared** meth
 `req.target`, which can carry a query string (access logging redacts those by default), and not
 a client-chosen method token, which a `"*"` leaf accepts verbatim.
 """
-function _route_rerouted(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
+function _route_rerouted(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
                          res::Types.RouteResolution, fmt::Val = Val(false))
     handler, route, params = RouterHOF._gethandler(r, req)
     (handler === nothing || handler === missing) && return _route_miss(r, misses, req, handler)
@@ -188,7 +188,7 @@ for how it answers a method mismatch (#281):
 The matched branch keeps HTTP.jl's order (`:route`, `:params` only when non-empty, then the
 handler) for the reason `_dispatch_resolved`'s fast branch gives.
 """
-function _route_unresolved(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
+function _route_unresolved(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
                            fmt::Val = Val(false))
     handler, route, params = RouterHOF._gethandler(r, req)
     (handler === nothing || handler === missing) && return _route_miss(r, misses, req, handler)
@@ -202,7 +202,7 @@ end
 #
 # `gethandler` found no leaf: `nothing` is a miss, `missing` a method mismatch. See
 # `_route_unresolved` for why a `nothing` can still be a 405.
-function _route_miss(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
+function _route_miss(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
                      handler::Union{Nothing,Missing})
     _mark_route_miss!(req)   # what `route_missed` reads (#401)
     if handler === nothing
@@ -213,19 +213,19 @@ function _route_miss(r::Types.NitroRouter, misses::Types.MissResponses, req::HTT
     return _method_not_allowed(r, misses, req)
 end
 
-(e::Types.RouterEntry)(req::HTTP.Request) = _dispatch_resolved(e.router, e.misses, req)
+(e::Types.RouterEntry)(req::Request) = _dispatch_resolved(e.router, e.misses, req)
 
 # `fmt` says whether the pipeline serializes. `Val(true)` comes only from the serializer
 # (`_formatted_response`): the leaf is then called through its formatted half, so every value
-# the terminal returns is an `HTTP.Response`. `Val(false)` calls the handler as is, for
+# the terminal returns is a `Response`. `Val(false)` calls the handler as is, for
 # `serialize = false`. A type parameter, so each pipeline compiles one branch.
-_leaf(e::Types.RouteEndpoint, req::HTTP.Request, ::Val{true}) = Types.call_formatted(e, req)
-_leaf(e::Types.RouteEndpoint, req::HTTP.Request, ::Val{false}) = e(req)
+_leaf(e::Types.RouteEndpoint, req::Request, ::Val{true}) = Types.call_formatted(e, req)
+_leaf(e::Types.RouteEndpoint, req::Request, ::Val{false}) = e(req)
 
 # `(r::Router)(req)`'s matched branch: `route`, `params` only when non-empty, then the handler.
 # `@nospecialize`: the router hands the leaf back as `Any`, and a call that specializes on an `Any`
 # argument is a dynamic call (#718).
-function _route_call(req::HTTP.Request, @nospecialize(handler), route::String, params,
+function _route_call(req::Request, @nospecialize(handler), route::String, params,
                      fmt::Val = Val(false))
     st = _state(req)
     st.route = route
@@ -245,7 +245,7 @@ called: routes are declared with `path()` (nitro-core §3), and a call to an arb
 dynamic call `juliac --trim=safe` rejects. `serve` refuses to start with one on the router; this
 covers `internalrequest` and a leaf added after `serve`.
 """
-function _call_leaf(@nospecialize(handler), req::HTTP.Request, route::String, fmt::Val = Val(false))
+function _call_leaf(@nospecialize(handler), req::Request, route::String, fmt::Val = Val(false))
     # The branches `_nitro_leaf` (src/core/registration.jl) accepts, each with its static call.
     handler isa Types.RouteEndpoint && return _leaf(handler, req, fmt)
     handler isa Types.DeclaredMethodHandler{Types.RouteEndpoint} && return _leaf(handler.handler, req, fmt)
@@ -254,7 +254,7 @@ function _call_leaf(@nospecialize(handler), req::HTTP.Request, route::String, fm
 end
 
 # Out of line, so the log record and the response it builds stay out of every matched request's code.
-@noinline function _refuse_foreign_leaf(req::HTTP.Request, route::String)
+@noinline function _refuse_foreign_leaf(req::Request, route::String)
     @error "Refusing a route handler that was not registered through Nitro. Declare routes with path() and urlpatterns()." route = route method = req.method
     # A trimmed build drops the record (#883): one line per route. `route` is the leaf's stored
     # path from `_gethandler` (`leaf.path`), never the request's target.
@@ -273,7 +273,7 @@ A custom one (`App(method_not_allowed = …)`, #625) still decides the response.
 only when it carries no `Allow` of its own, and it is added by building a new response: the
 value is shared by every request it answers (nitro-core §4).
 """
-function _method_not_allowed(r::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request,
+function _method_not_allowed(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
                              allowed::Nullable{Vector{String}} = nothing)
     res = misses.method_not_allowed
     Messages.hasheader(res, "Allow") && return res
@@ -468,11 +468,11 @@ end
 # so it never reaches `_write_response_body!` — which is what drains and closes a streaming body.
 # A handler or mount that streams (`Res.file(req, path)` over 8 MiB or with `stream=true`, or a
 # mounted file above `stream_threshold`) therefore hands back a response whose body is an OPEN cursor, and the caller
-# owns it: drain it with `HTTP.body_read!` until it reports 0, or call `HTTP.body_close!`. Until
+# owns it: drain it with `Messages.body_read!` until it reports 0, or call `Messages.body_close!`. Until
 # then the file handle stays open, which on Windows also blocks deleting the file. Over a real
 # socket none of this applies — the write path always closes.
-function internalrequest(ctx::App, req::HTTP.Request; middleware::Union{Tuple,Vector}=(), serialize::Bool=true, catch_errors=true, context=missing,
-                         security_headers::Union{Nothing,SecurityHeaders}=nothing)::HTTP.Response
+function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}=(), serialize::Bool=true, catch_errors=true, context=missing,
+                         security_headers::Union{Nothing,SecurityHeaders}=nothing)::Response
     # Loopback only when the request carries no address (#330). Overwriting one handed every
     # internal call the one address loopback-trusting checks accept, including a call made on
     # behalf of an outside client whose own address was already on the request.
@@ -533,7 +533,7 @@ end
 # the previous run's has ended, and kept, it would hide every cause from this run. The field goes
 # back to `nothing`, which `_cancel_state` reads as absent; a task that still holds the previous
 # run's token keeps that object, and it keeps reading `:completed`.
-function _begin_internal_request!(req::HTTP.Request)::Nothing
+function _begin_internal_request!(req::Request)::Nothing
     st = _state(req)
     state = st.cancel
     state !== nothing && state.peer === nothing && (@atomic state.ended) && (st.cancel = nothing)
@@ -547,41 +547,31 @@ end
 # which leaves the request alone. One that does it BEFORE routing (a global middleware) is not
 # told apart: its inner run ends the state, and the outer handler then reads only causes settled
 # before that.
-function _end_internal_request!(req::HTTP.Request)::Nothing
+function _end_internal_request!(req::Request)::Nothing
     state = _state(req).cancel
     state !== nothing && state.peer === nothing && _mark_ended!(state)
     return nothing
 end
 
-# The pipeline's call (#737). The pipeline's type is fully known (#572), so a caller whose request
-# is inferred as the abstract `HTTP.Request`, such as a closure over a global or a struct field,
-# inferred every layer for that abstract type the first time it compiled: 75-170 ms, where the
-# same call on a concrete request reuses what `serve` already compiled.
-#
-# So the two request types the transport builds keep a direct call, and any other goes through an
-# inference barrier. Inference over the abstract type sees these three methods: the two concrete
-# ones are what a served app has already compiled, and the third stops at one dynamic call. A
-# barrier on every call made `internalrequest` ~8% slower on a concrete request. The `--trim`
-# image does not reach this: `serve`'s path calls the pipeline directly.
-_run_pipeline(pipeline, req::Types.EmptyRequest) = pipeline(req)::HTTP.Response
-_run_pipeline(pipeline, req::Types.BytesRequest) = pipeline(req)::HTTP.Response
-_run_pipeline(pipeline, req::HTTP.Request) = (Base.inferencebarrier(pipeline)(req))::HTTP.Response
+# The pipeline's call (#737). `Request` is one concrete type since #1049 step 5b, so every caller's
+# request is inferred concrete and the call is direct. (With HTTP.jl's `Request{B}`, a caller that
+# held the abstract type inferred every layer for it, 75-170 ms on first compile, and went through an
+# inference barrier here.)
+_run_pipeline(pipeline, req::Request) = pipeline(req)::Response
 
 """
-    Nitro.precompile_request(method, target; headers = [], body = nothing) -> HTTP.Request
+    Nitro.precompile_request(method, target; headers = [], body = nothing) -> Request
 
 Build a request for a precompile workload: an `@compile_workload` block that runs requests
-through `internalrequest`. The request has exactly the type a served request has, because it is
-built by the same function the transport builds every request with: a `Request{HTTP.EmptyBody}`
-when there is no body (`nothing`, `""` or no bytes), a `Request{HTTP.BytesBody{Vector{UInt8}}}`
-otherwise.
+through `internalrequest`. The request is built by the same function the transport builds every
+served request with (`_transport_request`), so it is what a socket delivers, field for field.
 
-That type is the point. `HTTP.Request(method, target, headers, body::String)` gives a
-`Request{HTTP.BytesBody{Base.CodeUnits{UInt8, String}}}`, which no socket delivers: a workload
-that sends it compiles the body parsing, the typed extractors and the route's handler for that
-type, and the first served request compiles them again for the type the transport builds (#921).
+Since #1049 step 5b `Request` is one concrete type, so `Request(method, target, headers, body)`
+compiles the same code; this function remains the way to build a request exactly as the transport
+does (its body adopted as bytes, no trailers). Until then it was the only way to get the served
+request's type: HTTP.jl's `Request` was parametric on its body (#921).
 
-`headers` is anything `HTTP.Headers` accepts: a vector of pairs, a dict, or `HTTP.Headers`.
+`headers` is anything `Headers` accepts: a vector of pairs, a dict, or `Headers`.
 `body` is a string or bytes, and is copied, as are the headers, so the request shares nothing
 with the caller.
 
@@ -601,11 +591,11 @@ end
 """
 function precompile_request(method::AbstractString, target::AbstractString;
                             headers = Pair{String, String}[],
-                            body::Union{Nothing, AbstractString, AbstractVector{UInt8}} = nothing)::HTTP.Request
+                            body::Union{Nothing, AbstractString, AbstractVector{UInt8}} = nothing)::Request
     bytes = body === nothing ? UInt8[] :
             body isa AbstractString ? Vector{UInt8}(String(body)) : Vector{UInt8}(body)
     # `Vector{UInt8}(::String)` copies the string's bytes; a `Vector{UInt8}` argument is copied by
     # the constructor too, so a caller that reuses its buffer cannot change a request it built.
-    return _transport_request(String(method), String(target), HTTP.Headers(headers), HTTP.Headers(),
-                              bytes, nothing, UInt8(1), UInt8(1), false, HTTP.RequestContext())
+    return _transport_request(String(method), String(target), Headers(headers), nothing,
+                              bytes, nothing, UInt8(1), UInt8(1), false)
 end

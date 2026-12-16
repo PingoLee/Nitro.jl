@@ -1,4 +1,4 @@
-using Test, HTTP, Nitro, AuthKit, AuthHost
+using Test, Nitro, AuthKit, AuthHost
 
 @testset "AuthHost" begin
     # A cheap hash keeps the suite fast; `demo_users` takes `make_password`'s default cost.
@@ -13,11 +13,11 @@ using Test, HTTP, Nitro, AuthKit, AuthHost
     app = App(mod = AuthHost)
     urlpatterns(app, "", AuthHost.urls(config))
 
-    token_for(username, password) = Nitro.json(internalrequest(app, HTTP.Request("POST", "/auth/login",
+    token_for(username, password) = Nitro.json(internalrequest(app, Request("POST", "/auth/login",
         ["Content-Type" => "application/json"], """{"username": "$username", "password": "$password"}""")))["token"]
-    report(headers = []) = internalrequest(app, HTTP.Request("GET", "/admin/report", headers))
+    report(headers = []) = internalrequest(app, Request("GET", "/admin/report", headers))
 
-    @test internalrequest(app, HTTP.Request("GET", "/health")).status == 200
+    @test internalrequest(app, Request("GET", "/health")).status == 200
 
     alice = token_for("alice", "wonderland")
     bob = token_for("bob", "builder")

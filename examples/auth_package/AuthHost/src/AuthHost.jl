@@ -7,7 +7,6 @@ the login flow and the token checks.
 """
 module AuthHost
 
-using HTTP
 using Nitro
 using AuthKit
 
@@ -29,12 +28,12 @@ end
 Users(accounts::Vector{Account}) =
     Users(Dict(a.username => a for a in accounts), Dict(a.id => a for a in accounts))
 
-health(req::HTTP.Request) = Res.json(Dict("status" => "ok"))
+health(req::Request) = Res.json(Dict("status" => "ok"))
 
 # AuthKit's middleware already ran, so the handler reads what it resolved. `getuser` is the
 # account as the user table holds it now, and `Claims{TokenClaims}` is the verified token,
 # bound into a struct before the handler runs.
-function report(req::HTTP.Request, token::Claims{TokenClaims})
+function report(req::Request, token::Claims{TokenClaims})
     user = getuser(req)
     return Res.json(Dict("report" => "monthly totals",
                          "requested_by" => user["username"],

@@ -61,8 +61,8 @@ Nitro.Core.Routing.urlpatterns(JWT_APP, "", Nitro.RouteDefinition[
                middleware = [Nitro.SessionMiddleware(cookie_name = "sid", store = JWT_STORE)]),
 ])
 
-jwt_request(target, headers = Pair{String,String}[]) = HTTP.Request("GET", target, headers)
-run_jwt_request(req::HTTP.Request) = Nitro.Core.internalrequest(JWT_APP, req)
+jwt_request(target, headers = Pair{String,String}[]) = Request("GET", target, headers)
+run_jwt_request(req::Request) = Nitro.Core.internalrequest(JWT_APP, req)
 bearer_request(tok) = jwt_request("/svc/bearer", ["Authorization" => "Bearer $tok"])
 
 # `tok` if `validate` accepts it, else an error (the validator throws on an expired or forged
@@ -94,7 +94,7 @@ SUITE["jwt"]["validator_keyset_kid"] = @benchmarkable $JWT_VALIDATE_KEYSET(tok) 
 SUITE["jwt"]["validator_keyset_nokid"] = @benchmarkable $JWT_VALIDATE_KEYSET(tok) setup=(
     tok = accepted($JWT_VALIDATE_KEYSET, jwt_token_nokid()))
 
-# Fresh Request per eval: internalrequest mutates req.context.
+# Fresh Request per eval: internalrequest writes the request's state.
 SUITE["jwt"]["request_plain"] = @benchmarkable run_jwt_request(r) setup=(
     r = jwt_request("/svc/plain")) evals=1
 SUITE["jwt"]["request_bearer"] = @benchmarkable run_jwt_request(r) setup=(

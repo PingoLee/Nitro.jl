@@ -167,17 +167,17 @@ end
         Dict{String, Any}("role" => "admin", "scope" => ["read", "write"]),   # a Vector{String}
     ]
     for (i, user) in enumerate(sources)
-        req = HTTP.Request("GET", "/")
+        req = Request("GET", "/")
         Nitro.Core._state(req).user = user
         @test (i, guard(req)) == (i, nothing)
         @test (i, scopes(req) === nothing) == (i, i != 4)
     end
     for user in (Dict{String, Any}("role" => "user"), Dict{String, Any}("role" => Any["admin"]),
                  Dict{String, Any}("scope" => "write"), Dict{String, Any}("scope" => Any["read"]))
-        req = HTTP.Request("GET", "/")
+        req = Request("GET", "/")
         Nitro.Core._state(req).user = user
-        @test guard(req) isa HTTP.Response
-        @test scopes(req) isa HTTP.Response
+        @test guard(req) isa Response
+        @test scopes(req) isa Response
     end
 end
 end
@@ -193,20 +193,20 @@ using Nitro
 G = Nitro.Core.Middleware.GuardsMiddleware
 outcome(f) = try
     r = f()
-    r === nothing ? :admit : r isa HTTP.Response ? :deny : :other
+    r === nothing ? :admit : r isa Response ? :deny : :other
 catch
     :error
 end
 
 equals = G.claim_required("role", "admin")
 contains = G.claim_required("scope", "write"; kind = :contains)
-old_equals(c) = (get(c, "role", nothing) != "admin") ? HTTP.Response(403) : nothing
+old_equals(c) = (get(c, "role", nothing) != "admin") ? Response(403) : nothing
 old_contains(c) = (container = get(c, "scope", nothing);
-                   (!(container isa AbstractVector) || !("write" in container)) ? HTTP.Response(403) : nothing)
+                   (!(container isa AbstractVector) || !("write" in container)) ? Response(403) : nothing)
 for claims in (Dict{String, Any}("role" => missing), Dict{String, Any}("scope" => Any[missing, "write"]),
                Dict{String, Any}("scope" => Any[missing, "read"]), Dict{String, Any}("scope" => Any["write", missing]),
                Dict{String, Any}("scope" => Union{Missing, String}[missing, "write"]))
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     Nitro.Core._state(req).user = claims
     @test isequal((claims, outcome(() -> equals(req))), (claims, outcome(() -> old_equals(claims))))
     @test isequal((claims, outcome(() -> contains(req))), (claims, outcome(() -> old_contains(claims))))
@@ -214,15 +214,15 @@ end
 # A compare that answers `missing` on an element that is not itself `missing`: a container value.
 nested = G.claim_required("x", Any[missing]; kind = :contains)
 old_nested(c) = (container = get(c, "x", nothing);
-                 (!(container isa AbstractVector) || !(Any[missing] in container)) ? HTTP.Response(403) : nothing)
+                 (!(container isa AbstractVector) || !(Any[missing] in container)) ? Response(403) : nothing)
 for claims in (Dict{String, Any}("x" => Any[Any[missing], Any[missing]]), Dict{String, Any}("x" => Any[Any[missing], Any[1]]),
                Dict{String, Any}("x" => Any[Any[1], Any[2]]))
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     Nitro.Core._state(req).user = claims
     @test isequal((claims, outcome(() -> nested(req))), (claims, outcome(() -> old_nested(claims))))
 end
 # A `missing` before the match admits, as `in` did.
-req = HTTP.Request("GET", "/")
+req = Request("GET", "/")
 Nitro.Core._state(req).user = Dict{String, Any}("scope" => Any[missing, "write"])
 @test contains(req) === nothing
 end
@@ -269,8 +269,8 @@ end
                CookieConfig(path = "/app", domain = "example.com", maxage = 60),
                CookieConfig(expires = DateTime(2030, 1, 2, 3, 4, 5))]
     for config in configs, (value, maxage) in (("tok-1", 3600), ("", 0))
-        a = HTTP.Headers()
-        b = HTTP.Headers()
+        a = Headers()
+        b = Headers()
         C.set_cookie!(a, "sid", value; config = config, encrypted = false, maxage = maxage)
         C._set_framework_cookie!(b, "sid", value, config, false, maxage)
         @test collect(a) == collect(b)

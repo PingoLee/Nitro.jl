@@ -1,225 +1,38 @@
 @testitem "HTTP internals contract" tags=[:core] setup=[NitroCommon] begin
 using Test
-import HTTP
 import Nitro
 import Sockets
 
-# ── Canary for Nitro's coupling to HTTP.jl v2 private/undocumented surface ──────
+# ── Canary for Nitro's coupling to private, undocumented surface ──────────────────
 #
-# Nitro reaches into the HTTP internals asserted below from:
-#   • src/requeststate.jl — `getfield(req, :context)` on the raw `HTTP.RequestContext`, whose
-#       `get` and `setindex!` store and find the request's `RequestState` under one key
-#       (`Types._state`, #1049 step 5a); and src/core/ — `_request_nocopy`, the typed positional
-#       constructor `_transport_request` builds every served request through (#856, #921).
-#   • `_request_context_metadata!` — reached TRANSITIVELY, which is why it is still canaried
-#       below: `RequestContext`'s `setindex!` calls it when the state is stored. Rename it
-#       upstream and every request's state is lost at once.
-#   • src/utilities/bodyparsers.jl — the `EmptyBody` / `BytesBody` body hierarchy. (It also
-#       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
-#       Nitro its own multipart parser.)
+# Since #1049 step 5b Nitro reaches into no HTTP.jl internal: its request, response, headers and
+# bodies are its own types, and HTTP.jl is the oracle of the differential tests only. What is left
+# here is Reseau's surface, which Nitro's own HTTP/1.1 server reaches into from:
 #   • src/core/transport.jl — the WebSocket Origin rule (#374), Nitro's own since #1049 step 2,
 #       splits `host:port` and checks an IPv6 literal through Reseau's private `HostResolvers`
 #       helpers; and the disconnect probe (`_peer_gone`, #466) reads Reseau internals on the
 #       loop's own socket.
 #   • src/core/h1write.jl — the loop's write of a large body in rooted pieces through Reseau's
-#       `TCP._write_rooted!` (#1021 step 2), and its bodyless-status rule, ported from HTTP.jl.
+#       `TCP._write_rooted!` (#1021 step 2).
 #   • src/core/h1server.jl — `_h1_address_in_use` reads Reseau's `HostResolvers.OpError` around a
 #       bind's EADDRINUSE, so a taken port is `Nitro.AddressInUseError` (#1021 step 9, #1049 step 2).
 #   • test/h1server_tests.jl (test-only) — reads `SO_REUSEADDR` back from the loop's listening
 #       socket through Reseau's `TCP.Listener` fields and `SocketOps.get_sockopt_int` (#1040), and
 #       the TCP keepalive options back from an accepted connection's socket the same way.
-#   • src/response.jl — `Res._new_response` (#446) builds every `Res` and `format_response`
-#       response through `HTTP.Response`'s positional FIELD constructor, skipping the keyword
-#       form's header normalize-and-copy. It depends on the field order and on storing what
-#       the keyword form stores for a `String`/`Vector{UInt8}` body. `_rebuild_with_headers`
-#       in src/utilities/misc.jl (#447) uses the same constructor for every header-adding
-#       middleware layer, carrying each field over by position.
-#   • src/routeendpoint.jl — `Types.with_response`'s closed body dispatch names
-#       `BytesBody{RangeBytes}`, the body Nitro's `Res._servecontent` builds for a range over bytes
-#       (#1049 step 3, which deleted the "public static-serving API" row with `HTTP.servecontent`'s
-#       last call). A streamed file is Nitro's own `Res.SeekableFileBody` (#1021 step 4, row 10).
 #
-# #1021 step 9 deleted the server rows with the code that reached them, since `serve` no longer runs
-# HTTP.jl's server: the `Stream` head/body split and `startread` (row 6), the swallow deadline
-# (row 7), the WebSocket takeover of the stream (row 8's rest), the bounded-shutdown surface of
-# `close`/`forceclose` (row 12), the listener's parts of row 13 (`reuseaddr`, `allow_h2c`,
-# `HTTP.precompile_server`), the `_call_handler` method (#1016), `_write_fixed_body!`'s stream
-# fields, `stream.io_error` (HTTP 2.11) and `write_closed` (#662). The type rows stay until the
-# types stage (#964): the request and response types and their constructors. `SSEStream`'s row went
-# with #1049 step 4, which made the SSE event and stream Nitro's own.
+# #1049 step 5b deleted the HTTP.jl type rows with the code that reached them: `_request_nocopy`,
+# the `Request` fields, `RequestContext` and `_request_context_metadata!`, the `EmptyBody` /
+# `BytesBody` hierarchy and `BytesBody.data`'s non-consuming read, and `HTTP.Response`'s field order
+# behind `Res._new_response`. Three became tests of Nitro's own code: the field-for-field build of
+# `_new_response` (test/response_type_tests.jl), a header name stored as spelled
+# (test/header_verbs_tests.jl), and `getproperty` on a request (#151, test/request_state_tests.jl).
+# The bodyless-status rule is a differential test against HTTP.jl's (test/h1server_tests.jl). #1021
+# step 9 had deleted the server rows the same way, and #1049 step 4 `SSEStream`'s.
 
-# None of these are part of HTTP's public, SemVer-guaranteed API, so a 2.x bump
-# can rename or remove them WITHOUT a breaking-version signal. The compat pin
-# (`HTTP = "~2.16"`) caps that exposure to 2.16 patch releases; this testset is the
-# canary — if an upgrade moves the ground, it fails HERE, loud and naming the
-# missing symbol, instead of deep inside request handling.
-#
-# What USED to live at the bottom of this file: a source-level diff of Nitro's
-# `getproperty` symbol set against HTTP's (#32/#150). It existed because Nitro
-# `@eval`ed a same-signature `Base.getproperty(::HTTP.Request, ::Symbol)` that REPLACED
-# HTTP's method process-wide, which obliged Nitro's version to stay a strict superset of
-# HTTP's forever. #151 deleted the override, so that obligation — and the ~300 lines of
-# detector that policed it — no longer exist. `Base.get(req.context, …)` now goes through
-# HTTP's own method, which is what the last testset pins.
-
-@testset "private functions still exist" begin
-    @test isdefined(HTTP, :_request_context_metadata!)
-    # `parse_multipart_body` and its `max_parts` refusal message deliberately are NOT asserted here
-    # any more: `multipart` parses with Nitro's own parser since #965, and HTTP.jl's parser is now
-    # only the oracle of the differential test in test/multipart_parser_tests.jl, which calls it
-    # through its public name.
-    # `_buffered_stream_request` deliberately is NOT asserted here any more. Until #17 Nitro
-    # delegated its whole request build to it; the body cap replaced that call with a
-    # reimplementation over supported API, so the reach is gone and canarying it would pin a
-    # symbol nothing uses. That is a net REDUCTION in private surface, which is the part worth
-    # remembering if the delegation is ever tempting again.
-end
-
-@testset "_request_nocopy: the typed constructor the rebuilt request goes through (#856)" begin
-    # Private: `_transport_request` builds every request through it instead of the keyword
-    # `Request(method, target; …)`, whose call a trimmed build on Julia 1.14 cannot resolve. The
-    # exact positional signature is the contract: a renamed, reordered or retyped argument must
-    # fail here, not as a `MethodError` on the first request.
-    for B in (HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}})
-        @test hasmethod(HTTP._request_nocopy,
-                        Tuple{String, String, HTTP.Headers, HTTP.Headers, B, Union{Nothing, String},
-                              Int64, UInt8, UInt8, Bool, HTTP.RequestContext})
-    end
-    # It stores what it is given, in field order, and copies nothing.
-    h, t, ctx = HTTP.Headers(["A" => "1"]), HTTP.Headers(), HTTP.RequestContext()
-    body = HTTP.BytesBody(UInt8[0x68, 0x69])
-    r = HTTP._request_nocopy("POST", "/x", h, t, body, "host.example", Int64(2), 0x01, 0x01, true, ctx)
-    @test r isa HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}
-    @test (r.method, r.target, r.host, r.content_length, r.proto_major, r.proto_minor, r.close) ==
-          ("POST", "/x", "host.example", 2, 0x01, 0x01, true)
-    @test r.headers === h && r.trailers === t && r.body === body
-    @test HTTP.get_request_context(r) === ctx
-end
-
-@testset "Request struct still exposes the fields we read" begin
-    flds = fieldnames(HTTP.Request)
-    @test :proto_major    in flds
-    @test :proto_minor    in flds
-    @test :context        in flds
-    # Set by `_transport_request` as the body length: -1 chunked, 0 none, >0 fixed.
-    @test :content_length in flds
-end
-
-
-@testset "body type hierarchy still present" begin
-    @test isdefined(HTTP, :EmptyBody)
-    @test isdefined(HTTP, :BytesBody)
-    @test :data in fieldnames(HTTP.BytesBody)
-    # `next_index` and `closed` are what `_check_response_body_unsent` reads to decide a body
-    # is spent (below). `_write_response_body!` must leave both alone.
-    @test :next_index in fieldnames(HTTP.BytesBody)
-    @test :closed     in fieldnames(HTTP.BytesBody)
-end
-
-@testset "Res._new_response matches HTTP's keyword constructor field for field (#446)" begin
-    # The field constructor is positional, so a reordered, added or retyped field would either
-    # fail to construct or -- worse -- land a value in the wrong slot. Pin the layout exactly.
-    @test fieldnames(HTTP.Response) == (:status, :reason, :headers, :trailers, :body,
-        :content_length, :proto_major, :proto_minor, :close, :request, :request_url,
-        :previous, :redirect_count)
-    @test fieldtypes(HTTP.Response{String})[[1, 2, 3, 4, 6, 7, 8, 9, 13]] ==
-        (Int, String, HTTP.Headers, HTTP.Headers, Int64, UInt8, UInt8, Bool, Int)
-
-    # The keyword form is the oracle: whatever HTTP stores for these bodies, the helper must too.
-    # A field HTTP starts defaulting differently (say, `content_length` for a String) fails here.
-    for body in ("héllo", Vector{UInt8}("bytes"), "")
-        h = HTTP.Headers(1)
-        push!(h, "Content-Type" => "text/plain")
-        ours = Nitro.Core.Res._new_response(201, h, body)
-        theirs = HTTP.Response(201; headers = copy(h), body = body)
-        @test typeof(ours) == typeof(theirs)
-        for f in fieldnames(HTTP.Response)
-            a, b = getfield(ours, f), getfield(theirs, f)
-            if a isa HTTP.Headers
-                @test a.entries == b.entries
-            else
-                @test isequal(a, b)
-            end
-        end
-        # The response owns its trailers: never a collection shared with anything else.
-        @test ours.trailers !== Nitro.Core.Res._new_response(201, HTTP.Headers(), body).trailers
-    end
-    @test_throws ArgumentError Nitro.Core.Res._new_response(-1, HTTP.Headers(), "")
-end
-
-@testset "a header name is stored, and so sent, as spelled (HTTP 2.8)" begin
-    # 2.0 through 2.7 rewrote every name into `Content-Type` form on insertion, so the rate
-    # limiter's `setheader(resp, "X-RateLimit-Limit" => …)` (src/middleware/rate_limiter.jl) went
-    # out as `X-Ratelimit-Limit`. HTTP.jl #1377 (2.8.0) stores the name as given and HTTP/1
-    # serializes it that way, which is the wire change the ~2.8 upgrade entry documents. Nitro
-    # never depended on either spelling -- every header walk in src/ compares case-insensitively --
-    # so this pins the observable half: a release that re-canonicalized would fail here instead of
-    # silently changing what clients receive.
-    resp = HTTP.Response(200)
-    HTTP.setheader(resp, "X-RateLimit-Limit" => "10")
-    @test first(only(resp.headers)) == "X-RateLimit-Limit"
-    # Lookup stays case-insensitive in every spelling (as it was before 2.8 for any name that went
-    # through HTTP's insertion API, which canonicalized it).
-    @test HTTP.header(resp, "x-ratelimit-limit") == "10"
-    @test HTTP.header(resp, "X-RATELIMIT-LIMIT") == "10"
-    # A second set in another spelling replaces the entry rather than adding a twin -- and the
-    # LATEST writer's spelling wins. That is load-bearing: `Res` applies caller headers through
-    # `setheader`, so a caller's `"content-type"` rewrites Nitro's `Content-Type` on the wire.
-    HTTP.setheader(resp, "x-ratelimit-limit" => "20")
-    @test length(resp.headers) == 1 && HTTP.header(resp, "X-RateLimit-Limit") == "20"
-    @test first(only(resp.headers)) == "x-ratelimit-limit"
-end
-
-@testset "reading BytesBody.data does not spend the body (HTTP 2.7 pre-send check)" begin
-    # HTTP 2.7.0 (#1364) added `_check_response_body_unsent`, called from `write_response!`
-    # before the response head goes out. It answers **500** for a `BytesBody`/`CallbackBody`
-    # already sent or closed. Nitro's whole non-consuming write path
-    # (`src/core/transport.jl::_write_response_body!`) depends on `BytesBody.data` being
-    # readable without tripping that check, because a shared `BytesBody` response — every
-    # `Res._servecontent` response behind `staticfiles` and `Res.file` is one — hands the SAME
-    # object to the writer repeatedly.
-    #
-    # Since HTTP 2.8.0 the `BytesBody` docstring documents this: `data` is "the public `data`
-    # field", which a read-only consumer "may borrow … without advancing the cursor". (Before
-    # 2.8, #1364 said only that it "isn't explicitly restricted".) But `BytesBody` is not
-    # declared `public`, so a docstring is all the guarantee there is — pin the mechanism rather
-    # than trusting the prose.
-    @test isdefined(HTTP, :_check_response_body_unsent)
-
-    # Since #1364 a String or Vector{UInt8} body is stored AS-IS — `HTTP.Response(200, "x")`
-    # no longer wraps it in a `BytesBody` at all, which is why `_write_response_body!` carries
-    # an `AbstractString`/`AbstractVector{UInt8}` method alongside the `BytesBody` one. Pin
-    # that, then build the `BytesBody` explicitly: `Res._servecontent` returns one for a byte
-    # source, so it is still the cursor-bearing shape the static mounts hand to the writer.
-    @test HTTP.Response(200, "abc").body isa AbstractString
-    @test HTTP.Response(200, Vector{UInt8}("abc")).body isa AbstractVector{UInt8}
-
-    body = HTTP.BytesBody(Vector{UInt8}("shared-body"))
-    resp = HTTP.Response(200, body)
-    @test resp.body isa HTTP.BytesBody
-    before_index, before_closed = body.next_index, body.closed
-
-    # Exactly what the loop's write does with a `BytesBody` (`.data`, never the cursor).
-    buf = IOBuffer()
-    for _ in 1:3
-        isempty(body.data) || write(buf, body.data)
-    end
-
-    @test body.next_index == before_index   # cursor untouched
-    @test body.closed     == before_closed  # never closed
-    @test String(take!(buf)) == "shared-body"^3
-    @test HTTP._check_response_body_unsent(resp) === nothing  # still sendable after 3 writes
-end
-
-@testset "Nitro's bodyless-status rule is HTTP's (src/core/h1write.jl `_h1_body_allowed`, #671)" begin
-    # The loop never writes or drains a body for a status RFC 9110 gives no content (1xx, 204, 304):
-    # draining one of those, an open-ended body would pin the request, connection and producer tasks
-    # (#160). The rule is ported from HTTP.jl, the differential's oracle, and held to it here (until
-    # #1021 step 9 the same check pinned `_status_allows_body`, the HTTP.jl-era transport's copy).
-    @test isdefined(HTTP, :_body_allowed_for_status)
-    # Past 100..599 too: `Res.sse(; status::Int)` takes any `Int`, and both rules answer there.
-    @test all(s -> Nitro.Core._h1_body_allowed(s) == HTTP._body_allowed_for_status(s), 0:999)
-end
+# None of these are part of Reseau's public, SemVer-guaranteed API, so a 1.x bump can rename or
+# remove them WITHOUT a breaking-version signal. The compat pin (`Reseau = "~1.7"`) caps that
+# exposure to 1.7 patch releases; this testset is the canary — if an upgrade moves the ground, it
+# fails HERE, loud and naming the missing symbol, instead of deep inside request handling.
 
 @testset "the WebSocket Origin rule's Reseau helpers (src/core/transport.jl `_origin_allowed_default`, #1049 step 2)" begin
     # The Origin rule is Nitro's since #1049 step 2 (held to HTTP.jl's by
@@ -411,29 +224,6 @@ end
     end
 end
 
-@testset "HTTP owns getproperty(::Request, ::Symbol), and Nitro does not (#151)" begin
-    # Nitro used to `@eval` a SAME-SIGNATURE `Base.getproperty(::HTTP.Request, ::Symbol)`
-    # from `Core.__init__`, which REPLACED HTTP's own method for the whole process. #151
-    # deleted it. This testset is the regression guard for that deletion: it pins that the
-    # surviving method is HTTP's, and that the DX sugar it used to add is really gone.
-    gp = only(methods(Base.getproperty, (HTTP.Request, Symbol)))
-    @test gp.module !== Nitro.Core
-    @test parentmodule(gp.module) === HTTP || gp.module === HTTP
-
-    req = HTTP.Request("GET", "/")
-    # `:version` is HTTP's own derivation from the proto fields …
-    @test req.version == VersionNumber(Int(getfield(req, :proto_major)), Int(getfield(req, :proto_minor)))
-    @test req.version isa VersionNumber
-    # … `:context` is dict-like (src/requeststate.jl's `_state` does `get(ctx, STATE_KEY, nothing)`) …
-    @test Base.get(req.context, :__contract_probe__, :sentinel) === :sentinel
-    # … and an unknown symbol falls through to the real field.
-    @test req.method == "GET"
-
-    # The shorthands are gone: every one now raises rather than silently resolving.
-    for sym in (:params, :query, :json, :form, :input, :data, :files, :post, :session, :user, :ip)
-        @test_throws FieldError getproperty(req, sym)
-    end
-end
 
 end
 

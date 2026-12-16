@@ -1053,8 +1053,8 @@ end
 end
 
 @testset "_is_streaming_body tells a cursor from a buffer" begin
-    @test !Nitro.Core._is_streaming_body(HTTP.BytesBody(UInt8[1, 2]))
-    @test !Nitro.Core._is_streaming_body(HTTP.EmptyBody())
+    @test !Nitro.Core._is_streaming_body(Nitro.Core.Messages.RangeBody(view(UInt8[1, 2], 1:2)))
+    @test !Nitro.Core._is_streaming_body(Nitro.Core.Messages.EmptyBody())
     @test !Nitro.Core._is_streaming_body(UInt8[1, 2])
     @test !Nitro.Core._is_streaming_body("text")
     events = Nitro.Res.sse().body
@@ -1072,18 +1072,18 @@ end
     finally
         close(sse.body)
     end
-    @test !Nitro.Core._releases_slot_early(HTTP.Response(200, "buffered"))
+    @test !Nitro.Core._releases_slot_early(Response(200, "buffered"))
     # A streamed file is a cursor with a Content-Length. Since #377 it is written live, one chunk
     # at a time, but it still keeps its slot until the last chunk is on the wire: a download is
     # bounded work, and the slot is what bounds how many open descriptors downloads can hold.
     path_ = tempname()
     write(path_, rand(UInt8, 1024))
-    streamed = Nitro.Res.file(HTTP.Request("GET", "/f"), path_; stream = true)
+    streamed = Nitro.Res.file(Request("GET", "/f"), path_; stream = true)
     try
         @test Nitro.Core._is_streaming_body(streamed.body)
         @test !Nitro.Core._releases_slot_early(streamed)
     finally
-        Nitro.Core._release_response_body!(streamed.body)
+        Nitro.Core._release_response_body!(streamed)
         rm(path_; force = true)
     end
 end
@@ -1112,7 +1112,7 @@ function _capacity_context(entered::Threads.Atomic{Bool}, release::Base.Event;
         # for it pays. `big_entered` says the handler — and so the slot — has been reached.
         path("/big", function(req)
             big_entered[] = true
-            return HTTP.Response(200, fill(UInt8('x'), 48 * 1024 * 1024))
+            return Response(200, fill(UInt8('x'), 48 * 1024 * 1024))
         end; method = "GET"),
         path("/park", function(req)
             entered[] = true
@@ -1583,8 +1583,10 @@ end
     ws_entered, entered, release = Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false), Base.Event()
     ctx = _ws_capacity_context(ws_entered, entered, release)
     port = get_free_port()
-    rebuild = handle -> req -> handle(HTTP.Request(req.method, req.target; headers = req.headers,
-        body = HTTP.EmptyBody(), context = HTTP.get_request_context(req)))
+    # The same request with no body, keeping its state (the field constructor, #1049 step 5b; HTTP.jl's
+    # `context` keyword until then).
+    rebuild = handle -> req -> handle(Request(req.method, req.target, req.headers, req.trailers,
+        Nitro.Core.Types.EMPTY_BODY, req.host, req.proto_major, req.proto_minor, req.close, req.state))
     _serve(ctx, port; max_concurrent_requests = 1, max_upgraded_connections = 2,
            middleware = [rebuild])
     sock = nothing

@@ -1,5 +1,22 @@
 # Requests And Extractors
 
+## The Message Types
+
+`Request`, `Response` and `Headers` are Nitro's own types (#1049), each one concrete type. A
+handler takes a `Request` and returns a `Response`, usually built with `Res`; a middleware gets a
+`Response` back from the layer inside it and returns a new one, never the same one changed.
+HTTP.jl's types of the same names are not Nitro's: a handler typed `HTTP.Request` is refused at
+registration. When an application also uses HTTP.jl's client, it writes `import HTTP`, not
+`using HTTP`: both packages export `Cookie` and `Form`, bound to different things.
+
+```@docs
+Request
+Response
+Headers
+Nitro.body_read!
+Nitro.body_close!
+```
+
 ## Request Accessors
 
 Handlers read the request through exported accessor functions — there is no `req.<property>`
@@ -30,9 +47,9 @@ what they document and a handler's use of them is a static call. A custom authen
 middleware attaches the identity it verified with `setuser!(req, user)`, which the guards read;
 `keep_session!(req)` asks `SessionMiddleware` to save a session nothing changed.
 
-Each accessor reads a field of the request's state, one typed value per request (#1049). Nitro
-does not read `req.context`, HTTP.jl's metadata `Dict`, any more: a value written to
-`req.context[:user]` reaches neither `getuser` nor a guard.
+Each accessor reads a field of the request's state, one typed value per request (#1049).
+`Nitro.Request` is Nitro's own type and has no `context` (HTTP.jl's metadata `Dict`): keep your own
+per-request values in `Nitro.extensions(req)`, and attach an identity with `setuser!`.
 
 `queryparams`, also exported, is URIs.jl's `queryparams` (the same function HTTP.jl re-exports):
 on a query string it parses with no caching. Nitro adds a method for a request, which returns the
@@ -136,7 +153,7 @@ cancel_requested(::Nitro.CancelToken)
 
 The bare `text`, `json`, `binary`, `formdata` and `multipart` are the *body parsers* the accessors
 above are built on: they re-read and re-parse on every call, take keyword arguments, and also
-accept an `HTTP.Response`. Reach for the `get*` accessor in a handler and the parser when you need
+accept a `Response`. Reach for the `get*` accessor in a handler and the parser when you need
 a one-off parse with options. They are not response builders; those live in [`Res`](@ref).
 
 ```@docs

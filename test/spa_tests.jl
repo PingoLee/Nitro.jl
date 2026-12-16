@@ -16,8 +16,8 @@ function bodystr(r)
     b = r.body
     b isa AbstractString        && return String(b)
     b isa AbstractVector{UInt8} && return String(copy(b))
-    b isa HTTP.BytesBody        && return String(copy(b.data))
-    return ""   # HTTP.EmptyBody -- what a bare `Response(404)` carries
+    b isa Nitro.Core.Messages.RangeBody && return String(copy(b.data))
+    return ""   # `EmptyBody` -- what a bare `Response(404)` carries
 end
 
 @testset "SPA History Mode Tests" begin
@@ -49,28 +49,28 @@ end
 
         try
             # 1. Existing file request should return the exact file
-            r_js = internalrequest(HTTP.Request("GET", "/app/assets/app.js"))
+            r_js = internalrequest(Request("GET", "/app/assets/app.js"))
             @test r_js.status == 200
             @test bodystr(r_js) == "console.log('App loaded');"
             
             # 2. Existing index.html
-            r_idx = internalrequest(HTTP.Request("GET", "/app/index.html"))
+            r_idx = internalrequest(Request("GET", "/app/index.html"))
             @test r_idx.status == 200
             @test bodystr(r_idx) == "<h1>SPA Index</h1>"
             
             # 3. Requesting a non-existent file inside the SPA mount (e.g., deep linking /app/users/123)
             # This should FALL BACK to index.html
-            r_fallback = internalrequest(HTTP.Request("GET", "/app/users/123"))
+            r_fallback = internalrequest(Request("GET", "/app/users/123"))
             @test r_fallback.status == 200
             @test bodystr(r_fallback) == "<h1>SPA Index</h1>"
             
             # 4. Another random deep link
-            r_fallback_2 = internalrequest(HTTP.Request("GET", "/app/login"))
+            r_fallback_2 = internalrequest(Request("GET", "/app/login"))
             @test r_fallback_2.status == 200
             @test bodystr(r_fallback_2) == "<h1>SPA Index</h1>"
 
             # 5. Check missing file outside of mount (should 404 naturally)
-            r_outside = internalrequest(HTTP.Request("GET", "/other/path"))
+            r_outside = internalrequest(Request("GET", "/other/path"))
             @test r_outside.status == 404
             
         finally
@@ -94,11 +94,11 @@ end
 
         try
             # script is served
-            r_script = internalrequest(HTTP.Request("GET", "/empty/script.js"))
+            r_script = internalrequest(Request("GET", "/empty/script.js"))
             @test r_script.status == 200
             
             # fallback does NOT happen (should 404 because no index.html exists to fallback to)
-            r_missing = internalrequest(HTTP.Request("GET", "/empty/missing"))
+            r_missing = internalrequest(Request("GET", "/empty/missing"))
             @test r_missing.status == 404
         finally
             terminate()
@@ -126,7 +126,7 @@ end
 
             # ...and it really is registered: only the fallback can answer this, and it must serve
             # the bytes of the file the mount decided on, not of a path derived alongside it.
-            @test String(internalrequest(HTTP.Request("GET", "/app/deep/link")).body) ==
+            @test String(internalrequest(Request("GET", "/app/deep/link")).body) ==
                   read(index_path, String)
         finally
             resetstate()
@@ -143,11 +143,11 @@ end
             try
                 spafiles(test_dir, mountdir)
 
-                @test internalrequest(HTTP.Request("GET", "/assets/app.js")).status == 200
-                @test String(internalrequest(HTTP.Request("GET", "/index.html")).body) == "<h1>SPA Index</h1>"
-                @test String(internalrequest(HTTP.Request("GET", "/")).body) == "<h1>SPA Index</h1>"
+                @test internalrequest(Request("GET", "/assets/app.js")).status == 200
+                @test String(internalrequest(Request("GET", "/index.html")).body) == "<h1>SPA Index</h1>"
+                @test String(internalrequest(Request("GET", "/")).body) == "<h1>SPA Index</h1>"
                 # The deep link can only resolve through the registered fallback.
-                @test String(internalrequest(HTTP.Request("GET", "/users/123")).body) == "<h1>SPA Index</h1>"
+                @test String(internalrequest(Request("GET", "/users/123")).body) == "<h1>SPA Index</h1>"
             finally
                 resetstate()
             end
@@ -163,11 +163,11 @@ end
             try
                 spafiles(test_dir, mountdir)
 
-                @test internalrequest(HTTP.Request("GET", "/app/assets/app.js")).status == 200
-                @test String(internalrequest(HTTP.Request("GET", "/app")).body) == "<h1>SPA Index</h1>"
+                @test internalrequest(Request("GET", "/app/assets/app.js")).status == 200
+                @test String(internalrequest(Request("GET", "/app")).body) == "<h1>SPA Index</h1>"
                 # Only the registered fallback can answer this.
-                @test String(internalrequest(HTTP.Request("GET", "/app/users/123")).body) == "<h1>SPA Index</h1>"
-                @test internalrequest(HTTP.Request("GET", "/elsewhere")).status == 404
+                @test String(internalrequest(Request("GET", "/app/users/123")).body) == "<h1>SPA Index</h1>"
+                @test internalrequest(Request("GET", "/elsewhere")).status == 404
             finally
                 resetstate()
             end

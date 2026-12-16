@@ -12,7 +12,6 @@ reusable-package checklist in the *Extension Points* tutorial:
 """
 module AuthKit
 
-using HTTP
 using Nitro
 using Random: RandomDevice
 
@@ -146,7 +145,7 @@ end
 new_jti() = bytes2hex(rand(RandomDevice(), UInt8, 16))
 
 function login(config::AuthConfig)
-    return function (req::HTTP.Request, body::Json{Credentials})
+    return function (req::Request, body::Json{Credentials})
         credentials = body.payload
         account = config.find_by_username(credentials.username)
         # `nothing` for an unknown user still hashes once, so a wrong username takes as long
@@ -162,13 +161,13 @@ function login(config::AuthConfig)
 end
 
 function logout(config::AuthConfig)
-    return function (req::HTTP.Request, claims::Claims{TokenClaims})
+    return function (req::Request, claims::Claims{TokenClaims})
         revoke!(config.revoked, claims.payload.jti, claims.payload.exp)
         return Res.status(204)
     end
 end
 
-me(req::HTTP.Request) = Res.json(getuser(req))
+me(req::Request) = Res.json(getuser(req))
 
 """
     routes(config::AuthConfig; prefix = "/auth", namespace = "auth") -> Vector{RouteDefinition}

@@ -146,7 +146,7 @@ function start_idle_side()
     else
         handler = HTTP.streamhandler(function (req)
             Threads.atomic_add!(HELD, 1)
-            return HTTP.Response(200, "ok")
+            return Response(200, "ok")
         end)
         return HTTP.listen!(handler, "127.0.0.1", IDLE_PORT;
                             idle_timeout = DEADLINE_S, read_header_timeout = DEADLINE_S)

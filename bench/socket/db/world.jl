@@ -166,14 +166,14 @@ function db_routes!(app)
 end
 
 # bare_*: the same dispatch from the raw target.
-function db_bare(target::AbstractString)::Union{Nothing, HTTP.Response}
+function db_bare(target::AbstractString)::Union{Nothing, Response}
     uri = HTTP.URIs.URI(target)
     p = uri.path
     p in ("/db", "/queries", "/updates", "/db_wait") || return nothing
     query = HTTP.URIs.queryparams(uri)
     status, body = db_dispatch(p, k -> get(query, k, nothing))::Tuple{Int, String}
-    return status == 200 ? HTTP.Response(200, ["Content-Type" => "application/json"], body) :
-                           HTTP.Response(status, body)
+    return status == 200 ? Response(200, ["Content-Type" => "application/json"], body) :
+                           Response(status, body)
 end
 
 db_describe()

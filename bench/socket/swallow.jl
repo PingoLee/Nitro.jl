@@ -68,17 +68,17 @@ function run_server()
     port = parse(Int, ENV["PORT"])
     release = ENV["RELEASE_FILE"]
     Nitro.urlpatterns("",
-        Nitro.path("/echo", function(req::HTTP.Request)
+        Nitro.path("/echo", function(req::Request)
             return Dict("n" => length(Nitro.binary(req)))
         end, methods = ["POST"]),
-        Nitro.path("/hold", function(req::HTTP.Request)
+        Nitro.path("/hold", function(req::Request)
             while !isfile(release)
                 sleep(0.01)
             end
             rm(release; force = true)
             return "held"
         end),
-        Nitro.path("/ping", function(req::HTTP.Request)
+        Nitro.path("/ping", function(req::Request)
             return "pong"
         end),
     )

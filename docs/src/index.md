@@ -23,12 +23,11 @@ The public API documented here is:
 ## Minimal Example
 
 ```julia
-using HTTP
 using Nitro
 
 const app = App(mod = @__MODULE__)
 
-function greet(req::HTTP.Request)
+function greet(req::Request)
     return Res.json(Dict("message" => "hello world"))
 end
 
@@ -42,21 +41,20 @@ serve(app)
 ## Centralized Routing
 
 ```julia
-using HTTP
 using Nitro
 using UUIDs
 
 const app = App(mod = @__MODULE__)
 
-function list_users(req::HTTP.Request)
+function list_users(req::Request)
     return Res.json(Dict("users" => ["alice", "bob"]))
 end
 
-function get_user(req::HTTP.Request, id::Int)
+function get_user(req::Request, id::Int)
     return Res.json(Dict("id" => id))
 end
 
-function get_key(req::HTTP.Request, key::UUID)
+function get_key(req::Request, key::UUID)
     return Res.json(Dict("key" => string(key)))
 end
 
@@ -101,16 +99,15 @@ serve(app)
 
 ## Request Accessors
 
-Nitro reads an `HTTP.Request` through exported accessor functions. Each parses once per request
+Nitro reads a `Request` through exported accessor functions. Each parses once per request
 and caches the result, so calling one twice is free and both calls return the same object:
 
 ```julia
-using HTTP
 using Nitro
 
 const app = App(mod = @__MODULE__)
 
-function inspect_request(req::HTTP.Request, id::Int)
+function inspect_request(req::Request, id::Int)
     return Res.json(Dict(
         "id" => id,
         "params" => getparams(req),
@@ -130,7 +127,7 @@ urlpatterns(app, "",
 serve(app)
 ```
 
-For direct handler access, use `getjson(req)`, `getform(req)`, and `payload(req)`. `LazyRequest` remains useful for extractors, but ordinary handlers should usually stay on plain `HTTP.Request`.
+For direct handler access, use `getjson(req)`, `getform(req)`, and `payload(req)`. `LazyRequest` remains useful for extractors, but ordinary handlers should usually stay on plain `Request`.
 
 ### Genie Migration Notes
 
@@ -147,7 +144,6 @@ Use extractors when you need typed validation instead of a merged dictionary.
 Keep config in the application layer and pass it into Nitro at startup.
 
 ```julia
-using HTTP
 using Nitro
 
 const app = App(mod = @__MODULE__)
@@ -157,7 +153,7 @@ struct AppConfig
     environment::String
 end
 
-function config_handler(req::HTTP.Request, ctx::Context{AppConfig})
+function config_handler(req::Request, ctx::Context{AppConfig})
     return Res.json(Dict(
         "app" => ctx.payload.app_name,
         "environment" => ctx.payload.environment,
@@ -182,17 +178,16 @@ Recommended bootstrap pattern:
 ## Session Middleware
 
 ```julia
-using HTTP
 using Nitro
 
 const app = App(mod = @__MODULE__)
 
-function login(req::HTTP.Request)
+function login(req::Request)
     getsession(req)["user_id"] = 42
     return Res.json(Dict("logged_in" => true))
 end
 
-function profile(req::HTTP.Request)
+function profile(req::Request)
     session = getsession(req)
     user_id = isnothing(session) ? nothing : get(session, "user_id", nothing)
     if isnothing(user_id)

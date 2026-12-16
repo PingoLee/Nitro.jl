@@ -61,7 +61,7 @@ end
             catch err
                 err
             end
-            @test !(outcome isa HTTP.Response)
+            @test !(outcome isa Response)
             # ...and fails on the wire, not because a keyword above stopped being accepted.
             @test !(outcome isa ArgumentError || outcome isa MethodError)
         finally

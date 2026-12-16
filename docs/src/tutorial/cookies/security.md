@@ -127,7 +127,7 @@ that long with no way to recall it. Nitro speaks plain HTTP behind a proxy and c
 whether TLS terminated upstream, so enable it only when you know it did.
 
 !!! warning "Do not hand-roll this by mutating the response"
-    A middleware that calls `HTTP.setheader(response, ...)` on the response an inner layer
+    A middleware that calls `Nitro.setheader!(response, ...)` on the response an inner layer
     returned is a bug, even though it appears to work. That response may be a shared module-level
     `const` — Nitro's auth rejections are exactly that — and Nitro serves every request on its own
     thread, so mutating it in place both leaks headers across requests and races. Build a new

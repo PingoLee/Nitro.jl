@@ -27,20 +27,20 @@ import Nitro: App, path, text
 #      not yet, and a request must wait for the entry rather than run the chain without it.
 
 key = genkey("GET", "/warm")
-tagged(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(req))))
+tagged(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
 
 # `global_mw` is `nothing` or one pass-through global layer, so each straddle runs on both
 # pipeline shapes, which cached differently before #255.
 for (label, global_mw) in (("no global middleware", nothing),
-                           ("with global middleware (#255)", h -> (req::HTTP.Request -> h(req))))
+                           ("with global middleware (#255)", h -> (req::Request -> h(req))))
     @testset "$label: a request inside a registration's fold runs the old chain, whole" begin
         ctx = App()
         Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-            path("/warm", (req::HTTP.Request) -> Res.send("handler"), middleware = [tagged("v1")]),
+            path("/warm", (req::Request) -> Res.send("handler"), middleware = [tagged("v1")]),
         ])
         mw = isnothing(global_mw) ? [] : [global_mw]
         pipeline = Nitro.Core.setupmiddleware(ctx; middleware = mw, catch_errors = false)
-        @test text(pipeline(HTTP.Request("GET", "/warm"))) == "v1|handler"
+        @test text(pipeline(Request("GET", "/warm"))) == "v1|handler"
 
         # The v2 factory serves requests while registration is folding v2: neither table has moved
         # yet, so each is a v1 request from start to end. Through the warm pipeline (a cache hit)
@@ -50,19 +50,19 @@ for (label, global_mw) in (("no global middleware", nothing),
         v2_folds = Ref(0)
         v2 = function (handler)
             v2_folds[] += 1
-            inside[] = text(pipeline(HTTP.Request("GET", "/warm")))
-            inside_cold[] = text(cold(HTTP.Request("GET", "/warm")))
+            inside[] = text(pipeline(Request("GET", "/warm")))
+            inside_cold[] = text(cold(Request("GET", "/warm")))
             return tagged("v2")(handler)
         end
         Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-            path("/warm", (req::HTTP.Request) -> Res.send("handler"), middleware = [v2]),
+            path("/warm", (req::Request) -> Res.send("handler"), middleware = [v2]),
         ])
         @test inside[] == "v1|handler"
         @test inside_cold[] == "v1|handler"
 
         # Once registration returns, every request runs v2, from this pipeline's cache or not.
         for _ in 1:3
-            @test text(pipeline(HTTP.Request("GET", "/warm"))) == "v2|handler"
+            @test text(pipeline(Request("GET", "/warm"))) == "v2|handler"
         end
         @test v2_folds[] == 1                  # folded once, at registration, never per request
     end
@@ -70,7 +70,7 @@ for (label, global_mw) in (("no global middleware", nothing),
     @testset "$label: a request between the two publishes waits for the entry" begin
         ctx = App()
         Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-            path("/warm", (req::HTTP.Request) -> Res.send("handler"), middleware = [tagged("v1")]),
+            path("/warm", (req::Request) -> Res.send("handler"), middleware = [tagged("v1")]),
         ])
         mw = isnothing(global_mw) ? [] : [global_mw]
         # A cold pipeline, so the request has to look its chain up rather than take a cached one.
@@ -82,7 +82,7 @@ for (label, global_mw) in (("no global middleware", nothing),
         v2_chain = RouteEndpoint(Nitro.Core.RouterHOF.buildmiddleware(v2_entry,
                                      Nitro.Core.Types.RouteNext(ctx.service.router)))
         lock(ctx.service.route_chains_lock)
-        req = HTTP.Request("GET", "/warm")
+        req = Request("GET", "/warm")
         local served
         try
             publish!(ctx.service.route_chains, key, RouteChainRecord(v2_entry, v2_chain))
@@ -108,12 +108,12 @@ end
     # The first version of the lookup retried forever on that; it is refused with a 500 now.
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/warm", (req::HTTP.Request) -> Res.send("handler"), middleware = [tagged("v1")]),
+        path("/warm", (req::Request) -> Res.send("handler"), middleware = [tagged("v1")]),
     ])
     publish!(ctx.service.custommiddleware, key, (nothing, Function[tagged("raw")]))
     pipeline = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
     served = @async Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-        pipeline(HTTP.Request("GET", "/warm"))
+        pipeline(Request("GET", "/warm"))
     end
     @test timedwait(() -> istaskdone(served), 30.0) === :ok
     @test fetch(served).status == 500
@@ -124,12 +124,12 @@ end
     builds = Ref(0)
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/quiet", (req::HTTP.Request) -> Res.send("ok"),
-             middleware = [handler -> (builds[] += 1; req::HTTP.Request -> handler(req))]),
+        path("/quiet", (req::Request) -> Res.send("ok"),
+             middleware = [handler -> (builds[] += 1; req::Request -> handler(req))]),
     ])
     quiet = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
     for _ in 1:3
-        @test text(quiet(HTTP.Request("GET", "/quiet"))) == "ok"
+        @test text(quiet(Request("GET", "/quiet"))) == "ok"
     end
     @test builds[] == 1
 end

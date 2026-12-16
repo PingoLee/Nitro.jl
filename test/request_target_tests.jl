@@ -81,8 +81,8 @@ using Nitro
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/admin/users", req -> "ADMIN DATA"), path("/", req -> "ROOT"))
-gate = handle -> req -> startswith(req.target, "/admin") ? HTTP.Response(403) : handle(req)
-status(t) = internalrequest(app, HTTP.Request("GET", t); middleware = [gate]).status
+gate = handle -> req -> startswith(req.target, "/admin") ? Response(403) : handle(req)
+status(t) = internalrequest(app, Request("GET", t); middleware = [gate]).status
 
 # The issue's reproduction. Before the fix the three bypasses answered 200 with ADMIN DATA.
 @test status("/admin/users") == 403
@@ -94,12 +94,12 @@ status(t) = internalrequest(app, HTTP.Request("GET", t); middleware = [gate]).st
 # Dot segments were never a way in; since #351 they are refused outright, like `//`.
 @test status("/./admin/users") == 400
 @test status("http://x?y=/admin/users") == 200    # now the root, not /admin/users
-@test text(internalrequest(app, HTTP.Request("GET", "http://x?y=/admin/users"); middleware = [gate])) == "ROOT"
+@test text(internalrequest(app, Request("GET", "http://x?y=/admin/users"); middleware = [gate])) == "ROOT"
 
 # A refused target never reaches user middleware.
 seen = String[]
 spy = handle -> req -> (push!(seen, req.target); handle(req))
-@test internalrequest(app, HTTP.Request("GET", "//admin/users"); middleware = [spy]).status == 400
+@test internalrequest(app, Request("GET", "//admin/users"); middleware = [spy]).status == 400
 @test isempty(seen)
 end
 
@@ -111,10 +111,10 @@ using Nitro
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/admin/users", req -> "ADMIN DATA"))
 app.service.prefix[] = "/api"
-gate = handle -> req -> startswith(req.target, "/admin") ? HTTP.Response(403) : handle(req)
+gate = handle -> req -> startswith(req.target, "/admin") ? Response(403) : handle(req)
 seen = String[]
 spy = handle -> req -> (push!(seen, req.target); handle(req))
-req(t; mw = [gate]) = internalrequest(app, HTTP.Request("GET", t); middleware = mw)
+req(t; mw = [gate]) = internalrequest(app, Request("GET", t); middleware = mw)
 
 @test req("/api/admin/users").status == 403
 @test req("/api//admin/users").status == 400
@@ -239,8 +239,8 @@ urlpatterns(app, "",
     path("/admin/users", req -> "ADMIN DATA"),
     path("/u/{name}", (req, name::String) -> "USER $name"))
 denied = ("/files/private/", "/files/caf%C3%A9/", "/admin/", "/u/root")
-gate = handle -> req -> any(p -> startswith(req.target, p), denied) ? HTTP.Response(403) : handle(req)
-r(t) = internalrequest(app, HTTP.Request("GET", t); middleware = [gate])
+gate = handle -> req -> any(p -> startswith(req.target, p), denied) ? Response(403) : handle(req)
+r(t) = internalrequest(app, Request("GET", t); middleware = [gate])
 
 # The issue's reproduction, and the spellings the review of it found: before the fix every
 # `200` here served the protected body.
@@ -265,7 +265,7 @@ end
 @test Nitro.json(r("/files/%ZZ.txt"))["message"] == "400: Bad Request"
 seen = String[]
 spy = handle -> req -> (push!(seen, req.target); handle(req))
-internalrequest(app, HTTP.Request("GET", "/files/%ZZ.txt"); middleware = [spy])
+internalrequest(app, Request("GET", "/files/%ZZ.txt"); middleware = [spy])
 @test isempty(seen)
 
 # Not a mount that simply serves nothing: an ungated file answers, by any spelling.
@@ -275,7 +275,7 @@ internalrequest(app, HTTP.Request("GET", "/files/%ZZ.txt"); middleware = [spy])
 
 # Middleware sees the canonical target, and the query as sent.
 empty!(seen)
-internalrequest(app, HTTP.Request("GET", "/files/p%75blic.txt?v=%70"); middleware = [spy])
+internalrequest(app, Request("GET", "/files/p%75blic.txt?v=%70"); middleware = [spy])
 @test seen == ["/files/public.txt?v=%70"]
 end
 
@@ -290,7 +290,7 @@ urlpatterns(app, "",
     path("/caf%c3%a9", req -> "CAFE"),
     path("/raw/café", req -> "RAW"),
     path("/x/{id}/%2F", (req, id::String) -> "ID $id"))
-get_(t) = internalrequest(app, HTTP.Request("GET", t))
+get_(t) = internalrequest(app, Request("GET", t))
 
 for t in ("/a~b", "/a%7Eb", "/a%7eb")
     @test text(get_(t)) == "TILDE"
@@ -307,8 +307,8 @@ end
 # A pattern segment is not touched.
 papp = App(mod = @__MODULE__)
 urlpatterns(papp, "", path("/p/{id}/**", (req, id::String) -> "P $id"))
-@test text(internalrequest(papp, HTTP.Request("GET", "/p/7/x"))) == "P 7"
-@test text(internalrequest(papp, HTTP.Request("GET", "/p/%37/x"))) == "P 7"
+@test text(internalrequest(papp, Request("GET", "/p/7/x"))) == "P 7"
+@test text(internalrequest(papp, Request("GET", "/p/%37/x"))) == "P 7"
 
 # A mount prefix and a serve prefix are canonicalized the same way.
 @test Nitro.Core.Util.mount_segments("my%7estatic/caf%c3%a9") == ["my~static", "caf%C3%A9"]
@@ -327,7 +327,7 @@ using Test
 using HTTP
 using Nitro
 
-deny = handle -> req -> HTTP.Response(403)
+deny = handle -> req -> Response(403)
 ok = req -> "HANDLER RAN"
 
 app = App(mod = @__MODULE__)
@@ -343,7 +343,7 @@ Nitro.Core.register(app, "GET", guarded("/caf%c3%a9"), ok)
 for t in ("/caf%C3%A9", "/caf%c3%a9", "/café", "/raw/caf%C3%A9", "/raw/café",
           "/a~b", "/a%7Eb", "/a%7eb", "/plain", "/pl%61in",
           "/r~/caf%C3%A9", "/r%7E/café")
-    res = internalrequest(app, HTTP.Request("GET", t))
+    res = internalrequest(app, Request("GET", t))
     @test res.status == 403
     @test !occursin("HANDLER RAN", text(res))
 end
@@ -357,7 +357,7 @@ using Sockets
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/admin/users", req -> "ADMIN DATA"))
-gate = handle -> req -> startswith(req.target, "/admin") ? HTTP.Response(403) : handle(req)
+gate = handle -> req -> startswith(req.target, "/admin") ? Response(403) : handle(req)
 
 port = get_free_port()
 serve(app; middleware = [gate], port, host = HOST, async = true, show_errors = false,

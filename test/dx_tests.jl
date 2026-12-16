@@ -72,9 +72,9 @@ const TEST_FILE_PATH = joinpath(@__DIR__, "content", "test.txt")
         @test any(h -> h[1] == "Cache-Control" && h[2] == "no-store", custom_redirect.headers)
     end
 
-    @testset "HTTP.Request Convenience Properties" begin
+    @testset "Request Convenience Properties" begin
         # Create a mock request with injected context
-        req = HTTP.Request("GET", "/test")
+        req = Request("GET", "/test")
         
         # Test fallback to standard properties
         @test req.method == "GET"
@@ -90,7 +90,7 @@ const TEST_FILE_PATH = joinpath(@__DIR__, "content", "test.txt")
         @test getip(req) == IPv4("127.0.0.1")
         
         # Test empty context
-        req_empty = HTTP.Request("GET", "/empty")
+        req_empty = Request("GET", "/empty")
         @test isnothing(getsession(req_empty))
         @test isnothing(getip(req_empty))
     end

@@ -9,7 +9,7 @@ using Nitro.Core.Types: MemoryStore
 # headers (echoed Origin, `Set-Cookie`) to every other request that returns it. It is
 # also an unsynchronized data race under Nitro's multithreaded serve.
 # See docs/design/response-body-lifecycle.md and `own_response_headers`.
-const SHARED = HTTP.Response(401, "shared-const-body")
+const SHARED = Response(401, "shared-const-body")
 
 count_header(resp, name) = count(h -> lowercase(h.first) == lowercase(name), resp.headers)
 set_cookie_value(resp) = begin
@@ -23,7 +23,7 @@ end
 
     # Returning the same const through CORS on three requests must not pile headers onto it.
     for _ in 1:3
-        resp = wrapped(HTTP.Request("GET", "/"))
+        resp = wrapped(Request("GET", "/"))
         @test resp.status == 401
         @test resp !== SHARED                           # a fresh response was returned
         @test count_header(resp, "Access-Control-Allow-Origin") == 1   # no accumulation
@@ -42,8 +42,8 @@ end
         req -> (getsession(req)["seen"] = true; SHARED))
 
     # Two distinct new visitors (no session cookie) both get the shared 401 const back.
-    respA = wrapped(HTTP.Request("GET", "/protected"))
-    respB = wrapped(HTTP.Request("GET", "/protected"))
+    respA = wrapped(Request("GET", "/protected"))
+    respB = wrapped(Request("GET", "/protected"))
 
     @test respA.status == 401 && respB.status == 401
     @test respA !== SHARED && respB !== SHARED
@@ -54,7 +54,7 @@ end
 
     # A visitor whose session is never written is handed the const itself, untouched.
     untouched = SessionMiddleware(cookie_name="sid", max_age=3600, store=store).middleware(req -> SHARED)
-    @test untouched(HTTP.Request("GET", "/protected")) === SHARED
+    @test untouched(Request("GET", "/protected")) === SHARED
     @test isempty(SHARED.headers)
 end
 
@@ -79,8 +79,8 @@ end
         isempty(hs) ? nothing : hs[1].second
     end
 
-    respA = wrapped(HTTP.Request("GET", "/protected"))
-    respB = wrapped(HTTP.Request("GET", "/protected"))
+    respA = wrapped(Request("GET", "/protected"))
+    respB = wrapped(Request("GET", "/protected"))
 
     @test respA.status == 401 && respB.status == 401
     @test respA !== SHARED && respB !== SHARED
@@ -95,7 +95,7 @@ end
     sid_line = only(filter(h -> lowercase(h.first) == "set-cookie" && startswith(h.second, "sid="),
                            respA.headers)).second
     sid = match(r"sid=([^;]+)", sid_line).captures[1]
-    stale = HTTP.Request("GET", "/protected", ["Cookie" => "sid=$sid; __Host-csrf_token=bogus.sig"])
+    stale = Request("GET", "/protected", ["Cookie" => "sid=$sid; __Host-csrf_token=bogus.sig"])
     respC = unasked(stale)
     @test csrf_cookie(respC) !== nothing
     @test isempty(SHARED.headers)
@@ -110,12 +110,12 @@ using Nitro.Core.Types: MemoryStore
 
 # `own_response_headers`/`add_response_headers` rebuild the response so they can own a
 # fresh `headers` vector. The rebuild must carry every *other* `HTTP.Response` field
-# across — the two-arg `HTTP.Response(status, headers, body)` form would reset `reason`,
+# across — the two-arg `Response(status, headers, body)` form would reset `reason`,
 # `trailers`, the HTTP version, and `close` to their defaults. The server reads
 # `close`/version to decide connection teardown (http_server_streams.jl), so a handler
-# returning `HTTP.Response(...; close=true)` losing it through the middleware chain is a
+# returning `Response(...; close=true)` losing it through the middleware chain is a
 # real behaviour regression — not cosmetic.
-rich_response() = HTTP.Response(207;
+rich_response() = Response(207;
     body        = "rich-body",
     reason      = "Multi-Status",
     headers     = ["X-Orig" => "1"],
@@ -160,17 +160,17 @@ end
 
     # CORS routes through add_response_headers; SessionMiddleware through own_response_headers.
     cors = Cors(allowed_origins=["https://app.example.com"])(handler)
-    @test cors(HTTP.Request("GET", "/")).close == true
+    @test cors(Request("GET", "/")).close == true
 
     store = MemoryStore{String, Dict{String,Any}}()
     sess = SessionMiddleware(cookie_name="sid", max_age=3600, store=store).middleware(handler)
-    @test sess(HTTP.Request("GET", "/")).close == true
+    @test sess(Request("GET", "/")).close == true
 end
 
 @testset "a rebuild changes the headers and nothing else (#447)" begin
     rich = rich_response()
     for out in (own_response_headers(rich), add_response_headers(rich, "X-Added" => "y"))
-        for f in fieldnames(HTTP.Response)
+        for f in fieldnames(Response)
             f in (:headers, :trailers) && continue
             @test getfield(out, f) === getfield(rich, f)
         end
@@ -182,11 +182,11 @@ end
 end
 
 @testset "add_response_headers emits exactly what HTTP's normalization did (#447)" begin
-    # Before #447 every call built `HTTP.Headers(vcat(resp.headers, extra))`. That is the oracle:
+    # Before #447 every call built `Headers(vcat(resp.headers, extra))`. That is the oracle:
     # `appendheader` over everything, so adjacent duplicates fold into `a,b`, `Set-Cookie` never
     # folds, and a name that differs only in case still counts as the same name.
-    oracle(resp, extra) = HTTP.Headers(vcat(resp.headers, extra)).entries
-    base = HTTP.Response(200; headers = ["Vary" => "Origin", "Set-Cookie" => "a=1"], body = "x")
+    oracle(resp, extra) = Headers(vcat(resp.headers, extra)).entries
+    base = Response(200; headers = ["Vary" => "Origin", "Set-Cookie" => "a=1"], body = "x")
     cases = (
         "X-One" => "1",                                              # a single Pair (pipeline.jl, transport.jl)
         ["Set-Cookie" => "b=2", "Set-Cookie" => "c=3"],              # never folded
@@ -203,21 +203,22 @@ end
     untyped = Any["X-Any" => "1"]
     @test add_response_headers(base, untyped).headers.entries == oracle(base, untyped)
     # A response whose own headers hold adjacent duplicates is folded too, as before.
-    dup = HTTP.Response(200; body = "x")
+    dup = Response(200; body = "x")
     push!(dup.headers, "X-D" => "1"); push!(dup.headers, "X-D" => "2")
     @test add_response_headers(dup, "X-E" => "3").headers.entries == oracle(dup, "X-E" => "3")
 end
 
-# The pre-#447 rebuild: HTTP's keyword constructor, every field passed back in.
+# The pre-#447 rebuild: HTTP.jl's keyword constructor, every field passed back in. HTTP.jl's
+# `Response` was Nitro's until #1049 step 5b, and it stays the baseline the rebuild was measured
+# against (its client-side fields passed back in as the empty values a server response carried).
 keyword_rebuild(resp, headers) = HTTP.Response(resp.status, resp.body; reason = resp.reason,
-    headers = headers, trailers = resp.trailers, content_length = resp.content_length,
+    headers = headers, trailers = HTTP.Headers(), content_length = resp.content_length,
     proto_major = resp.proto_major, proto_minor = resp.proto_minor, close = resp.close,
-    request = resp.request, request_url = resp.request_url, previous = resp.previous,
-    redirect_count = resp.redirect_count)
+    request = nothing, request_url = nothing, previous = nothing, redirect_count = 0)
 
 # Each side is the minimum of 5 runs of 1000 calls (`allocs`, #511).
 @testset "a rebuild allocates less than the keyword constructor did (#447)" begin
-    resp, extra = HTTP.Response(200, "x"), ["X-A" => "1", "X-B" => "2"]
+    resp, extra = Response(200, "x"), ["X-A" => "1", "X-B" => "2"]
     @testset let ours = allocs(() -> add_response_headers(resp, extra); calls = 1000),
                  keyword = allocs(() -> keyword_rebuild(resp, vcat(resp.headers, extra)); calls = 1000)
         @test ours.count + 3 <= keyword.count
@@ -245,8 +246,8 @@ using Sockets
 # 403, the `Claims` 401 -- answered as-is kept the last request it answered, credentials and body
 # included, reachable from the next, and a single slow write could leave `close` set on it for the
 # life of the process. Only a real socket goes through the transport; `internalrequest` never does.
-const HANDLER_CONST = HTTP.Response(200, "shared handler body")
-const LAYER_CONST   = HTTP.Response(404, "shared layer body")
+const HANDLER_CONST = Response(200, "shared handler body")
+const LAYER_CONST   = Response(404, "shared layer body")
 const INVALID_HEADER      = Nitro.Core.Middleware.AuthMiddleware.INVALID_HEADER
 const FORBIDDEN           = Nitro.Core.Middleware.GuardsMiddleware.FORBIDDEN
 const CLAIMS_UNAUTHORIZED = Nitro.Core.Extractors.CLAIMS_UNAUTHORIZED
@@ -254,7 +255,7 @@ const CLAIMS_UNAUTHORIZED = Nitro.Core.Extractors.CLAIMS_UNAUTHORIZED
 # fail, and HTTP.jl sets `close = true` on the response it holds. Handed the shared value, that was
 # the value itself: `Connection: close` on every later response it answered. The happy path never
 # shows whether HTTP held the shared object's `close`; this does.
-const BIG = HTTP.Response(200, repeat("x", 32 * 1024 * 1024))
+const BIG = Response(200, repeat("x", 32 * 1024 * 1024))
 
 struct Who
     sub::String
@@ -262,7 +263,7 @@ end
 
 validator(t) = t == "user-token" ? Dict("sub" => "2", "role" => "user") : nothing
 claims_handler(req, c::Claims{Who}) = Res.send(c.payload.sub)
-function closing(req::HTTP.Request)
+function closing(req::Request)
     resp = Res.send("bye")
     resp.close = true
     return resp
@@ -316,7 +317,7 @@ try
     end
 
     for (value, (headers, len, status)) in zip(shared, before)
-        @test value.request === nothing
+        @test !hasproperty(value, :request)      # a Nitro response links no request (#1049 step 5b)
         @test !value.close
         @test value.headers == headers
         @test (value.content_length, value.status) == (len, status)

@@ -18,15 +18,14 @@ untyped table made before, and nothing more (docs/design/juliac-trim.md §4: the
 pay for the trim).
 
 **In a trimmed image it is a `ccall`**, which `juliac --trim=safe` accepts where it rejects the
-dynamic call. Registration in a `--trim` build exports one thunk per chain type and request shape
-under a C symbol (`Base._ccallable`), roots it (`Base.Experimental.entrypoint`), and flips
+dynamic call. Registration in a `--trim` build exports one thunk per chain type under a C symbol (`Base._ccallable`), roots it (`Base.Experimental.entrypoint`), and flips
 [`_trimmed`](@ref) to `true`. The image keeps the symbol but not a pointer to it, so the first
 call looks the pointer up with `dlsym` and keeps it. The two `Base` internals are pinned by
 test/juliac_internals_contract_tests.jl.
 
-A trimmed image serves only routes registered while it was built (at top level), and only the
-request shapes the transport builds (`EmptyRequest`, `BytesRequest`). Anything else is an error
-there, never a silent dynamic call.
+A trimmed image serves only routes registered while it was built (at top level). Anything else is
+an error there, never a silent dynamic call. Since #1049 step 5b there is one request type, so one
+thunk per route type, where HTTP.jl's two request shapes (an empty body and a byte body) took two.
 """
 mutable struct RouteEndpoint <: Function
     const obj :: Any
@@ -34,8 +33,7 @@ mutable struct RouteEndpoint <: Function
     # A handler's endpoint with `format_response` folded in (`leaf_endpoint`); `nothing` for a
     # chain, which is never formatted.
     const formatted :: Union{Nothing, RouteEndpoint}
-    @atomic empty_fptr :: Ptr{Cvoid}    # looked up on first use, in a trimmed image only
-    @atomic bytes_fptr :: Ptr{Cvoid}
+    @atomic fptr :: Ptr{Cvoid}          # looked up on first use, in a trimmed image only
 end
 
 """
@@ -194,7 +192,7 @@ Declared in `Util` (src/utilities/misc.jl), where `handlerequest` calls it: `Uti
 before `Types`, and the body needs `_trimmed()`, which is defined here.
 """
 function Util._trimmed_request_failure(site::String, @nospecialize(e),
-                                       req::Union{Nothing,HTTP.Request})::Union{Nothing,String}
+                                       req::Union{Nothing,Request})::Union{Nothing,String}
     _trimmed() || return nothing
     return _request_failure_line(site, _failure_type(e), _failure_route(req))
 end
@@ -205,7 +203,7 @@ end
 # stash is what `compose` writes before a route's middleware chain runs, so a route middleware
 # that throws still names its route. Neither exists for a request that missed every route or
 # failed in global middleware before `compose`.
-function _failure_route(req::Union{Nothing,HTTP.Request})::Union{Nothing,String}
+function _failure_route(req::Union{Nothing,Request})::Union{Nothing,String}
     req === nothing && return nothing
     st = _state(req)
     route = st.route
@@ -214,11 +212,7 @@ function _failure_route(req::Union{Nothing,HTTP.Request})::Union{Nothing,String}
     return res === nothing ? nothing : res.route
 end
 
-# The two concrete requests the server builds (`_transport_request`, src/core/transport.jl).
-const EmptyRequest = HTTP.Request{HTTP.EmptyBody}
-const BytesRequest = HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}
-
-# The exported entry for chain type `C` and request type `R`. `@ccallable` wants C argument types,
+# The exported entry for chain type `C` and request type `R` (`Request`, the one there is). `@ccallable` wants C argument types,
 # so it takes three object pointers (the endpoint, the request, an output cell) and returns nothing.
 struct EndpointThunk{C,R} end
 
@@ -284,8 +278,7 @@ end
         get!(ENDPOINT_EXPORTS, C) do
             _flip_trimmed!()
             sym = string("nitro_route_endpoint_", length(ENDPOINT_EXPORTS) + 1)
-            _export_thunk(C, EmptyRequest, sym * "_e")
-            _export_thunk(C, BytesRequest, sym * "_b")
+            _export_thunk(C, Request, sym)
             sym
         end
     end
@@ -296,7 +289,7 @@ end
 # route. The one call that does need the type, `FormattedLeaf(obj)`, dispatches on it at run time.
 function RouteEndpoint(@nospecialize(obj))
     obj isa RouteEndpoint && return obj
-    return RouteEndpoint(obj, _endpoint_symbol(typeof(obj)), nothing, C_NULL, C_NULL)
+    return RouteEndpoint(obj, _endpoint_symbol(typeof(obj)), nothing, C_NULL)
 end
 
 """
@@ -310,7 +303,7 @@ struct FormattedLeaf{C} <: Function
     handler :: C
 end
 
-(f::FormattedLeaf)(req::HTTP.Request) = format_response(f.handler(req))
+(f::FormattedLeaf)(req::Request) = format_response(f.handler(req))
 
 """
     leaf_endpoint(handler) -> RouteEndpoint
@@ -321,24 +314,24 @@ the serializer calls instead ([`call_formatted`](@ref)). A trimmed image exports
 """
 function leaf_endpoint(@nospecialize(obj))
     obj isa RouteEndpoint && return obj
-    return RouteEndpoint(obj, _endpoint_symbol(typeof(obj)), RouteEndpoint(FormattedLeaf(obj)), C_NULL, C_NULL)
+    return RouteEndpoint(obj, _endpoint_symbol(typeof(obj)), RouteEndpoint(FormattedLeaf(obj)), C_NULL)
 end
 
-function (e::RouteEndpoint)(req::HTTP.Request)
+function (e::RouteEndpoint)(req::Request)
     _trimmed() || return e.obj(req)
     return _call_exported(e, req)
 end
 
 """
-    call_formatted(e, req) -> HTTP.Response
+    call_formatted(e, req) -> Response
 
 The leaf call when the pipeline serializes: the handler and `format_response` in one call, through
 `e.formatted`. Under the JIT that is one dynamic call per request where the serializer made two
 (the handler, then `format_response` on its `Any` result); in a trimmed image it is a `ccall`.
 """
-function call_formatted(e::RouteEndpoint, req::HTTP.Request)
+function call_formatted(e::RouteEndpoint, req::Request)
     f = e.formatted
-    f === nothing || return f(req)::HTTP.Response
+    f === nothing || return f(req)::Response
     return _format_unregistered(e, req)
 end
 
@@ -346,25 +339,20 @@ end
 # `leaf_endpoint(f)`, as a test driving the terminal builds one. The JIT formats its result here,
 # as the serializer did. A trimmed image refuses it: that call is the dynamic one
 # `FormattedLeaf` exists to remove, and `_trimmed()` folds this branch away there.
-@noinline function _format_unregistered(e::RouteEndpoint, req::HTTP.Request)
+@noinline function _format_unregistered(e::RouteEndpoint, req::Request)
     _trimmed() && throw(ArgumentError("Nitro: a route handler endpoint has no formatted call; register routes with path()"))
-    return format_response(e(req))::HTTP.Response
+    return format_response(e(req))::Response
 end
 
 # The same call, for `compose`'s chain. A second method rather than the call above so the JIT's
 # dynamic call has a site of its own, as the chain and the leaf had before #718: one shared site,
 # alternating between a route's chain type and its handler type on every request, measured slower.
-function call_chain(e::RouteEndpoint, req::HTTP.Request)
+function call_chain(e::RouteEndpoint, req::Request)
     _trimmed() || return e.obj(req)
     return _call_exported(e, req)
 end
 
-_call_exported(e::RouteEndpoint, req::EmptyRequest) =
-    _ccall_endpoint(e, req, _endpoint_fptr!(e, true))
-_call_exported(e::RouteEndpoint, req::BytesRequest) =
-    _ccall_endpoint(e, req, _endpoint_fptr!(e, false))
-_call_exported(::RouteEndpoint, ::HTTP.Request) =
-    throw(ArgumentError("Nitro: a trimmed image serves only the request shapes the transport builds"))
+_call_exported(e::RouteEndpoint, req::Request) = _ccall_endpoint(e, req, _endpoint_fptr!(e))
 
 # An exported symbol of the executable `juliac` built, or `C_NULL`. Through Julia's `jl_dlsym`
 # (`Libdl.dlsym_e`) on the executable's own handle, not libc's `dlsym`: Windows has none, and
@@ -372,19 +360,19 @@ _call_exported(::RouteEndpoint, ::HTTP.Request) =
 _image_symbol(name::String)::Ptr{Cvoid} =
     Base.Libc.Libdl.dlsym_e(unsafe_load(cglobal(:jl_exe_handle, Ptr{Cvoid})), name)
 
-function _endpoint_fptr!(e::RouteEndpoint, empty::Bool)::Ptr{Cvoid}
-    p = empty ? (@atomic :acquire e.empty_fptr) : (@atomic :acquire e.bytes_fptr)
+function _endpoint_fptr!(e::RouteEndpoint)::Ptr{Cvoid}
+    p = @atomic :acquire e.fptr
     p == C_NULL || return p
-    p = _image_symbol(e.sym * (empty ? "_e" : "_b"))
+    p = _image_symbol(e.sym)
     p == C_NULL && throw(ErrorException(
         "Nitro: no code for route endpoint `$(e.sym)` in this process. In a trimmed image, register " *
         "routes at top level; a request served while the image is being built cannot reach one"))
     # Racing first calls look up the same symbol, so whichever store lands is the right one.
-    empty ? (@atomic :release e.empty_fptr = p) : (@atomic :release e.bytes_fptr = p)
+    @atomic :release e.fptr = p
     return p
 end
 
-function _ccall_endpoint(e::RouteEndpoint, req::HTTP.Request, p::Ptr{Cvoid})
+function _ccall_endpoint(e::RouteEndpoint, req::Request, p::Ptr{Cvoid})
     out = Ref{Any}()
     ccall(p, Cvoid, (Any, Any, Any), e, req, out)    # `Any` arguments are rooted for the call
     result = out[]
@@ -409,7 +397,7 @@ struct RouteNext <: Function
     router :: NitroRouter
 end
 
-function (n::RouteNext)(req::HTTP.Request)
+function (n::RouteNext)(req::Request)
     res = _state(req).route_resolution
     res !== nothing && res.router === n.router && res.pipeline.has_next &&
         return res.pipeline.next(req)
@@ -428,58 +416,48 @@ struct RouteChainRecord
     endpoint :: RouteEndpoint
 end
 
-# ── The response's body type (docs/design/juliac-trim.md §3.7) ──────────────────────────────────
+# ── The response's body (docs/design/juliac-trim.md §3.7) ───────────────────────────────────────
 #
-# `HTTP.Response{B}` is a UnionAll over its body, and `B` varies by route: a builder's `String` or
-# `Vector{UInt8}`, `servecontent`'s `BytesBody` (a range is a view), a streamed file, an SSE stream.
-# So a response that leaves a route chain is `HTTP.Response` at best, and every call on it that
-# reads the body or rebuilds the response (`add_response_headers` keeps `B`) dispatches on `B` at
-# run time: a dynamic call under the JIT, a call `juliac --trim` rejects. `with_response` is the
-# closed dispatch over the bodies Nitro's own builders produce, in the style of `_error_response`.
+# `Response` is one concrete type since #1049 step 5b, so a response that leaves a route chain is
+# concrete, and a layer that rebuilds it (`add_response_headers`) makes a static call. Its `body` is
+# `Messages.Body`, a closed `Union` of seven members, past the four inference splits: code that
+# reads the body and dispatches on it goes through `with_body`, the closed set of `isa`s over those
+# members, so each branch is a static call. (HTTP.jl's `Response{B}` was a `UnionAll` over its body,
+# and `with_response` was the same chain over the response's type.)
 
-# `servecontent`'s 206 over a byte source: `BytesBody(@view(source[a:b]))`.
-const RangeBytes = SubArray{UInt8, 1, Vector{UInt8}, Tuple{UnitRange{Int64}}, true}
+# The names the write path and the tests use for three members of `ResponseBody`.
 # A streamed file over `open(path)`: `Res.file(req, path; stream = true)` and a mount's files over
 # its threshold, Nitro's own body since #1021 step 4 (`Res._servecontent` builds it since #1049
 # step 3).
-const StreamedFileBody = Res.SeekableFileBody{IOStream}
+const StreamedFileBody = SeekableFileBody{IOStream}
 # `Res.stream`'s body (#1021 step 6).
-const StreamBody = Res.ByteStream
+const StreamBody = Messages.ByteStream
 # `Res.sse`'s body, Nitro's own since #1049 step 4 (HTTP.jl's `SSEStream` until then).
-const SSEBody = Res.SSEStream
+const SSEBody = Messages.SSEStream
 
 """
-    with_response(f, resp::HTTP.Response, args...)
+    with_body(f, resp::Response, args...)
 
-`f(resp, args...)`, with `resp` at its concrete type `HTTP.Response{B}` whenever `B` is a body
-type Nitro builds: `String`, `Vector{UInt8}`, `HTTP.EmptyBody`, `HTTP.BytesBody` over a vector or
-a range of one, a streamed file, a `Res.sse` body (`Res.SSEStream`), a `Res.stream` body. The test on `B` is a closed set of `isa`s, so
-each branch is a static call.
-
-Any other body is a response an application built itself. Under the JIT it takes one dynamic call,
-as every response did before; a trimmed image refuses it, since that call is exactly what it
-cannot make. Add a branch here when a Nitro builder gains a body type; the guard in
-test/response_type_tests.jl fails until it is.
+`f(resp.body, resp, args...)`, with the body at its concrete type: `String`, `Vector{UInt8}`,
+`EmptyBody`, `RangeBody`, a streamed file (`SeekableFileBody{IOStream}`), a `Res.stream` body
+(`Res.ByteStream`) or a `Res.sse` body (`Res.SSEStream`), the seven members of `Messages.ResponseBody`.
+The test is a closed set of `isa`s, so each branch is a static call. `ResponseBody` is closed, so there is no
+other body: a member added there without a branch here fails test/response_type_tests.jl.
 """
 # `Vararg{Any,N}`, not a bare `args...`: Julia does not specialize a vararg tail it only passes on,
 # and the splat into `f` is then a dynamic `_apply_iterate`.
-function with_response(f::F, @nospecialize(resp::HTTP.Response), args::Vararg{Any,N}) where {F,N}
-    resp isa HTTP.Response{String} && return f(resp, args...)
-    resp isa HTTP.Response{Vector{UInt8}} && return f(resp, args...)
-    resp isa HTTP.Response{HTTP.EmptyBody} && return f(resp, args...)
-    resp isa HTTP.Response{HTTP.BytesBody{Vector{UInt8}}} && return f(resp, args...)
-    resp isa HTTP.Response{HTTP.BytesBody{RangeBytes}} && return f(resp, args...)
-    resp isa HTTP.Response{StreamedFileBody} && return f(resp, args...)
-    resp isa HTTP.Response{SSEBody} && return f(resp, args...)
-    resp isa HTTP.Response{StreamBody} && return f(resp, args...)
-    return _with_unlisted_body(f, resp, args...)
-end
-
-@noinline function _with_unlisted_body(f::F, @nospecialize(resp::HTTP.Response),
-                                     args::Vararg{Any,N}) where {F,N}
-    _trimmed() && throw(ArgumentError(
-        "Nitro: a trimmed image serves only the response bodies Nitro builds; got a $(typeof(resp))"))
-    return f(resp, args...)
+function with_body(f::F, resp::Response, args::Vararg{Any,N}) where {F,N}
+    body = resp.body
+    body isa String && return f(body, resp, args...)
+    body isa Vector{UInt8} && return f(body, resp, args...)
+    body isa EmptyBody && return f(body, resp, args...)
+    body isa RangeBody && return f(body, resp, args...)
+    body isa StreamedFileBody && return f(body, resp, args...)
+    body isa SSEBody && return f(body, resp, args...)
+    body isa StreamBody && return f(body, resp, args...)
+    # Unreachable: `ResponseBody` has no other member. Kept so the chain stays exhaustive by test, not by
+    # assumption (test/response_type_tests.jl compares the branches with `ResponseBody`'s members).
+    throw(ArgumentError("Nitro: a response body outside Messages.ResponseBody"))
 end
 
 # ── Lifecycle hooks (#719; docs/design/juliac-trim.md §3.4) ─────────────────────────────────────

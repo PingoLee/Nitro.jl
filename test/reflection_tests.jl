@@ -140,16 +140,16 @@ end
     rec(req, n::Int = 1) = n > 3 ? Res.send(string(n)) : rec(req, n + 1)
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/rec", rec))
-    @test Nitro.text(internalrequest(app, HTTP.Request("GET", "/rec"))) == "4"
+    @test Nitro.text(internalrequest(app, Request("GET", "/rec"))) == "4"
 end
 
 @testset "keywords declared after a required one" begin
     const_after(req; id::Int, n::Int = DEFAULT_N) = Res.send(string(id, " ", n))
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/k", const_after))
-    @test Nitro.text(internalrequest(app, HTTP.Request("GET", "/k?id=2"))) == "2 50"
-    @test Nitro.text(internalrequest(app, HTTP.Request("GET", "/k?id=2&n=3"))) == "2 3"
-    @test internalrequest(app, HTTP.Request("GET", "/k")).status == 400
+    @test Nitro.text(internalrequest(app, Request("GET", "/k?id=2"))) == "2 50"
+    @test Nitro.text(internalrequest(app, Request("GET", "/k?id=2&n=3"))) == "2 3"
+    @test internalrequest(app, Request("GET", "/k")).status == 400
 end
 
 @testset "a local reassigned in a default is refused, whatever it throws (#979)" begin
@@ -165,8 +165,8 @@ end
     h = (req, n::Int = 3) -> cap(req, n)
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/c", h))
-    @test Nitro.text(internalrequest(app, HTTP.Request("GET", "/c?n=4"))) == "4"
-    @test Nitro.text(internalrequest(app, HTTP.Request("GET", "/c"))) == "3"
+    @test Nitro.text(internalrequest(app, Request("GET", "/c?n=4"))) == "4"
+    @test Nitro.text(internalrequest(app, Request("GET", "/c"))) == "3"
 end
 
 @testset "a literal of the wrong type is refused with its parameter" begin
@@ -185,11 +185,11 @@ end
     urlpatterns(app, "",
         path("/l", (req, page::Int = 1, order::String = "asc", q = nothing) ->
             Res.json(Dict("page" => page, "order" => order, "q" => q))))
-    @test Nitro.json(internalrequest(app, HTTP.Request("GET", "/l"))) ==
+    @test Nitro.json(internalrequest(app, Request("GET", "/l"))) ==
           Dict("page" => 1, "order" => "asc", "q" => nothing)
-    @test Nitro.json(internalrequest(app, HTTP.Request("GET", "/l?page=3&order=desc"))) ==
+    @test Nitro.json(internalrequest(app, Request("GET", "/l?page=3&order=desc"))) ==
           Dict("page" => 3, "order" => "desc", "q" => nothing)
-    @test internalrequest(app, HTTP.Request("GET", "/l?page=x")).status == 400
+    @test internalrequest(app, Request("GET", "/l?page=x")).status == 400
 end
 end
 
@@ -202,7 +202,7 @@ using Nitro: App, Json, Query, Cookie, Session, Claims
 struct CIn
     n::Int
 end
-deny(req, reason) = HTTP.Response(401)
+deny(req, reason) = Response(401)
 positive(x) = x.n > 0
 const StrictBody = Json{CIn}
 strict_body() = Json{CIn}(positive)
@@ -265,7 +265,7 @@ end
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/alias", (req, body::StrictBody = StrictBody()) -> Res.send(string(body.payload.n));
                               method = "POST"))
-    r = internalrequest(app, HTTP.Request("POST", "/alias", ["Content-Type" => "application/json"], """{"n":4}"""))
+    r = internalrequest(app, Request("POST", "/alias", ["Content-Type" => "application/json"], """{"n":4}"""))
     @test Nitro.text(r) == "4"
 end
 
@@ -297,7 +297,7 @@ end
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/ok", (req, body::Json{CIn} = Json{CIn}()) -> Res.send(string(body.payload.n));
                               method = "POST"))
-    r = internalrequest(app, HTTP.Request("POST", "/ok", ["Content-Type" => "application/json"], """{"n":3}"""))
+    r = internalrequest(app, Request("POST", "/ok", ["Content-Type" => "application/json"], """{"n":3}"""))
     @test Nitro.text(r) == "3"
 end
 end

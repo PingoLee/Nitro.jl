@@ -5046,7 +5046,7 @@ end
             return Res.json(s)
         end),
     )
-    get_(target) = internalrequest(app, HTTP.Request("GET", target))
+    get_(target) = internalrequest(app, Request("GET", target))
 
     try
         # Refused by the queue authorizer: a 403 with a fixed body, never a 500.
@@ -5203,7 +5203,7 @@ end
 
     # Over HTTP: a 503 with a fixed body, never the fallback.
     urlpatterns(app, "", path("/submit", req -> Res.json(Dict("id" => submit_task(app, "k", () -> 1, Owner("u"))))))
-    r = internalrequest(app, HTTP.Request("GET", "/submit"))
+    r = internalrequest(app, Request("GET", "/submit"))
     @test r.status == 503
     @test JSON.parse(Nitro.text(r)) == Dict("message" => "503: Service Unavailable")
 end
@@ -5636,7 +5636,7 @@ end
             return Res.json(Dict("id" => submit_queued_task(app, q["queue"], q["key"], () -> "ok", Owner(q["uid"]))))
         end),
     )
-    get_(target) = internalrequest(app, HTTP.Request("GET", target))
+    get_(target) = internalrequest(app, Request("GET", target))
     try
         @test get_("/async?uid=alice&key=one").status == 200
         busy = get_("/async?uid=bob&key=two")          # runtime cap of 1
@@ -7520,7 +7520,7 @@ end
                    submit_queued_task(app, "q", "wide-queued", Job("wide", args), owner))
             Res.json(Dict("ids" => collect(ids)))
         end))
-        r = internalrequest(app, HTTP.Request("GET", "/submit-wide"))
+        r = internalrequest(app, Request("GET", "/submit-wide"))
         @test r.status == 200
         ids = String.(JSON.parse(Nitro.text(r))["ids"])
         @test wait_for(() -> all(i -> status_of(app, i)[:status] in ("COMPLETED", "FAILED"), ids)) == :ok

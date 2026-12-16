@@ -1,4 +1,6 @@
 module Handlers
+using ..Messages: Response
+using ..Types: Request
 using HTTP
 using ..Types: Nullable, BoundKeywords
 using ..Constants: SPECIAL_METHODS, TYPE_ALIASES
@@ -11,7 +13,7 @@ using ...Core: getcontext, _upgrade_websocket!
 export select_handler, first_arg_type
 
 # Union type of supported Handlers
-const HandlerArgType = Union{HTTP.Request, WebSocket}
+const HandlerArgType = Union{Request, WebSocket}
 
 
 # ── Call assembly (#984, #987) ──────────────────────────────────────────────────────────────────
@@ -46,55 +48,55 @@ boxing on every parameterized request — nitro-core §7.
 function get_invoker_strategy(has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool, no_args::Bool)
     if no_args
         if has_req_kwarg && has_ctx_kwarg
-            return function (func::Function, _::HandlerArgType, req::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, _::HandlerArgType, req::Request, _::Nullable{Tuple})
                 func(; request=req, context=getcontext(req))
             end
         elseif has_req_kwarg
-            return function (func::Function, _::HandlerArgType, req::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, _::HandlerArgType, req::Request, _::Nullable{Tuple})
                 func(; request=req)
             end
         elseif has_ctx_kwarg
-            return function (func::Function, _::HandlerArgType, req::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, _::HandlerArgType, req::Request, _::Nullable{Tuple})
                 func(; context=getcontext(req))
             end
         else
-            return function (func::Function, _::HandlerArgType, _::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, _::HandlerArgType, _::Request, _::Nullable{Tuple})
                 func()
             end
         end
     elseif has_path_params
         if has_req_kwarg && has_ctx_kwarg
-            return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, req::Request, parameters::Nullable{Tuple})
                 _invoke(func, arg, parameters, (; request=req, context=getcontext(req)))
             end
         elseif has_req_kwarg
-            return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, req::Request, parameters::Nullable{Tuple})
                 _invoke(func, arg, parameters, (; request=req))
             end
         elseif has_ctx_kwarg
-            return function (func::Function, arg::HandlerArgType, req::HTTP.Request, parameters::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, req::Request, parameters::Nullable{Tuple})
                 _invoke(func, arg, parameters, (; context=getcontext(req)))
             end
         else
-            return function (func::Function, arg::HandlerArgType, _::HTTP.Request, parameters::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, _::Request, parameters::Nullable{Tuple})
                 _invoke(func, arg, parameters, NamedTuple())
             end
         end
     else
         if has_req_kwarg && has_ctx_kwarg
-            return function (func::Function, arg::HandlerArgType, req::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, req::Request, _::Nullable{Tuple})
                 func(arg; request=req, context=getcontext(req))
             end
         elseif has_req_kwarg
-            return function (func::Function, arg::HandlerArgType, req::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, req::Request, _::Nullable{Tuple})
                 func(arg; request=req)
             end
         elseif has_ctx_kwarg
-            return function (func::Function, arg::HandlerArgType, req::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, req::Request, _::Nullable{Tuple})
                 func(arg; context=getcontext(req))
             end
         else
-            return function (func::Function, arg::HandlerArgType, _::HTTP.Request, _::Nullable{Tuple})
+            return function (func::Function, arg::HandlerArgType, _::Request, _::Nullable{Tuple})
                 func(arg)
             end
         end
@@ -106,11 +108,11 @@ end
 """
     select_handler(::Type{T})
 
-This base case, returns a handler for `HTTP.Request` objects.
+This base case, returns a handler for `Request` objects.
 """
 function select_handler(::Type{T}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false) where {T}
     invoker = get_invoker_strategy(has_ctx_kwarg, has_req_kwarg, has_path_params, no_args)
-    function (req::HTTP.Request, func::Function; parameters::Nullable{Tuple}=nothing)
+    function (req::Request, func::Function; parameters::Nullable{Tuple}=nothing)
         invoker(func, req, req, parameters)
     end
 end
@@ -119,8 +121,8 @@ end
 # `internalrequest`, which answered a `KeyError`'s 500 before (the server gives a request one since
 # #1021 step 5). Built fresh: it goes through the middleware chain like any response, and nothing
 # may share it.
-_no_raw_stream(kind::String)::HTTP.Response =
-    HTTP.Response(501, ["Content-Type" => "text/plain; charset=utf-8"],
+_no_raw_stream(kind::String)::Response =
+    Response(501, ["Content-Type" => "text/plain; charset=utf-8"],
                   "$(kind) routes need a raw connection, which this request does not have")
 
 """
@@ -130,7 +132,7 @@ Returns a handler for `Nitro.WebSocket` types (#1021 step 5)
 """
 function select_handler(::Type{WebSocket}, has_ctx_kwarg::Bool, has_req_kwarg::Bool, has_path_params::Bool; no_args=false)
     invoker = get_invoker_strategy(has_ctx_kwarg, has_req_kwarg, has_path_params, no_args)
-    function (req::HTTP.Request, func::Function; parameters::Nullable{Tuple}=nothing)
+    function (req::Request, func::Function; parameters::Nullable{Tuple}=nothing)
         # The handshake, the proxy-aware Origin check, the 426/400 for a request that is not a
         # valid upgrade (#384) and a refusal's logging live in core/transport.jl (#374).
         _upgrade_websocket!(ws -> invoker(func, ws, req, parameters), req)
@@ -142,16 +144,16 @@ first_arg_type(method::Method, httpmethod::String)
 
 Determine the type of the first argument of a given method.
 If the `httpmethod` is in `Constants.SPECIAL_METHODS`, the function will return the 
-corresponding type from `TYPE_ALIASES` if it exists, or `Type{HTTP.Request}` as a default.
+corresponding type from `TYPE_ALIASES` if it exists, or `Type{Request}` as a default.
 Otherwise, it will return the type of the second field of the method's signature.
 """
 function first_arg_type(method::Method, httpmethod::String) :: Type
     if httpmethod in SPECIAL_METHODS
-        return get(TYPE_ALIASES, httpmethod, HTTP.Request)
+        return get(TYPE_ALIASES, httpmethod, Request)
     else
-        # either grab the first argument type or default to HTTP.Request
+        # either grab the first argument type or default to Request
         field_types = fieldtypes(method.sig)
-        return length(field_types) < 2 ? HTTP.Request : field_types[2]
+        return length(field_types) < 2 ? Request : field_types[2]
     end
 end
 

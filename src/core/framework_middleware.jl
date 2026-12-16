@@ -67,7 +67,7 @@ function AccessLogMiddleware(; log_query::Bool=false, skip::Union{Nothing,Functi
                              enabled::Bool=true)
     enabled && _check_access_log_skip(skip, "serve(access_log_skip = …)")
     return function(handle)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             enabled || return handle(req)
             response = handle(req)
             _console_skips(skip, req, response) && return response
@@ -84,7 +84,7 @@ end
 # The console line's address field (#1009): the address, or `-` when there is none or the key holds
 # a value of another type, the usual access-log spelling for a missing field. A `String` either way,
 # so the line is built from concrete values, never from `Any`.
-function _console_ip_text(req::HTTP.Request)::String
+function _console_ip_text(req::Request)::String
     ip = _peek_ip(req)
     return ip === nothing ? "-" : string(ip)
 end
@@ -293,9 +293,9 @@ strip or user middleware sees it (#341), with its path in canonical percent-enco
 malformed escape throws `ValidationError`, which the error boundary answers `400` too.
 """
 function OriginFormMiddleware()
-    BAD_REQUEST = HTTP.Response(400, "Bad Request")
+    BAD_REQUEST = Response(400, "Bad Request")
     return function(handler)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             target = _origin_form(req.target)
             # No route can match a target with no canonical path (`/../etc/passwd`, `//x`): a
             # miss for `route_missed` (#401), so a probe filter can drop it.
@@ -322,7 +322,7 @@ function PrefixStripMiddleware(prefix::Nullable{<:AbstractString}, misses::Types
     p = prefix === nothing ? "" : _normalize_prefix(prefix)::String
     n = ncodeunits(p)
     return function(handler)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             n == 0 && return handler(req)
             stripped = _strip_prefix(req.target, p, n)
             # Outside the prefix is outside every route: a miss, for `route_missed` (#401).
@@ -341,7 +341,7 @@ function DefaultSerializer(catch_errors::Bool; show_errors::Bool, enabled::Bool=
     return handle -> Types.Serializer(catch_errors, show_errors, enabled, handle)
 end
 
-function (s::Types.Serializer)(req::HTTP.Request)
+function (s::Types.Serializer)(req::Request)
     s.enabled || return s.handle(req)
     return handlerequest(s.catch_errors; show_errors = s.show_errors, request = req) do
         _formatted_response(s.handle, req)
@@ -353,9 +353,9 @@ end
 # runtime dispatch per request, and a call `juliac --trim` rejects (docs/design/juliac-trim.md
 # §3.2). What the terminal returns is then a response whatever the route. A serializer over any
 # other handler formats here, as before.
-_formatted_response(e::Types.RouterEntry, req::HTTP.Request)::HTTP.Response =
+_formatted_response(e::Types.RouterEntry, req::Request)::Response =
     _dispatch_resolved(e.router, e.misses, req, Val(true))
-_formatted_response(handle, req::HTTP.Request) = format_response(handle(req))
+_formatted_response(handle, req::Request) = format_response(handle(req))
 
 # The pipeline's error boundary (#256): `handlerequest` around the WHOLE middleware chain, so an
 # exception escaping middleware gets the same treatment one escaping a handler does -- an `@error`
@@ -363,7 +363,7 @@ _formatted_response(handle, req::HTTP.Request) = format_response(handle(req))
 #
 # `DefaultSerializer` cannot simply move out here, because it does two jobs and only one of them
 # belongs at the top. `format_response` must stay innermost: every middleware is written against an
-# `HTTP.Response` coming back from `handle(req)`, not a handler's raw `Dict` or `String`. The catch
+# `Response` coming back from `handle(req)`, not a handler's raw `Dict` or `String`. The catch
 # stays there too, so a handler's 500 still passes back through `Cors`, the session layer and the
 # rest on its way out. This layer therefore only ever sees what escapes middleware; a handler's
 # exception has already become a response, which is also why nothing is logged twice.
@@ -396,7 +396,7 @@ _formatted_response(handle, req::HTTP.Request) = format_response(handle(req))
 # depend on those flags (#572).
 function ErrorBoundary(catch_errors::Bool; show_errors::Bool, enabled::Bool=true)
     return function(handle)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             enabled || return handle(req)
             try
                 return handle(req)

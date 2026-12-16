@@ -36,6 +36,10 @@ module Res
 
 using HTTP
 import ..Messages
+using ..Messages: Headers, Response, AbstractRequest, AbstractBody, EmptyBody, RangeBody,
+                  SeekableFileBody, ResponseBody
+# Imported, not `using`: `Res` defines their keyword constructors.
+import ..Messages: ByteStream, SSEStream
 using Dates: DateTime, unix2datetime
 using MIMEs: MIME, mime_from_path, contenttype_from_mime
 using SHA: sha256
@@ -46,42 +50,35 @@ using ..Errors: loggable, process_exiting
 using ..Constants: FILE_STREAM_THRESHOLD
 using ..Constants: REQUEST_SCOPE, NEVER_SHUTTING_DOWN, shutdown_started, _add_waiter!, _drop_waiter!
 
-function apply_headers!(target::Union{HTTP.Response,HTTP.Headers}, headers)
+function apply_headers!(target::Union{Response,Headers}, headers)
     for header in headers
         Messages.setheader!(target, header)
     end
     return target
 end
 
-# HTTP.jl 2.8's keyword `Response` constructor normalizes and then copies both `headers` and
-# `trailers` (`copy(mkheaders(...))`), so a builder that hands it nothing still pays for four header
-# collections before `setheader` grows a fifth (#446). This calls the struct's field constructor
-# with headers the caller already owns, and stores exactly what the keyword form stores for these
-# two body types: the body as given, its byte count as `content_length`, HTTP/1.1, no reason. That
-# couples it to `HTTP.Response`'s field order; `test/http_internals_contract_tests.jl` pins the
-# order and checks every field against the keyword form.
-function _new_response(status::Integer, headers::HTTP.Headers, body::Union{String,Vector{UInt8}})
+# A response a builder made, through `Response`'s field constructor with headers the caller already
+# owns: the body as given, its byte count as `content_length`, HTTP/1.1, no reason, no trailers. The
+# keyword constructor would copy the headers once more (#446).
+function _new_response(status::Integer, headers::Headers, body::Union{String,Vector{UInt8}})
     status < 0 && throw(ArgumentError("status must be >= 0"))
-    return HTTP.Response{typeof(body)}(Int(status), "", headers, HTTP.Headers(), body,
-                                       Int64(sizeof(body)), 0x01, 0x01, false,
-                                       nothing, nothing, nothing, 0)
+    return Response(Int(status), "", headers, nothing, body, Int64(sizeof(body)), 0x01, 0x01, false)
 end
 
 # One sized header collection: the builder's own header first, then the caller's, applied last
 # with `setheader` so they replace it on a name collision -- the rule `apply_headers!` has always
 # had on a built response.
 function _builder_headers(default::Pair{String,String}, headers)
-    h = HTTP.Headers(1 + length(headers))
+    h = Headers(1 + length(headers))
     push!(h, default)
     return apply_headers!(h, headers)
 end
 
-# The caller's headers as one collection this response owns, read the way HTTP's constructors read
-# them (`mkheaders`: pairs, 2-tuples or a Dict; adjacent duplicates joined, every `Set-Cookie`
-# kept). For a builder that used to hand `headers` to `HTTP.Response(status, headers, body)`, which
-# runs `copy(mkheaders(...))` on it and on an empty trailer set (#541). `mkheaders` returns an
-# `HTTP.Headers` as is, so that one is copied: the caller's value is never the response's.
-_owned_headers(headers) = headers isa HTTP.Headers ? copy(headers) : HTTP.mkheaders(headers)
+# The caller's headers as one collection this response owns, read the way `Response`'s constructors
+# read them (`mkheaders`: pairs, 2-tuples or a Dict; adjacent duplicates joined, every `Set-Cookie`
+# kept), without the constructor's second copy (#541). `mkheaders` returns a `Headers` as is, so that
+# one is copied: the caller's value is never the response's.
+_owned_headers(headers) = headers isa Headers ? copy(headers) : Messages.mkheaders(headers)
 
 # The `headers` default of every builder. A literal `[]` there is a fresh `Vector{Any}` per call
 # (#541). Builders only iterate their `headers`; nothing may push to this one.
@@ -198,42 +195,24 @@ function file_validators(path::AbstractString; etag = :weak_stat, bytes = nothin
     return tag, modtime
 end
 
-"""
-    SeekableFileBody{I<:IO}
+# `SeekableFileBody`'s methods. The struct is in `Messages` (#1049 step 5b), so that `Response`'s
+# `ResponseBody` can name it.
+Messages.body_closed(body::SeekableFileBody)::Bool = @atomic :acquire body.closed
 
-A file's bytes, or one range of them, read as the response is written: `remaining` bytes from `io`'s
-current position. `owns_io` says whether closing the body closes `io`. Reading it to the end closes
-it, as HTTP.jl's `_SeekableResponseBody` does (ported from HTTP 2.16's `src/http_server_files.jl`,
-MIT, notice in LICENSE.md).
-
-The body of every streamed file Nitro serves since #1021 step 4 (`Types.StreamedFileBody` is
-`SeekableFileBody{IOStream}`): a mount's file over its `stream_threshold` and `Res.file(req, path)`
-streamed, built by `_servecontent` (#1049 step 3). It replaced HTTP.jl's private
-`_SeekableResponseBody`.
-"""
-mutable struct SeekableFileBody{I<:IO} <: HTTP.AbstractBody
-    io::I
-    remaining::Int64
-    owns_io::Bool
-    @atomic closed::Bool
-end
-
-HTTP.body_closed(body::SeekableFileBody)::Bool = @atomic :acquire body.closed
-
-function HTTP.body_read!(body::SeekableFileBody, dst::Vector{UInt8})::Int
-    HTTP.body_closed(body) && return 0
+function Messages.body_read!(body::SeekableFileBody, dst::Vector{UInt8})::Int
+    Messages.body_closed(body) && return 0
     isempty(dst) && return 0
     if body.remaining <= 0
-        HTTP.body_close!(body)
+        Messages.body_close!(body)
         return 0
     end
     n = readbytes!(body.io, dst, Int(min(Int64(length(dst)), body.remaining)))
     body.remaining -= n
-    (n == 0 || body.remaining <= 0) && HTTP.body_close!(body)
+    (n == 0 || body.remaining <= 0) && Messages.body_close!(body)
     return n
 end
 
-function HTTP.body_close!(body::SeekableFileBody)::Nothing
+function Messages.body_close!(body::SeekableFileBody)::Nothing
     # One closer wins, so two concurrent closes never both close the handle.
     (@atomicswap body.closed = true) && return nothing
     if body.owns_io
@@ -258,7 +237,7 @@ function _servecontent end
 """
     json(data; status=200, headers=[])
 
-Return an HTTP.Response with the provided data serialized to JSON and the Content-Type header set to application/json.
+Return a Response with the provided data serialized to JSON and the Content-Type header set to application/json.
 """
 function json(data; status::Int=200, headers::Vector=NO_HEADERS)
     return _new_response(status, _builder_headers("Content-Type" => "application/json; charset=utf-8", headers),
@@ -268,7 +247,7 @@ end
 """
     json(data::Vector{UInt8}; status=200, headers=[])
 
-Return an HTTP.Response for a body that is *already* serialized JSON. The bytes are sent
+Return a Response for a body that is *already* serialized JSON. The bytes are sent
 verbatim — passing them through `JSON.json` would re-encode them as an array of integers.
 """
 function json(data::Vector{UInt8}; status::Int=200, headers::Vector=NO_HEADERS)
@@ -279,7 +258,7 @@ end
 """
     html(content::String; status=200, headers=[])
 
-Return an HTTP.Response with the Content-Type header set to text/html.
+Return a Response with the Content-Type header set to text/html.
 
 Security: this is the framework's markup sink. Everything else defaults to a non-markup
 content type, and a raw `String` returned from a handler is served as text/plain without
@@ -293,16 +272,16 @@ end
 """
     status(code::Int; headers=[])
 
-Return an empty HTTP.Response with the specified status code.
+Return an empty Response with the specified status code.
 """
 function status(code::Int; headers::Vector=NO_HEADERS)
-    return _new_response(code, apply_headers!(HTTP.Headers(length(headers)), headers), "")
+    return _new_response(code, apply_headers!(Headers(length(headers)), headers), "")
 end
 
 """
     send(body::String; status=200, headers=[], content_type="text/plain; charset=utf-8")
 
-Return an HTTP.Response with the provided string body. Defaults to text/plain; pass
+Return a Response with the provided string body. Defaults to text/plain; pass
 `content_type` for any other textual type (`"text/css"`, `"application/xml"`, …).
 
 Security: `content_type` makes this an opt-in markup sink — `send(x; content_type="text/html")`
@@ -315,7 +294,7 @@ end
 """
     send(body::Vector{UInt8}; status=200, headers=[], content_type="application/octet-stream")
 
-Return an HTTP.Response for a raw byte body. Defaults to application/octet-stream.
+Return a Response for a raw byte body. Defaults to application/octet-stream.
 """
 function send(body::Vector{UInt8}; status::Int=200, headers::Vector=NO_HEADERS, content_type::String="application/octet-stream")
     return _new_response(status, _builder_headers("Content-Type" => content_type, headers), body)
@@ -324,7 +303,7 @@ end
 """
     file(path; status=200, headers=[], filename=nothing, disposition=nothing, loadfile=nothing)
 
-Return an HTTP.Response for a file, setting Content-Type from the path's MIME type and
+Return a Response for a file, setting Content-Type from the path's MIME type and
 Content-Length from the body actually sent.
 
 `Content-Disposition` is **opt-in**: it is emitted only when `disposition` or `filename` is
@@ -343,7 +322,7 @@ function file(path::String; status::Int=200, headers::Vector=NO_HEADERS, filenam
     body = isnothing(loadfile) ? read(path) : _loaded_body(loadfile(path))
     content_type = mime_from_path(path, MIME"application/octet-stream"()) |> contenttype_from_mime
 
-    h = HTTP.Headers(3 + length(headers))
+    h = Headers(3 + length(headers))
     push!(h, "Content-Type" => content_type)
     # `sizeof`, not `length`: a `loadfile` returning a String makes `length` a *character* count.
     push!(h, "Content-Length" => string(sizeof(body)))
@@ -359,19 +338,20 @@ function file(path::String; status::Int=200, headers::Vector=NO_HEADERS, filenam
     return _file_response(status, h, body)
 end
 
-# What a `loadfile` returns, as one of the two bodies `Types.with_response` lists for this builder:
-# a `Vector{UInt8}` or a `String` as is, any other byte array or string copied once into one. A
-# `codeunits` or a view of a buffer would otherwise make a body type a trimmed image refuses
-# (docs/design/juliac-trim.md §3.7). Anything else is passed on, to HTTP's keyword form below.
+# What a `loadfile` returns, as one of the two bodies `Messages.ResponseBody` holds for this builder:
+# a `Vector{UInt8}` or a `String` as is, any other byte array or string copied once into one (a
+# `codeunits` or a view of a buffer is not a member, docs/design/juliac-trim.md §3.7). Anything else
+# is passed on, to the keyword form below.
 _loaded_body(body::Union{String,Vector{UInt8}}) = body
 _loaded_body(body::AbstractVector{UInt8}) = Vector{UInt8}(body)
 _loaded_body(body::AbstractString) = String(body)
 _loaded_body(body) = body
 
 # `read` gives bytes and a `loadfile` usually gives bytes or a String: those take the field
-# constructor (#541). Any other body keeps HTTP's keyword form, which knows how to wrap it.
-_file_response(status, h::HTTP.Headers, body::Union{String,Vector{UInt8}}) = _new_response(status, h, body)
-_file_response(status, h::HTTP.Headers, body) = HTTP.Response(status; body = body, headers = h)
+# constructor (#541). Any other body goes through the keyword form, which refuses what `ResponseBody` does not
+# hold.
+_file_response(status, h::Headers, body::Union{String,Vector{UInt8}}) = _new_response(status, h, body)
+_file_response(status, h::Headers, body) = Response(status; body = body, headers = h)
 
 """
     file(req, path; headers=[], filename=nothing, disposition=nothing, loadfile=nothing,
@@ -417,12 +397,12 @@ evaluated in (RFC 9110 §13.2.2), and which headers a `304` may carry are all pl
 plausible implementation is subtly wrong.
 
 ```julia
-path("/reports/<int:id>.csv", function (req::HTTP.Request, id::Int)
+path("/reports/<int:id>.csv", function (req::Request, id::Int)
     Res.file(req, report_path(id); disposition = "attachment")
 end)
 ```
 """
-function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filename=nothing,
+function file(req::AbstractRequest, path::String; headers::Vector=NO_HEADERS, filename=nothing,
               disposition::Union{Nothing,String}=nothing, loadfile=nothing,
               etag = :weak_stat, cache_control::Union{Nothing,AbstractString}=nothing,
               allow_ranges::Bool=true, stream::Union{Bool,Nothing}=nothing)
@@ -441,7 +421,7 @@ function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filen
 
     # The response's own headers from here on: `_servecontent` adds to this collection rather than
     # copying it (#549's sizing kept). Built per call, never shared.
-    extra = HTTP.Headers(2)
+    extra = Headers(2)
     if !isnothing(cache_control)
         push!(extra, "Cache-Control" => String(cache_control))
     end
@@ -474,7 +454,7 @@ function file(req::HTTP.Request, path::String; headers::Vector=NO_HEADERS, filen
 
     body = isnothing(loadfile) ? read(path) : loadfile(path)
     # A `Vector{UInt8}` as is; any other byte array, or a string, copied once into one, so the
-    # response's body is the `BytesBody{Vector{UInt8}}` `Types.with_response` lists.
+    # response's body is a `Vector{UInt8}` (or a `RangeBody` view of one, for a range).
     source = body isa Vector{UInt8} ? body :
              Vector{UInt8}(body isa AbstractVector{UInt8} ? body : codeunits(body))
     # When `loadfile` decided the body, the file's own size is not the body's size, so the
@@ -531,8 +511,8 @@ function _is_closed_stream_error(err, depth::Int = 0)::Bool
 end
 
 """
-    sse(; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> HTTP.Response
-    sse(producer; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> HTTP.Response
+    sse(; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> Response
+    sse(producer; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> Response
 
 Return a Server-Sent Events response: `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
 `X-Accel-Buffering: no`, no `Content-Length`, and `Transfer-Encoding: chunked` — one chunk per
@@ -566,7 +546,7 @@ stops at its next check.
 
 # A real response
 
-`Res.sse` returns an ordinary `HTTP.Response`, so the whole middleware chain applies to an event
+`Res.sse` returns an ordinary `Response`, so the whole middleware chain applies to an event
 stream exactly as it does to JSON: `Cors`, `SecurityHeaders` and a session `Set-Cookie` are all
 there. For a byte stream without the event framing, use [`stream`](@ref).
 
@@ -620,7 +600,7 @@ Caller-supplied `headers` are applied last, so they override the defaults above 
 function sse(; status::Int=200, headers::Vector=NO_HEADERS, max_len::Integer=SSE_MAX_EVENT_BYTES)
     events = SSEStream(; max_len = max_len)
     status < 0 && throw(ArgumentError("status must be >= 0"))
-    h = HTTP.Headers(3 + length(headers))
+    h = Headers(3 + length(headers))
     push!(h, "Content-Type" => "text/event-stream")
     push!(h, "Cache-Control" => "no-cache")
     # Nitro's one addition to HTTP.jl's SSE header set. nginx buffers a proxied response by default,
@@ -630,8 +610,7 @@ function sse(; status::Int=200, headers::Vector=NO_HEADERS, max_len::Integer=SSE
     # Caller headers last, so they replace a default of the same name.
     apply_headers!(h, headers)
     # No length (`-1`): the stream is framed chunked, one chunk per event.
-    return HTTP.Response{SSEStream}(status, "", h, HTTP.Headers(), events, Int64(-1), 0x01, 0x01,
-                                    false, nothing, nothing, nothing, 0)
+    return Response(status, "", h, nothing, events, Int64(-1), 0x01, 0x01, false)
 end
 
 function sse(producer::Function; status::Int=200, headers::Vector=NO_HEADERS,
@@ -656,23 +635,8 @@ The default `max_len` of [`stream`](@ref): the most one `write` to its body may 
 """
 const STREAM_MAX_WRITE_BYTES = 16 * 1024 * 1024
 
-"""
-    Res.ByteStream
-
-The body of a [`stream`](@ref) response: what its producer writes to. `write(body, bytes)` (or a
-string) queues bytes for the client, `isopen(body)` says whether the client can still receive them,
-and `close(body)` ends the response. Its fields are not API.
-
-Like `Res.sse`'s `SSEStream`, without the event framing. The bytes the client has not read yet are
-bounded: past four times `max_len`, and never under 16 MiB, the next `write` closes the body and
-throws `IOError`, as it does once the client has gone.
-"""
-mutable struct ByteStream <: HTTP.AbstractBody
-    const buffer::Base.BufferStream
-    const lock::ReentrantLock
-    const max_len::Int
-end
-
+# `ByteStream`'s constructor and methods. The struct is in `Messages` (#1049 step 5b), so that
+# `Response`'s `ResponseBody` can name it.
 function ByteStream(; max_len::Integer = STREAM_MAX_WRITE_BYTES)
     max_len > 0 || throw(ArgumentError("max_len must be > 0"))
     return ByteStream(Base.BufferStream(), ReentrantLock(), Int(max_len))
@@ -681,12 +645,12 @@ end
 Base.isopen(body::ByteStream)::Bool = isopen(body.buffer)
 Base.close(body::ByteStream) = (close(body.buffer); nothing)
 Base.flush(::ByteStream) = nothing
-HTTP.body_closed(body::ByteStream)::Bool = !isopen(body)
-HTTP.body_close!(body::ByteStream) = (close(body); nothing)
+Messages.body_closed(body::ByteStream)::Bool = !isopen(body)
+Messages.body_close!(body::ByteStream) = (close(body); nothing)
 
 # As `SSEStream`'s: return as soon as any bytes are queued, so a write reaches the client at once,
 # and `0` once the body is closed and drained, which ends the response.
-function HTTP.body_read!(body::ByteStream, dst::Vector{UInt8})::Int
+function Messages.body_read!(body::ByteStream, dst::Vector{UInt8})::Int
     isempty(dst) && return 0
     buf = body.buffer
     eof(buf) && return 0
@@ -783,30 +747,16 @@ function _refuse_sse_line_break(name::String, value::String)::Nothing
     return nothing
 end
 
-"""
-    Res.SSEStream
-
-The body of an [`sse`](@ref) response: what its producer writes [`SSEEvent`](@ref)s to.
-`write(events, event)` queues one event for the client, `isopen(events)` says whether the client
-can still receive them, and `close(events)` ends the response. Its fields are not API.
-
-Built on [`ByteStream`](@ref), `Res.stream`'s body, with the event framing on top: `max_len` caps
-one serialized event (an `ArgumentError` past it), and the events the client has not read yet are
-bounded as a `ByteStream`'s writes are: past four times `max_len`, and never under 16 MiB, the next
-`write` closes the stream and throws `IOError`, as it does once the client has gone.
-"""
-struct SSEStream <: HTTP.AbstractBody
-    bytes::ByteStream
-end
-
+# `SSEStream`'s constructor and methods. The struct is in `Messages` (#1049 step 5b), so that
+# `Response`'s `ResponseBody` can name it.
 SSEStream(; max_len::Integer = SSE_MAX_EVENT_BYTES) = SSEStream(ByteStream(; max_len = max_len))
 
 Base.isopen(events::SSEStream)::Bool = isopen(events.bytes)
 Base.close(events::SSEStream) = close(events.bytes)
 Base.flush(::SSEStream) = nothing
-HTTP.body_closed(events::SSEStream)::Bool = HTTP.body_closed(events.bytes)
-HTTP.body_close!(events::SSEStream) = HTTP.body_close!(events.bytes)
-HTTP.body_read!(events::SSEStream, dst::Vector{UInt8})::Int = HTTP.body_read!(events.bytes, dst)
+Messages.body_closed(events::SSEStream)::Bool = Messages.body_closed(events.bytes)
+Messages.body_close!(events::SSEStream) = Messages.body_close!(events.bytes)
+Messages.body_read!(events::SSEStream, dst::Vector{UInt8})::Int = Messages.body_read!(events.bytes, dst)
 
 const _SSE_EVENT = codeunits("event: ")
 const _SSE_ID = codeunits("id: ")
@@ -953,7 +903,7 @@ function _run_sse_producer(producer::Function, events::SSEStream)
         # application chose to stream, which may be session- or user-scoped.
         @error "Nitro.Res.sse: the event producer failed" exception=(loggable(err), catch_backtrace())
     finally
-        HTTP.body_close!(events)
+        Messages.body_close!(events)
     end
     return nothing
 end
@@ -975,14 +925,14 @@ function _run_stream_producer(producer::Function, body::ByteStream)
         end
         @error "Nitro.Res.stream: the producer failed" exception=(loggable(err), catch_backtrace())
     finally
-        HTTP.body_close!(body)
+        Messages.body_close!(body)
     end
     return nothing
 end
 
 """
-    stream(producer; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> HTTP.Response
-    stream(; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> HTTP.Response
+    stream(producer; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> Response
+    stream(; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> Response
 
 A response whose body a producer writes as it goes: `Res.sse` without the event framing, for any
 byte stream (a large export written row by row, a log tail, a custom framing). The producer runs on
@@ -1002,7 +952,7 @@ end
 path("/export.csv", export_rows; method = "GET")
 ```
 
-**It is an ordinary `HTTP.Response`**, so the whole middleware chain applies to it as to JSON:
+**It is an ordinary `Response`**, so the whole middleware chain applies to it as to JSON:
 `Cors`, `SecurityHeaders`, a session's `Set-Cookie` and the access log all see it. This is what
 replaced `method = "STREAM"` routes, whose handlers wrote on the raw connection and lost every
 header the chain adds.
@@ -1030,12 +980,13 @@ The argument-less form returns the response with the body open, for a caller tha
 producing task itself; closing the body is then **your** responsibility.
 """
 function stream(; status::Int = 200, headers::Vector = NO_HEADERS, max_len::Integer = STREAM_MAX_WRITE_BYTES)
-    h = HTTP.Headers()
+    h = Headers()
     Messages.setheader!(h, "Content-Type" => "application/octet-stream")
     Messages.setheader!(h, "Cache-Control" => "no-cache")
     Messages.setheader!(h, "X-Accel-Buffering" => "no")
     apply_headers!(h, headers)
-    response = HTTP.Response(status, ByteStream(; max_len = max_len); headers = h, content_length = Int64(-1))
+    response = Response(status, "", h, nothing, ByteStream(; max_len = max_len), Int64(-1),
+                        0x01, 0x01, false)
     return response
 end
 

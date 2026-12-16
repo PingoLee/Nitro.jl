@@ -98,6 +98,8 @@ const TEST_FILES = [
     "sniff_tests.jl",
     "header_verbs_tests.jl",
     "request_state_tests.jl",
+    "http_oracle_tests.jl",
+    "http_export_clash_tests.jl",
     "http1_conformance_tests.jl",
     "http1_parser_tests.jl",
     "h1server_tests.jl",

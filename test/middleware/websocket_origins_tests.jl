@@ -87,20 +87,20 @@ end
 
 @testset "the middleware only records the policy, and the innermost layer wins" begin
     seen = Ref{Any}(nothing)
-    handler = req -> (seen[] = Nitro.Core._state(req).ws_origins; HTTP.Response(200))
+    handler = req -> (seen[] = Nitro.Core._state(req).ws_origins; Response(200))
     outer = WebSocketOrigins(["https://app.example.com"])
     inner = WebSocketOrigins(["https://other.example.com"])
     narrow = WebSocketOrigins(String[])
 
-    resp = outer(handler)(HTTP.Request("GET", "/ws"))
+    resp = outer(handler)(Request("GET", "/ws"))
     @test resp.status == 200                     # it never rejects
     @test seen[] isa WebSocketOriginPolicy
     @test seen[].origins == Set(["https://app.example.com:443"])
 
-    outer(inner(handler))(HTTP.Request("GET", "/ws"))
+    outer(inner(handler))(Request("GET", "/ws"))
     @test seen[].origins == Set(["https://other.example.com:443"])   # replaced, not merged
 
-    outer(narrow(handler))(HTTP.Request("GET", "/ws"))
+    outer(narrow(handler))(Request("GET", "/ws"))
     @test isempty(seen[].origins)                # a route can narrow back to same-origin
 end
 

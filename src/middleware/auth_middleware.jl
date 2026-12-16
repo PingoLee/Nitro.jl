@@ -1,4 +1,6 @@
 module AuthMiddleware
+using ...Messages: Response
+using ...Types: Request
 
 using HTTP
 import ...Messages
@@ -11,18 +13,18 @@ using ...Util: _auth_credential, _check_denial_factory, _deny, _takes_request
 
 export BearerAuth, CookieAuthMiddleware
 
-const INVALID_HEADER = HTTP.Response(401, "Unauthorized: Missing or invalid Authorization header")
-const EXPIRED_TOKEN = HTTP.Response(401, "Unauthorized: Invalid or expired token")
-const MISSING_COOKIE = HTTP.Response(401, "Unauthorized: Missing or invalid authentication cookie")
+const INVALID_HEADER = Response(401, "Unauthorized: Missing or invalid Authorization header")
+const EXPIRED_TOKEN = Response(401, "Unauthorized: Invalid or expired token")
+const MISSING_COOKIE = Response(401, "Unauthorized: Missing or invalid authentication cookie")
 
 # The default `unauthorized` factories (#515) answer with the consts above, so an app that passes
 # none gets the same bytes it always did, and no allocation. Two reasons, and only two:
 # `:missing_credentials` -- no usable credential could be extracted -- and `:invalid_credentials`
 # -- one was, and the validator refused it. Deliberately no finer: "expired" against "bad
 # signature" is exactly what an app must not be able to leak into a body.
-_bearer_unauthorized(::HTTP.Request, reason::Symbol) =
+_bearer_unauthorized(::Request, reason::Symbol) =
     reason === :missing_credentials ? INVALID_HEADER : EXPIRED_TOKEN
-_cookie_unauthorized(::HTTP.Request, reason::Symbol) =
+_cookie_unauthorized(::Request, reason::Symbol) =
     reason === :missing_credentials ? MISSING_COOKIE : EXPIRED_TOKEN
 
 # Shared post-validation dispatch for both auth middlewares — the single place the
@@ -70,7 +72,7 @@ _cookie_unauthorized(::HTTP.Request, reason::Symbol) =
 # different identity, so this validator's claims always replace it — and when it produced
 # none, the field is cleared to `nothing`. Without this, the claim guards and `kid_required`
 # would authorize the request's user against someone else's verified token (#24).
-function _set_auth_claims!(req::HTTP.Request, claims)
+function _set_auth_claims!(req::Request, claims)
     _state(req).auth_claims = claims
     return nothing
 end
@@ -79,7 +81,7 @@ end
 # `U` is a type parameter so the method specializes on the factory: Julia does not specialize on a
 # function argument a method only passes on, and `_deny(unauthorized::Function, …)` was then a
 # dynamic call, which `juliac --trim` rejects (#747).
-function _handle_validated(handle::Function, req::HTTP.Request, user_info, unauthorized::U) where {U}
+function _handle_validated(handle::Function, req::Request, user_info, unauthorized::U) where {U}
     if !_is_identity(user_info)
         return _deny(unauthorized, req, :invalid_credentials)
     elseif user_info isa Tuple && length(user_info) == 2
@@ -108,7 +110,7 @@ Creates a middleware function for authentication using a pluggable token validat
   will be decrypted before validation. It is held as a `SecretString`, so the middleware never
   prints it.
 - `unauthorized`: the response for a refused request, as a factory
-  `(req::HTTP.Request, reason::Symbol) -> HTTP.Response` — see [`BearerAuth`](@ref) for the two
+  `(req::Request, reason::Symbol) -> Response` — see [`BearerAuth`](@ref) for the two
   reasons and the rules. A missing, empty or undecryptable cookie is `:missing_credentials`; a
   cookie the validator refuses is `:invalid_credentials`.
 
@@ -136,7 +138,7 @@ function CookieAuthMiddleware(validate_token::Function; cookie_name::String = "a
     sealed = secret === nothing ? nothing : CookieKey(secret)
     takes_request = _takes_request(validate_token)
     return function (handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             # Try to extract the authentication cookie. A `CookieError` (one that does not
             # decrypt or verify) is no usable credential, the same as no cookie at all.
             token = try
@@ -183,7 +185,7 @@ Creates a middleware function for authentication using a pluggable token validat
   credential falls back to this (plain, unencrypted) cookie. For an encrypted auth cookie use
   [`CookieAuthMiddleware`](@ref).
 - `unauthorized`: the response for a refused request, as a factory
-  `(req::HTTP.Request, reason::Symbol) -> HTTP.Response`. See *Denial responses* below.
+  `(req::Request, reason::Symbol) -> Response`. See *Denial responses* below.
 
 Responses follow the auth error contract: missing/malformed credentials or a failed (or
 throwing) validator yields a `401`; authorization denials are the guards' `403`. That is the
@@ -209,7 +211,7 @@ BearerAuth(Auth.jwt_validator(keyset); unauthorized = UNAUTHORIZED)
 ```
 
 The factory decides only what the refusal *looks like* — the request is refused either way. It
-must return an `HTTP.Response`; anything else is an error (a `500`), never an admission. It must
+must return a `Response`; anything else is an error (a `500`), never an admission. It must
 accept `(req, reason)`: a one-argument function is an `ArgumentError` when the middleware is
 built. Build a fresh response per call or return a `const` one — never one you mutate later.
 The guards take the same factory as `denied` ([`kid_required`](@ref Nitro.Core.Middleware.GuardsMiddleware.kid_required),
@@ -236,7 +238,7 @@ function BearerAuth(validate_token::Function; header::String = "Authorization", 
     _check_denial_factory(unauthorized, :unauthorized)
     takes_request = _takes_request(validate_token)
     return function (handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
 
             token = _extract_token(req, header, scheme, cookie_name)
             if token === nothing
@@ -258,7 +260,7 @@ function BearerAuth(validate_token::Function; header::String = "Authorization", 
     end
 end
 
-function _extract_token(req::HTTP.Request, header::String, scheme::String, cookie_name::Nullable{String})
+function _extract_token(req::Request, header::String, scheme::String, cookie_name::Nullable{String})
     auth_header = Messages.header(req, header, missing)
     if !ismissing(auth_header)
         # The scheme is case-insensitive (#470), and the header is bytes: `_auth_credential`
@@ -282,7 +284,7 @@ end
 # Under the JIT the memo is asked per request instead, so a method Revise adds is seen on the next
 # one; a trimmed image cannot reflect on a method table and refuses Revise, so `built` is the answer
 # there (#747).
-function _validate_token(validate_token::F, req::HTTP.Request, token::String, built::Bool) where {F}
+function _validate_token(validate_token::F, req::Request, token::String, built::Bool) where {F}
     takes_request = _trimmed() ? built : _takes_request(validate_token)
     takes_request && return validate_token(token, req)
     return validate_token(token)

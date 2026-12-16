@@ -33,7 +33,7 @@ try
 
         ctx = App()
         Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-            path("/q", (req::HTTP.Request) -> (touch!(keys_[1]); Res.send("ok")))
+            path("/q", (req::Request) -> (touch!(keys_[1]); Res.send("ok")))
         ])
         port = get_free_port()
         try
@@ -90,7 +90,7 @@ try
         @test mw.on_shutdown === nothing
         @test mw.on_stopped isa Function
         # Passthrough: the request function hands the request on untouched.
-        @test mw.middleware(req -> :handled)(HTTP.Request("GET", "/")) === :handled
+        @test mw.middleware(req -> :handled)(Request("GET", "/")) === :handled
         # The caller's vector is copied, so mutating it afterwards changes nothing.
         ks = copy(keys_)
         mw2 = pormg_nitro_pools(keys = ks)

@@ -91,7 +91,7 @@ Base.get(::BoundaryStore, ::String, default) =
 
         # 1. Login to get the encrypted cookie
         login_res = internalrequest(Request("GET", "/login-success"))
-        cookie_header = HTTP.header(login_res, "Set-Cookie")
+        cookie_header = Nitro.header(login_res, "Set-Cookie")
         
         # 2. Use that cookie to access profile
         req = Request("GET", "/profile", ["Cookie" => cookie_header])
@@ -208,13 +208,13 @@ Base.get(::BoundaryStore, ::String, default) =
         store = MemoryStore()
         seen = Ref{Any}(nothing)
         wrapped = SessionMiddleware(cookie_name="b_session", store=store).middleware(
-            function (req::HTTP.Request)
+            function (req::Request)
                 seen[] = copy(getsession(req))
-                return HTTP.Response(200, "ok")
+                return Response(200, "ok")
             end)
         probe() = begin
             store.data["boundary-id"] = mint()
-            wrapped(HTTP.Request("GET", "/", ["Cookie" => "b_session=boundary-id"]))
+            wrapped(Request("GET", "/", ["Cookie" => "b_session=boundary-id"]))
             seen[]
         end
         probe()                                                              # warm up
@@ -311,13 +311,13 @@ Base.get(::BoundaryStore, ::String, default) =
             samesite="Strict"
         ).middleware
 
-        handler = function(req::HTTP.Request)
+        handler = function(req::Request)
             getsession(req)["user_id"] = 77
-            return HTTP.Response(200, "configured")
+            return Response(200, "configured")
         end
 
-        response = middleware(handler)(HTTP.Request("GET", "/login"))
-        cookie_header = HTTP.header(response, "Set-Cookie")
+        response = middleware(handler)(Request("GET", "/login"))
+        cookie_header = Nitro.header(response, "Set-Cookie")
 
         @test occursin("local_session=", cookie_header)
         @test !occursin("Secure", cookie_header)
@@ -330,7 +330,7 @@ Base.get(::BoundaryStore, ::String, default) =
         # detection: consulted only when `auth_key` is absent, used purely to decide
         # whether the session ID must be regenerated. It never populates the request user.
 
-        cookie_of(resp) = match(r"app_session=([^;]+)", HTTP.header(resp, "Set-Cookie", "")).captures[1]
+        cookie_of(resp) = match(r"app_session=([^;]+)", Nitro.header(resp, "Set-Cookie", "")).captures[1]
 
         # Helper: seed a store with an existing session under a known id, then drive one
         # request whose handler mutates the session, and report whether the id rotated.
@@ -338,11 +338,11 @@ Base.get(::BoundaryStore, ::String, default) =
             store = MemoryStore{String, Dict{String,Any}}()
             set_session!(store, "existing-id", seed; ttl=120)
             mw = SessionMiddleware(cookie_name="app_session", store=store, secure=false, auth_key=auth_key, validator=validator).middleware
-            handler = function(req::HTTP.Request)
+            handler = function(req::Request)
                 mutate!(getsession(req))
-                return HTTP.Response(200, "ok")
+                return Response(200, "ok")
             end
-            req = HTTP.Request("GET", "/", ["Cookie" => "app_session=existing-id"])
+            req = Request("GET", "/", ["Cookie" => "app_session=existing-id"])
             return req, mw(handler)(req)
         end
 
@@ -593,7 +593,7 @@ app = App(mod = @__MODULE__)
 urlpatterns(app, "",
     path("/default", whoami),
     path("/renamed", whoami; cookie_names = (s = "auth-token",)))
-get_(t, cookie) = Nitro.text(internalrequest(app, HTTP.Request("GET", t, ["Cookie" => cookie]); context = store))
+get_(t, cookie) = Nitro.text(internalrequest(app, Request("GET", t, ["Cookie" => cookie]); context = store))
 
 @testset "the parameter name is not the cookie: \"session\" is" begin
     @test get_("/default", "session=sid-1") == "member 1"

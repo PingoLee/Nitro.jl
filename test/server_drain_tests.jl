@@ -268,7 +268,7 @@ keep(req) = (kept[] = req; Res.send("kept"))
         Nitro.serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
         kept[] = nothing
         @test HTTP.get("http://$HOST:$port/keep"; status_exception = false).status == 200
-        @test kept[] isa HTTP.Request
+        @test kept[] isa Request
         req = kept[]
         @test timedwait(() -> cancel_reason(cancel_token(req)) === :completed, 10.0; pollint = 0.01) === :ok
         @test cancel_reason(req) === :none                # the request's own view never reads it

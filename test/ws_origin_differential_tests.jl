@@ -96,7 +96,7 @@ end
 const ALL_HOSTS = unique(vcat(HOSTS, derived_hosts()))
 
 # A cell's answer: the `Bool`, or the type of the exception it threw.
-function outcome(f, req::HTTP.Request, secure::Bool)
+function outcome(f, req, secure::Bool)
     return try
         f(req, secure)::Bool
     catch err
@@ -108,14 +108,14 @@ end
 # Every (request, server_secure) the grid asks both rules about. The request's parsed `host` is
 # none, the Host header's own value, or a fixed other host: HTTP.jl reads it before the header.
 function grid_cells()
-    cells = Tuple{HTTP.Request, Bool}[]
+    cells = Tuple{Nitro.Request, Bool}[]
     for origin in ORIGINS, host in ALL_HOSTS, parsed in (:none, :header, :other), secure in (false, true)
         parsed === :header && host === nothing && continue
         headers = Pair{String, String}[]
         host === nothing || push!(headers, "Host" => host)
         origin === nothing || push!(headers, "Origin" => origin)
         req_host = parsed === :none ? nothing : parsed === :header ? host : "app.example.com"
-        push!(cells, (HTTP.Request("GET", "/ws"; headers, host = req_host), secure))
+        push!(cells, (Nitro.Request("GET", "/ws"; headers, host = req_host), secure))
     end
     return cells
 end
@@ -133,8 +133,9 @@ diffs = Any[]
 allowed = 0
 for (req, secure) in cells
     ours = outcome(NC._origin_allowed_default, req, secure)
-    theirs = outcome(HTTP.WebSockets._origin_allowed_default, req, secure)
-    ours == theirs || push!(diffs, (HTTP.header(req, "Origin", nothing), HTTP.header(req, "Host", nothing),
+    # The oracle reads HTTP.jl's request, converted field for field (#1049 step 5b).
+    theirs = outcome(HTTP.WebSockets._origin_allowed_default, to_http(req), secure)
+    ours == theirs || push!(diffs, (Nitro.header(req, "Origin", nothing), Nitro.header(req, "Host", nothing),
                                     req.host, secure, ours, theirs))
     ours === true && (allowed += 1)
 end
@@ -155,7 +156,7 @@ using Test
 using HTTP
 using Nitro
 # What a proxy-reported scheme (#374) decides, read as the rule's callers see it.
-req(origin) = HTTP.Request("GET", "/ws",
+req(origin) = Request("GET", "/ws",
     origin === nothing ? ["Host" => "app.example.com"] :
                          ["Host" => "app.example.com", "Origin" => origin])
 allowed(origin, secure) = Nitro.Core._origin_allowed_default(req(origin), secure)

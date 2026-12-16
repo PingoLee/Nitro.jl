@@ -9,7 +9,6 @@ Nitro follows a **Dependency Injection** philosophy: your application is respons
 When you configure your server, you load the secret and pass it into the middleware parameters. 
 
 ```julia
-using HTTP
 using Nitro
 using DotEnv
 
@@ -23,7 +22,7 @@ DotEnv.config()
 # 2. Require the secret from the environment
 SECRET_KEY = required_env("API_SECRET_KEY")
 
-function health(req::HTTP.Request)
+function health(req::Request)
     return Res.send("ok")
 end
 
@@ -55,7 +54,7 @@ required_env(name::String) = get(ENV, name, nothing) === nothing ? error("$name 
 
 config = AppConfig(SecretString(required_env("SECRET_KEY")))
 
-function sign_payload(req::HTTP.Request, ctx::Context{AppConfig})
+function sign_payload(req::Request, ctx::Context{AppConfig})
     secret = reveal(ctx.payload.secret_key)
     # Sign something with secret...
 end

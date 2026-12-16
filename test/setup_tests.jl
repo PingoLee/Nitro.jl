@@ -21,6 +21,7 @@ export jwtkey
 export raw_exchange, read_failed, abort_with_reset!
 export allocs, Allocs
 export dynamic_calls, kwcalls, invokes, constructs, calls_to, keyword_body
+export to_http, from_http, body_bytes, same_request, same_response
 
 # ── Constants ────────────────────────────────────────────────────────
 
@@ -452,6 +453,9 @@ function constructs(f, types, T::Type)
     end
     return false
 end
+
+# HTTP.jl as the test oracle (#1049 step 5b): the converters between its message types and Nitro's.
+include(joinpath(@__DIR__, ".helpers", "http_oracle.jl"))
 
 end # module NitroCommon
 

@@ -16,10 +16,10 @@ const ERROR_LEVEL = Base.CoreLogging.Error
 
 const GENERIC_500 = "500: Internal Server Error"
 
-throws_before(msg) = handler -> (req::HTTP.Request -> error(msg))
+throws_before(msg) = handler -> (req::Request -> error(msg))
 # Throws on the way OUT, after the handler has produced its response -- the other half of
 # "middleware threw", and the one a boundary placed only in front of the handler would miss.
-throws_after(msg) = handler -> (req::HTTP.Request -> (handler(req); error(msg)))
+throws_after(msg) = handler -> (req::Request -> (handler(req); error(msg)))
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "",
@@ -28,7 +28,7 @@ urlpatterns(app, "",
     path("/route-mw", () -> "unreachable"; middleware = [throws_before("route mw boom")]),
 )
 
-get_(target) = HTTP.Request("GET", target)
+get_(target) = Request("GET", target)
 
 @testset "global middleware throwing before the handler -> logged JSON 500 (unpatched)" begin
     r = @test_logs (:error, "ERROR: ") match_mode=:any begin
@@ -56,7 +56,7 @@ end
     # #254 made BearerAuth re-raise StackOverflowError instead of answering 401. This is the
     # 500 that nothing on the server used to record.
     auth = BearerAuth(_ -> throw(StackOverflowError()))
-    req = HTTP.Request("GET", "/ok", ["Authorization" => "Bearer anything"])
+    req = Request("GET", "/ok", ["Authorization" => "Bearer anything"])
     r = @test_logs (:error, "ERROR: ") match_mode=:any internalrequest(app, req; middleware = [auth])
     @test r.status == 500
     @test json(r)["message"] == GENERIC_500
@@ -66,10 +66,10 @@ end
     # The boundary must not become the swallow #254 removed from the auth middleware: Ctrl-C
     # landing in middleware used to propagate and still does. Rethrown before `handlerequest`,
     # which would otherwise answer it with an unlogged 500.
-    mw = handler -> (req::HTTP.Request -> throw(InterruptException()))
+    mw = handler -> (req::Request -> throw(InterruptException()))
     @test_throws InterruptException internalrequest(app, get_("/ok"); middleware = [mw])
     auth = BearerAuth(_ -> throw(InterruptException()))
-    req = HTTP.Request("GET", "/ok", ["Authorization" => "Bearer anything"])
+    req = Request("GET", "/ok", ["Authorization" => "Bearer anything"])
     @test_throws InterruptException internalrequest(app, req; middleware = [auth])
 end
 
@@ -110,14 +110,14 @@ end
 end
 
 @testset "a ValidationError from middleware is a 400, with no @error" begin
-    mw = handler -> (req::HTTP.Request -> throw(ValidationError("bad header")))
+    mw = handler -> (req::Request -> throw(ValidationError("bad header")))
     r = @test_logs min_level = ERROR_LEVEL internalrequest(app, get_("/ok"); middleware = [mw])
     @test r.status == 400
     @test json(r)["message"] == "400: Bad Request"
 end
 
 @testset "an UnsupportedMediaTypeError from middleware is a 415, with no @error (#327)" begin
-    mw = handler -> (req::HTTP.Request -> throw(Nitro.Core.Errors.UnsupportedMediaTypeError("needs JSON")))
+    mw = handler -> (req::Request -> throw(Nitro.Core.Errors.UnsupportedMediaTypeError("needs JSON")))
     r = @test_logs min_level = ERROR_LEVEL internalrequest(app, get_("/ok"); middleware = [mw])
     @test r.status == 415
     @test json(r)["message"] == "415: Unsupported Media Type"
@@ -127,7 +127,7 @@ end
     # It used to be a 500 with an `@error` and a full backtrace per refusal: a log-flood vector
     # (#18), and -- next to a missing task's 404 -- a task-existence oracle.
     secret = "victim::export_payroll_2026"
-    mw = handler -> (req::HTTP.Request -> throw(Nitro.Core.Errors.AuthorizationError("not yours: $secret")))
+    mw = handler -> (req::Request -> throw(Nitro.Core.Errors.AuthorizationError("not yours: $secret")))
     buf = IOBuffer()
     r = Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(buf, Base.CoreLogging.Debug)) do
         internalrequest(app, get_("/ok"); middleware = [mw])
@@ -197,7 +197,7 @@ using Nitro
 app = App(mod = @__MODULE__)
 urlpatterns(app, "", path("/ok", () -> "ok"), path("/boom", () -> "unreachable"))
 
-boom_on_path = handler -> function(req::HTTP.Request)
+boom_on_path = handler -> function(req::Request)
     req.target == "/boom" && error("middleware boom")
     return handler(req)
 end
@@ -236,7 +236,7 @@ const Logging = Base.CoreLogging
 
 needs_int(::Int) = 0
 app = App(mod = @__MODULE__)
-urlpatterns(app, "", path("/boom", (req::HTTP.Request) -> needs_int("V4LSECRET")))
+urlpatterns(app, "", path("/boom", (req::Request) -> needs_int("V4LSECRET")))
 
 logger = Test.TestLogger(min_level = Logging.Warn)
 port = get_free_port()

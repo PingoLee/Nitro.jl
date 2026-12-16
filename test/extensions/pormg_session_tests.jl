@@ -1235,38 +1235,38 @@ end
         m = MockModel()
         s = RealPormGSessionStore(model=m)
         mw = SessionMiddleware(cookie_name="sid", store=s, secure=false).middleware
-        res = mw(req -> (getsession(req)["cart"] = [1]; HTTP.Response(200, "ok")))(HTTP.Request("GET", "/"))
-        sid = String(match(r"sid=([^;]+)", HTTP.header(res, "Set-Cookie")).captures[1])
-        @test occursin("Max-Age=3600", HTTP.header(res, "Set-Cookie"))
+        res = mw(req -> (getsession(req)["cart"] = [1]; Response(200, "ok")))(Request("GET", "/"))
+        sid = String(match(r"sid=([^;]+)", Nitro.header(res, "Set-Cookie")).captures[1])
+        @test occursin("Max-Age=3600", Nitro.header(res, "Set-Cookie"))
         row = m._table[sid]
         @test row[:expires_at] - row[:created_at] == Dates.Millisecond(3_600_000)
 
-        res = mw(req -> HTTP.Response(200, "page"))(HTTP.Request("GET", "/", ["Cookie" => "sid=$sid"]))
-        @test occursin("Max-Age=86400", HTTP.header(res, "Set-Cookie"))
+        res = mw(req -> Response(200, "page"))(Request("GET", "/", ["Cookie" => "sid=$sid"]))
+        @test occursin("Max-Age=86400", Nitro.header(res, "Set-Cookie"))
         @test m._table[sid][:expires_at] - m._table[sid][:created_at] >= Dates.Second(86400)
         # Confirmed: the next read writes nothing.
-        res = mw(req -> HTTP.Response(200, "page"))(HTTP.Request("GET", "/", ["Cookie" => "sid=$sid"]))
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        res = mw(req -> Response(200, "page"))(Request("GET", "/", ["Cookie" => "sid=$sid"]))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
     end
 
     @testset "end to end: a full store refuses anonymous sessions, never signed-in ones" begin
         m = MockModel()
         s = RealPormGSessionStore(model=m, max_sessions=2)
         mw = SessionMiddleware(cookie_name="sid", store=s, secure=false).middleware
-        anon = mw(req -> (getsession(req)["cart"] = [1]; HTTP.Response(200, "ok")))
-        login = mw(req -> (getsession(req)["user_id"] = 7; HTTP.Response(200, "in")))
+        anon = mw(req -> (getsession(req)["cart"] = [1]; Response(200, "ok")))
+        login = mw(req -> (getsession(req)["user_id"] = 7; Response(200, "in")))
 
-        @test !isempty(HTTP.header(anon(HTTP.Request("GET", "/")), "Set-Cookie"))
-        @test !isempty(HTTP.header(anon(HTTP.Request("GET", "/")), "Set-Cookie"))
+        @test !isempty(Nitro.header(anon(Request("GET", "/")), "Set-Cookie"))
+        @test !isempty(Nitro.header(anon(Request("GET", "/")), "Set-Cookie"))
         @test length(m._table) == 2
         @test session_store_full(s)
 
-        res = @test_logs (:warn, r"session store is full") anon(HTTP.Request("GET", "/"))
+        res = @test_logs (:warn, r"session store is full") anon(Request("GET", "/"))
         @test res.status == 200
-        @test isempty(HTTP.header(res, "Set-Cookie"))
+        @test isempty(Nitro.header(res, "Set-Cookie"))
         @test length(m._table) == 2
 
-        @test !isempty(HTTP.header(login(HTTP.Request("POST", "/login")), "Set-Cookie"))
+        @test !isempty(Nitro.header(login(Request("POST", "/login")), "Set-Cookie"))
         @test length(m._table) == 3                            # a sign-in is never refused
     end
 end

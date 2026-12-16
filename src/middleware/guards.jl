@@ -1,4 +1,6 @@
 module GuardsMiddleware
+using ...Messages: Response
+using ...Types: Request
 
 using HTTP
 using ...Core: getsession, getprincipal, with_session   # `getsession`: the docstrings link it
@@ -16,16 +18,16 @@ export GuardMiddleware, login_required, role_required, permission_required,
 # default: every guard takes a `denied` factory (#515), and an app whose clients only handle a
 # `401` may answer a wrong-`kid` token with one. `_deny` checks what the factory returns, so a
 # factory that answers no response is an error at the factory, not a mystery at the guard.
-const FORBIDDEN = HTTP.Response(403, "Forbidden")
+const FORBIDDEN = Response(403, "Forbidden")
 
 # The default `denied` of the claim and kid guards.
-_forbidden(::HTTP.Request, ::Symbol) = FORBIDDEN
+_forbidden(::Request, ::Symbol) = FORBIDDEN
 
 """
     GuardMiddleware(guards::Function...)
 
 Turn authorization guards into a route or global middleware. Each guard is a
-`req -> Union{Nothing, HTTP.Response}`: `nothing` admits the request, and a response denies it
+`req -> Union{Nothing, Response}`: `nothing` admits the request, and a response denies it
 and is returned as-is. Guards run in order and the first denial short-circuits the rest and the
 handler.
 
@@ -52,15 +54,15 @@ middleware that sets `getuser(req)` **before** this layer.
 The status contract: an auth middleware answers `401` for no or bad credentials, the claim guards
 answer `403` for an authenticated caller without the right, and `login_required` answers a `302`
 browser redirect. Those are defaults. Each shipped guard takes `denied`, a factory
-`(req::HTTP.Request, reason::Symbol) -> HTTP.Response` called with `:forbidden` (the claim and
+`(req::Request, reason::Symbol) -> Response` called with `:forbidden` (the claim and
 kid guards) or `:login_required` (`login_required`); it follows the same rules as the auth
 middleware's `unauthorized` (see
 [`BearerAuth`](@ref Nitro.Core.Middleware.AuthMiddleware.BearerAuth)). A factory that returns
-anything but an `HTTP.Response` is an error, not an admission.
+anything but a `Response` is an error, not an admission.
 """
 function GuardMiddleware(guards::Function...)
 	return function(handle::Function)
-		return function(req::HTTP.Request)
+		return function(req::Request)
 			# A counter, not `enumerate`: over a tuple of five or more distinct closures,
 			# `enumerate` allocates per request where the plain loop did not.
 			position = 0
@@ -68,7 +70,7 @@ function GuardMiddleware(guards::Function...)
 				position += 1
 				result = guard(req)
 				result === nothing && continue
-				result isa HTTP.Response && return result
+				result isa Response && return result
 				_refuse_guard_result(position, guard, result)
 			end
 			return handle(req)
@@ -85,7 +87,7 @@ end
 @noinline function _refuse_guard_result(position::Int, guard::Function, result)
 	throw(ArgumentError("GuardMiddleware: guard #$position ($(nameof(guard))) returned a " *
 	                    "$(nameof(typeof(result))); a guard must return `nothing` to admit the request " *
-	                    "or an `HTTP.Response` to deny it"))
+	                    "or a `Response` to deny it"))
 end
 
 # Claims resolution for the claim guards. The same two slots as `_request_kid`, with the
@@ -99,7 +101,7 @@ end
 # Only when the app user is not a claims source at all do we fall back to the token's
 # verified claims. An app that wants token claims honored merges them into the object its
 # `user_validator` returns.
-function _request_claims(req::HTTP.Request, session_key::String)::Nullable{AbstractDict}
+function _request_claims(req::Request, session_key::String)::Nullable{AbstractDict}
 	st = _state(req)
 	user = st.user
 	user isa AbstractDict && return user          # incl. `Principal`
@@ -123,9 +125,9 @@ end
 # (a session, an app's claims dict). `_request_claims` can only say `AbstractDict`, and every read
 # of an abstract dict was a dynamic call, which `juliac --trim` rejects (#747,
 # docs/design/juliac-trim.md §3.11). An app's own dict type keeps the JIT's dynamic call, and a
-# trimmed image refuses it, as `with_response` refuses a body it does not list.
+# trimmed image refuses it, as `with_json_value` refuses a value of a type it does not list.
 #
-# `@nospecialize`, as in `with_response`: the argument arrives as `AbstractDict`, and a method
+# `@nospecialize`: the argument arrives as `AbstractDict`, and a method
 # specialized per dict type made the call to it the dynamic dispatch this exists to remove.
 function _with_claims(f::F, @nospecialize(claims::AbstractDict), args::Vararg{Any,N}) where {F,N}
 	claims isa Principal && return f(claims, args...)
@@ -195,7 +197,7 @@ function _login_denial(redirect_url::Nullable{String}, denied)
 	if denied === nothing
 		location = redirect_url === nothing ? "/login" : redirect_url
 		# Built per request: nothing about a redirect needs to be a shared `const`.
-		return (::HTTP.Request, ::Symbol) -> HTTP.Response(302, ["Location" => location])
+		return (::Request, ::Symbol) -> Response(302, ["Location" => location])
 	end
 	redirect_url === nothing || throw(ArgumentError(
 		"login_required: pass `redirect_url` or `denied`, not both — `denied` replaces the redirect"))
@@ -209,7 +211,7 @@ Guard that admits an authenticated request and otherwise answers `302` with
 `Location: redirect_url`. With neither `redirect_url` nor `denied` given, it redirects to
 `"/login"`. It is a factory, so call it: `GuardMiddleware(login_required())`.
 
-Pass `denied` — a factory `(req, reason) -> HTTP.Response`, called with `:login_required` — to
+Pass `denied` — a factory `(req, reason) -> Response`, called with `:login_required` — to
 answer something other than a redirect, e.g. a JSON `401`. It replaces the redirect, so passing
 both `denied` and `redirect_url` is an `ArgumentError`.
 
@@ -230,7 +232,7 @@ is usually the wrong answer; an auth middleware's own `401` already covers the a
 """
 function login_required(; redirect_url::Nullable{String}=nothing, session_key::String="user_id", denied=nothing)
 	deny = _login_denial(redirect_url, denied)
-	return function(req::HTTP.Request)
+	return function(req::Request)
 		# Two distinct sources of "user", which must be trusted differently:
 		#
 		#   1. the request's user, set by an auth middleware (BearerAuth /
@@ -273,7 +275,7 @@ _logged_in(::Nothing, ::String) = false
     claim_required(claim, value; kind=:equals, session_key="user_id", denied=<403 Forbidden>)
 
 Declarative authorization guard on a claim of the request principal: 403 unless the
-principal's `claim` matches `value`. `denied`, a factory `(req, reason) -> HTTP.Response` called
+principal's `claim` matches `value`. `denied`, a factory `(req, reason) -> Response` called
 with `:forbidden`, replaces that `403` (see [`GuardMiddleware`](@ref)).
 
 - `kind = :equals` — the claim's value must `==` `value` (e.g. a role or action claim).
@@ -300,7 +302,7 @@ aliases over this guard.
 function claim_required(claim::String, value; kind::Symbol=:equals, session_key::String="user_id", denied=_forbidden)
 	_check_denial_factory(denied, :denied)
 	if kind === :equals
-		return function(req::HTTP.Request)
+		return function(req::Request)
 			claims = _request_claims(req, session_key)
 			if claims === nothing || !_with_claims(_claim_equals, claims, claim, value)
 				return _deny(denied, req, :forbidden)
@@ -308,7 +310,7 @@ function claim_required(claim::String, value; kind::Symbol=:equals, session_key:
 			return nothing
 		end
 	elseif kind === :contains
-		return function(req::HTTP.Request)
+		return function(req::Request)
 			claims = _request_claims(req, session_key)
 			if claims === nothing || !_with_claims(_claim_contains, claims, claim, value)
 				return _deny(denied, req, :forbidden)
@@ -349,7 +351,7 @@ permission_required(permission::String; permissions_key::String="permissions", s
 #
 # There is deliberately no session fallback -- a kid is meaningless in a session, so absence
 # denies.
-function _request_kid(req::HTTP.Request)::Nullable{String}
+function _request_kid(req::Request)::Nullable{String}
 	principal = getprincipal(req)
 	return principal === nothing ? nothing : principal.kid
 end
@@ -361,7 +363,7 @@ Authorization guard on the *verified* JWT key id: 403 unless the token that auth
 this request was verified against a keyset and its resolved `kid` is in `allowed` (a
 string or collection of strings).
 
-`denied`, a factory `(req, reason) -> HTTP.Response` called with `:forbidden`, replaces that
+`denied`, a factory `(req, reason) -> Response` called with `:forbidden`, replaces that
 `403` — an API whose clients only handle `401` answers a wrong-`kid` token with one:
 
 ```julia
@@ -386,7 +388,7 @@ function kid_required(allowed; denied=_forbidden)
 	allowed_set = allowed isa AbstractString ? Set{String}((String(allowed),)) :
 		Set{String}(String(kid) for kid in allowed)
 	isempty(allowed_set) && throw(ArgumentError("kid_required requires at least one allowed key id"))
-	return function(req::HTTP.Request)
+	return function(req::Request)
 		kid = _request_kid(req)
 		if kid === nothing || !(kid in allowed_set)
 			return _deny(denied, req, :forbidden)

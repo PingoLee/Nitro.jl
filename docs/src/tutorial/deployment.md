@@ -769,11 +769,11 @@ run it from the workload through `internalrequest`, and build the request with
 end
 ```
 
-`precompile_request` builds the request with the function the transport uses, so it has exactly
-the type a served request has: a body is held as a `Vector{UInt8}`, and no body is
-`HTTP.EmptyBody`. `HTTP.Request("POST", "/items", headers, body)` with a `String` body is another
-type, one no socket delivers. The workload then compiles the body parsing, the typed extractors and
-the route's handler for that type, and the first real request compiles them again.
+`precompile_request` builds the request with the function the transport uses, so it is exactly
+what a socket delivers: its body adopted as bytes (no body is the one shared empty vector), and no
+trailers. Since `Request` is one concrete type, `Request("POST", "/items", headers, body)` compiles
+the same code; with HTTP.jl's `Request`, a `String` body made another type, which the workload
+compiled for nothing.
 
 A route whose first request needs a database connection stays out of that loop: the workload
 runs while your package precompiles, where no connection should be opened. Such a route can still

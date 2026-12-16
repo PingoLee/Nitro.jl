@@ -39,14 +39,13 @@ and can only ever be mounted once, in one place.
 # CatalogApp/src/CatalogApp.jl
 module CatalogApp
 
-using HTTP
 using Nitro
 
 export routes
 
 # Handlers stay internal to the package — the host never imports them.
-list_products(req::HTTP.Request) = Res.json(Dict("products" => ["widget", "gadget"]))
-get_product(req::HTTP.Request, id::Int) = Res.json(Dict("id" => id))
+list_products(req::Request) = Res.json(Dict("products" => ["widget", "gadget"]))
+get_product(req::Request, id::Int) = Res.json(Dict("id" => id))
 
 """
     routes(; prefix = "/products") -> Vector{RouteDefinition}
@@ -132,7 +131,7 @@ no type to subtype and no interface to implement.
 
 ```julia
 function TraceRequests(handler)
-    return function(req::HTTP.Request)
+    return function(req::Request)
         @info "request in"  method=req.method target=req.target
         res = handler(req)          # call inward
         @info "response out" status=res.status
@@ -186,9 +185,9 @@ function RequireApiKey(; header::String = "X-Api-Key", key::SecretString)
     # A missing header reads as "", so an empty key would let every request through.
     isempty(reveal(key)) && throw(ArgumentError("RequireApiKey: `key` must not be empty"))
     return function(handler)                       # the middleware
-        return function(req::HTTP.Request)         # the handler it produces
+        return function(req::Request)         # the handler it produces
             # `==` on a SecretString is constant-time; on two Strings it is not.
-            key == HTTP.header(req, header, "") ||
+            key == Nitro.header(req, header, "") ||
                 return Res.json(Dict("error" => "unauthorized"); status = 401)
             return handler(req)
         end
@@ -283,8 +282,8 @@ own middleware and guards:
 ```julia
 # Only a POST may be overridden, as with Express's `methodOverride`: letting a GET become a
 # DELETE would turn a link or an <img> into a state-changing request.
-method_override = handler -> function (req::HTTP.Request)
-    m = HTTP.header(req, "X-HTTP-Method-Override", "")
+method_override = handler -> function (req::Request)
+    m = Nitro.header(req, "X-HTTP-Method-Override", "")
     (req.method == "POST" && !isempty(m)) && (req.method = uppercase(m))
     return handler(req)
 end
@@ -318,7 +317,7 @@ rewrite in the global list.
 - **Do not keep per-request state in the factory.** The factory runs once; only the innermost
   closure runs per request. Anything assigned outside that innermost function is shared by every
   request on every thread.
-- **Keep it type-stable.** Middleware sits in the request hot path — annotate `req::HTTP.Request`,
+- **Keep it type-stable.** Middleware sits in the request hot path — annotate `req::Request`,
   and avoid returning different types from different branches.
 
 ---

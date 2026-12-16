@@ -47,7 +47,7 @@ A guard only authorizes. It answers "may this request continue?" and throws away
 up on the way. So the host handler reads what the middleware resolved for itself:
 
 ```julia
-function report(req::HTTP.Request, token::Claims{TokenClaims})
+function report(req::Request, token::Claims{TokenClaims})
     user = getuser(req)                 # the account, as the user table holds it now
     return Res.json(Dict("requested_by" => user["username"], "token_subject" => token.payload.sub))
 end

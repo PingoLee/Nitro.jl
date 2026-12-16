@@ -13,7 +13,7 @@
 #
 # Public API only, plus `setupmiddleware`, so the same file runs on a checkout before the change.
 
-using Nitro, HTTP
+using Nitro
 
 const RUNS = 7
 const SECRET = "request-allocs-csrf-secret-not-for-production-0123456789"
@@ -52,7 +52,7 @@ function measure()
         app = app_with_route()
         middleware = mw()
         # (a) internalrequest, the request built outside the measurement.
-        reqs = [HTTP.Request("GET", "/plain", hdrs) for _ in 1:(4 * RUNS + 4)]
+        reqs = [Request("GET", "/plain", hdrs) for _ in 1:(4 * RUNS + 4)]
         i = Ref(0)
         ir = () -> (r = internalrequest(app, reqs[i[] += 1]; middleware = middleware);
                     r.status == 200 || error("$name: status $(r.status)"); r)

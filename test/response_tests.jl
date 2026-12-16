@@ -113,6 +113,8 @@ end
 
 # What every builder did before #446: HTTP's keyword constructor, then `setheader`. Measured against
 # that on the same Julia and HTTP.jl rather than against a constant, so the bound survives a bump.
+# HTTP.jl's `Response` was Nitro's until #1049 step 5b, and stays the baseline the builders were
+# measured against.
 function keyword_builder(body)
     response = HTTP.Response(200, body = body)
     HTTP.setheader(response, "Content-Type" => "text/plain; charset=utf-8")
@@ -183,8 +185,8 @@ end
         @test ours.headers.entries == positional_response(out, headers).headers.entries
         @test ours.content_length == sizeof(out)
     end
-    # A caller's `HTTP.Headers` is copied, never adopted: the response is not an alias of it.
-    caller = HTTP.Headers(["X-H" => "1"])
+    # A caller's `Headers` is copied, never adopted: the response is not an alias of it.
+    caller = Headers(["X-H" => "1"])
     resp = Nitro.Util.response(out, 200, caller)
     @test resp.headers !== caller
     @test caller.entries == ["X-H" => "1"]
@@ -345,37 +347,37 @@ end
     path = joinpath(dir, "app.js")
     write(path, "console.log('x');")
     body = "console.log('x');"
-    get(target = "/app.js"; hdrs = Pair{String,String}[]) = HTTP.Request("GET", target, hdrs)
+    get(target = "/app.js"; hdrs = Pair{String,String}[]) = Request("GET", target, hdrs)
     bodystr(r) = (b = r.body; b isa AbstractString ? String(b) :
                   b isa AbstractVector{UInt8} ? String(copy(b)) :
-                  b isa HTTP.BytesBody ? String(copy(b.data)) : "")
+                  b isa Nitro.Core.Messages.RangeBody ? String(copy(b.data)) : "")
 
     @testset "the request-less builder is unchanged" begin
         # `Res.file(path)` is a pure builder: it cannot see `If-None-Match`, so it must not start
         # claiming validators it cannot honour. All of #40 lives on the `req` method.
         plain = Res.file(path)
-        @test HTTP.header(plain, "ETag", "") == ""
-        @test HTTP.header(plain, "Last-Modified", "") == ""
-        @test HTTP.header(plain, "Accept-Ranges", "") == ""
+        @test Nitro.header(plain, "ETag", "") == ""
+        @test Nitro.header(plain, "Last-Modified", "") == ""
+        @test Nitro.header(plain, "Accept-Ranges", "") == ""
         @test plain.status == 200
     end
 
     @testset "validators are emitted and honoured" begin
         r = Res.file(get(), path)
-        etag, lastmod = HTTP.header(r, "ETag"), HTTP.header(r, "Last-Modified")
+        etag, lastmod = Nitro.header(r, "ETag"), Nitro.header(r, "Last-Modified")
         @test r.status == 200
         @test bodystr(r) == body
         @test startswith(etag, "W/\"")            # weak by default -- see `file_validators`
         @test !isempty(lastmod)
-        @test HTTP.header(r, "Accept-Ranges") == "bytes"
-        @test startswith(HTTP.header(r, "Content-Type"), "text/javascript")
+        @test Nitro.header(r, "Accept-Ranges") == "bytes"
+        @test startswith(Nitro.header(r, "Content-Type"), "text/javascript")
 
         fresh = Res.file(get(; hdrs = ["If-None-Match" => etag]), path)
         @test fresh.status == 304
         @test isempty(bodystr(fresh))
         # A 304 must not carry entity headers describing a body it is not sending.
-        @test HTTP.header(fresh, "Content-Length", "") == ""
-        @test HTTP.header(fresh, "Content-Type", "") == ""
+        @test Nitro.header(fresh, "Content-Length", "") == ""
+        @test Nitro.header(fresh, "Content-Type", "") == ""
 
         @test Res.file(get(; hdrs = ["If-Modified-Since" => lastmod]), path).status == 304
         # A validator that does NOT match must still send the body -- otherwise "always 304"
@@ -389,14 +391,14 @@ end
         part = Res.file(get(; hdrs = ["Range" => "bytes=0-6"]), path)
         @test part.status == 206
         @test bodystr(part) == "console"
-        @test HTTP.header(part, "Content-Range") == "bytes 0-6/$(sizeof(body))"
+        @test Nitro.header(part, "Content-Range") == "bytes 0-6/$(sizeof(body))"
 
         @test Res.file(get(; hdrs = ["Range" => "bytes=9999-"]), path).status == 416
         # `allow_ranges=false` opts out entirely -- the whole body, and no advertisement.
         whole = Res.file(get(; hdrs = ["Range" => "bytes=0-6"]), path; allow_ranges = false)
         @test whole.status == 200
         @test bodystr(whole) == body
-        @test HTTP.header(whole, "Accept-Ranges", "") == ""
+        @test Nitro.header(whole, "Accept-Ranges", "") == ""
     end
 
     @testset "etag strategies" begin
@@ -415,25 +417,25 @@ end
         a = Res.file(get(), path; etag = :strong)
         b = Res.file(get(), path; etag = :strong, loadfile = p -> read(p) )
         c = Res.file(get(), path; etag = :strong, loadfile = _ -> Vector{UInt8}("different"))
-        @test HTTP.header(a, "ETag") == HTTP.header(b, "ETag")
-        @test HTTP.header(a, "ETag") != HTTP.header(c, "ETag")
+        @test Nitro.header(a, "ETag") == Nitro.header(b, "ETag")
+        @test Nitro.header(a, "ETag") != Nitro.header(c, "ETag")
     end
 
     @testset "Cache-Control is opt-in, Content-Disposition still is too" begin
-        @test HTTP.header(Res.file(get(), path), "Cache-Control", "") == ""
+        @test Nitro.header(Res.file(get(), path), "Cache-Control", "") == ""
         cc = Res.file(get(), path; cache_control = "public, max-age=60")
-        @test HTTP.header(cc, "Cache-Control") == "public, max-age=60"
+        @test Nitro.header(cc, "Cache-Control") == "public, max-age=60"
 
-        @test HTTP.header(Res.file(get(), path), "Content-Disposition", "") == ""
+        @test Nitro.header(Res.file(get(), path), "Content-Disposition", "") == ""
         dl = Res.file(get(), path; disposition = "attachment")
-        @test HTTP.header(dl, "Content-Disposition") == "attachment; filename=\"app.js\""
+        @test Nitro.header(dl, "Content-Disposition") == "attachment; filename=\"app.js\""
         # The request-aware builder escapes an untrusted name the same way (#328).
         evil = Res.file(get(), path; filename = "x\"; filename*=UTF-8''evil.html; y=\"")
-        @test HTTP.header(evil, "Content-Disposition") ==
+        @test Nitro.header(evil, "Content-Disposition") ==
             "attachment; filename=\"x\\\"; filename*=UTF-8''evil.html; y=\\\"\""
         # Caller headers are applied LAST and override what the builder computed.
         over = Res.file(get(), path; headers = ["Content-Type" => "text/plain"])
-        @test HTTP.header(over, "Content-Type") == "text/plain"
+        @test Nitro.header(over, "Content-Type") == "text/plain"
     end
 end
 
@@ -448,16 +450,16 @@ end
         try
             @test resp.status == 200
             @test resp.body isa Nitro.Res.SSEStream
-            @test HTTP.header(resp, "Content-Type") == "text/event-stream"
-            @test HTTP.header(resp, "Cache-Control") == "no-cache"
+            @test Nitro.header(resp, "Content-Type") == "text/event-stream"
+            @test Nitro.header(resp, "Cache-Control") == "no-cache"
             # Nitro's one addition over HTTP's SSE header set: without it nginx buffers the
             # stream and a working endpoint is indistinguishable from a hung one.
-            @test HTTP.header(resp, "X-Accel-Buffering") == "no"
+            @test Nitro.header(resp, "X-Accel-Buffering") == "no"
             # An unknown length is what makes HTTP choose chunked framing on the wire. Asserting
             # the ABSENCE of Content-Length matters: a stale one would make the response a
             # fixed-length write and truncate it.
             @test resp.content_length == -1
-            @test !HTTP.hasheader(resp, "Content-Length")
+            @test !Nitro.hasheader(resp, "Content-Length")
         finally
             close(resp.body)
         end
@@ -468,9 +470,9 @@ end
                        headers = ["Cache-Control" => "no-store", "X-Trace" => "abc"])
         try
             @test resp.status == 201
-            @test HTTP.header(resp, "Cache-Control") == "no-store"
-            @test HTTP.header(resp, "X-Trace") == "abc"
-            @test HTTP.header(resp, "Content-Type") == "text/event-stream"
+            @test Nitro.header(resp, "Cache-Control") == "no-store"
+            @test Nitro.header(resp, "X-Trace") == "abc"
+            @test Nitro.header(resp, "Content-Type") == "text/event-stream"
         finally
             close(resp.body)
         end
@@ -485,12 +487,12 @@ end
         @test timedwait(() -> !isopen(resp.body), 10.0; pollint = 0.02) === :ok
         # Closing the stream is what ENDS the response -- the transport parks in `body_read!`
         # until it happens -- so `Res.sse` closing on the producer's behalf is the contract.
-        @test HTTP.body_closed(resp.body)
+        @test Nitro.Core.Messages.body_closed(resp.body)
 
         # The bytes are still readable after the close: buffered-and-closed is a legitimate state
         # and is exactly what the write path must not mistake for "empty".
         buffer = Vector{UInt8}(undef, 4096)
-        n = HTTP.body_read!(resp.body, buffer)
+        n = Nitro.body_read!(resp.body, buffer)
         @test String(@view buffer[1:n]) == "event: x\ndata: a\n\ndata: b\n\n"
     end
 
@@ -501,7 +503,7 @@ end
             write(events, SSEEvent("partial"))
             error("boom -- this @error line is expected")
         end
-        @test timedwait(() -> HTTP.body_closed(resp.body), 10.0; pollint = 0.02) === :ok
+        @test timedwait(() -> Nitro.Core.Messages.body_closed(resp.body), 10.0; pollint = 0.02) === :ok
     end
 
     @testset "a producer fault is reported even when the producer closed its own stream (#160)" begin
@@ -520,7 +522,7 @@ end
                 end
             end
         end
-        @test HTTP.body_closed(events)
+        @test Nitro.Core.Messages.body_closed(events)
 
         # A framing fault is an `ArgumentError`, not an `IOError`, so it stays at error level too
         # even though the `finally` has closed the stream by the time it is caught.
@@ -595,12 +597,12 @@ large = joinpath(dir, "large.bin")
 write(large, rand(UInt8, threshold + 1))
 edge = joinpath(dir, "edge.bin")
 write(edge, rand(UInt8, threshold))
-req = HTTP.Request("GET", "/f")
+req = Request("GET", "/f")
 
 streamed(resp) = Nitro.Core._is_streaming_body(resp.body)
 bytes(resp) = Nitro.Core.Util.BodyParsers._body_view(resp.body)
 function release(resp)
-    streamed(resp) && Nitro.Core._release_response_body!(resp.body)
+    streamed(resp) && Nitro.Core._release_response_body!(resp)
     return nothing
 end
 
@@ -608,8 +610,8 @@ end
     resp = Res.file(req, large)
     try
         @test streamed(resp)
-        @test HTTP.header(resp, "Content-Length") == string(threshold + 1)
-        @test startswith(HTTP.header(resp, "ETag"), "W/")
+        @test Nitro.header(resp, "Content-Length") == string(threshold + 1)
+        @test startswith(Nitro.header(resp, "ETag"), "W/")
     finally
         release(resp)
     end
@@ -628,7 +630,7 @@ end
 
     resp = Res.file(req, large; etag = :strong)
     @test !streamed(resp)
-    @test !startswith(HTTP.header(resp, "ETag"), "W/")
+    @test !startswith(Nitro.header(resp, "ETag"), "W/")
 end
 
 @testset "every other etag streams by default" begin
@@ -636,7 +638,7 @@ end
         resp = Res.file(req, large; etag = etag)
         try
             @test streamed(resp)
-            @test HTTP.header(resp, "ETag") == tag
+            @test Nitro.header(resp, "ETag") == tag
         finally
             release(resp)
         end
@@ -705,40 +707,40 @@ write(LARGE_PATH, LARGE_BYTES)
 
 # Returned by reference on every request, the way the auth middleware's `const` rejections are.
 # The HEAD fix must build a new response rather than add its header to this one (nitro-core §4).
-const SHARED_RESPONSE = HTTP.Response(200, ["Content-Type" => "text/plain; charset=utf-8"], BODY_TEXT)
-const SHARED_304      = HTTP.Response(304)
+const SHARED_RESPONSE = Response(200, ["Content-Type" => "text/plain; charset=utf-8"], BODY_TEXT)
+const SHARED_304      = Response(304)
 
 ctx = App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/page",  (req::HTTP.Request) -> Res.html(BODY_HTML)),
-    path("/plain", (req::HTTP.Request) -> Res.send(BODY_TEXT)),
-    path("/sheet", (req::HTTP.Request) -> Res.send(BODY_TEXT; content_type = "text/css; charset=utf-8")),
-    path("/data",  (req::HTTP.Request) -> Res.json(BODY_JSON)),
-    path("/stream", (req::HTTP.Request) -> Res.file(req, STREAM_PATH; stream = true)),
-    path("/buffered", (req::HTTP.Request) -> Res.file(req, STREAM_PATH)),
-    path("/large", (req::HTTP.Request) -> Res.file(req, LARGE_PATH)),
+    path("/page",  (req::Request) -> Res.html(BODY_HTML)),
+    path("/plain", (req::Request) -> Res.send(BODY_TEXT)),
+    path("/sheet", (req::Request) -> Res.send(BODY_TEXT; content_type = "text/css; charset=utf-8")),
+    path("/data",  (req::Request) -> Res.json(BODY_JSON)),
+    path("/stream", (req::Request) -> Res.file(req, STREAM_PATH; stream = true)),
+    path("/buffered", (req::Request) -> Res.file(req, STREAM_PATH)),
+    path("/large", (req::Request) -> Res.file(req, LARGE_PATH)),
     # Registered for both methods, so each HEAD can be compared against its own GET.
-    path("/h/page",   (req::HTTP.Request) -> Res.html(BODY_HTML);  methods = ["GET", "HEAD"]),
-    path("/h/plain",  (req::HTTP.Request) -> Res.send(BODY_TEXT);  methods = ["GET", "HEAD"]),
-    path("/h/data",   (req::HTTP.Request) -> Res.json(BODY_JSON);  methods = ["GET", "HEAD"]),
-    path("/h/file",   (req::HTTP.Request) -> Res.file(req, STREAM_PATH); methods = ["GET", "HEAD"]),
-    path("/h/empty",  (req::HTTP.Request) -> Res.status(200);      methods = ["GET", "HEAD"]),
-    path("/h/shared", (req::HTTP.Request) -> SHARED_RESPONSE;      methods = ["GET", "HEAD"]),
+    path("/h/page",   (req::Request) -> Res.html(BODY_HTML);  methods = ["GET", "HEAD"]),
+    path("/h/plain",  (req::Request) -> Res.send(BODY_TEXT);  methods = ["GET", "HEAD"]),
+    path("/h/data",   (req::Request) -> Res.json(BODY_JSON);  methods = ["GET", "HEAD"]),
+    path("/h/file",   (req::Request) -> Res.file(req, STREAM_PATH); methods = ["GET", "HEAD"]),
+    path("/h/empty",  (req::Request) -> Res.status(200);      methods = ["GET", "HEAD"]),
+    path("/h/shared", (req::Request) -> SHARED_RESPONSE;      methods = ["GET", "HEAD"]),
     # The usual hand-written HEAD route: a GET with a body, and a HEAD-only handler with none.
-    path("/h/split",  (req::HTTP.Request) -> Res.send(BODY_TEXT);  methods = ["GET"]),
-    path("/h/split",  (req::HTTP.Request) -> Res.status(200);      methods = ["HEAD"]),
-    path("/h/none",   (req::HTTP.Request) -> Res.status(204);      methods = ["HEAD"]),
-    path("/h/304",    (req::HTTP.Request) -> SHARED_304;           methods = ["HEAD"]),
+    path("/h/split",  (req::Request) -> Res.send(BODY_TEXT);  methods = ["GET"]),
+    path("/h/split",  (req::Request) -> Res.status(200);      methods = ["HEAD"]),
+    path("/h/none",   (req::Request) -> Res.status(204);      methods = ["HEAD"]),
+    path("/h/304",    (req::Request) -> SHARED_304;           methods = ["HEAD"]),
     # A HEAD-only handler that states the length itself, with no body to count it from.
-    path("/h/declared", (req::HTTP.Request) -> HTTP.Response(200, ["Content-Length" => "5000"]);
+    path("/h/declared", (req::Request) -> Response(200, ["Content-Length" => "5000"]);
          methods = ["HEAD"]),
     # `/h/split` in the other order: the explicit HEAD first, then the GET (#277).
-    path("/h/split2", (req::HTTP.Request) -> Res.status(200);      methods = ["HEAD"]),
-    path("/h/split2", (req::HTTP.Request) -> Res.send(BODY_TEXT)),
+    path("/h/split2", (req::Request) -> Res.status(200);      methods = ["HEAD"]),
+    path("/h/split2", (req::Request) -> Res.send(BODY_TEXT)),
     # GET-only, and reports the method its handler saw.
-    path("/h/method", (req::HTTP.Request) -> HTTP.Response(200, ["X-Seen-Method" => req.method], BODY_TEXT)),
+    path("/h/method", (req::Request) -> Response(200, ["X-Seen-Method" => req.method], BODY_TEXT)),
     # POST-only, so its HEAD is a 405 (#281).
-    path("/h/empty-post", (req::HTTP.Request) -> Res.status(201); method = "POST"),
+    path("/h/empty-post", (req::Request) -> Res.status(201); method = "POST"),
 ])
 
 # On `serve`, Nitro's own HTTP/1.1 loop since #1021 step 9, which writes the streamed files
@@ -784,7 +786,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
 
             # Built, not mutated: the shared response is exactly as it was declared, however many
             # HEADs it has answered.
-            @test !HTTP.hasheader(SHARED_RESPONSE, "Content-Length")
+            @test !Nitro.hasheader(SHARED_RESPONSE, "Content-Length")
 
             # An empty HEAD body cannot be trusted to describe the GET (RFC 9110 §8.6: a wrong
             # Content-Length is a MUST NOT, a missing one a MAY). `/h/split` is the case that matters:

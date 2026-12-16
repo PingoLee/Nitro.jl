@@ -13,7 +13,7 @@
 # every non-exempt request pays. Read it as a DELTA across k, not as an absolute.
 #
 # Requests are built once and reused: the limiter only reads `req.target` and
-# `getip(req)`, and `HTTP.Request` construction otherwise dominates every number here
+# `getip(req)`, and `Request` construction otherwise dominates every number here
 # and swamps the signal. Windows are short and limits huge on purpose — the point is
 # the per-request bookkeeping, never the 429 path, and a short window keeps the
 # sliding limiter's timestamp vector small. The `sliding_full_bucket_*` rows at the end
@@ -24,7 +24,7 @@ using Base.Threads: @spawn
 
 SUITE["ratelimiter"] = BenchmarkGroup()
 
-const RL_HANDLER = (req) -> HTTP.Response(200, "ok")
+const RL_HANDLER = (req) -> Response(200, "ok")
 const RL_NTASKS = 64
 
 # Both strategies return a `LifecycleMiddleware` (#172), so the request closure is always the
@@ -35,7 +35,7 @@ rl_build(strategy::Symbol; kwargs...) =
                         kwargs...).middleware(RL_HANDLER)
 
 function rl_req(ip::Sockets.IPAddr, target::String = "/bench/rl")
-    r = HTTP.Request("GET", target)
+    r = Request("GET", target)
     Nitro.Core.setip!(r, ip)
     return r
 end

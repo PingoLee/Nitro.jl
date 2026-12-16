@@ -16,10 +16,10 @@ app = Nitro.App()
 Nitro.urlpatterns(app, "", Nitro.path("/", req -> "ok"; method = "GET"))
 P = typeof(NC._pipeline_for(app))
 @test (NC.H1Server{P}, filter(!typed, collect(fieldtypes(NC.H1Server{P})))) == (NC.H1Server{P}, [])
-@test all(T -> T <: Function, (NC.H1AcceptTask{P}, NC.H1ConnTask{P}, NC.H1RequestTask{P, NC.Types.EmptyRequest}))
-@test (NC.H1RequestTask{P, NC.Types.EmptyRequest},
-       filter(!typed, collect(fieldtypes(NC.H1RequestTask{P, NC.Types.EmptyRequest})))) ==
-      (NC.H1RequestTask{P, NC.Types.EmptyRequest}, [])
+@test all(T -> T <: Function, (NC.H1AcceptTask{P}, NC.H1ConnTask{P}, NC.H1RequestTask{P, Request}))
+@test (NC.H1RequestTask{P, Request},
+       filter(!typed, collect(fieldtypes(NC.H1RequestTask{P, Request})))) ==
+      (NC.H1RequestTask{P, Request}, [])
 # #1021 steps 3 and 9: the request's cancellation token holds what the disconnect probe asks (the
 # request's `_H1Peer`: its socket and its end, or nothing), and the server handle holds the loop
 # behind its one concrete type. The `HTTP.Stream` and `HTTP.Server` members went at step 9.
@@ -44,35 +44,39 @@ const NC = Nitro.Core
 const T = NC.Types
 const U = NC.Util
 C, R, O = NC.H1Conn, NC._H1Request, NC.H1Options
-# The write, for every body type `Types.with_response` dispatches over, and for a pipeline value
-# that is not a response. A streamed file (Nitro's `SeekableFileBody`) and an SSE stream are written
-# over the connection since #1021 step 4 (`_h1_send_streamed!`), still with no dynamic call.
-for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
+# The write, through `Types.with_body` (#1049 step 5b): the response, then each body type the
+# dispatch reaches, and a pipeline value that is not a response. A streamed file (Nitro's
+# `SeekableFileBody`) and an SSE stream are written over the connection since #1021 step 4
+# (`_h1_send_streamed!`), still with no dynamic call.
+@test isempty(dynamic_calls(NC._h1_send!, (Response, C, R, O)))
+for B in (String, Vector{UInt8}, NC.Messages.EmptyBody, NC.Messages.RangeBody,
           T.StreamedFileBody, T.SSEBody, T.StreamBody)
-    @test (B, dynamic_calls(NC._h1_send!, (HTTP.Response{B}, C, R, O))) == (B, String[])
+    @test (B, dynamic_calls(NC._h1_send_body!, (B, Response, C, R, O))) == (B, String[])
 end
 @test isempty(dynamic_calls(NC._h1_send!, (Nothing, C, R, O)))
-for (B, V) in ((String, Base.CodeUnits{UInt8, String}), (Vector{UInt8}, Vector{UInt8}),
-               (HTTP.EmptyBody, Vector{UInt8}), (HTTP.BytesBody{T.RangeBytes}, T.RangeBytes))
-    @test (B, dynamic_calls(NC._h1_write_response!, (C, HTTP.Response{B}, V, R))) == (B, String[])
+for V in (Base.CodeUnits{UInt8, String}, Vector{UInt8}, NC.Messages.RangeBytes)
+    @test (V, dynamic_calls(NC._h1_write_response!, (C, Response, V, R))) == (V, String[])
 end
+# The body `Union` has every type the dispatch lists, and nothing else (`Types.with_body`).
+@test Set(Base.uniontypes(NC.Messages.ResponseBody)) ==
+      Set((String, Vector{UInt8}, NC.Messages.EmptyBody, NC.Messages.RangeBody, T.StreamedFileBody,
+           T.SSEBody, T.StreamBody))
 # The streamed bodies' writers (#1021 step 4), and the head they share with the in-memory write,
 # each behind the check that a method compiles for the signature (a drifted one fails, not passes).
 compiles(f, types) = length(code_typed(f, types)) == 1
 @test T.StreamedFileBody === NC.Res.SeekableFileBody{IOStream}
 for B in (T.StreamedFileBody, T.SSEBody, T.StreamBody)
-    @test compiles(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))
-    @test (B, dynamic_calls(NC._h1_send_streamed!, (C, HTTP.Response{B}, B, R, O))) == (B, String[])
+    @test compiles(NC._h1_send_streamed!, (C, Response, B, R, O))
+    @test (B, dynamic_calls(NC._h1_send_streamed!, (C, Response, B, R, O))) == (B, String[])
     @test compiles(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))
     @test (B, dynamic_calls(NC._h1_stream_fixed!, (C, B, Vector{UInt8}, Int, NC._H1Framing, R, NC.H1Timeouts))) == (B, String[])
 end
-for B in (String, T.StreamedFileBody, T.SSEBody, T.StreamBody)
-    @test compiles(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))
-    @test (B, dynamic_calls(NC._h1_build_head!, (C, HTTP.Response{B}, R, Int))) == (B, String[])
-end
+# One `Response` type for every body: the head is compiled once (#1049 step 5b).
+@test compiles(NC._h1_build_head!, (C, Response, R, Int))
+@test isempty(dynamic_calls(NC._h1_build_head!, (C, Response, R, Int)))
 @test (NC._H1Framing, filter(!isconcretetype, collect(fieldtypes(NC._H1Framing)))) == (NC._H1Framing, [])
 # A body over the write piece, in rooted pieces (#1021 step 2).
-for V in (Base.CodeUnits{UInt8, String}, Vector{UInt8}, T.RangeBytes)
+for V in (Base.CodeUnits{UInt8, String}, Vector{UInt8}, NC.Messages.RangeBytes)
     @test (V, dynamic_calls(NC._h1_write_body!, (NC.Reseau.TCP.Conn, V))) == (V, String[])
 end
 # The read side.
@@ -106,16 +110,14 @@ compiled(f, types) = length(code_typed(f, types)) == 1
 # With the admission (#298, #376) and the handler's deadline (#661) carried in `_H1Lifecycle`
 # (#1021 step 3).
 L = NC._H1Lifecycle
-for Q in (T.EmptyRequest, T.BytesRequest)
-    @test compiled(NC._h1_handle, (P, C, Q, R, O, L))
-    @test (Q, dynamic_calls(NC._h1_handle, (P, C, Q, R, O, L))) == (Q, String[])
-    @test compiled(NC._h1_run_request!, (S, C, Q, R, L))
-    @test (Q, dynamic_calls(NC._h1_run_request!, (S, C, Q, R, L))) == (Q, String[])
-end
-for B in (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}}, HTTP.BytesBody{T.RangeBytes},
-          T.StreamedFileBody, T.SSEBody, T.StreamBody)
-    @test (B, dynamic_calls(NC._h1_send_admitted!, (HTTP.Response{B}, C, R, O, NC._Admission))) == (B, String[])
-end
+# One request type since #1049 step 5b (two until then: an empty body and a byte body).
+@test isconcretetype(Request)
+@test compiled(NC._h1_handle, (P, C, Request, R, O, L))
+@test isempty(dynamic_calls(NC._h1_handle, (P, C, Request, R, O, L)))
+@test compiled(NC._h1_run_request!, (S, C, Request, R, L))
+@test isempty(dynamic_calls(NC._h1_run_request!, (S, C, Request, R, L)))
+@test compiled(NC._h1_send_admitted!, (Response, C, R, O, NC._Admission))
+@test isempty(dynamic_calls(NC._h1_send_admitted!, (Response, C, R, O, NC._Admission)))
 # The request's admission, body and hand-off, and the two refusals before the middleware chain.
 @test compiled(NC._h1_request!, (S, C, U.HTTP1Head))
 @test isempty(dynamic_calls(NC._h1_request!, (S, C, U.HTTP1Head)))
@@ -127,7 +129,7 @@ end
 @test isempty(dynamic_calls(NC._peer_gone, (NC.Reseau.TCP.Conn,)))
 @test isempty(dynamic_calls(NC._peer_gone, (NC._H1Peer,)))
 # The upgrade's read of the connection out of the peer is an assertion, not a dynamic call.
-@test isempty(dynamic_calls(NC._ws_transport, (NC.Types.EmptyRequest,)))
+@test isempty(dynamic_calls(NC._ws_transport, (Request,)))
 @test isempty(dynamic_calls(NC._peer_gone, (C,)))
 # The shutdown path the handle calls (`_shutdown_server`, through the shims in a trimmed build).
 for f in (NC.AppContext._graceful_close, NC.AppContext._force_close, isopen, wait, NC._h1_close_idle!)

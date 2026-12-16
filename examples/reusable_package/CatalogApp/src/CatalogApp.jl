@@ -15,7 +15,6 @@ it likes. It follows the checklist in the *Extension Points* tutorial:
 """
 module CatalogApp
 
-using HTTP
 using Nitro
 
 export Catalog, Product, RequireApiKey, routes
@@ -68,10 +67,10 @@ listing(catalog::Catalog) =
 
 # Handlers stay internal: the host only ever needs `routes` and the middleware. Each one closes
 # over the catalog it was built for instead of reading a global.
-list_products(catalog::Catalog) = (req::HTTP.Request) -> Res.json(listing(catalog))
+list_products(catalog::Catalog) = (req::Request) -> Res.json(listing(catalog))
 
 function get_product(catalog::Catalog)
-    return function (req::HTTP.Request, id::Int)
+    return function (req::Request, id::Int)
         product = lookup(catalog, id)
         product === nothing && return Res.json(Dict("error" => "not found"); status = 404)
         return Res.json(product)
@@ -79,7 +78,7 @@ function get_product(catalog::Catalog)
 end
 
 function create_product(catalog::Catalog)
-    return function (req::HTTP.Request, body::Json{NewProduct})
+    return function (req::Request, body::Json{NewProduct})
         new = body.payload
         return Res.json(add!(catalog, new.name, new.price_cents); status = 201)
     end
@@ -123,8 +122,8 @@ let every request through.
 function RequireApiKey(; key::SecretString, header::String = "X-Api-Key")
     isempty(reveal(key)) && throw(ArgumentError("RequireApiKey: `key` must not be empty"))
     return function (handler)
-        return function (req::HTTP.Request)
-            key == HTTP.header(req, header, "") ||
+        return function (req::Request)
+            key == Nitro.header(req, header, "") ||
                 return Res.json(Dict("error" => "unauthorized"); status = 401)
             return handler(req)
         end

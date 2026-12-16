@@ -7,7 +7,6 @@ For the broader auth story, including guards and JWT helpers, see [Sessions and 
 ## Quick Start
 
 ```julia
-using HTTP
 using Nitro
 
 const app = App(mod = @__MODULE__)
@@ -15,7 +14,7 @@ const app = App(mod = @__MODULE__)
 # Use the in-memory store for local development.
 store = MemoryStore()
 
-function login_handler(req::HTTP.Request)
+function login_handler(req::Request)
     body = getjson(req)
     username = get(body, "username", "")
     password = get(body, "password", "")
@@ -35,7 +34,7 @@ function login_handler(req::HTTP.Request)
     return Res.json(Dict("message" => "logged in"))
 end
 
-function dashboard_handler(req::HTTP.Request)
+function dashboard_handler(req::Request)
     user_id = get(getsession(req), "user_id", nothing)
     if isnothing(user_id)
         return Res.json(Dict("error" => "login required"); status=401)
@@ -48,7 +47,7 @@ function dashboard_handler(req::HTTP.Request)
     ))
 end
 
-function logout_handler(req::HTTP.Request)
+function logout_handler(req::Request)
     # Clear the payload, then rotate so the previous authenticated ID is retired.
     empty!(getsession(req))
     regenerate_session!(req, store; ttl=3600)
@@ -130,7 +129,7 @@ Use `regenerate_session!` when you want the session ID to rotate immediately ins
 If you keep the default `auth_key="user_id"`, `SessionMiddleware` also rotates an existing session automatically when that key is added, removed, or changed during the request.
 
 ```julia
-function elevate_handler(req::HTTP.Request)
+function elevate_handler(req::Request)
     getsession(req)["user_id"] = 42
     getsession(req)["role"] = "admin"
 
@@ -415,7 +414,7 @@ session_hash(uid) = (user = find_user(uid); user === nothing ? nothing : string(
 app_sessions = SessionMiddleware(; store, session_auth_hash = session_hash)
 
 # Route it behind `GuardMiddleware(login_required())`, so there is a signed-in user to read.
-function logout_everywhere(req::HTTP.Request)
+function logout_everywhere(req::Request)
     bump_session_version!(getsession(req)["user_id"])   # every other session ends
     empty!(getsession(req))                             # ...and so does this one
     regenerate_session!(req, store)
@@ -441,7 +440,7 @@ first.
   other sessions end.
 
   ```julia
-  function sign_out_other_devices(req::HTTP.Request)
+  function sign_out_other_devices(req::Request)
       bump_session_version!(getsession(req)["user_id"])
       rehash_session!(req)
       return Res.status(204)

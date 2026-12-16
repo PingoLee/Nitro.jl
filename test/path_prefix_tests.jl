@@ -11,7 +11,7 @@ port = get_free_port()
 serve(prefix="/custom-api", port=port, host=HOST, async=true,  show_errors=false, show_banner=false)
 
 @testset "Valid Prefixed requests" begin 
-    r = internalrequest(HTTP.Request("GET", "/custom-api/test"))
+    r = internalrequest(Request("GET", "/custom-api/test"))
     @test r.status == 200
     @test text(r) == "Hello World"
 
@@ -21,7 +21,7 @@ end
 # 404 related tests (direct hits which shouldn't work)
 @testset "Invalid Non-Prefixed requests" begin 
 
-    r = internalrequest(HTTP.Request("GET", "/test"))
+    r = internalrequest(Request("GET", "/test"))
     @test r.status == 404
 
 end
@@ -40,8 +40,8 @@ using Nitro.Core.Types: MissResponses
 # Drive the layer directly: (status, the target the next layer saw).
 function strip_through(target; prefix = "/api")
     seen = Ref{Union{String, Nothing}}(nothing)
-    inner = req -> (seen[] = req.target; HTTP.Response(200))
-    res = PrefixStripMiddleware(prefix, MissResponses(HTTP.Response(404), HTTP.Response(405)))(inner)(HTTP.Request("GET", target))
+    inner = req -> (seen[] = req.target; Response(200))
+    res = PrefixStripMiddleware(prefix, MissResponses(Response(404), Response(405)))(inner)(Request("GET", target))
     return (res.status, seen[])
 end
 
@@ -74,7 +74,7 @@ end
     # multi-byte prefix was cut mid-character. On the wire it is percent-encoded, and that works.
     @test strip_through("/caf%C3%A9/menu"; prefix = "/caf%C3%A9") == (200, "/menu")
     @test strip_through("/caf%C3%A9x/menu"; prefix = "/caf%C3%A9") == (404, nothing)
-    @test_throws ArgumentError PrefixStripMiddleware("/café", MissResponses(HTTP.Response(404), HTTP.Response(405)))
+    @test_throws ArgumentError PrefixStripMiddleware("/café", MissResponses(Response(404), Response(405)))
 end
 
 @testset "_normalize_prefix" begin
@@ -141,25 +141,25 @@ app.service.prefix[] = "/api"
     # `/apiadmin` shares the prefix's bytes but not its segment (#315); `/api/nowhere` is the
     # router's own miss, for comparison.
     for target in ("/elsewhere", "/apiadmin/users", "/api/nowhere")
-        req = HTTP.Request("GET", target)
+        req = Request("GET", target)
         r = internalrequest(app, req)
         @test r.status == 404
         @test text(r) == """{"error":"not found"}"""
         @test route_missed(req)
     end
-    @test text(internalrequest(app, HTTP.Request("GET", "/api/ok"))) == "ok"
+    @test text(internalrequest(app, Request("GET", "/api/ok"))) == "ok"
 end
 
 @testset "the shared value is never changed" begin
     # `SecurityHeaders` sits outside the prefix layer and adds its headers to a new response.
     sh = SecurityHeaders()
     for _ in 1:2
-        r = internalrequest(app, HTTP.Request("GET", "/elsewhere"); security_headers = sh)
+        r = internalrequest(app, Request("GET", "/elsewhere"); security_headers = sh)
         @test r.status == 404
-        @test HTTP.header(r, "X-Content-Type-Options") == "nosniff"
+        @test Nitro.header(r, "X-Content-Type-Options") == "nosniff"
         @test text(r) == """{"error":"not found"}"""
     end
-    @test !HTTP.hasheader(nf, "X-Content-Type-Options")
+    @test !Nitro.hasheader(nf, "X-Content-Type-Options")
     @test app.not_found === nf
 end
 
@@ -168,7 +168,7 @@ end
     urlpatterns(plain, "", path("/ok", () -> "ok"))
     plain.service.prefix[] = "/api"
     for target in ("/elsewhere", "/api/nowhere")
-        r = internalrequest(plain, HTTP.Request("GET", target))
+        r = internalrequest(plain, Request("GET", target))
         @test r.status == 404
         @test isempty(text(r))
     end
@@ -187,7 +187,7 @@ urlpatterns(app, "",
     path("/admin/users", req -> "ADMIN DATA"),
 )
 # The issue's reproduction: a global control keyed on the URL rather than on the matched route.
-gate = handle -> req -> startswith(req.target, "/admin") ? HTTP.Response(403) : handle(req)
+gate = handle -> req -> startswith(req.target, "/admin") ? Response(403) : handle(req)
 
 port = get_free_port()
 # A `SubString` with a trailing slash. `serve` used to drop any prefix that was not a `String`,
@@ -197,8 +197,8 @@ serve(app; prefix = SubString(" /api/", 2), middleware = [gate], port, host = HO
 try
     @test app.service.prefix[] == "/api"
 
-    @test internalrequest(app, HTTP.Request("GET", "/api/admin/users"); middleware = [gate]).status == 403
-    @test internalrequest(app, HTTP.Request("GET", "/apiadmin/users"); middleware = [gate]).status == 404
+    @test internalrequest(app, Request("GET", "/api/admin/users"); middleware = [gate]).status == 403
+    @test internalrequest(app, Request("GET", "/apiadmin/users"); middleware = [gate]).status == 404
 
     base = "http://$HOST:$port"
     fetch_path(p) = HTTP.get(base * p; status_exception = false, retry = false, connect_timeout = 3)
@@ -206,7 +206,7 @@ try
     @test fetch_path("/apiadmin/users").status == 404
     r = fetch_path("/api")
     @test r.status == 200
-    @test text(r) == "ROOT"
+    @test text(from_http(r)) == "ROOT"
     @test fetch_path("/admin/users").status == 404
 finally
     terminate(app)
@@ -244,8 +244,9 @@ try
         @test r.status == 404
         @test isempty(r.body)
     end
-    # The #628 handoff, reached by this path for the first time: HTTP.jl wrote to a copy.
-    @test nf.request === nothing
+    # The #628 handoff, reached by this path for the first time: the loop wrote nothing to the
+    # value. (A Nitro response links no request, #1049 step 5b, so there is none to leave behind.)
+    @test !hasproperty(nf, :request)
     @test !nf.close
 finally
     terminate(app)

@@ -82,7 +82,7 @@ end
 # `request` is the request being answered, when the caller has one: it names the route in the line a
 # trimmed build writes for an `ERROR:` (#883). It is read only in that branch.
 function handlerequest(getresponse::Function, catch_errors::Bool; show_errors::Bool = true,
-                       request::Union{Nothing,HTTP.Request} = nothing)
+                       request::Union{Nothing,AbstractRequest} = nothing)
     if !catch_errors
         return getresponse()
     else
@@ -418,12 +418,10 @@ end
     Response Formatter functions
 """
 
-# HTTP.jl v2's `Request` has no mutable `response` scratch field, and `Response{B}` is
-# parametric on its body type (so the body cannot be reassigned in-place after
-# construction). `format_response` therefore builds and returns a fresh `HTTP.Response`
-# from whatever a handler returned.
+# `format_response` builds and returns a fresh `Response` from whatever a handler returned; a
+# `Response` is returned as it is.
 
-format_response(resp::HTTP.Response) = resp
+format_response(resp::Response) = resp
 
 function format_response(content::AbstractString)
     # Security: serve raw string returns as text/plain. We must NOT content-sniff
@@ -442,14 +440,29 @@ function format_response(content::Union{Number, Bool, Char, Symbol})
 end
 
 function format_response(content::Any)
+    # HTTP.jl's `Response` is not Nitro's since #1049 step 5b: serialized as JSON, it would send its
+    # own fields as the body. Refused instead, by its type's name, so `Util` needs no HTTP.jl: an
+    # `ArgumentError`, answered 500 and logged by type. A refusal, not a conversion.
+    _is_http_jl_response(typeof(content)) && throw(ArgumentError(_HTTP_RESPONSE_REFUSED))
     # Convert anthything else to a JSON string
     return _formatted(JSON.json(content), "application/json; charset=utf-8")
+end
+
+const _HTTP_RESPONSE_REFUSED = "a handler returned an `HTTP.Response`, which Nitro no longer sends " *
+    "(#1049 step 5b): return a `Response` (`Nitro.Response`), or build one with `Res.json`, " *
+    "`Res.send` & co."
+
+# Whether `T` is HTTP.jl's `Response{B}`, matched by name: the type's own and its package's.
+function _is_http_jl_response(@nospecialize(T::Type))::Bool
+    U = Base.unwrap_unionall(T)
+    U isa DataType || return false
+    return nameof(U) === :Response && nameof(Base.moduleroot(parentmodule(U))) === :HTTP
 end
 
 # The response every `format_response` method builds: a 200 with exactly these two headers, made
 # through `Res._new_response` rather than HTTP's keyword constructor (#446).
 function _formatted(body::String, content_type::String)
-    h = HTTP.Headers(2)
+    h = Headers(2)
     push!(h, "Content-Type" => content_type)
     push!(h, "Content-Length" => string(sizeof(body)))
     return Res._new_response(200, h, body)
@@ -531,12 +544,12 @@ function _auth_credential(value::AbstractString, scheme::AbstractString)
 end
 
 # The app-supplied denial factories of the auth middleware and the guards (#515): one signature,
-# `f(req, reason::Symbol) -> HTTP.Response`, at every site. Checked when the middleware or guard
+# `f(req, reason::Symbol) -> Response`, at every site. Checked when the middleware or guard
 # is BUILT, so a one-argument `req -> …` fails at startup rather than on the first denial.
 function _check_denial_factory(f, keyword::Symbol)
-    hasmethod(f, Tuple{HTTP.Request, Symbol}) && return f
-    throw(ArgumentError("`$keyword` must be callable as `f(req::HTTP.Request, reason::Symbol)` " *
-                        "and return an `HTTP.Response`"))
+    hasmethod(f, Tuple{Messages._request_type(), Symbol}) && return f
+    throw(ArgumentError("`$keyword` must be callable as `f(req::Request, reason::Symbol)` " *
+                        "and return a `Response`"))
 end
 
 # The app-supplied token and user validators take the request as an optional second argument:
@@ -561,11 +574,11 @@ _has_two_arg_method(f) =
 # server answers with a 500; the handler never runs. `GuardMiddleware` applies the same rule to
 # every guard's own result (#519). The message names the type only: the value may be whatever
 # the app put in it.
-function _deny(f, req::HTTP.Request, reason::Symbol)::HTTP.Response
+function _deny(f, req::AbstractRequest, reason::Symbol)::Response
     resp = f(req, reason)
-    resp isa HTTP.Response && return resp
+    resp isa Response && return resp
     throw(ArgumentError("auth denial factory returned a $(typeof(resp)) for reason :$reason; " *
-                        "it must return an `HTTP.Response`"))
+                        "it must return a `Response`"))
 end
 
 # The built-in denial factories of `Claims{T}` (#515's contract): 401 when there is no token
@@ -574,20 +587,20 @@ end
 # recognizes it and builds its 403 per request instead, naming the claim that failed. They live
 # here, below `AppContext`, because `App(claims_unauthorized = …, claims_denied = …)` defaults to
 # them (#988); `Extractors` imports them.
-const CLAIMS_UNAUTHORIZED = HTTP.Response(401, "Unauthorized")
+const CLAIMS_UNAUTHORIZED = Response(401, "Unauthorized")
 
 # The `Claims` factory options (`App(claims_…)`, `path(…; claims_…)`) hold a `Function`, as a
 # `Claims(T; denied = …)` default did; a callable struct is refused by name here rather than by a
 # `TypeError` from the field.
 _claims_function(f::Function, ::Symbol) = f
 _claims_function(f, keyword::Symbol) = throw(ArgumentError(
-    "`$keyword` must be a function `(req::HTTP.Request, reason::Symbol) -> HTTP.Response`, " *
+    "`$keyword` must be a function `(req::Request, reason::Symbol) -> Response`, " *
     "got a $(typeof(f))"))
-_claims_unauthorized(::HTTP.Request, ::Symbol) = CLAIMS_UNAUTHORIZED
-_claims_forbidden(::HTTP.Request, ::Symbol) = HTTP.Response(403, "Forbidden")
+_claims_unauthorized(::AbstractRequest, ::Symbol) = CLAIMS_UNAUTHORIZED
+_claims_forbidden(::AbstractRequest, ::Symbol) = Response(403, "Forbidden")
 
 """
-    own_response_headers(resp::HTTP.Response) -> HTTP.Response
+    own_response_headers(resp::Response) -> Response
 
 Return a copy of `resp` that owns its `headers` vector, so a caller can add response
 headers without mutating `resp` in place.
@@ -601,13 +614,13 @@ race on the headers vector.
 
 `status` and `body` are shared by reference. Sharing the body is safe because Nitro
 writes bodies non-destructively (`Core._write_response_body!`); see
-`docs/design/response-body-lifecycle.md`. Every other `HTTP.Response` field
-(`reason`, `trailers`, HTTP version, `close`, and the client-side redirect fields) is
-preserved — a handler returning `HTTP.Response(...; close=true)` keeps `close=true`
+`docs/design/response-body-lifecycle.md`. Every other `Response` field
+(`reason`, `trailers`, HTTP version, `close`) is
+preserved — a handler returning `Response(...; close=true)` keeps `close=true`
 through the middleware chain. Used by header-adding middleware (CORS, session, CSRF,
 rate limiter).
 """
-own_response_headers(resp::HTTP.Response) = _rebuild_with_headers(resp, copy(resp.headers))
+own_response_headers(resp::Response) = _rebuild_with_headers(resp, copy(resp.headers))
 
 # What `SessionMiddleware` and `CSRFMiddleware` raise when their cookie is due on a value that is not
 # a response: a handler's raw value under `serialize = false`. Passing it through, as the
@@ -615,30 +628,30 @@ own_response_headers(resp::HTTP.Response) = _rebuild_with_headers(resp, copy(res
 # none, so the next request fails somewhere else. Names the value's type, never the value (#613).
 _cookie_on_raw_value(layer::String, @nospecialize(value)) = ArgumentError(
     "$layer: its cookie is due, but the layer inside it returned a $(nameof(typeof(value))), not an " *
-    "HTTP.Response. Under `serialize = false`, return a response from the handler, or turn the " *
+    "Response. Under `serialize = false`, return a response from the handler, or turn the " *
     "value into one in a middleware inside this layer.")
 
 """
-    add_response_headers(resp::HTTP.Response, extra) -> HTTP.Response
+    add_response_headers(resp::Response, extra) -> Response
 
 Return a new response carrying `resp`'s status and body plus the `extra` header pairs,
 without mutating `resp`. See [`own_response_headers`](@ref) for why in-place header
 mutation of a returned response is unsafe, and for the full set of fields preserved.
 """
-add_response_headers(resp::HTTP.Response, extra::Pair{<:AbstractString,<:AbstractString}) =
+add_response_headers(resp::Response, extra::Pair{<:AbstractString,<:AbstractString}) =
     _rebuild_with_headers(resp, _appended(resp.headers, (extra,)))
-add_response_headers(resp::HTTP.Response, extra::AbstractVector{<:Pair{<:AbstractString,<:AbstractString}}) =
+add_response_headers(resp::Response, extra::AbstractVector{<:Pair{<:AbstractString,<:AbstractString}}) =
     _rebuild_with_headers(resp, _appended(resp.headers, extra))
 # Anything else -- tuples, vector-valued pairs, an untyped vector -- keeps HTTP's general
 # normalization, which is what every call went through before #447.
-add_response_headers(resp::HTTP.Response, extra) =
-    _rebuild_with_headers(resp, HTTP.Headers(vcat(resp.headers, extra)))
+add_response_headers(resp::Response, extra) =
+    _rebuild_with_headers(resp, Headers(vcat(resp.headers, extra)))
 
 # `resp.headers` then `extra`, through `appendheader`: adjacent duplicate names fold into `a,b`
-# and `Set-Cookie` never does. That is exactly what `HTTP.Headers(vcat(resp.headers, extra))`
+# and `Set-Cookie` never does. That is exactly what `Headers(vcat(resp.headers, extra))`
 # produces, minus the intermediate vector and the keyword constructor's second copy (#447).
-function _appended(headers::HTTP.Headers, extra)
-    out = HTTP.Headers(length(headers) + length(extra))
+function _appended(headers::Headers, extra)
+    out = Headers(length(headers) + length(extra))
     for header in headers
         Messages.appendheader!(out, header)
     end
@@ -657,14 +670,16 @@ end
 # re-derived a negative one from the body, which no constructor produces for a sized body, so
 # only a handler that wrote `-1` into a built response would see a difference.
 #
-# This is `Res._new_response`'s field constructor (#446), not the keyword form: that form ran
-# `copy(mkheaders(...))` on both header collections, so each middleware layer built four of them
-# per request (#447). The field order is pinned in `test/http_internals_contract_tests.jl`.
-_rebuild_with_headers(resp::HTTP.Response{B}, headers::HTTP.Headers) where {B} = HTTP.Response{B}(
-    resp.status, resp.reason, headers, copy(resp.trailers), resp.body, resp.content_length,
-    resp.proto_major, resp.proto_minor, resp.close, resp.request, resp.request_url,
-    resp.previous, resp.redirect_count,
+# This is `Res._new_response`'s field constructor (#446), not the keyword form: that form copied
+# both header collections, so each middleware layer built four of them per request (#447). Trailers
+# are `nothing` for every response a builder makes, so nothing is copied for them then.
+_rebuild_with_headers(resp::Response, headers::Headers)::Response = Response(
+    resp.status, resp.reason, headers, _copy_trailers(resp.trailers), resp.body, resp.content_length,
+    resp.proto_major, resp.proto_minor, resp.close,
 )
+
+_copy_trailers(::Nothing) = nothing
+_copy_trailers(t::Headers) = copy(t)
 
 # A response carrying one visitor's credential cookie must never be stored by a SHARED cache
 # (#317). A static file served `public, max-age=31536000, immutable` under a global
@@ -678,11 +693,11 @@ _rebuild_with_headers(resp::HTTP.Response{B}, headers::HTTP.Headers) where {B} =
 # `own_response_headers`, because both middleware modules use it and `csrf_middleware.jl` is
 # included before `session_middleware.jl`. Only ever call it on headers the caller already owns
 # (`own_response_headers`, or a `copy` of a response's headers). The headers form is the one the
-# middleware call: `HTTP.Headers` is one concrete type whatever the response's body, so the call is
+# middleware call: `Headers` is one concrete type whatever the response's body, so the call is
 # static in a trimmed build too (docs/design/juliac-trim.md §3).
-_mark_private!(response::HTTP.Response) = (_mark_private!(response.headers); response)
+_mark_private!(response::Response) = (_mark_private!(response.headers); response)
 
-function _mark_private!(headers::HTTP.Headers)
+function _mark_private!(headers::Headers)
     # One pass over the headers, reading each list element in place (#563). This used to build a
     # `lowercase` String per header and `String[]` lists of every element: ~40 allocations per
     # cookie write, for what is usually "append two fixed lines". Names and directives fold
@@ -734,7 +749,7 @@ end
 # intact (`no-cache="a, b"` is written back as it came). Dropped: `public`, a qualified
 # `private="…"` (the bare `private` written first subsumes it), and a malformed directive -- one
 # a cache could read differently than this does, so it may not carry a `public` past us.
-function _privatized_cache_control(headers::HTTP.Headers)
+function _privatized_cache_control(headers::Headers)
     io = IOBuffer()
     print(io, "private")
     for (name, value) in headers
@@ -800,7 +815,7 @@ end
 
 
 """
-    response(content::String, status=200, headers=[]; content_type=nothing, detect=true) :: HTTP.Response
+    response(content::String, status=200, headers=[]; content_type=nothing, detect=true) :: Response
 
 Convert a rendered template string `content` into an HTTP Response. This is what the Mustache and
 OteraEngine extensions render through, and it is a markup sink.
@@ -814,8 +829,8 @@ The `Content-Type` is the first of these that applies, and there is only ever on
 caller's header, so a template served as `text/plain` precisely so that unescaped output was safe
 went out as `text/html` whenever the rendered value looked like markup.
 """
-function response(content::String, status=200, headers=Res.NO_HEADERS; content_type=nothing, detect=true) :: HTTP.Response
-    # Through `Res._new_response`, not `HTTP.Response(status, headers, content)` (#541); the
+function response(content::String, status=200, headers=Res.NO_HEADERS; content_type=nothing, detect=true) :: Response
+    # Through `Res._new_response`, not `Response(status, headers, content)` (#541); the
     # caller's headers are read exactly as that constructor read them.
     h = Res._owned_headers(headers)
     if !Messages.hasheader(h, "Content-Type")
@@ -922,7 +937,8 @@ _log_escape(s::AbstractString) = escape_string(s)
 # shape is refused: a hook with no method we can see is left to fail per request as any other.
 function _check_access_log_skip(skip, owner::AbstractString)
     skip === nothing && return nothing
-    if !hasmethod(skip, Tuple{HTTP.Request, Any}) && hasmethod(skip, Tuple{HTTP.Request})
+    R = Messages._request_type()
+    if !hasmethod(skip, Tuple{R, Any}) && hasmethod(skip, Tuple{R})
         throw(ArgumentError(
             "$owner: `skip` is now called AFTER the handler as `skip(req, resp)` -- `resp` is the " *
             "response, or `nothing` when the handler threw -- but this hook only takes `req`. " *
@@ -940,12 +956,12 @@ end
 # ```julia
 
 # # Here's an exmaple endpoint
-# @get "/" function(req::HTTP.Request, a::Float64, b::Float64)
+# @get "/" function(req::Request, a::Float64, b::Float64)
 #     return a + b
 # end
 
 # # Here's the function that's generated by the macro
-# function(func::Function, req::HTTP.Request)
+# function(func::Function, req::Request)
 #     # Extract the path parameters 
 #     params = getparams(req)
 #     # Generate the parsing expressions
@@ -966,7 +982,7 @@ end
 #         for (param_name, param_type) in pathparams
 #     ]
 #     quote 
-#         function(func::Function, req::HTTP.Request)
+#         function(func::Function, req::Request)
 #             # Extract the path parameters 
 #             params = getparams(req)
 #             # Generate the parsing expressions

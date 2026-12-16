@@ -759,8 +759,8 @@ which is usually what a test asserting on it wants.
     This runs the whole pipeline **minus the socket layer**, so it never reaches the write path
     that drains and closes a streaming body. A handler using `Res.file(req, path)` on a file over
     8 MiB (or with `stream = true`), or a mounted file above `stream_threshold`, therefore hands back a response whose body is an
-    **open cursor**. Drain it with `HTTP.body_read!` until it returns `0`, or call
-    `HTTP.body_close!` — otherwise the file handle stays open, which on Windows also blocks
+    **open cursor**. Drain it with `Nitro.body_read!` until it returns `0`, or call
+    `Nitro.body_close!` — otherwise the file handle stays open, which on Windows also blocks
     deleting the file. Over a real socket this never applies: the write path always closes.
 """
 internalrequest(req::Nitro.Request; middleware::Union{Tuple,Vector}=(), serialize::Bool=true, catch_errors=true, context=missing,
@@ -1068,7 +1068,7 @@ precompile_server(; kwargs...)::Bool = precompile_server(CONTEXT[]; kwargs...)
 Compile every route registered on `app` for the requests the server builds, without calling any
 of them (#972). For each route it compiles the route's handler with `format_response` folded in
 (what the serializer calls), the handler as written, and the route's own middleware chain, each
-for the two request types the transport serves: one with no body and one with its bytes (#921).
+for `Request`, the one request type the transport serves (#1049 step 5b; two until then, #921).
 
 Call it in an application's precompile workload, after the routes are registered, so a route's
 first request does not compile its leaf. It never runs a handler, so it also reaches routes the
@@ -1108,8 +1108,8 @@ function precompile_routes(app::App)::Bool
         push!(endpoints, record.endpoint)
     end
     ok = true
-    for request in (T.EmptyRequest, T.BytesRequest), endpoint in endpoints
-        ok &= _precompile_endpoint(endpoint, request)
+    for endpoint in endpoints
+        ok &= _precompile_endpoint(endpoint, T.Request)
     end
     return ok
 end

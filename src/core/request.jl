@@ -27,7 +27,7 @@ end
 # same transient-state problem by refusing to cache the `nothing` (see `src/types.jl`); this
 # one cannot, because a route with *no* path parameters leaves `getparams(req) === nothing`
 # permanently, and gating on that would disable this cache for every such route.
-function request_input(req::HTTP.Request) :: Dict{String,Any}
+function request_input(req::Request) :: Dict{String,Any}
     st = _state(req)
     params = Types.pathparams(req)
     cached = st.input
@@ -51,7 +51,7 @@ function request_input(req::HTTP.Request) :: Dict{String,Any}
 end
 
 """
-    getparams(req::HTTP.Request) -> Dict{String, String}
+    getparams(req::Request) -> Dict{String, String}
 
 Returns the path parameters for the request, **percent-decoded exactly once**.
 
@@ -75,10 +75,10 @@ re-decoded the whole table N times.
 A malformed escape (`/x/%ZZ`, a trailing `%`) or a sequence decoding to invalid UTF-8 raises
 `ValidationError`, which the error handler reports as `400 Bad Request` — not a `500`.
 """
-getparams(req::HTTP.Request) = Types.pathparams(req)
+getparams(req::Request) = Types.pathparams(req)
 
 """
-    getquery(req::HTTP.Request) -> Dict{String, String}
+    getquery(req::Request) -> Dict{String, String}
 
 Returns the query parameters for the request.
 
@@ -86,10 +86,10 @@ Parsed once per request and cached (#38), so this returns the **same `Dict`** on
 a live handle, not a snapshot. Treat it as read-only: a mutation is visible to
 [`payload`](@ref) and to any query-parameter binding that has not run yet.
 """
-getquery(req::HTTP.Request) = Types.queryvars(req)
+getquery(req::Request) = Types.queryvars(req)
 
 """
-    getjson(req::HTTP.Request) -> Any
+    getjson(req::Request) -> Any
 
 Returns the parsed JSON request body, or `nothing` when the body is empty or malformed —
 including a body nested deeper than 512 arrays/objects, which is rejected before it is parsed
@@ -103,9 +103,9 @@ Parsed **once per request and cached**, so reading it twice is free and both rea
 same object — a live handle, not a snapshot. This is the accessor handler code wants.
 
 Contrast [`json(req)`](@ref), the body *parser*: it re-reads and re-parses the body on every
-call, takes `kwargs`, has a typed `json(req, T)` form, and also works on an `HTTP.Response`.
+call, takes `kwargs`, has a typed `json(req, T)` form, and also works on a `Response`.
 """
-function getjson(req::HTTP.Request)
+function getjson(req::Request)
     st = _state(req)
     st.json_cached && return st.json
     value = Util.BodyParsers.is_json_media_type(Messages.header(req, "Content-Type", "")) ?
@@ -116,7 +116,7 @@ function getjson(req::HTTP.Request)
 end
 
 """
-    getform(req::HTTP.Request) -> Dict{String, String}
+    getform(req::Request) -> Dict{String, String}
 
 Returns the parsed urlencoded form body, or an empty `Dict` when the body is empty, is not
 form-encoded, or declares a `Content-Type` other than `application/x-www-form-urlencoded` (#345).
@@ -126,7 +126,7 @@ An untyped body is still read. A `multipart/form-data` body is **not** parsed he
 Parsed **once per request and cached**, like [`getjson`](@ref). [`formdata(req)`](@ref) is the
 uncached parser underneath it.
 """
-function getform(req::HTTP.Request)::Dict{String,String}
+function getform(req::Request)::Dict{String,String}
     st = _state(req)
     cached = st.form
     cached === nothing || return cached
@@ -136,7 +136,7 @@ function getform(req::HTTP.Request)::Dict{String,String}
 end
 
 """
-    getfiles(req::HTTP.Request) -> Dict{String, Union{FormFile, Vector{FormFile}}}
+    getfiles(req::Request) -> Dict{String, Union{FormFile, Vector{FormFile}}}
 
 Returns the **file parts** of a `multipart/form-data` body — Django's `request.FILES`. Text
 fields are excluded; read those with [`getpost`](@ref).
@@ -149,7 +149,7 @@ reading any of them costs one parse (#539) -- and they share the parts' bytes, s
 Note this is a *filtered view*: [`multipart(req)`](@ref) returns files and text fields
 together, so it is not a drop-in substitute.
 """
-function getfiles(req::HTTP.Request)::Dict{String, Union{FormFile, Vector{FormFile}}}
+function getfiles(req::Request)::Dict{String, Union{FormFile, Vector{FormFile}}}
     st = _state(req)
     cached = st.files
     cached === nothing || return cached
@@ -172,7 +172,7 @@ function getfiles(req::HTTP.Request)::Dict{String, Union{FormFile, Vector{FormFi
 end
 
 """
-    getpost(req::HTTP.Request) -> Dict{String, Union{String, Vector{String}}}
+    getpost(req::Request) -> Dict{String, Union{String, Vector{String}}}
 
 Returns the **text fields** of a `multipart/form-data` body — Django's `request.POST`. File
 parts are excluded; read those with [`getfiles`](@ref).
@@ -184,7 +184,7 @@ reading any of them costs one parse (#539).
 Note this is a *filtered view*: [`multipart(req)`](@ref) returns files and text fields
 together, so it is not a drop-in substitute.
 """
-function getpost(req::HTTP.Request)::Dict{String, Union{String, Vector{String}}}
+function getpost(req::Request)::Dict{String, Union{String, Vector{String}}}
     st = _state(req)
     cached = st.post
     cached === nothing || return cached
@@ -204,18 +204,14 @@ function getpost(req::HTTP.Request)::Dict{String, Union{String, Vector{String}}}
     return post
 end
 
-# HTTP.jl v1 shipped `queryparams(::Request)` / `queryparams(::Response)`; v2 only provides
-# the URIs `queryparams(::AbstractString)` / `(::URI)`. Re-add the message overloads (which
-# Nitro re-exports) so existing call sites keep working. A `Response` resolves its query
-# from the linked request, returning `nothing` when there is none.
-URIs.queryparams(req::HTTP.Request) = Types.queryvars(req)
-function URIs.queryparams(res::HTTP.Response)
-    linked = res.request
-    return linked === nothing ? nothing : Types.queryvars(linked)
-end
+# `queryparams(::Request)`, beside URIs.jl's `queryparams(::AbstractString)` / `(::URI)`: a
+# request's query as a `Dict`, the per-request cache `getquery` reads. (HTTP.jl's `Response` linked
+# the request that produced it, so a `queryparams(::Response)` read that request's query; Nitro's
+# `Response` carries no request, since #1049 step 5b, and has no such method.)
+URIs.queryparams(req::Request) = Types.queryvars(req)
 
 """
-    getsession(req::HTTP.Request) -> Union{Dict{String,Any}, Nothing}
+    getsession(req::Request) -> Union{Dict{String,Any}, Nothing}
 
 Returns the session dictionary of the request, or `nothing` when the request has none.
 
@@ -223,19 +219,19 @@ The session is always a `Dict{String,Any}`: it is what `SessionMiddleware` store
 [`setsession!`](@ref) accepts nothing else (#1001). So a handler's `getsession(req)["cart"]` or
 `length(getsession(req))` is a static call, which a `juliac --trim` image needs.
 """
-getsession(req::HTTP.Request)::Union{Dict{String,Any}, Nothing} = _state(req).session
+getsession(req::Request)::Union{Dict{String,Any}, Nothing} = _state(req).session
 
 """
-    setsession!(req::HTTP.Request, val::Dict{String,Any})
+    setsession!(req::Request, val::Dict{String,Any})
 
 Assigns the request's session dictionary. Any other value, a `Dict{String,Int}` or a
 `Symbol`-keyed dictionary included, is a `MethodError`: build the session as
 `Dict{String,Any}("user_id" => id)` (#1001).
 """
-setsession!(req::HTTP.Request, val::Dict{String,Any}) = (_state(req).session = val)
+setsession!(req::Request, val::Dict{String,Any}) = (_state(req).session = val)
 
 """
-    getsessionid(req::HTTP.Request) -> Union{String, Nothing}
+    getsessionid(req::Request) -> Union{String, Nothing}
 
 The id of the request's session, as `SessionMiddleware` loaded or minted it, or `nothing` without
 `SessionMiddleware`. After [`regenerate_session!`](@ref) it is the new id. `CSRFMiddleware` binds
@@ -243,19 +239,19 @@ its tokens to it, so a value you hand the client bound to the visitor can be bou
 
 Treat it as a credential: it is what the session cookie carries. Never log it or send it back.
 """
-getsessionid(req::HTTP.Request)::Union{String, Nothing} = _state(req).session_id
+getsessionid(req::Request)::Union{String, Nothing} = _state(req).session_id
 
 """
-    keep_session!(req::HTTP.Request) -> Nothing
+    keep_session!(req::Request) -> Nothing
 
 Asks `SessionMiddleware` to save the request's session even when nothing in it changed, so a new
 visitor's session is stored and its cookie sent (#317). `CSRFMiddleware` calls it when it issues
 a token bound to the session. It only sets a flag; without `SessionMiddleware` it has no effect.
 """
-keep_session!(req::HTTP.Request) = (_state(req).session_modified = true; nothing)
+keep_session!(req::Request) = (_state(req).session_modified = true; nothing)
 
 """
-    getcsrftoken(req::HTTP.Request) -> Union{String, Nothing}
+    getcsrftoken(req::Request) -> Union{String, Nothing}
 
 The masked CSRF token `CSRFMiddleware` exposes to the handler: the client's verified token under a
 fresh mask, or the one [`csrf_token!`](@ref) last issued in this request. `nothing` without
@@ -263,14 +259,14 @@ fresh mask, or the one [`csrf_token!`](@ref) last issued in this request. `nothi
 Masked, so it is a new string on every request; every mask of one token is valid (#436).
 Prefer `csrf_token!(req)` when the page needs a token whatever the client sent.
 """
-getcsrftoken(req::HTTP.Request)::Union{String, Nothing} = _state(req).csrf_token
+getcsrftoken(req::Request)::Union{String, Nothing} = _state(req).csrf_token
 
 # `f(getsession(req), args...)`: the session at its concrete type, or `nothing`, so Nitro's own
 # readers make a static call on it (docs/design/juliac-trim.md §3).
-with_session(f::F, req::HTTP.Request, args::Vararg{Any,N}) where {F,N} = f(getsession(req), args...)
+with_session(f::F, req::Request, args::Vararg{Any,N}) where {F,N} = f(getsession(req), args...)
 
 """
-    getuser(req::HTTP.Request) -> Any
+    getuser(req::Request) -> Any
 
 Returns the authenticated user an auth middleware attached to the request (or a custom one, with
 [`setuser!`](@ref)), or `nothing` when the request is unauthenticated.
@@ -288,14 +284,14 @@ stored here is not dict-like, so a struct user still authorizes on its verified 
 
 `SessionMiddleware` populates the session, not the user — see [`getsession`](@ref).
 """
-getuser(req::HTTP.Request) = _user(_state(req))
+getuser(req::Request) = _user(_state(req))
 
 # The field is `Any` (the application's own identity), so this is the one read of it, and every
 # Nitro caller narrows the result with `isa` (nitro-core §7).
 _user(st::Types.RequestState) = st.user
 
 """
-    setuser!(req::HTTP.Request, user) -> user
+    setuser!(req::Request, user) -> user
 
 Attaches `user` as the request's authenticated identity, what [`getuser`](@ref) returns and the
 guards (`login_required`, `role_required`, …) read. For a custom authentication middleware; the
@@ -304,10 +300,10 @@ built-in `BearerAuth` and `CookieAuthMiddleware` set the same slot themselves. `
 The guards treat whatever is set here as vouched for: set it only after verifying the caller.
 It leaves the verified token claims alone ([`getprincipal`](@ref)), as a direct write did.
 """
-setuser!(req::HTTP.Request, user) = (_state(req).user = user)
+setuser!(req::Request, user) = (_state(req).user = user)
 
 """
-    getprincipal(req::HTTP.Request) -> Union{Principal, Nothing}
+    getprincipal(req::Request) -> Union{Principal, Nothing}
 
 Returns the verified token [`Principal`](@ref) that authenticated the request, or `nothing`.
 
@@ -332,7 +328,7 @@ end
 request, a session-only one, or a custom validator that returned some other identity. Behind
 [`kid_required`](@ref) the result is never `nothing`.
 """
-function getprincipal(req::HTTP.Request)::Nullable{Principal}
+function getprincipal(req::Request)::Nullable{Principal}
     st = _state(req)
     claims = st.auth_claims
     claims isa Principal && return claims
@@ -341,7 +337,7 @@ function getprincipal(req::HTTP.Request)::Nullable{Principal}
 end
 
 """
-    getip(req::HTTP.Request) -> Union{IPv4, IPv6, Nothing}
+    getip(req::Request) -> Union{IPv4, IPv6, Nothing}
 
 Returns the caller's IP address attached to the request, if any: an `IPv4` or an `IPv6`,
 since that is all `serve` seeds and [`setip!`](@ref) accepts (#1001).
@@ -357,32 +353,32 @@ If `serve` cannot read the socket peer at all, it seeds the unspecified address 
 and logs once. That address is never a trusted proxy, so no forwarding header is believed for
 such a request (#404).
 """
-getip(req::HTTP.Request)::Union{IPv4, IPv6, Nothing} = _peek_ip(req)
+getip(req::Request)::Union{IPv4, IPv6, Nothing} = _peek_ip(req)
 
 # The request's `ip` and `peer_ip` (#1009). Both fields are typed `Union{Nothing, IPv4, IPv6}`
 # (#1049 step 5a), so there is no foreign value left to read as `nothing` or to refuse (#1001):
 # `setip!` takes nothing else, and nothing else writes them. The readers that run after the
 # response is built (the console access line, `AccessLog`'s capture) call these directly.
-@inline _peek_ip(req::HTTP.Request)::Union{IPv4, IPv6, Nothing} = _state(req).ip
+@inline _peek_ip(req::Request)::Union{IPv4, IPv6, Nothing} = _state(req).ip
 
 # Absent, the peer falls back to the client address, as `getpeerip` falls back to `getip`.
-@inline function _peek_peer_ip(req::HTTP.Request)::Union{IPv4, IPv6, Nothing}
+@inline function _peek_peer_ip(req::Request)::Union{IPv4, IPv6, Nothing}
     st = _state(req)
     peer = st.peer_ip
     return peer === nothing ? st.ip : peer
 end
 
 """
-    setip!(req::HTTP.Request, val::Union{IPv4, IPv6})
+    setip!(req::Request, val::Union{IPv4, IPv6})
 
 Assigns the caller's IP address to the request. Any other value, a `String` included, is a
 `MethodError`: parse it first, `setip!(req, parse(IPAddr, s))` with `using Sockets: IPAddr`
 (#1001).
 """
-setip!(req::HTTP.Request, val::Union{IPv4, IPv6}) = (_state(req).ip = val)
+setip!(req::Request, val::Union{IPv4, IPv6}) = (_state(req).ip = val)
 
 """
-    getpeerip(req::HTTP.Request) -> Union{IPv4, IPv6, Nothing}
+    getpeerip(req::Request) -> Union{IPv4, IPv6, Nothing}
 
 Returns the address of the socket that actually connected, as opposed to the client address
 `getip` reports.
@@ -398,10 +394,10 @@ an access log usable after an incident, since a forged forwarding header changes
 never change the socket peer. Note that a custom middleware calling `setip!` directly, rather
 than through `ExtractIP`, overwrites `getip` without recording a peer here.
 """
-getpeerip(req::HTTP.Request)::Union{IPv4, IPv6, Nothing} = _peek_peer_ip(req)
+getpeerip(req::Request)::Union{IPv4, IPv6, Nothing} = _peek_peer_ip(req)
 
 """
-    route_missed(req::HTTP.Request) -> Bool
+    route_missed(req::Request) -> Bool
 
 `true` when Nitro answered the request with "no route here": the router's 404 or 405, a static
 mount's miss, the `404` for a path outside `serve(prefix = …)`, or the `400` for a request-target
@@ -421,7 +417,7 @@ The miss belongs to the method and target that missed. A middleware that gets a 
 `req.target` (a trailing-slash or locale fallback) and is then served by a route reads as
 **not** missed.
 """
-function route_missed(req::HTTP.Request)::Bool
+function route_missed(req::Request)::Bool
     miss = _state(req).route_miss
     return miss !== nothing && miss == (req.method, req.target)
 end
@@ -430,11 +426,11 @@ end
 # shape missed rather than a bare `true`, so a re-dispatch to a target a route then serves is not
 # left reading as a miss -- without clearing anything on the matched path, which every request
 # takes. Only a miss allocates the tuple.
-_mark_route_miss!(req::HTTP.Request) =
+_mark_route_miss!(req::Request) =
     (_state(req).route_miss = (req.method, req.target); nothing)
 
 """
-    getcontext(req::HTTP.Request) -> Union{Any, Nothing}
+    getcontext(req::Request) -> Union{Any, Nothing}
 
 Returns the application context payload for the request — the object passed to
 `serve(context = ...)` — or `nothing` when no context was configured.
@@ -473,7 +469,7 @@ Use [`getcontext(req, T)`](@ref) when you want the value statically typed as `T`
     rather than asserted means parameterizing the context carrier itself, which is
     [#31](https://github.com/PingoLee/Nitro.jl/issues/31).
 """
-function getcontext(req::HTTP.Request)
+function getcontext(req::Request)
     ctx = request_app_context(req)
     return ctx isa Context ? ctx.payload : nothing
 end
@@ -491,22 +487,22 @@ end
 # is process-shared, `serve()` dispatches on `Threads.@spawn` (nitro-core §2), and
 # `internalrequest(context = ...)` used to swap it mid-flight — so a concurrent request got
 # stamped with another caller's tenant config. Read the request instead; it cannot race.
-function request_app_context(req::HTTP.Request)
+function request_app_context(req::Request)
     c = _state(req).app_context
     return c isa Types._NoAppContext ? missing : c
 end
 
 # The two writers: the pipeline's seed (only when nothing stamped the request yet) and
 # `internalrequest`'s stamp (always; see `internalrequest`).
-function _seed_app_context!(req::HTTP.Request, value)::Nothing
+function _seed_app_context!(req::Request, value)::Nothing
     st = _state(req)
     st.app_context isa Types._NoAppContext && (st.app_context = value)
     return nothing
 end
-_stamp_app_context!(req::HTTP.Request, value)::Nothing = (_state(req).app_context = value; nothing)
+_stamp_app_context!(req::Request, value)::Nothing = (_state(req).app_context = value; nothing)
 
 """
-    getcontext(req::HTTP.Request, ::Type{T}) -> T
+    getcontext(req::Request, ::Type{T}) -> T
 
 Returns the application context payload typed as `T`, so field access is statically
 typed (`getcontext(req, AppConfig).host`). Throws an `ArgumentError` when no context
@@ -524,7 +520,7 @@ function handler(req)
 end
 ```
 """
-function getcontext(req::HTTP.Request, ::Type{T}) where {T}
+function getcontext(req::Request, ::Type{T}) where {T}
     ctx = request_app_context(req)
     ctx isa Context || throw(ArgumentError(
         "No application context on request; pass `context = ...` to `serve()`."))
@@ -532,7 +528,7 @@ function getcontext(req::HTTP.Request, ::Type{T}) where {T}
 end
 
 """
-    payload(req::HTTP.Request) -> Dict{String, Any}
+    payload(req::Request) -> Dict{String, Any}
 
 Returns a merged dictionary containing the JSON body, form data, multipart text
 fields, and query parameters from the incoming request.
@@ -541,7 +537,7 @@ Only the body parser the request's `Content-Type` admits is read (#553): [`getjs
 JSON, [`getform`](@ref) for a urlencoded or untyped body, [`getpost`](@ref) for
 `multipart/form-data`. The others would answer `nothing` or an empty `Dict` for that type.
 """
-function payload(req::HTTP.Request)::Dict{String, Any}
+function payload(req::Request)::Dict{String, Any}
     return request_input(req)
 end
 
@@ -575,7 +571,7 @@ Base.show(io::IO, ::MIME"text/plain", token::CancelToken) = show(io, token)
 # the connection a WebSocket upgrade takes (#1021 step 5). A request the loop has already answered
 # has `ended` set in that peer, so its token is born `:completed` (`_ended`), with nothing written
 # here to say so.
-function _cancel_state(req::HTTP.Request)::CancelToken
+function _cancel_state(req::Request)::CancelToken
     st = _state(req)
     existing = st.cancel
     existing === nothing || return existing
@@ -650,7 +646,7 @@ function _request_reason(state::CancelToken)::Symbol
 end
 
 """
-    cancel_reason(req::HTTP.Request) -> Symbol
+    cancel_reason(req::Request) -> Symbol
 
 Why the server would like this request's handler to stop, or `:none`:
 
@@ -713,19 +709,19 @@ another accessor's first call, or `setsession!`, does. A task you spawn takes
 The same function answers for a background job: `cancel_reason(task_info::TaskInfo)` reports
 why a worker run was asked to stop. See `Nitro.Workers.cancel_reason`.
 """
-cancel_reason(req::HTTP.Request)::Symbol = _request_reason(_cancel_state(req))
+cancel_reason(req::Request)::Symbol = _request_reason(_cancel_state(req))
 
 """
-    cancel_requested(req::HTTP.Request) -> Bool
+    cancel_requested(req::Request) -> Bool
 
 `true` once the client has disconnected, the server has begun shutting down, or the handler's
 deadline has passed: exactly `cancel_reason(req) !== :none`. See `cancel_reason(req)` for what
 each cause means, what the check costs, and what it cannot see.
 """
-cancel_requested(req::HTTP.Request)::Bool = cancel_reason(req) !== :none
+cancel_requested(req::Request)::Bool = cancel_reason(req) !== :none
 
 """
-    cancel_token(req::HTTP.Request) -> Nitro.CancelToken
+    cancel_token(req::Request) -> Nitro.CancelToken
 
 The request's cancellation token, a [`Nitro.CancelToken`](@ref Nitro.Core.Types.CancelToken), for a
 task the handler spawns or a background job it submits. Read it with the same two functions,
@@ -772,7 +768,7 @@ waited in the buffer is recorded `CANCELLED` without starting. See
 Creating the token costs what the first `cancel_reason(req)` call costs; a request whose handler
 never asks for one pays nothing.
 """
-cancel_token(req::HTTP.Request)::CancelToken = _cancel_state(req)
+cancel_token(req::Request)::CancelToken = _cancel_state(req)
 
 """
     cancel_reason(token) -> Symbol

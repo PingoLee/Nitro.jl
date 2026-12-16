@@ -3,6 +3,7 @@ module Util
 using Reexport
 using ..Res
 import ..Messages
+using ..Messages: Headers, Response, AbstractRequest, EmptyBody, RangeBody, ResponseBody
 using ..Errors: is_unrecoverable
 
 # Bring all our utilities under one module

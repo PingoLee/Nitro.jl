@@ -7,7 +7,6 @@ key that guards writes.
 """
 module HostApp
 
-using HTTP
 using Nitro
 using CatalogApp
 
@@ -16,7 +15,7 @@ using CatalogApp
 # never again.
 const app = App(mod = @__MODULE__)
 
-health(req::HTTP.Request) = Res.json(Dict("status" => "ok"))
+health(req::Request) = Res.json(Dict("status" => "ok"))
 
 """
     urls(; api_key::SecretString, catalog = Catalog()) -> Vector{RouteDefinition}

@@ -3,9 +3,11 @@
 # exactly as HTTP.jl 2.16's functions do, on a header list, a request and a response alike, and
 # leave the same entries behind when they write.
 #
-# The containers are filled through their entries vector, not a constructor: HTTP.jl's
-# constructors join a header onto the one before it when the names match, and the corpus needs
-# adjacent and separated duplicates as they are.
+# Since #1049 step 5b the verbs work on Nitro's own `Headers`, `Request` and `Response`, and the
+# oracle's run on HTTP.jl's: each comparison builds both over the same entries. The containers are
+# filled through their entries vector, not a constructor: both packages' constructors join a header
+# onto the one before it when the names match, and the corpus needs adjacent and separated
+# duplicates as they are.
 
 @testsetup module HeaderVerbFixtures
 using HTTP
@@ -14,7 +16,8 @@ using Random
 
 export containers, verb_diffs, CASES
 
-# One of each container over the same entries, each its own copy.
+# One of each container over the same entries, each its own copy: HTTP.jl's (the oracle's) and
+# Nitro's.
 function containers(entries::Vector{Pair{String,String}})
     h = HTTP.Headers()
     append!(getfield(h, :entries), entries)
@@ -24,9 +27,18 @@ function containers(entries::Vector{Pair{String,String}})
     append!(getfield(res.headers, :entries), entries)
     return (h, req, res)
 end
+function ours(entries::Vector{Pair{String,String}})
+    h = Nitro.Headers()
+    append!(h.entries, entries)
+    req = Nitro.Request("GET", "/")
+    append!(req.headers.entries, entries)
+    res = Nitro.Response(200)
+    append!(res.headers.entries, entries)
+    return (h, req, res)
+end
 
-_entries(h::HTTP.Headers) = collect(getfield(h, :entries))
-_entries(m::Union{HTTP.Request,HTTP.Response}) = _entries(m.headers)
+_entries(h::Union{HTTP.Headers, Nitro.Headers}) = collect(getfield(h, :entries))
+_entries(m::Union{HTTP.Request, HTTP.Response, Nitro.Request, Nitro.Response}) = _entries(m.headers)
 
 const NAMES = ["Content-Type", "content-type", "CONTENT-TYPE", "Accept", "accept", "Cookie",
                "cookie", "Set-Cookie", "set-cookie", "Connection", "X-A", "x-a", "X-Ä"]
@@ -41,17 +53,17 @@ const CASES = Ref(0)
 function verb_diffs(entries::Vector{Pair{String,String}})
     diffs = Any[]
     check(ok, verb, args) = (CASES[] += 1; ok || push!(diffs, (verb, entries, args)))
-    for m in containers(entries)
+    for (n, m) in zip(ours(entries), containers(entries))
         for k in KEYS
-            check(Nitro.header(m, k) == HTTP.header(m, k), :header, (k,))
-            check(Nitro.header(m, k, nothing) === HTTP.header(m, k, nothing), :header_default, (k,))
-            check(Nitro.headers(m, k) == HTTP.headers(m, k), :headers, (k,))
-            check(Nitro.hasheader(m, k) === HTTP.hasheader(m, k), :hasheader, (k,))
+            check(Nitro.header(n, k) == HTTP.header(m, k), :header, (k,))
+            check(Nitro.header(n, k, nothing) === HTTP.header(m, k, nothing), :header_default, (k,))
+            check(Nitro.headers(n, k) == HTTP.headers(m, k), :headers, (k,))
+            check(Nitro.hasheader(n, k) === HTTP.hasheader(m, k), :hasheader, (k,))
             for v in VALUES
-                check(Nitro.hasheader(m, k, v) === HTTP.hasheader(m, k, v), :hasheader3, (k, v))
+                check(Nitro.hasheader(n, k, v) === HTTP.hasheader(m, k, v), :hasheader3, (k, v))
             end
             for t in TOKENS
-                check(Nitro.headercontains(m, k, t) === HTTP.headercontains(m, k, t),
+                check(Nitro.headercontains(n, k, t) === HTTP.headercontains(m, k, t),
                       :headercontains, (k, t))
             end
         end
@@ -59,23 +71,30 @@ function verb_diffs(entries::Vector{Pair{String,String}})
     # The writers, each on fresh copies, compared by the entries they leave.
     for k in KEYS, v in VALUES[1:4]
         isempty(k) && continue
-        ours, theirs = containers(entries), containers(entries)
+        mine, theirs = ours(entries), containers(entries)
         for i in 1:3
-            r1 = Nitro.setheader!(ours[i], k => v)
+            r1 = Nitro.setheader!(mine[i], k => v)
             r2 = HTTP.setheader(theirs[i], k => v)
-            check(r1 === ours[i] && r2 === theirs[i] && _entries(ours[i]) == _entries(theirs[i]),
+            # A `Headers` is an immutable wrapper over its entries since #1049 step 5b, so the one
+            # returned is `==`, not necessarily `===`: compare the vector it wraps.
+            check(_same(r1, mine[i]) && r2 === theirs[i] && _entries(mine[i]) == _entries(theirs[i]),
                   :setheader!, (k, v))
         end
-        ours, theirs = containers(entries), containers(entries)
+        mine, theirs = ours(entries), containers(entries)
         for i in 1:3
-            r1 = Nitro.appendheader!(ours[i], k, v)
+            r1 = Nitro.appendheader!(mine[i], k, v)
             r2 = HTTP.appendheader(theirs[i], k, v)
-            check(r1 === ours[i] && r2 === theirs[i] && _entries(ours[i]) == _entries(theirs[i]),
+            check(_same(r1, mine[i]) && r2 === theirs[i] && _entries(mine[i]) == _entries(theirs[i]),
                   :appendheader!, (k, v))
         end
     end
     return diffs
 end
+
+# What a writer returned is the container it was given: the object for a message, and for a
+# `Headers` the same entries vector.
+_same(r, m) = r === m
+_same(r::Nitro.Headers, m::Nitro.Headers) = r.entries === m.entries
 end
 
 @testitem "header verbs -- fixtures answer as HTTP.jl's do (#1049)" tags=[:core] setup=[NitroCommon, HeaderVerbFixtures] begin
@@ -126,10 +145,26 @@ end
 end
 
 @testitem "header verbs -- a lookup allocates nothing (#1049)" tags=[:core] setup=[NitroCommon] begin
-    using HTTP
-    req = HTTP.Request("GET", "/", ["Content-Type" => "text/html", "Accept" => "application/json"])
+    req = Request("GET", "/", ["Content-Type" => "text/html", "Accept" => "application/json"])
     probe(r) = (Nitro.header(r, "accept", ""), Nitro.hasheader(r, "X-Missing"),
                 Nitro.headercontains(r, "Content-Type", "text/html"))
     probe(req)
     @test (@allocated probe(req)) == 0
+end
+
+@testitem "header verbs -- a header name is stored, and so sent, as spelled (#1049)" tags=[:core] setup=[NitroCommon] begin
+    # HTTP.jl 2.8 (#1377) started storing a header name as given, and Nitro's own `Headers` does the
+    # same: the rate limiter's `setheader!(resp, "X-RateLimit-Limit" => …)` goes out as spelled.
+    # Lookups fold case. A second set in another spelling replaces the entry rather than adding a
+    # twin, and the LATEST writer's spelling wins: `Res` applies caller headers through `setheader!`,
+    # so a caller's `"content-type"` rewrites Nitro's `Content-Type` on the wire. (The contract test
+    # pinned this on HTTP.jl's `Response` until #1049 step 5b.)
+    resp = Response(200)
+    Nitro.setheader!(resp, "X-RateLimit-Limit" => "10")
+    @test first(only(resp.headers)) == "X-RateLimit-Limit"
+    @test Nitro.header(resp, "x-ratelimit-limit") == "10"
+    @test Nitro.header(resp, "X-RATELIMIT-LIMIT") == "10"
+    Nitro.setheader!(resp, "x-ratelimit-limit" => "20")
+    @test length(resp.headers) == 1 && Nitro.header(resp, "X-RateLimit-Limit") == "20"
+    @test first(only(resp.headers)) == "x-ratelimit-limit"
 end

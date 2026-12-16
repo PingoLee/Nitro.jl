@@ -164,8 +164,8 @@ end
 # `response` sniffs only when no type was given, and the type it sends is this one.
 for content in ("<html><body>x</body></html>", "{\"a\": 1}", "plain words", "%PDF-1.4")
     r = response(content)
-    @test HTTP.header(r, "Content-Type") == sniff(content) == HTTP.sniff(content)
+    @test Nitro.header(r, "Content-Type") == sniff(content) == HTTP.sniff(content)
 end
-@test HTTP.header(response("<html>x</html>"; content_type = "text/plain"), "Content-Type") == "text/plain"
-@test !HTTP.hasheader(response("<html>x</html>"; detect = false), "Content-Type")
+@test Nitro.header(response("<html>x</html>"; content_type = "text/plain"), "Content-Type") == "text/plain"
+@test !Nitro.hasheader(response("<html>x</html>"; detect = false), "Content-Type")
 end

@@ -149,13 +149,13 @@ end
     # Register handlers using urlpatterns
     list_handler = (req) -> "list"
     detail_handler = (req, id) -> "detail: $id"
-    inferred_handler = function(req::HTTP.Request, id)
+    inferred_handler = function(req::Request, id)
         return Res.send(string(typeof(id)))
     end
-    bool_handler = function(req::HTTP.Request, enabled)
+    bool_handler = function(req::Request, enabled)
         return Res.send("$(typeof(enabled)):$(enabled)")
     end
-    uuid_handler = function(req::HTTP.Request, key)
+    uuid_handler = function(req::Request, key)
         return Res.send("$(typeof(key)):$(key)")
     end
     create_handler = (req) -> "created"
@@ -176,46 +176,46 @@ end
 
     try
         # GET /api/items
-        r = internalrequest(HTTP.Request("GET", "/api/items"))
+        r = internalrequest(Request("GET", "/api/items"))
         @test r.status == 200
         body = Nitro.text(r)
         @test body == "list" || body == "\"list\""
 
         # GET /api/items/42
-        r = internalrequest(HTTP.Request("GET", "/api/items/42"))
+        r = internalrequest(Request("GET", "/api/items/42"))
         @test r.status == 200
 
         # GET /api/typed/42
-        r = internalrequest(HTTP.Request("GET", "/api/typed/42"))
+        r = internalrequest(Request("GET", "/api/typed/42"))
         @test r.status == 200
         @test Nitro.text(r) == string(Int)
 
         # GET /api/typed/not-an-int -- a converter mismatch is client input, so 400.
         # The converter is a *binding* declaration, not a routing filter: the route still
         # matches (HTTP.jl treats {id} as a bare wildcard) and then fails to bind.
-        r = internalrequest(HTTP.Request("GET", "/api/typed/not-an-int"))
+        r = internalrequest(Request("GET", "/api/typed/not-an-int"))
         @test r.status == 400
 
         # GET /api/toggle/true
-        r = internalrequest(HTTP.Request("GET", "/api/toggle/true"))
+        r = internalrequest(Request("GET", "/api/toggle/true"))
         @test r.status == 200
         @test Nitro.text(r) == "Bool:true"
 
         # GET /api/toggle/not-a-bool
-        r = internalrequest(HTTP.Request("GET", "/api/toggle/not-a-bool"))
+        r = internalrequest(Request("GET", "/api/toggle/not-a-bool"))
         @test r.status == 400
 
         # GET /api/keys/<uuid>
-        r = internalrequest(HTTP.Request("GET", "/api/keys/$key_id"))
+        r = internalrequest(Request("GET", "/api/keys/$key_id"))
         @test r.status == 200
         @test Nitro.text(r) == "Base.UUID:$key_id"
 
         # GET /api/keys/not-a-uuid
-        r = internalrequest(HTTP.Request("GET", "/api/keys/not-a-uuid"))
+        r = internalrequest(Request("GET", "/api/keys/not-a-uuid"))
         @test r.status == 400
 
         # POST /api/items
-        r = internalrequest(HTTP.Request("POST", "/api/items"))
+        r = internalrequest(Request("POST", "/api/items"))
         @test r.status == 200
         body = Nitro.text(r)
         @test body == "created" || body == "\"created\""
@@ -226,13 +226,13 @@ end
 end
 
 @testset "named routes" begin
-    user_handler = function(req::HTTP.Request, id::Int)
+    user_handler = function(req::Request, id::Int)
         return Res.send("ok")
     end
-    flag_handler = function(req::HTTP.Request, enabled::Bool)
+    flag_handler = function(req::Request, enabled::Bool)
         return Res.send("ok")
     end
-    key_handler = function(req::HTTP.Request, key::UUID)
+    key_handler = function(req::Request, key::UUID)
         return Res.send("ok")
     end
     key_id = UUID("550e8400-e29b-41d4-a716-446655440000")
@@ -258,12 +258,12 @@ end
 @testset "url() refuses values the route would not accept (#328)" begin
     app = App(mod = @__MODULE__)
     urlpatterns(app, "",
-        path("/{org}/{page}", (req::HTTP.Request, org, page) -> "ok", name="org-page"),
-        path("/users/{name}/delete", (req::HTTP.Request, name) -> "ok", name="user-delete"),
-        path("/items/<int:id>", (req::HTTP.Request, id) -> "ok", name="item"),
-        path("/keys/<uuid:key>", (req::HTTP.Request, key) -> "ok", name="key"),
-        path("/scores/<float:x>", (req::HTTP.Request, x) -> "ok", name="score"),
-        path("/flags/<bool:on>", (req::HTTP.Request, on) -> "ok", name="flag"),
+        path("/{org}/{page}", (req::Request, org, page) -> "ok", name="org-page"),
+        path("/users/{name}/delete", (req::Request, name) -> "ok", name="user-delete"),
+        path("/items/<int:id>", (req::Request, id) -> "ok", name="item"),
+        path("/keys/<uuid:key>", (req::Request, key) -> "ok", name="key"),
+        path("/scores/<float:x>", (req::Request, x) -> "ok", name="score"),
+        path("/flags/<bool:on>", (req::Request, on) -> "ok", name="flag"),
     )
 
     # The ArgumentError's message, so each case can say WHICH rule refused it.
@@ -296,11 +296,11 @@ end
     # A name on the same path with different converters used to register, and `url` reversed it
     # by path alone. It could not know which rule a value must meet, so it is now a conflict.
     @test occursin("with different path converters", refusal(() -> urlpatterns(app, "",
-        path("/items/{id}", (req::HTTP.Request, id) -> "ok", method="POST", name="item"))))
+        path("/items/{id}", (req::Request, id) -> "ok", method="POST", name="item"))))
 end
 
 @testset "duplicate route names" begin
-    handler = function(req::HTTP.Request)
+    handler = function(req::Request)
         return Res.send("ok")
     end
 
@@ -315,10 +315,10 @@ end
 end
 
 @testset "converter type conflicts" begin
-    bad_handler = function(req::HTTP.Request, id::String)
+    bad_handler = function(req::Request, id::String)
         return Res.send(id)
     end
-    bad_bool_handler = function(req::HTTP.Request, id::Bool)
+    bad_bool_handler = function(req::Request, id::Bool)
         return Res.send(string(id))
     end
 
@@ -353,12 +353,12 @@ end
     sleep(1)
 
     try
-        r = internalrequest(HTTP.Request("GET", "/user/profile"))
+        r = internalrequest(Request("GET", "/user/profile"))
         @test r.status == 200
         body = Nitro.text(r)
         @test body == "profile" || body == "\"profile\""
         
-        r = internalrequest(HTTP.Request("GET", "/user/settings"))
+        r = internalrequest(Request("GET", "/user/settings"))
         @test r.status == 200
         body = Nitro.text(r)
         @test body == "settings" || body == "\"settings\""
@@ -447,7 +447,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "/api", Nitro.RouteDefinition[
     path("/boom",             (req) -> error("boom"),                                    method="GET"),
 ])
 
-get_(target) = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", target))
+get_(target) = Nitro.Core.internalrequest(ctx, Request("GET", target))
 
 @testset "happy paths are unchanged" begin
     @test get_("/api/items/42").status == 200
@@ -534,7 +534,7 @@ struct MalformedBox; v::String; end
         # agree, since they are now the same decoded value.
         path("/agree/{v}", (req, v::String) -> Res.send("$v|$(getparams(req)["v"])"), method="GET"),
     ])
-    g2(t) = Nitro.Core.internalrequest(ctx2, HTTP.Request("GET", t))
+    g2(t) = Nitro.Core.internalrequest(ctx2, Request("GET", t))
 
     @test Nitro.text(g2("/p/a%20b"))     == "a b"
     @test Nitro.text(g2("/p/a%2Fb"))     == "a/b"
@@ -557,7 +557,7 @@ end
         # `parseparam_checked` leaves this testset green while re-breaking the extractor.
         path("/ex/{v}", (req, p::Nitro.Path{MalformedBox}) -> Res.send(p.payload.v), method="GET"),
     ])
-    g3(t) = Nitro.Core.internalrequest(ctx3, HTTP.Request("GET", t))
+    g3(t) = Nitro.Core.internalrequest(ctx3, Request("GET", t))
 
     for target in ("/m/%ZZ", "/m/%", "/m/%2", "/mq?v=%ZZ", "/mq?v=%", "/ex/%ZZ", "/ex/%80")
         r = g3(target)
@@ -570,7 +570,7 @@ end
     # `getparams(req)` and `payload(req)` cannot be pinned through a route -- registration requires a
     # declared handler parameter for every brace, and that parameter's own decode throws first.
     # Assert at the accessor instead, with the router's slot populated by hand.
-    bad = HTTP.Request("GET", "/raw/%ZZ")
+    bad = Request("GET", "/raw/%ZZ")
     Nitro.Core._state(bad).params = Dict("v" => "%ZZ")
     @test_throws Nitro.ValidationError Nitro.Types.pathparams(bad)
 
@@ -589,7 +589,7 @@ end
     # The query accessor has no direct-accessor test at all today — only the end-to-end
     # `g3("/mq?v=%ZZ")` status check above. Pin it here so a fifth wrap site lands next to a
     # test that states the rule.
-    qerr = try Nitro.Types.queryvars(HTTP.Request("GET", "/mq?v=%ZZ")); nothing catch e; e end
+    qerr = try Nitro.Types.queryvars(Request("GET", "/mq?v=%ZZ")); nothing catch e; e end
     @test qerr isa Nitro.ValidationError
     @test qerr.cause isa Exception
     @test !occursin("Caused by", sprint(showerror, qerr))
@@ -603,7 +603,7 @@ end
     # key text for that reason -- a UTF-8-only fix passes a `!occursin(raw_key, …)` test and
     # still leaves the injection open.
     keyerr = try
-        Nitro.Types.queryvars(HTTP.Request("GET", "/mq?a%0AFAKE=%80"))
+        Nitro.Types.queryvars(Request("GET", "/mq?a%0AFAKE=%80"))
         nothing
     catch e
         e
@@ -621,7 +621,7 @@ end
     # line. The value must still be the thing that fails, so the key is well-formed here.
     longkey = repeat("k", Nitro.Types.MAX_QUERY_KEY_REPORT + 1)
     longerr = try
-        Nitro.Types.queryvars(HTTP.Request("GET", "/mq?$longkey=%80"))
+        Nitro.Types.queryvars(Request("GET", "/mq?$longkey=%80"))
         nothing
     catch e
         e
@@ -631,12 +631,12 @@ end
     @test !occursin(longkey, longerr.msg)
 
     # A well-formed key on a rejected value is still named, so the fix costs no diagnostics.
-    namederr = try Nitro.Types.queryvars(HTTP.Request("GET", "/mq?token=%80")); nothing catch e; e end
+    namederr = try Nitro.Types.queryvars(Request("GET", "/mq?token=%80")); nothing catch e; e end
     @test namederr isa Nitro.ValidationError
     @test occursin("token", namederr.msg)
 
     # These assert the TYPE again. The old spelling was `bad.params`, which had to be matched
-    # on MESSAGE: it went through the process-wide `Base.getproperty(::HTTP.Request, ::Symbol)`
+    # on MESSAGE: it went through the process-wide `Base.getproperty(::Request, ::Symbol)`
     # override, and the since-deleted `test/instance_tests.jl` built a second Nitro via `instance()` whose
     # `__init__` re-installed *its* override -- so under the full suite the thrown value was
     # that instance's `ValidationError`, a distinct type from this module's, and a type
@@ -649,12 +649,12 @@ end
     @test_throws Nitro.ValidationError payload(bad)
     @test_throws "Malformed percent-encoding in path parameter 'v'" getparams(bad)
 
-    bad8 = HTTP.Request("GET", "/raw/%80")
+    bad8 = Request("GET", "/raw/%80")
     Nitro.Core._state(bad8).params = Dict("v" => "%80")
     @test_throws Nitro.ValidationError Nitro.Types.pathparams(bad8)
     @test_throws "Invalid UTF-8 in path parameter 'v'" getparams(bad8)
 
-    ok = HTTP.Request("GET", "/raw/a%20b")
+    ok = Request("GET", "/raw/a%20b")
     Nitro.Core._state(ok).params = Dict("v" => "a%20b")
     @test getparams(ok)["v"] == "a b"
 
@@ -742,22 +742,22 @@ expected = Dict("id" => 42,
                 "params" => Dict("id" => "42"),
                 "input" => Dict("id" => "42"))
 
-reads_params(handler) = function (req::HTTP.Request)
+reads_params(handler) = function (req::Request)
     @test getparams(req) === nothing        # pre-router: genuinely not populated yet
     handler(req)
 end
 
-reads_input(handler) = function (req::HTTP.Request)
+reads_input(handler) = function (req::Request)
     _ = payload(req)                       # merges path params -- so it touches them too
     handler(req)
 end
 
-reads_payload(handler) = function (req::HTTP.Request)
+reads_payload(handler) = function (req::Request)
     _ = Nitro.payload(req)              # the public spelling of the same read
     handler(req)
 end
 
-roundtrip(mw) = Nitro.json(internalrequest(ctx, HTTP.Request("GET", "/items/42"); middleware=mw))
+roundtrip(mw) = Nitro.json(internalrequest(ctx, Request("GET", "/items/42"); middleware=mw))
 
 @testset "no middleware" begin
     @test roundtrip(Function[]) == expected
@@ -789,27 +789,27 @@ using Nitro.Core.Routing: urlpatterns
 # `internalrequest` runs the same `compose` a server does. The wire half (empty body, the GET's
 # Content-Type and Content-Length) is in "Response builders on the wire", test/response_tests.jl.
 
-head(ctx, target) = internalrequest(ctx, HTTP.Request("HEAD", target))
-leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
+head(ctx, target) = internalrequest(ctx, Request("HEAD", target))
+leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, Request(method, target)))
 # The auto-HEAD leaf keys its middleware on the GET route's (#282 generalized it). An explicit HEAD
 # route's leaf is registered bare.
 is_auto_head(h) = h isa DeclaredMethodHandler && h.method == "GET"
 
-seen_method(req::HTTP.Request) = HTTP.Response(200, ["X-Seen-Method" => req.method], "get body")
-explicit_head(req::HTTP.Request) = Res.status(299)
-deny = handle -> (req -> HTTP.Response(403))
+seen_method(req::Request) = Response(200, ["X-Seen-Method" => req.method], "get body")
+explicit_head(req::Request) = Res.status(299)
+deny = handle -> (req -> Response(403))
 tag(value) = handle -> (req -> Nitro.Core.Util.add_response_headers(handle(req), "X-Tag" => value))
 
 @testset "a GET-only route answers HEAD through its GET handler" begin
     ctx = App()
-    urlpatterns(ctx, "", path("/g", seen_method), path("/v/<int:id>", (req::HTTP.Request, id::Int) -> Res.json(Dict("id" => id))))
+    urlpatterns(ctx, "", path("/g", seen_method), path("/v/<int:id>", (req::Request, id::Int) -> Res.json(Dict("id" => id))))
     r = head(ctx, "/g")
     @test r.status == 200
-    @test HTTP.header(r, "X-Seen-Method") == "HEAD"
+    @test Nitro.header(r, "X-Seen-Method") == "HEAD"
     @test head(ctx, "/v/7").status == 200
     @test is_auto_head(leaf(ctx, "HEAD", "/g"))
     # HEAD only. Every other method on a GET route is refused as before.
-    @test internalrequest(ctx, HTTP.Request("POST", "/g")).status == 405
+    @test internalrequest(ctx, Request("POST", "/g")).status == 405
 end
 
 @testset "an explicit HEAD route wins, in either order, and neither order warns" begin
@@ -825,18 +825,18 @@ end
     )
     @test head(ctx, "/before").status == 299
     @test head(ctx, "/after").status == 299
-    @test HTTP.header(head(ctx, "/both"), "X-Seen-Method") == "HEAD"
+    @test Nitro.header(head(ctx, "/both"), "X-Seen-Method") == "HEAD"
     @test !(leaf(ctx, "HEAD", "/both") isa DeclaredMethodHandler)
 end
 
 @testset "precedence is per route shape, as HTTP.jl's tree stores it" begin
     # `/s/{id}` and `/s/{x}` are one leaf in the tree, whatever the variable is called.
     ctx = App()
-    explicit_x(req::HTTP.Request, x::Int) = Res.status(299)
+    explicit_x(req::Request, x::Int) = Res.status(299)
     @test_logs min_level = Base.CoreLogging.Warn urlpatterns(ctx, "",
         path("/s1/<int:x>",  explicit_x; method = "HEAD"),
-        path("/s1/<int:id>", (req::HTTP.Request, id::Int) -> Res.json(Dict("id" => id))),
-        path("/s2/<int:id>", (req::HTTP.Request, id::Int) -> Res.json(Dict("id" => id))),
+        path("/s1/<int:id>", (req::Request, id::Int) -> Res.json(Dict("id" => id))),
+        path("/s2/<int:id>", (req::Request, id::Int) -> Res.json(Dict("id" => id))),
         path("/s2/<int:x>",  explicit_x; method = "HEAD"),
     )
     @test head(ctx, "/s1/1").status == 299
@@ -858,7 +858,7 @@ end
     )
     @test leaf(ctx, "HEAD", "/ws") === missing
     # And a GET that does not ask to upgrade is a 426, not the handler's old `200 "false"` (#384).
-    @test internalrequest(ctx, HTTP.Request("GET", "/ws")).status == 426
+    @test internalrequest(ctx, Request("GET", "/ws")).status == 426
 
     # Re-registering a GET path as WEBSOCKET (Revise, a re-run `urlpatterns`) replaces the GET
     # leaf. The auto-HEAD it left behind must not keep serving the old GET handler.
@@ -880,10 +880,10 @@ end
     ctx = App()
     urlpatterns(ctx, "",
         path("/any", seen_method),
-        path("/any", (req::HTTP.Request) -> Res.status(298); method = "*"),
+        path("/any", (req::Request) -> Res.status(298); method = "*"),
     )
-    @test HTTP.header(head(ctx, "/any"), "X-Seen-Method") == "HEAD"
-    @test internalrequest(ctx, HTTP.Request("PUT", "/any")).status == 298
+    @test Nitro.header(head(ctx, "/any"), "X-Seen-Method") == "HEAD"
+    @test internalrequest(ctx, Request("PUT", "/any")).status == 298
 end
 
 @testset "a router other than Nitro's own does not fit in a Service (#625)" begin
@@ -903,26 +903,26 @@ end
     # and a guarded GET route would answer an unguarded HEAD.
     ctx = App()
     urlpatterns(ctx, "", path("/guarded", seen_method; middleware = [deny]))
-    @test internalrequest(ctx, HTTP.Request("GET", "/guarded")).status == 403
+    @test internalrequest(ctx, Request("GET", "/guarded")).status == 403
     @test head(ctx, "/guarded").status == 403
 end
 
 @testset "HEAD follows a re-published GET middleware, and an explicit HEAD drops it" begin
     ctx = App()
     urlpatterns(ctx, "", path("/r", seen_method; middleware = [tag("one")]))
-    @test HTTP.header(head(ctx, "/r"), "X-Tag") == "one"        # warms the cached chain
+    @test Nitro.header(head(ctx, "/r"), "X-Tag") == "one"        # warms the cached chain
 
     # Re-registering the GET (what Revise does) re-publishes `GET|/r` and invalidates its cached
     # chain. The auto-HEAD shares that key, so it must see the new middleware too.
     urlpatterns(ctx, "", path("/r", seen_method; middleware = [tag("two")]))
-    @test HTTP.header(head(ctx, "/r"), "X-Tag") == "two"
+    @test Nitro.header(head(ctx, "/r"), "X-Tag") == "two"
 
     # An explicit HEAD with no middleware of its own replaces the auto leaf. It must not keep
     # the GET route's middleware, from the table or from the chain the HEADs above cached.
     urlpatterns(ctx, "", path("/r", explicit_head; method = "HEAD"))
     r = head(ctx, "/r")
     @test r.status == 299
-    @test !HTTP.hasheader(r, "X-Tag")
+    @test !Nitro.hasheader(r, "X-Tag")
 end
 end
 
@@ -936,12 +936,12 @@ using Nitro.Core.Routing: urlpatterns
 # In-process and a local `App` per case. The wire half is in "Response builders on the wire",
 # test/response_tests.jl.
 
-send(ctx, method, target) = internalrequest(ctx, HTTP.Request(method, target))
-allow(r) = HTTP.header(r, "Allow", nothing)
-leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
+send(ctx, method, target) = internalrequest(ctx, Request(method, target))
+allow(r) = Nitro.header(r, "Allow", nothing)
+leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, Request(method, target)))
 
-ok(req::HTTP.Request) = Res.status(200)
-ok_name(req::HTTP.Request, name::String) = Res.status(200)
+ok(req::Request) = Res.status(200)
+ok_name(req::Request, name::String) = Res.status(200)
 passthrough = handle -> (req -> handle(req))
 
 @testset "Allow lists the path's methods, with the auto-HEAD and without OPTIONS" begin
@@ -1037,12 +1037,12 @@ end
     for target in ("/nowhere", "/users", "/users/x", "/users/x/posts/extra")
         r = send(ctx, "GET", target)
         @test r.status == 404
-        @test !HTTP.hasheader(r, "Allow")
+        @test !Nitro.hasheader(r, "Allow")
     end
 end
 
 @testset "a custom method_not_allowed gets Allow unless it set its own, and is never mutated" begin
-    shared = HTTP.Response(405, "custom 405")
+    shared = Response(405, "custom 405")
     ctx = App(method_not_allowed = shared)
     urlpatterns(ctx, "", path("/c", ok))
     # Twice: the value answers every 405, so the second must look exactly like the first.
@@ -1054,9 +1054,9 @@ end
         # A new response, not the app's own object with a header appended.
         @test r !== shared
     end
-    @test !HTTP.hasheader(shared, "Allow")
+    @test !Nitro.hasheader(shared, "Allow")
 
-    own_allow = HTTP.Response(418, ["Allow" => "BREW"])
+    own_allow = Response(418, ["Allow" => "BREW"])
     ctx = App(method_not_allowed = own_allow)
     urlpatterns(ctx, "", path("/c", ok))
     r = send(ctx, "POST", "/c")
@@ -1068,7 +1068,7 @@ end
 end
 
 @testset "a retired auto-HEAD answers with the app's own method_not_allowed" begin
-    ctx = App(method_not_allowed = HTTP.Response(405, "custom 405"))
+    ctx = App(method_not_allowed = Response(405, "custom 405"))
     urlpatterns(ctx, "", path("/swap", ok))
     urlpatterns(ctx, "", path("/swap", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"))
     @test leaf(ctx, "HEAD", "/swap") isa RetiredHeadHandler
@@ -1079,7 +1079,7 @@ end
 end
 
 @testset "a custom not_found answers every true miss, and the defaults are bare (#625)" begin
-    shared = HTTP.Response(404, "custom 404")
+    shared = Response(404, "custom 404")
     ctx = App(not_found = shared)
     urlpatterns(ctx, "", path("/users/<str:name>/posts", ok_name; middleware = [passthrough]))
     # Both pipeline paths: a target `compose` resolves (a miss under per-route middleware) and
@@ -1088,7 +1088,7 @@ end
         r = send(ctx, "GET", target)
         @test r.status == 404
         @test text(r) == "custom 404"
-        @test !HTTP.hasheader(r, "Allow")
+        @test !Nitro.hasheader(r, "Allow")
     end
     @test isempty(shared.headers)
 
@@ -1105,17 +1105,17 @@ end
 
 @testset "the miss values hold only resendable bodies, and the fields say so (#625)" begin
     MissResponse = Nitro.Core.Types.MissResponse
-    # A small Union of concrete types, never the `HTTP.Response` UnionAll: the miss path must stay
-    # resolvable for `juliac --trim`.
+    # A concrete type (`Response` is one since #1049 step 5b, a small Union of `HTTP.Response{B}`s
+    # before): the miss path must stay resolvable for `juliac --trim`.
     @test fieldtype(App, :not_found) === MissResponse
     @test fieldtype(App, :method_not_allowed) === MissResponse
     @test fieldtype(Nitro.Core.Types.MissResponses, :not_found) === MissResponse
     @test fieldtype(Nitro.Core.Types.MissResponses, :method_not_allowed) === MissResponse
     @test all(isconcretetype, Base.uniontypes(MissResponse))
 
-    # A cursor body is drained by the first miss that shares it, so it is refused, not buffered.
-    # The rest are not responses at all; each refusal names the keyword it came through.
-    refused = (HTTP.Response(404, HTTP.BytesBody(Vector{UInt8}("gone"))), nothing,
+    # A range or streamed body is not resent whole by every miss that shares it, so it is refused,
+    # not buffered. The rest are not responses at all; each refusal names the keyword it came through.
+    refused = (Response(404, Nitro.Core.Messages.RangeBody(view(Vector{UInt8}("gone"), 1:4))), nothing,
                Dict("error" => "not found"))
     for value in refused, keyword in (:not_found, :method_not_allowed)
         err = try
@@ -1129,12 +1129,12 @@ end
         @test occursin("Vector{UInt8}", err.msg)
     end
 
-    # The buffered kinds are kept as they are; another string or byte vector is copied into one.
+    # The buffered kinds are kept as they are; another byte vector is copied into one by `Response`.
     nf = Res.send(Vector{UInt8}("bytes 404"); status = 404)
     @test App(not_found = nf).not_found === nf
-    viewed = HTTP.Response(404, view(Vector{UInt8}("xx view 404"), 4:11))
+    viewed = Response(404, view(Vector{UInt8}("xx view 404"), 4:11))
     ctx = App(not_found = viewed)
-    @test ctx.not_found isa HTTP.Response{Vector{UInt8}}
+    @test ctx.not_found.body isa Vector{UInt8}
     @test ctx.not_found.content_length == 8
     urlpatterns(ctx, "", path("/c", ok))
     @test text(send(ctx, "GET", "/nowhere")) == "view 404"
@@ -1157,12 +1157,12 @@ import Nitro: App
 # the second time round, against the same Content-Length, or the keep-alive connection desyncs.
 nf  = Res.json(Dict("error" => "not found"); status = 404)
 mna = Res.send(Vector{UInt8}("custom 405"); status = 405)
-@test nf isa HTTP.Response{String}
-@test mna isa HTTP.Response{Vector{UInt8}}
+@test nf.body isa String
+@test mna.body isa Vector{UInt8}
 ctx = App(not_found = nf, method_not_allowed = mna)
 @test ctx.not_found === nf && ctx.method_not_allowed === mna
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/only-get", (req::HTTP.Request) -> Res.send("ok")),
+    path("/only-get", (req::Request) -> Res.send("ok")),
 ])
 mktempdir() do dir
     write(joinpath(dir, "a.txt"), "a")
@@ -1194,9 +1194,9 @@ mktempdir() do dir
             @test isempty(r.body)
         end
         for value in (nf, mna)
-            @test value.request === nothing
+            @test !hasproperty(value, :request)      # a Nitro response links no request (#1049 step 5b)
             @test !value.close
-            @test !HTTP.hasheader(value, "Allow")
+            @test !Nitro.hasheader(value, "Allow")
         end
     finally
         Nitro.Core.terminate(ctx)
@@ -1239,7 +1239,7 @@ urlpatterns(app, "",
     path("/raw", req -> getquery(req)["a"]),
 )
 staticfiles(app, root, "static")
-send(t) = internalrequest(app, HTTP.Request("GET", t))
+send(t) = internalrequest(app, Request("GET", t))
 
 for (target, expected) in (("http://h:abc/items?a=1", "1"),
                            ("http://h:abc/typed?a=2", "2"),
@@ -1303,8 +1303,8 @@ end
 @testset "the same (handler, route, params) as upstream, for every method and target" begin
     hr, r = table_router()
     for t in TARGETS, m in METHODS
-        req = HTTP.Request(m, t)
-        want = HTTP.Handlers.gethandler(hr, req)
+        req = Request(m, t)
+        want = HTTP.Handlers.gethandler(hr, to_http(req))    # the oracle reads HTTP.jl's request
         got = _gethandler(r, req)
         @test (m, t, got[1] === want[1], got[2], got[3]) == (m, t, true, want[2], want[3])
     end
@@ -1312,9 +1312,9 @@ end
 
 @testset "an exact leaf gets the shared empty Params; a variable leaf still gets its own" begin
     _, r = table_router()
-    @test _gethandler(r, HTTP.Request("GET", "/a/b"))[3] === EMPTY_PARAMS
-    @test _gethandler(r, HTTP.Request("GET", "/a/7/c"))[3] === EMPTY_PARAMS   # exact beats {n}
-    p = _gethandler(r, HTTP.Request("GET", "/a/zz"))[3]
+    @test _gethandler(r, Request("GET", "/a/b"))[3] === EMPTY_PARAMS
+    @test _gethandler(r, Request("GET", "/a/7/c"))[3] === EMPTY_PARAMS   # exact beats {n}
+    p = _gethandler(r, Request("GET", "/a/zz"))[3]
     @test p == Dict("x" => "zz")
     @test p !== EMPTY_PARAMS
 end
@@ -1330,7 +1330,7 @@ end
             path("/u/<str:name>", (req, name::String) -> "user:$name"; method = "GET", kw...),
             path("/static", req -> string((Nitro.Core._state(req).params !== nothing)); method = "GET", kw...),
         )
-        send(method, target) = internalrequest(ctx, HTTP.Request(method, target))
+        send(method, target) = internalrequest(ctx, Request(method, target))
         @test Nitro.text(send("GET", "/u/me")) == "me"
         @test Nitro.text(send("GET", "/u/bob")) == "user:bob"
         @test Nitro.text(send("GET", "/u/bob/posts")) == "posts:bob"
@@ -1339,7 +1339,7 @@ end
         @test Nitro.text(send("GET", "/static?q=1")) == "false"
         r = send("POST", "/u/me")
         @test r.status == 405
-        @test HTTP.header(r, "Allow") == "GET, HEAD"
+        @test Nitro.header(r, "Allow") == "GET, HEAD"
         @test send("HEAD", "/u/me").status == 200
         @test send("GET", "/nope").status == 404
     end
@@ -1351,13 +1351,15 @@ end
 # Each side is the minimum of 5 runs of 1000 calls (`allocs`, #511).
 @testset "fewer allocations than upstream on an exact route, none extra on a variable one" begin
     hr, r = table_router()
-    exact, variable = HTTP.Request("GET", "/a/b"), HTTP.Request("GET", "/a/zz")
+    exact, variable = Request("GET", "/a/b"), Request("GET", "/a/zz")
+    # The same request on each side, converted once, outside the measured calls.
+    hexact, hvariable = to_http(exact), to_http(variable)
     @testset let ours = allocs(() -> _gethandler(r, exact); calls = 1000),
-                 upstream = allocs(() -> HTTP.Handlers.gethandler(hr, exact); calls = 1000)
+                 upstream = allocs(() -> HTTP.Handlers.gethandler(hr, hexact); calls = 1000)
         @test ours.count + 2 <= upstream.count
     end
     @testset let ours = allocs(() -> _gethandler(r, variable); calls = 1000),
-                 upstream = allocs(() -> HTTP.Handlers.gethandler(hr, variable); calls = 1000)
+                 upstream = allocs(() -> HTTP.Handlers.gethandler(hr, hvariable); calls = 1000)
         @test ours.count <= upstream.count + 0.5
     end
 end
@@ -1396,8 +1398,8 @@ end
     for order in (SIBLINGS, reverse(SIBLINGS), shuffle(Random.Xoshiro(559), SIBLINGS))
         hr, r = wide_router(order)
         for s in PROBES, tail in ("", "/42"), m in ("GET", "POST")
-            req = HTTP.Request(m, "/api/$s$tail")
-            want = HTTP.Handlers.gethandler(hr, req)
+            req = Request(m, "/api/$s$tail")
+            want = HTTP.Handlers.gethandler(hr, to_http(req))
             got = _gethandler(r, req)
             @test (s, tail, m, got[1] === want[1], got[2], got[3]) == (s, tail, m, true, want[2], want[3])
         end
@@ -1446,9 +1448,9 @@ urlpatterns(ctx, "", Nitro.RouteDefinition[
 ])
 function routed(target)
     captured[] = nothing
-    res = internalrequest(ctx, HTTP.Request("GET", target))
+    res = internalrequest(ctx, Request("GET", target))
     @test res.status == 200
-    return captured[]::HTTP.Request
+    return captured[]::Request
 end
 
 plain = routed("/a/1/hello")
@@ -1465,13 +1467,13 @@ escaped = routed("/a/1/h%20i")
 
 # Reusing the map must not admit what the copy refused: a raw byte >= 0x80 is not an escape,
 # so it never reached `unescapeuri`, and it is still invalid UTF-8.
-raw8 = HTTP.Request("GET", "/raw/x")
+raw8 = Request("GET", "/raw/x")
 Nitro.Core._state(raw8).params = Dict("v" => "caf\xe9")
 @test_throws "Invalid UTF-8 in path parameter 'v'" getparams(raw8)
 
 # An empty map is never handed out as the live handle: an exact route's params are the shared
 # `EMPTY_PARAMS`, and an app writing into it would write into every later request.
-exact = HTTP.Request("GET", "/raw/x")
+exact = Request("GET", "/raw/x")
 Nitro.Core._state(exact).params = Nitro.Core.RouterHOF.EMPTY_PARAMS
 @test isempty(getparams(exact))
 @test getparams(exact) !== Nitro.Core.RouterHOF.EMPTY_PARAMS
@@ -1489,7 +1491,7 @@ using Nitro
 # optimized code no `:call` is left whose callee is not a builtin. A resolved call is an `:invoke`
 # or inlined (`dynamic_calls`, test/setup_tests.jl).
 T = Nitro.Types
-for R in (HTTP.Request{HTTP.EmptyBody}, HTTP.Request{HTTP.BytesBody{Vector{UInt8}}})
+for R in (Request,)                # one request type since #1049 step 5b
     @test isempty(dynamic_calls(T._pathparams_uncached, (R,)))
     @test isempty(dynamic_calls(T.pathparams, (R,)))
     @test only(Base.return_types(T._pathparams_uncached, (R,))) == Union{Nothing, Dict{String,String}}
@@ -1498,10 +1500,10 @@ end
 
 # A map an application put at `:params` itself, of another type, is still decoded as before, through
 # the out-of-line fallback, with the same refusals.
-foreign = HTTP.Request("GET", "/x")
+foreign = Request("GET", "/x")
 Nitro.Core._state(foreign).params = Dict{String,Any}("v" => "a%20b")
 @test getparams(foreign) == Dict("v" => "a b")
-bad = HTTP.Request("GET", "/x")
+bad = Request("GET", "/x")
 Nitro.Core._state(bad).params = Dict{String,Any}("v" => "%ZZ")
 @test_throws "Malformed percent-encoding in path parameter 'v'" getparams(bad)
 end

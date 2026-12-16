@@ -7,7 +7,6 @@ store, and the authentication that decides whose report is whose.
 """
 module ReportHost
 
-using HTTP
 using Nitro
 using Nitro.Workers: InMemoryWorkerStore
 using ReportKit
@@ -39,7 +38,7 @@ function token_auth(tokens::Vector{Pair{SecretString,String}})
     end
 end
 
-health(req::HTTP.Request) = Res.json(Dict("status" => "ok"))
+health(req::Request) = Res.json(Dict("status" => "ok"))
 
 """
     urls(tokens) -> Vector{RouteDefinition}

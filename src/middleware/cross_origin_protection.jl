@@ -1,4 +1,5 @@
 module CrossOriginProtectionMiddleware
+using ...Types: Request
 
 using HTTP
 
@@ -69,7 +70,7 @@ function CrossOriginProtection(; trusted_origins::AbstractVector{<:AbstractStrin
     trusted = _trusted_origins(trusted_origins)
     exempt = _exempt_paths(exempt_paths)
     return function (handle::Function)
-        return function (req::HTTP.Request)
+        return function (req::Request)
             _allowed(req, trusted, exempt) && return handle(req)
             return json(Dict("error" => "Cross-origin request refused"); status = 403)
         end
@@ -101,7 +102,7 @@ end
 # Go's `CrossOriginProtection.Check`, in the same order. Header values are bytes a client chose,
 # possibly malformed UTF-8: they are compared byte-for-byte or through `_parse_origin`, which
 # refuses non-ASCII before it case-folds anything, never through `lowercase`.
-function _allowed(req::HTTP.Request, trusted::Set{String}, exempt::Vector{String})::Bool
+function _allowed(req::Request, trusted::Set{String}, exempt::Vector{String})::Bool
     _is_safe_method(req.method) && return true
     fetch_site = _single_header(req, "Sec-Fetch-Site")
     if fetch_site !== nothing && !isempty(fetch_site)
@@ -114,7 +115,7 @@ function _allowed(req::HTTP.Request, trusted::Set{String}, exempt::Vector{String
     return _exempt(req, trusted, exempt)
 end
 
-function _exempt(req::HTTP.Request, trusted::Set{String}, exempt::Vector{String})::Bool
+function _exempt(req::Request, trusted::Set{String}, exempt::Vector{String})::Bool
     if !isempty(trusted)
         origin = _single_header(req, "Origin")
         if origin !== nothing
@@ -147,7 +148,7 @@ end
 # duplicates that way itself, and this joins non-adjacent ones. No such value matches anything
 # allowed, so a duplicated `Sec-Fetch-Site` or `Origin` fails closed. `nothing` when absent; OWS
 # trimmed otherwise.
-function _single_header(req::HTTP.Request, name::String)::Union{Nothing, String}
+function _single_header(req::Request, name::String)::Union{Nothing, String}
     value = nothing
     for (k, v) in req.headers
         # Safe to case-fold: HTTP.jl refuses a field name that is not a token on the wire.
