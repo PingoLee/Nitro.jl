@@ -737,7 +737,11 @@ Three changes, plus the app-context field §3.6 left:
   `serialize = false`; a `STREAM` route too, until #1021 step 6 removed them) becomes a placeholder `200`, which the transport never writes. Anything else
   is a `500`, logged with the value's type and the route pattern, never the value (#613). The whole
   pipeline `setupmiddleware` builds now infers `HTTP.Response`, for both values of `serialize`.
-- **The body dispatch.** `Types.with_response(f, resp, args...)` (src/routeendpoint.jl) is a
+- **The body dispatch.** (Since #1049 step 5b, `Response` is Nitro's own concrete type and its
+  `body` a closed `Union`, `Messages.ResponseBody`; `with_response` became `Types.with_body`, the
+  same chain of `isa`s on the body rather than on the response's type, with no fallback, since no
+  other body exists. The header layers call their rebuild directly. What follows is the record of
+  #741.) `Types.with_response(f, resp, args...)` (src/routeendpoint.jl) is a
   closed set of `isa` tests over the bodies Nitro's builders produce. Each branch calls `f` on a
   concrete `HTTP.Response{B}`. The fallback, `_with_unlisted_body`, is an out-of-line dynamic call
   under the JIT, which is what every response cost before, and a refusal in a trimmed image.
