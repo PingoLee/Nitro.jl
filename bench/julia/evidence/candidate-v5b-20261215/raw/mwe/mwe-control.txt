@@ -1,0 +1,3 @@
+1.15.0-DEV.1301  threads 8,1  tasks/s 3807  fair wait ≈ 125.0 ms
+latency ms: p50 15.0  p99 3156.0  max 8030.6
+tasks per client: min 1  median 56  max 184

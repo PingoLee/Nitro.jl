@@ -205,7 +205,7 @@ step_env() {
       echo "## $label: \`$w\`"
       echo
       echo '```'
-      "$w" --startup-file=no -e 'println("commit ", Base.GIT_VERSION_INFO.commit, " (", Base.GIT_VERSION_INFO.commit_short, ")"); println("first depot ", DEPOT_PATH[1]); versioninfo()' 2>&1
+      "$w" --startup-file=no -e 'println("commit ", Base.GIT_VERSION_INFO.commit, " (", Base.GIT_VERSION_INFO.commit_short, ")"); println("first depot ", DEPOT_PATH[1]); using InteractiveUtils; versioninfo()' 2>&1
       local home; home="$("$w" --startup-file=no -e 'print(normpath(joinpath(Sys.BINDIR, "..", "..")))' 2>/dev/null)"
       [ -f "$home/Make.user" ] && { echo "Make.user:"; sed 's/^/  /' "$home/Make.user"; }
       echo '```'

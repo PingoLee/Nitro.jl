@@ -1,0 +1,4 @@
+label	path	commit_short
+control	/home/pingo03/app/julia-618-master/bin/julia-pin1215-control	d3955e7bfa
+control2	/home/pingo03/app/julia-618-master/bin/julia-pin1215-control2	d3955e7bfa*
+candidate	/home/pingo03/app/julia-618-master/bin/julia-v5b	bbcaaf2651
