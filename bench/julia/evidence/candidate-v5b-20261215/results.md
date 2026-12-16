@@ -17,6 +17,16 @@ Reproduce: `bench/julia/candidate_evidence.sh <master> <master, second build> <t
 
 Criterion a: master's p99 above 1,000 ms in every round: **PASS**.  Criterion b: this PR's p99 at most 200 ms and every client served, in every round: **PASS**.
 
+Standalone reproducer beside the harness (medians; the reproducer's rounds are its own):
+
+|  | harness | reproducer |
+|---|---|---|
+| master, p99 (ms) | 3124 | 3008 |
+| this PR marked, p99 (ms) | 151.0 | 156.0 |
+| this PR marked, least-served client | 60 | 60 |
+
+The same cell: the reproducer keeps only the latencies, where the harness also records each request's timings and checks every task; stock's tail varies by hundreds of ms between runs in both.
+
 
 ## c. Beside unmarked compute, both sides advance
 
@@ -84,6 +94,14 @@ Reproduce: `bench/julia/candidate_evidence.sh <master> <master, second build> <t
 
 Criterion e: every cell WITHIN THE FLOOR: **PASS**.
 
+Standalone reproducer beside the harness (medians; the reproducer's rounds are its own):
+
+|  | harness | reproducer |
+|---|---|---|
+| fib_fine, this PR against master | 1.000 | 0.985 |
+
+The same pfib(42) cut at 12 in both; the reproducer has 3 rounds and no harness counters, so a difference of a point is within its spread.
+
 
 ## f. The benchmark of JuliaLang/julia#35589
 
@@ -100,6 +118,16 @@ Reproduce: `bench/julia/candidate_evidence.sh <master> <master, second build> <t
 
 Criterion f: unmarked WITHIN THE FLOOR (one rule, as row e: |this PR − master| ≤ max(|second build − 1|, 2.0%)). The root-marked and every-spawn-marked lines are STATED COSTS, with no bar. --threads=2: unmarked WITHIN THE FLOOR (-0.08% against master, floor ±2.00%); root marked 0.931, every spawn marked 0.422 (stated costs); 8,1: unmarked WITHIN THE FLOOR (+0.48% against master, floor ±2.00%); root marked 0.899, every spawn marked 0.397 (stated costs). Overall: **PASS**.
 
+Standalone reproducer beside the harness (medians; the reproducer's rounds are its own):
+
+|  | harness | reproducer |
+|---|---|---|
+| unmarked, --threads=2 | 0.999 | 0.983 |
+| root marked | 0.931 | 0.930 |
+| every spawn marked | 0.422 | 0.426 |
+
+The same program; the harness times it with BenchmarkTools for 4 s, the reproducer with its own loop for 4 s.
+
 
 ## g. The cost with everything marked
 
@@ -113,6 +141,15 @@ Reproduce: `bench/julia/candidate_evidence.sh <master> <master, second build> <t
 | C = 500 | 3169957 [3157389–3290670] (6) | 0.848 [0.812–0.860] (6) |
 
 Criterion g: speed 0.80 or better in every round: **PASS**.
+
+Standalone reproducer beside the harness (medians; the reproducer's rounds are its own):
+
+|  | harness | reproducer |
+|---|---|---|
+| C = 50, this PR marked against master | 0.838 | 0.796 |
+| C = 500, this PR marked against master | 0.848 | 0.805 |
+
+The harness's handler also stamps and records each request, so the scheduler's share of a request is smaller there; the reproducer's tasks do nothing but notify, so the mark's fixed cost weighs more.
 
 
 ## h. What unmarked code pays once a program has marked something
@@ -134,6 +171,14 @@ Row h is a stated cost, with no bar, given three ways (a cost is 1 − speed; a 
 
 Earlier readings of the second against the first: 2.6% (2026-11-22/23, on master's port), 3.1% (the candidate, 2026-11-24), 4.0% (v2, 2026-11-25), 6.1% (v3, 2026-11-25); session 7's comparison block (2026-11-26) read v4 at 3.2% against its own build never marked and 3.8% against master; v4's evidence (2026-11-26) read 3.4%, and 5.5% after one marked task against master.
 
+Standalone reproducer beside the harness (medians; the reproducer's rounds are its own):
+
+|  | harness | reproducer |
+|---|---|---|
+| after one marked task, against never marked | 0.969 | 0.957 |
+
+The same work; the reproducer arms the flag by one `fair=true` spawn in the measured process, the harness by one marked task at load, and its 3 rounds spread wider.
+
 
 ## i. Julia's tests
 
@@ -143,8 +188,8 @@ Reproduce: `bench/julia/candidate_evidence.sh <master> <master, second build> <t
 
 | build | core, threads, channels, channel_threadpool, threadpool_use, threadpool_latency, cancellation | result |
 |---|---|---|
-| master | – | – |
-| this PR | – | – |
+| master | 7357283 passed, 12 broken, 0 failed, 0 errors | SUCCESS |
+| this PR | 7357283 passed, 12 broken, 0 failed, 0 errors | SUCCESS |
 
 
 ## v5 against v5b, row by row
@@ -188,6 +233,22 @@ Medians of each run (`candidate-v5-20261127` and this one). **They are different
 Single files in `bench/julia/candidate/`, standard library only, each run as `julia --threads=<layout> <file>.jl [args]` on both builds, a fresh process a round, pinned as the cells. A marked mode on master prints that the keyword is not there.
 
 Reproduce: `bench/julia/candidate_evidence.sh <master> <master, second build> <this PR> [<bypass>]` (step repro, repro_gh)
+
+| reproducer (row) | master | this PR |
+|---|---|---|
+| `starved.jl` p99 (ms), stock order (a) | 3008 [2816–3281] (3) | 2783 [2760–3376] (3) |
+| `starved.jl fair` p99 (ms), marked (b) | not supported | 156.0 [155.0–157.0] (3) |
+| `starved.jl fair` least-served client (b) | not supported | 60 [59–60] (3) |
+| `fib_fine.jl` median wall (s) (e) | 0.8017 [0.7932–0.8097] (3) | 0.8138 [0.8128–0.8288] (3) |
+| `pfib.jl none` at --threads=2, median (s) (f) | 0.0574 [0.0566–0.0576] (3) | 0.0583 [0.0579–0.0586] (3) |
+| `pfib.jl root`, median (s) (f) | not supported | 0.0617 [0.0616–0.0619] (3) |
+| `pfib.jl all`, median (s) (f) | not supported | 0.1346 [0.1299–0.1353] (3) |
+| `spawn_path.jl plain 50` requests/s (g) | 3868465 [3864741–3869902] (3) | 3866574 [3844285–3876190] (3) |
+| `spawn_path.jl fair 50` requests/s (g) | not supported | 3078420 [3066295–3106703] (3) |
+| `spawn_path.jl plain 500` requests/s (g) | 3848165 [3845451–3859095] (3) | 3899461 [3855561–3903999] (3) |
+| `spawn_path.jl fair 500` requests/s (g) | not supported | 3098114 [3078694–3109465] (3) |
+| `armed.jl` median wall (s), never marked (h) | 0.8156 [0.8130–0.8184] (3) | 0.7954 [0.7939–0.7961] (3) |
+| `armed.jl armed` median wall (s), one task marked first (h) | not supported | 0.8311 [0.8208–0.8339] (3) |
 
 
 ## The description's reproducer

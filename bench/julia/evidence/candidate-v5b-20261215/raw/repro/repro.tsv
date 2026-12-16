@@ -1,0 +1,37 @@
+round	build	file	args	layout	exit	line
+1	control	starved.jl	plain	8,1	0	starved 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 mode=plain tasks_per_s=3833 p50_ms=15.0 p99_ms=3008.1 max_ms=8127.6 client_min=1 client_median=49
+1	candidate	starved.jl	plain	8,1	0	starved 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=plain tasks_per_s=3835 p50_ms=15.0 p99_ms=2760.0 max_ms=8119.5 client_min=1 client_median=57
+1	control	starved.jl	fair	8,1	0	starved 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+1	candidate	starved.jl	fair	8,1	0	starved 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=fair tasks_per_s=3832 p50_ms=132.0 p99_ms=155.0 max_ms=182.9 client_min=60 client_median=61
+1	control	fib_fine.jl		8,1	0	fib_fine 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 runs=7 median_s=0.8017 min_s=0.7874
+1	candidate	fib_fine.jl		8,1	0	fib_fine 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 runs=7 median_s=0.8138 min_s=0.7957
+1	control	pfib.jl	none	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: threads=2,1 mode=none min_s=0.05625 median_s=0.0576 runs=69
+1	candidate	pfib.jl	none	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=none min_s=0.05644 median_s=0.05833 runs=68
+1	control	pfib.jl	root	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+1	candidate	pfib.jl	root	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=root min_s=0.06028 median_s=0.0619 runs=65
+1	control	pfib.jl	all	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+1	candidate	pfib.jl	all	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=all min_s=0.1171 median_s=0.1353 runs=30
+2	candidate	starved.jl	plain	8,1	0	starved 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=plain tasks_per_s=3834 p50_ms=15.0 p99_ms=2783.1 max_ms=8130.4 client_min=1 client_median=58
+2	control	starved.jl	plain	8,1	0	starved 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 mode=plain tasks_per_s=3835 p50_ms=15.0 p99_ms=2816.0 max_ms=8132.5 client_min=1 client_median=56
+2	candidate	starved.jl	fair	8,1	0	starved 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=fair tasks_per_s=3835 p50_ms=132.0 p99_ms=156.0 max_ms=174.0 client_min=59 client_median=61
+2	control	starved.jl	fair	8,1	0	starved 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+2	candidate	fib_fine.jl		8,1	0	fib_fine 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 runs=7 median_s=0.8128 min_s=0.7915
+2	control	fib_fine.jl		8,1	0	fib_fine 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 runs=7 median_s=0.8097 min_s=0.7846
+2	candidate	pfib.jl	none	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=none min_s=0.05622 median_s=0.05794 runs=69
+2	control	pfib.jl	none	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: threads=2,1 mode=none min_s=0.05599 median_s=0.05736 runs=70
+2	candidate	pfib.jl	root	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=root min_s=0.06013 median_s=0.06158 runs=65
+2	control	pfib.jl	root	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+2	candidate	pfib.jl	all	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=all min_s=0.1166 median_s=0.1299 runs=31
+2	control	pfib.jl	all	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	control	starved.jl	plain	8,1	0	starved 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 mode=plain tasks_per_s=3834 p50_ms=15.0 p99_ms=3281.0 max_ms=8125.7 client_min=1 client_median=58
+3	candidate	starved.jl	plain	8,1	0	starved 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=plain tasks_per_s=3833 p50_ms=15.0 p99_ms=3375.8 max_ms=8125.9 client_min=1 client_median=56
+3	control	starved.jl	fair	8,1	0	starved 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	candidate	starved.jl	fair	8,1	0	starved 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=fair tasks_per_s=3835 p50_ms=132.0 p99_ms=157.0 max_ms=177.0 client_min=60 client_median=61
+3	control	fib_fine.jl		8,1	0	fib_fine 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 runs=7 median_s=0.7932 min_s=0.7729
+3	candidate	fib_fine.jl		8,1	0	fib_fine 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 runs=7 median_s=0.8288 min_s=0.7975
+3	control	pfib.jl	none	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: threads=2,1 mode=none min_s=0.05536 median_s=0.05659 runs=70
+3	candidate	pfib.jl	none	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=none min_s=0.05668 median_s=0.05863 runs=68
+3	control	pfib.jl	root	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	candidate	pfib.jl	root	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=root min_s=0.05999 median_s=0.06165 runs=65
+3	control	pfib.jl	all	2	0	pfib 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	candidate	pfib.jl	all	2	0	pfib 1.15.0-DEV.1303 bbcaaf2651: threads=2,1 mode=all min_s=0.1168 median_s=0.1346 runs=30
