@@ -164,7 +164,11 @@ apps answer 200, a keep-alive pair, 404 and a `Connection: close` request (close
 and HTTP.jl's `_call_handler` wall above has no code left to reach. Rebuilt 2026-12-11 (Julia 1.13.4,
 JuliaC 0.3.12): the app is still 6 (4 rows in `_broadcast_lifecycle`, 2 in the pipeline's
 `ScopedValue` seed, the rows `app_spike` always had) and the probe 15, with the probe's answers
-unchanged and the trimmed app answering the same four requests as above.
+unchanged and the trimmed app answering the same four requests as above. #1049 step 5b (Nitro's
+own `Request`, `Response` and `Headers`, a closed body `Union`, one request type per route export)
+moved neither, rebuilt 2026-12-16 with Julia 1.13.5 and JuliaC 0.3.12: app 6, probe 15, the
+probe answering every probe as expected and the app serving `/plaintext`, `/missing` and a keep-alive
+pair.
 A change that moves either total updates this paragraph in the same PR. The weekly `Trim count`
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured
