@@ -48,6 +48,10 @@ const _H1P_POST    = 9   # keep/closing checks, the IDLE store, `_h1_shrink!`
 const _H1P_IDLE_DL = 10  # the idle deadline
 const _H1P_FILL    = 11  # the idle wait and the fill that ends it
 const _H1P_COUNT   = 16
+# Every 8th request on a connection, its 11 step deltas, so a step's MEDIAN can be read: a mean takes
+# in the GC pauses and the OS preemptions that land on whichever step allocates or runs then.
+const _H1_PROBE_SAMPLES = Ref{Matrix{Int64}}(zeros(Int64, 11, 1))
+const _H1_PROBE_NSAMPLES = Threads.Atomic{Int}(0)
 
 const _H1_READ_BUFFER_BYTES = 16 * 1024
 # HTTP.jl `_FIXED_BODY_COALESCE_BYTES`: a fixed body up to this size goes out in the head's write.
@@ -211,6 +215,7 @@ mutable struct H1Conn <: Types.AbstractH1Conn
     @atomic coarse_dl::Int64   # :coarse, the deadline the sweeper enforces (0 = none, -1 = swept)
     const coarse_lock::ReentrantLock  # :coarse, the server's lock, which the sweeper holds
     pt::UInt64                 # the probe's last stamp
+    const pdelta::Vector{Int64} # the probe's deltas for the current request
 end
 
 # What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
@@ -223,7 +228,8 @@ function H1Conn(tcp::Reseau.TCP.Conn, variant::Symbol = :main, coarse_lock::Reen
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
                   HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0,
-                  _H1_NO_WS_HEAD, false, variant, Int64(0), Int64(0), coarse_lock, UInt64(0))
+                  _H1_NO_WS_HEAD, false, variant, Int64(0), Int64(0), coarse_lock, UInt64(0),
+                  _H1_PROBE[] ? zeros(Int64, 11) : Int64[])
 end
 
 # The probe's stamp: the time since the last one into `slot`. Only on the connection's own task.
@@ -231,8 +237,25 @@ end
     probe || return nothing
     t = time_ns()
     acc = _H1_PROBE_ACC[]
-    @inbounds acc[slot, Threads.threadid()] += Int64(t - c.pt)
+    d = Int64(t - c.pt)
+    @inbounds acc[slot, Threads.threadid()] += d
+    slot <= length(c.pdelta) && (@inbounds c.pdelta[slot] = d)
     c.pt = t
+    return nothing
+end
+# At the end of a request's cycle (its idle fill): every 8th request's deltas into the samples.
+@noinline function _h1p_sample!(c::H1Conn, probe::Bool)::Nothing
+    probe || return nothing
+    if c.requests % 8 == 0 && length(c.pdelta) == 11
+        smp = _H1_PROBE_SAMPLES[]
+        i = Threads.atomic_add!(_H1_PROBE_NSAMPLES, 1) + 1
+        if i <= size(smp, 2)
+            @inbounds for k in 1:11
+                smp[k, i] = c.pdelta[k]
+            end
+        end
+    end
+    fill!(c.pdelta, 0)
     return nothing
 end
 @inline function _h1p_count!(probe::Bool)::Nothing

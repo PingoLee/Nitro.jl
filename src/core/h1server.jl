@@ -579,6 +579,7 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             end
             n <= 0 && return nothing
             _h1p!(c, probe, _H1P_FILL)
+            _h1p_sample!(c, probe)
         end
     end
 end

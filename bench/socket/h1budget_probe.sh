@@ -61,6 +61,6 @@ row = dict(tag=tag, mode=mode, threads=threads, probe=int(probe), round=int(rnd)
            probe_sums=json.loads(pr))
 print(json.dumps(row))
 PY
-    tail -1 "$OUT/runs.jsonl" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read()); print(f"{r[\"tag\"]}: {r[\"rps\"]:.0f} req/s, main {r[\"main_ns_per_req\"]:.0f} ns/req, proc {r[\"proc_ns_per_req\"]:.0f} ns/req")'
+    tail -1 "$OUT/runs.jsonl" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read()); print("%s: %.0f req/s, main %.0f ns/req, proc %.0f ns/req" % (r["tag"], r["rps"], r["main_ns_per_req"], r["proc_ns_per_req"]))'
   done
 done

@@ -719,6 +719,16 @@ function h1probe_body()
     stamp_ns = (time_ns() - t0) / 1e6
     d = Dict{String, Any}("count" => sums[16], "stamp_ns" => stamp_ns, "x" => x % 7,
                           "variant" => string(Nitro.Core._H1_CONN_VARIANT[]))
+    # The sampled requests' per-step median and p90 (every 8th request on each connection).
+    ns = min(Threads.atomic_xchg!(Nitro.Core._H1_PROBE_NSAMPLES, 0), size(Nitro.Core._H1_PROBE_SAMPLES[], 2))
+    smp = Nitro.Core._H1_PROBE_SAMPLES[]
+    d["samples"] = ns
+    for (i, n) in enumerate(H1P_NAMES)
+        ns == 0 && break
+        v = sort!(smp[i, 1:ns])
+        d[n * "_p50"] = v[cld(ns, 2)]
+        d[n * "_p90"] = v[cld(9 * ns, 10)]
+    end
     for (i, n) in enumerate(H1P_NAMES)
         d[n] = sums[i]
     end
@@ -750,6 +760,7 @@ function start_nitro()
     H1_VARIANT_MODE && (Nitro.Core._H1_CONN_VARIANT[] = Symbol(MODE[8:end]))
     if H1PROBE
         Nitro.Core._H1_PROBE_ACC[] = zeros(Int64, 16, Threads.maxthreadid())
+        Nitro.Core._H1_PROBE_SAMPLES[] = zeros(Int64, 11, 400_000)
         Nitro.Core._H1_PROBE[] = true
     end
     if HOLDS
