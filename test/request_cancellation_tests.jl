@@ -18,18 +18,18 @@ end
     app = App()
     seen = Ref{Any}(nothing)
     urlpatterns(app, "", path("/ask", req -> (seen[] = (cancel_reason(req), cancel_requested(req)); "ok")))
-    @test internalrequest(app, HTTP.Request("GET", "/ask")).status == 200
+    @test internalrequest(app, Request("GET", "/ask")).status == 200
     @test seen[] == (:none, false)
 end
 
 @testset "a handler that never asks pays nothing: no state is created" begin
     app = App()
     urlpatterns(app, "", path("/quiet", req -> "ok"), path("/ask", req -> (cancel_requested(req); "ok")))
-    quiet = HTTP.Request("GET", "/quiet")
+    quiet = Request("GET", "/quiet")
     @test internalrequest(app, quiet).status == 200
     @test !(Nitro.Core._state(quiet).cancel !== nothing)
     # Positive control: the same probe sees the state when the handler asked.
-    asked = HTTP.Request("GET", "/ask")
+    asked = Request("GET", "/ask")
     @test internalrequest(app, asked).status == 200
     @test (Nitro.Core._state(asked).cancel !== nothing)
 end
@@ -38,7 +38,7 @@ end
     # The run's signal is a `ShutdownSignal` since #815 (a bare `Atomic{Bool}` before).
     flag = ShutdownSignal()
     scope = RequestScope(nothing, Ref{Int64}(0), flag)
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     @test (@with REQUEST_SCOPE => scope cancel_reason(req)) === :none
     signal_shutdown!(flag)
     # Read from OUTSIDE the scope, as a task the handler spawned with `_spawn_detached` would:
@@ -51,7 +51,7 @@ end
 end
 
 @testset "a repeat check allocates nothing" begin
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     @testset let a = allocs(() -> cancel_reason(req); calls = 100)
         @test a.count == 0
         @test a.bytes == 0
@@ -237,7 +237,7 @@ try
 
     @testset "a stopped app answers :none again in-process" begin
         asked[] = nothing
-        @test internalrequest(app, HTTP.Request("GET", "/ask")).status == 200
+        @test internalrequest(app, Request("GET", "/ask")).status == 200
         @test asked[] === :none
     end
 
@@ -329,7 +329,7 @@ end
         path("/keep", req -> (kept[] = (req, cancel_token(req)); "ok")),
         path("/nested", req -> (kept[] = (req, cancel_token(req));
                                 (cancel_reason(kept[][2]), cancel_requested(kept[][2])))))
-    @test internalrequest(app, HTTP.Request("GET", "/keep")).status == 200
+    @test internalrequest(app, Request("GET", "/keep")).status == 200
     req, token = kept[]
     @test token isa CancelToken
     @test cancel_token(req) === token                 # one token per request
@@ -338,7 +338,7 @@ end
     @test cancel_reason(req) === :none                # Go's footgun stays off the request
     @test !cancel_requested(req)
     # While the handler runs, the token reads the request's view: `:none`, not `:completed`.
-    resp = internalrequest(app, HTTP.Request("GET", "/nested"))
+    resp = internalrequest(app, Request("GET", "/nested"))
     @test String(resp.body) == "[\"none\",false]"
 end
 
@@ -346,7 +346,7 @@ end
     app = App()
     seen = Ref{Any}(nothing)
     urlpatterns(app, "", path("/again", req -> (t = cancel_token(req); seen[] = (t, cancel_reason(t)); "ok")))
-    req = HTTP.Request("GET", "/again")
+    req = Request("GET", "/again")
     @test internalrequest(app, req).status == 200
     first_token, during_first = seen[]
     @test during_first === :none
@@ -391,7 +391,7 @@ end
 
 @testset "a late return is logged at debug with the route pattern and the overrun" begin
     logger = TestLogger(min_level = Debug)
-    req = HTTP.Request("GET", "/reports/7?token=secret-in-query")
+    req = Request("GET", "/reports/7?token=secret-in-query")
     Nitro.Core._state(req).route = "/reports/{id}"
     state = CancelToken(NEVER_SHUTTING_DOWN, nothing, time_ns() - UInt64(250_000_000))
     with_logger(logger) do

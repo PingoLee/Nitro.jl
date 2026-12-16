@@ -17,26 +17,26 @@ start(;async=true, host=HOST, port=port, show_banner=false, access_log=nothing)
 
     r = HTTP.get("$localhost")
     @test r.status == 200
-    @test text(r) == "hello world"
+    @test text(from_http(r)) == "hello world"
 
     r = HTTP.get("$localhost/add?a=5&b=10")
     @test r.status == 200
-    @test text(r) == "15"
+    @test text(from_http(r)) == "15"
 
     # test default value which should be 3
     r = HTTP.get("$localhost/add?a=3")
     @test r.status == 200
-    @test text(r) == "6"
+    @test text(from_http(r)) == "6"
 
 
     r = HTTP.get("$localhost/add/extractor?a=5&b=10")
     @test r.status == 200
-    @test text(r) == "15"
+    @test text(from_http(r)) == "15"
 
     # test default value which should be 3
     r = HTTP.get("$localhost/add/extractor?a=3")
     @test r.status == 200
-    @test text(r) == "6"
+    @test text(from_http(r)) == "6"
 
 end
 
@@ -144,12 +144,12 @@ end
     tag(name) = handler -> (req -> (push!(seen, name); handler(req)))
     a, b = tag("a"), tag("b")
     p = @inferred setupmiddleware(app; middleware = (a, b))
-    @test p(HTTP.Request("GET", "/x")).status == 200
+    @test p(Request("GET", "/x")).status == 200
     @test seen == ["a", "b"]
 
     # The Vector form is still accepted, in the same order; it is folded from a dynamic Tuple.
     empty!(seen)
-    @test internalrequest(app, HTTP.Request("GET", "/x"); middleware = [a, b]).status == 200
+    @test internalrequest(app, Request("GET", "/x"); middleware = [a, b]).status == 200
     @test seen == ["a", "b"]
 
     # A middleware that returns no function fails when the pipeline is built, not per request.
@@ -160,7 +160,7 @@ end
     # A `LifecycleMiddleware` member runs its `.middleware`.
     empty!(seen)
     lm = Nitro.Core.LifecycleMiddleware(middleware = tag("lm"))
-    @test internalrequest(app, HTTP.Request("GET", "/x"); middleware = (lm, a)).status == 200
+    @test internalrequest(app, Request("GET", "/x"); middleware = (lm, a)).status == 200
     @test seen == ["lm", "a"]
 end
 
@@ -168,33 +168,33 @@ end
     # No security headers without `security_headers`, and the empty set adds none either.
     for sh in (nothing, SecurityHeaders(content_type_options = nothing, frame_options = nothing,
                                          referrer_policy = nothing))
-        res = setupmiddleware(app; security_headers = sh)(HTTP.Request("GET", "/x"))
+        res = setupmiddleware(app; security_headers = sh)(Request("GET", "/x"))
         @test res.status == 200
-        @test !HTTP.hasheader(res, "X-Frame-Options")
-        @test !HTTP.hasheader(res, "X-Content-Type-Options")
+        @test !Nitro.hasheader(res, "X-Frame-Options")
+        @test !Nitro.hasheader(res, "X-Content-Type-Options")
     end
-    @test HTTP.hasheader(setupmiddleware(app; security_headers = SecurityHeaders())(
-        HTTP.Request("GET", "/x")), "X-Frame-Options")
+    @test Nitro.hasheader(setupmiddleware(app; security_headers = SecurityHeaders())(
+        Request("GET", "/x")), "X-Frame-Options")
 
     # `serialize = false`: nothing formats the handler's `"x"`, so it reaches the pipeline's
     # response boundary as it is, and the boundary answers a 500 (test/response_type_tests.jl).
-    @test (@test_logs (:error, r"not an HTTP.Response") setupmiddleware(app; serialize = false)(
-        HTTP.Request("GET", "/x"))).status == 500
+    @test (@test_logs (:error, r"not a Response") setupmiddleware(app; serialize = false)(
+        Request("GET", "/x"))).status == 500
 
     # `catch_errors = false`: a throw propagates rather than becoming a 500.
     boom = handler -> (req -> error("boom"))
     @test_throws ErrorException setupmiddleware(app; middleware = (boom,), catch_errors = false)(
-        HTTP.Request("GET", "/x"))
+        Request("GET", "/x"))
     @test setupmiddleware(app; middleware = (boom,), show_errors = false)(
-        HTTP.Request("GET", "/x")).status == 500
+        Request("GET", "/x")).status == 500
 
     # No prefix: the target is not stripped.
-    @test setupmiddleware(app)(HTTP.Request("GET", "/x")).status == 200
+    @test setupmiddleware(app)(Request("GET", "/x")).status == 200
     app.service.prefix[] = "/api"
     try
         p = setupmiddleware(app)
-        @test p(HTTP.Request("GET", "/api/x")).status == 200
-        @test p(HTTP.Request("GET", "/x")).status == 404
+        @test p(Request("GET", "/api/x")).status == 200
+        @test p(Request("GET", "/x")).status == 404
     finally
         app.service.prefix[] = nothing
     end
@@ -215,8 +215,8 @@ using Nitro
 seen = Dict{String, Type}()
 app = App()
 urlpatterns(app, "",
-    path("/x", (req::HTTP.Request) -> (seen["POST"] = typeof(req); "post"); method = "POST"),
-    path("/x", (req::HTTP.Request) -> (seen["GET"] = typeof(req); "get"); method = "GET"))
+    path("/x", (req::Request) -> (seen["POST"] = typeof(req); "post"); method = "POST"),
+    path("/x", (req::Request) -> (seen["GET"] = typeof(req); "get"); method = "GET"))
 port = get_free_port()
 serve(app; host = HOST, port, async = true, show_banner = false, access_log = nothing)
 try
@@ -226,32 +226,32 @@ finally
     terminate(app)
 end
 
-@testset "a body: the served POST's type, a BytesRequest" begin
+@testset "a body: the served POST's type, `Request`" begin
     req = Nitro.precompile_request("POST", "/x"; headers = ["Content-Type" => "application/json"],
                                    body = "{}")
     @test typeof(req) === seen["POST"]
-    @test seen["POST"] === Nitro.Core.Types.BytesRequest
-    @test req.content_length == 2 && String(copy(req.body.data)) == "{}"
-    @test HTTP.header(req, "Content-Type") == "application/json"
+    @test seen["POST"] === Request          # one request type since #1049 step 5b
+    @test length(req.body) == 2 && String(copy(req.body)) == "{}"
+    @test Nitro.header(req, "Content-Type") == "application/json"
 end
 
-@testset "no body: the served GET's type, an EmptyRequest" begin
+@testset "no body: the served GET's type, `Request`, with the shared empty body" begin
     @test typeof(Nitro.precompile_request("GET", "/x")) === seen["GET"]
-    @test seen["GET"] === Nitro.Core.Types.EmptyRequest
-    # An empty body is no body, as the transport reads it.
-    @test typeof(Nitro.precompile_request("POST", "/x"; body = "")) === Nitro.Core.Types.EmptyRequest
-    @test typeof(Nitro.precompile_request("POST", "/x"; body = UInt8[])) === Nitro.Core.Types.EmptyRequest
+    @test seen["GET"] === Request
+    # An empty body is no body, as the transport reads it: the one shared empty vector.
+    @test Nitro.precompile_request("POST", "/x"; body = "").body === Nitro.Core.Types.EMPTY_BODY
+    @test Nitro.precompile_request("POST", "/x"; body = UInt8[]).body === Nitro.Core.Types.EMPTY_BODY
 end
 
 @testset "the request shares nothing with the caller" begin
     bytes = Vector{UInt8}("{}")
-    hs = HTTP.Headers(["Content-Type" => "application/json"])
+    hs = Headers(["Content-Type" => "application/json"])
     req = Nitro.precompile_request("POST", "/x"; headers = hs, body = bytes)
-    @test typeof(req) === Nitro.Core.Types.BytesRequest
+    @test typeof(req) === Request && !isempty(req.body)
     bytes[1] = UInt8('[')
-    HTTP.setheader(hs, "Content-Type" => "text/plain")
-    @test String(copy(req.body.data)) == "{}"
-    @test HTTP.header(req, "Content-Type") == "application/json"
+    Nitro.setheader!(hs, "Content-Type" => "text/plain")
+    @test String(copy(req.body)) == "{}"
+    @test Nitro.header(req, "Content-Type") == "application/json"
 end
 
 @testset "it runs through internalrequest" begin

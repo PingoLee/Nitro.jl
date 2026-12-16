@@ -29,7 +29,7 @@ script = """
         r.status == 201 || error("POST with the key answered \$(r.status)")
         r = HTTP.get("\$base/api/products/1"; retry = false, status_exception = false)
         r.status == 200 || error("GET /api/products/1 answered \$(r.status)")
-        Nitro.json(r)["name"] == "lamp" || error("unexpected body: \$(String(r.body))")
+        Nitro.json(Nitro.Response(r.status, r.body))["name"] == "lamp" || error("unexpected body: \$(String(r.body))")
     finally
         terminate(HostApp.app)
     end
@@ -68,10 +68,10 @@ script = """
                       "{\\"username\\": \\"alice\\", \\"password\\": \\"wonderland\\"}";
                       retry = false, status_exception = false)
         r.status == 200 || error("login answered \$(r.status)")
-        auth = ["Authorization" => "Bearer " * Nitro.json(r)["token"]]
+        auth = ["Authorization" => "Bearer " * Nitro.json(Nitro.Response(r.status, r.body))["token"]]
         r = HTTP.get("\$base/admin/report", auth; retry = false, status_exception = false)
         r.status == 200 || error("the report with alice's token answered \$(r.status)")
-        Nitro.json(r)["requested_by"] == "alice" || error("unexpected body: \$(String(r.body))")
+        Nitro.json(Nitro.Response(r.status, r.body))["requested_by"] == "alice" || error("unexpected body: \$(String(r.body))")
         r = HTTP.post("\$base/auth/logout", auth; retry = false, status_exception = false)
         r.status == 204 || error("logout answered \$(r.status)")
         r = HTTP.get("\$base/admin/report", auth; retry = false, status_exception = false)
@@ -111,12 +111,12 @@ script = """
         r = HTTP.post("\$base/api/reports", ["Content-Type" => "application/json", alice...],
                       "{\\"title\\": \\"totals\\", \\"rows\\": 100}"; retry = false, status_exception = false)
         r.status == 202 || error("the submit answered \$(r.status)")
-        status_url = base * Nitro.json(r)["status_url"]
+        status_url = base * Nitro.json(Nitro.Response(r.status, r.body))["status_url"]
         deadline = time() + 60
-        report = Nitro.json(HTTP.get(status_url, alice; retry = false, status_exception = false))
+        report = (s = HTTP.get(status_url, alice; retry = false, status_exception = false); Nitro.json(Nitro.Response(s.status, s.body)))
         while report["status"] in ("PENDING", "RUNNING") && time() < deadline
             sleep(0.05)
-            report = Nitro.json(HTTP.get(status_url, alice; retry = false, status_exception = false))
+            report = (s = HTTP.get(status_url, alice; retry = false, status_exception = false); Nitro.json(Nitro.Response(s.status, s.body)))
         end
         report["status"] == "COMPLETED" || error("the report ended \$(report["status"])")
         report["result"]["total"] == 5050 || error("unexpected result: \$(report["result"])")

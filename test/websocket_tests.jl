@@ -203,7 +203,7 @@ end
     statuses = Channel{Int}(16)
     record = handle -> req -> begin
         resp = handle(req)
-        resp isa HTTP.Response && put!(statuses, resp.status)
+        resp isa Response && put!(statuses, resp.status)
         resp
     end
     logger = Test.TestLogger(min_level = Logging.Debug)
@@ -328,7 +328,7 @@ outcome(r) = (r.status, r.why)
     statuses = Channel{Int}(32)
     record = handle -> req -> begin
         resp = handle(req)
-        resp isa HTTP.Response && put!(statuses, resp.status)
+        resp isa Response && put!(statuses, resp.status)
         resp
     end
     logger = Test.TestLogger(min_level = Logging.Debug)
@@ -401,9 +401,9 @@ end
 @testset "in-process, with no stream at all" begin
     ctx = _ws_context()
     for target in ("/ws", "/ws/get")
-        resp = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", target))
+        resp = Nitro.Core.internalrequest(ctx, Request("GET", target))
         @test resp.status == 426
-        @test HTTP.header(resp, "Upgrade") == "websocket"
+        @test Nitro.header(resp, "Upgrade") == "websocket"
     end
 end
 
@@ -502,7 +502,7 @@ function _ws_context()
         # A middleware that rewrites the request's `Origin` to a listed one. The check reads the
         # head HTTP parsed off the wire, so this must not widen anything.
         path("/ws/rewritten", hold, method = "WEBSOCKET",
-             middleware = [handle -> req -> (HTTP.setheader(req, "Origin" => SPA); handle(req))]),
+             middleware = [handle -> req -> (Nitro.setheader!(req, "Origin" => SPA); handle(req))]),
     ])
     # A router-level list, between the server-wide one and the route.
     scoped = Nitro.Core.RouterHOF.router(ctx, "/r";

@@ -22,11 +22,10 @@ For a simple Nitro app, start Julia and load `Revise` before `Nitro`:
 ```julia
 using Revise
 using Nitro
-using HTTP
 
 const app = App(mod = @__MODULE__)
 
-function health(req::HTTP.Request)
+function health(req::Request)
     return Res.json(Dict("ok" => true))
 end
 

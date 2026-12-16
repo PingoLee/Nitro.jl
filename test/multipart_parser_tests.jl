@@ -68,7 +68,7 @@ function http_parts(bytes::AbstractVector{UInt8}, boundary::AbstractString; max_
     return [(p.name, p.filename, p.contenttype, read(p.data)) for p in parts]
 end
 
-mp_request(body, boundary) = HTTP.Request("POST", "/upload",
+mp_request(body, boundary) = Nitro.Request("POST", "/upload",
     ["Content-Type" => "multipart/form-data; boundary=$boundary"], body)
 end # module MultipartFixtures
 
@@ -695,7 +695,7 @@ using Nitro: App
 
 # Public API only, so this item also runs against the code before #965, where each malformed
 # body below bound as an empty form (200 through `getpost`) instead of a 400.
-mp_request(body, boundary) = HTTP.Request("POST", "/upload",
+mp_request(body, boundary) = Nitro.Request("POST", "/upload",
     ["Content-Type" => "multipart/form-data; boundary=$boundary"], body)
 
 b = "XyZb0und"

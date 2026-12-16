@@ -160,13 +160,12 @@ separate typed fields or store them in a typed dictionary owned by the app.
 Pass the config into Nitro as the typed context payload.
 
 ```julia
-using HTTP
 using Nitro
 using .MyAppConfig
 
 const app = App(mod = @__MODULE__)
 
-function health(req::HTTP.Request, ctx::Context{AppConfig})
+function health(req::Request, ctx::Context{AppConfig})
     return Res.json(Dict(
         "env" => ctx.payload.env,
         "host" => ctx.payload.server_host,

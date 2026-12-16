@@ -121,7 +121,7 @@ try
         )
 
         function handler1(handler)
-            return function(req::HTTP.Request)
+            return function(req::Request)
                 push!(invocation, 1)
                 handler(req)
             end

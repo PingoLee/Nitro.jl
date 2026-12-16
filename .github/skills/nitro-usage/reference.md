@@ -53,8 +53,8 @@ Exactly five. An unknown name throws at `path()` time.
 
 ## The request object
 
-Exported accessor **functions** over the request — Nitro keeps no per-request value under a `req.context` key since
-#1049 step 5a, so these are the only way to it. The param and body accessors (`getparams`,
+Exported accessor **functions** over the request — `Nitro.Request` has no `context` (#1049 step 5b),
+so these are the only way to Nitro's per-request values. The param and body accessors (`getparams`,
 `getquery`, `getjson`, `getform`, `getpost`, `getfiles`, `payload`) parse once per request and
 cache, returning a live handle — treat it as read-only. `getsession`, `getsessionid`, `getuser`,
 `getprincipal`, `getcsrftoken` and `getip` read a typed field of the request's state; the
@@ -81,14 +81,15 @@ exported, answering as HTTP.jl's functions of the same names.
 | `setsession!(req, v)` / `setip!(req, v)` | — | The two writers. `v` is a `Dict{String,Any}` / an `IPv4` or `IPv6`, nothing else (a `MethodError`): write `Dict{String,Any}("user_id" => id)`, and parse an address first |
 
 **There are no `req.<property>` shorthands.** `req.params`, `req.json`, `req.session` and the rest
-were removed in #151 — a same-signature `Base.getproperty(::HTTP.Request, ::Symbol)` replaced
+were removed in #151 — a same-signature `Base.getproperty(::Request, ::Symbol)` replaced
 HTTP.jl's own method process-wide, which is type piracy on a foreign type. `req.<prop>` now raises
 `FieldError`.
 
-What still works on the request, because it is HTTP.jl's own: `req.version`, and the real fields
-`req.method`, `req.target`, `req.body`, `req.headers`. `req.context` is still there, but Nitro
-neither reads nor writes it: a value written to `req.context[:user]` is not seen by the guards.
-Pass values down a request through `Nitro.extensions(req)`.
+The request's fields: `req.method`, `req.target`, `req.headers` (a `Nitro.Headers`; read one with
+`Nitro.header(req, name)`), `req.body` (the bytes: read text with `text(req)`, since
+`String(req.body)` takes the vector and empties it), `req.host`, `req.proto_major`/`proto_minor`
+and `req.close`. HTTP.jl's derived `req.version` and its `req.context` are not there. Pass values
+down a request through `Nitro.extensions(req)`.
 
 ---
 
@@ -131,11 +132,11 @@ from the body when it writes the response.
 ### Request body parsers (same names, opposite direction)
 
 `text(req)`, `json(req)`, `json(req, T)`, `binary(req)`, `formdata(req)`, `multipart(req)`, and the
-`HTTP.Response` forms of each. These bare names are **parsers only** — response building lives in
+`Response` forms of each. These bare names are **parsers only** — response building lives in
 `Res` (#28), so there is no longer a same-name builder to disambiguate against.
 
 They differ from the `get*` accessors above in that they **re-parse on every call**, accept keyword
-arguments, and also take an `HTTP.Response`. In a handler reach for `getjson(req)` / `getform(req)`;
+arguments, and also take a `Response`. In a handler reach for `getjson(req)` / `getform(req)`;
 reach for `json(req; …)` when you need a one-off parse with options. `multipart(req)` returns files
 and text fields *together*, so it is not a substitute for `getfiles` or `getpost`.
 
@@ -244,12 +245,12 @@ BearerAuth(validate_token::Function;
            scheme       = "Bearer",
            cookie_name  = nothing,      # a String: also read the token from that cookie
                                         # when no header carries one
-           unauthorized = <401>)        # (req, reason) -> HTTP.Response; see Error contract
+           unauthorized = <401>)        # (req, reason) -> Response; see Error contract
 
 CookieAuthMiddleware(validate_token::Function;
                      cookie_name  = "auth_token",
                      secret_key   = nothing,         # String or SecretString, >= 32 bytes
-                     unauthorized = <401>)           # (req, reason) -> HTTP.Response
+                     unauthorized = <401>)           # (req, reason) -> Response
 
 CSRFMiddleware(secret::Union{AbstractString, SecretString};  # needs SessionMiddleware OUTSIDE it
                cookie_name = "__Host-csrf_token",   # prefix => Secure + Path=/ + no Domain
@@ -346,7 +347,7 @@ the leftmost value, and `:forwarded` takes the `proto=` of the element that name
 
 By default a guard returns `403` when the caller is authenticated but not authorized, and
 `login_required` returns `302` for browsers. Every guard takes `denied`, a
-`(req, reason) -> HTTP.Response` factory that replaces that default.
+`(req, reason) -> Response` factory that replaces that default.
 
 ```julia
 login_required(;      redirect_url::Nullable{String} = nothing,  # nothing => "/login"
@@ -363,7 +364,7 @@ kid_required(allowed; denied = <403>)   # reads getprincipal(req).kid
 `role_required` and `permission_required` are thin aliases over `claim_required`. `login_required`'s
 `denied` replaces the redirect, so passing both it and `redirect_url` is an `ArgumentError`.
 
-**A custom guard** is `req -> nothing` to admit or `req -> HTTP.Response` to deny. Anything else
+**A custom guard** is `req -> nothing` to admit or `req -> Response` to deny. Anything else
 (`false`, a `Dict`, a status `Int`) is an `ArgumentError` and therefore a `500`: a guard fails
 closed, never open (#519).
 
@@ -384,7 +385,7 @@ claims_denied)` app-wide with `path(…; claims_unauthorized, claims_denied)` pe
 | `302` | `login_required` browser redirect | `:login_required` |
 
 A factory must accept `(req, reason)`; a one-argument function is an `ArgumentError` at
-construction. It must return an `HTTP.Response`; anything else is a `500`, never an admission.
+construction. It must return a `Response`; anything else is a `500`, never an admission.
 It may return a shared `const` response, but must never mutate one. The full contract is
 `docs/src/tutorial/authentication.md`, *Your own error contract*.
 
@@ -564,12 +565,10 @@ Wrap anything sensitive in `SecretString`: it is masked in `show`/`repr`/logs **
 
 ## Response reuse — safe in Nitro, unsafe outside it
 
-A module-level `const` `Response` can be returned from many requests. Nitro's write path emits
-`HTTP.BytesBody.data` non-destructively, so shared responses are an **endorsed** pattern (see
+A module-level `const` `Response` can be returned from many requests. Nitro's write path reads a
+response's body without consuming it, so shared responses are an **endorsed** pattern (see
 `docs/design/response-body-lifecycle.md`). Two rules follow for application code:
 
 - **Never mutate a `Response` you got back from an inner middleware layer** — it may be a shared
   `const`, and Nitro is multithreaded. Use `add_response_headers(resp, extra)` or
-  `own_response_headers(resp)`; never `append!` / `setheader` / `set_cookie!` on a returned response.
-- If you hand a `Response` to raw `HTTP.serve!` outside Nitro, give it a `Vector{UInt8}` body — a
-  `String` body is a single-use read cursor upstream.
+  `own_response_headers(resp)`; never `append!` / `setheader!` / `set_cookie!` on a returned response.

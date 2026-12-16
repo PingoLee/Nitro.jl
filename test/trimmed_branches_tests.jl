@@ -243,18 +243,18 @@ import Nitro: App, path
 # or on a miss.
 const T = Nitro.Core.Types
 seen = Dict{String, Any}()
-record(key) = handle -> function (req::HTTP.Request)
+record(key) = handle -> function (req::Request)
     seen[key * " before"] = T._failure_route(req)
     res = handle(req)
     seen[key * " after"] = T._failure_route(req)
     return res
 end
-item(req::HTTP.Request, id::Int) = (seen["handler"] = T._failure_route(req); Res.send("ok"))
+item(req::Request, id::Int) = (seen["handler"] = T._failure_route(req); Res.send("ok"))
 
 app = App()
 urlpatterns(app, "", path("/items/<int:id>", item; middleware = [record("route")]))
 
-r = internalrequest(app, HTTP.Request("GET", "/items/7?q=S3NT1NEL"); middleware = [record("global")])
+r = internalrequest(app, Request("GET", "/items/7?q=S3NT1NEL"); middleware = [record("global")])
 @test r.status == 200
 @test seen["handler"] == "/items/{id}"          # the terminal's `:route`, as a handler failure sees it
 @test seen["route before"] == "/items/{id}"     # the stash, before the terminal ran
@@ -263,7 +263,7 @@ r = internalrequest(app, HTTP.Request("GET", "/items/7?q=S3NT1NEL"); middleware 
 @test seen["global after"] == "/items/{id}"
 
 empty!(seen)
-r = internalrequest(app, HTTP.Request("GET", "/S3NT1NEL"); middleware = [record("global")])
+r = internalrequest(app, Request("GET", "/S3NT1NEL"); middleware = [record("global")])
 @test r.status == 404
 @test seen["global before"] === nothing
 @test seen["global after"] === nothing          # a miss: no route, and never the target

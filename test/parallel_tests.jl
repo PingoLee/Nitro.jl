@@ -14,21 +14,21 @@ using Nitro
     invocation = []
 
     function handler1(handler)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             push!(invocation, 1)
             handler(req)
         end
     end
 
     function handler2(handler)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             push!(invocation, 2)
             handler(req)
         end
     end
 
     function handler3(handler)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             push!(invocation, 3)
             handler(req)
         end
@@ -68,7 +68,7 @@ using Nitro
             @test r.status == 200
 
             r = HTTP.post("$localhost/post", body="some demo content")
-            @test text(r) == "some demo content"
+            @test text(from_http(r)) == "some demo content"
 
             # Error-path guard for the parallel handler (#39). To be clear about what this
             # does and does not prove: it does NOT discriminate the #39 change — the nested

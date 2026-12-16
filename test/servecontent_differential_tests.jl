@@ -111,9 +111,17 @@ function type_cells()
     return cells
 end
 
-drain(body) = (out = UInt8[]; buf = Vector{UInt8}(undef, 4096);
-               while (n = HTTP.body_read!(body, buf)) > 0; append!(out, view(buf, 1:n)); end; out)
-body_bytes(resp) = resp.body isa HTTP.EmptyBody ? UInt8[] : drain(resp.body)
+# A response's body bytes, HTTP.jl's (the oracle's) or Nitro's (#1049 step 5b), a streamed one drained.
+drain(read!, body) = (out = UInt8[]; buf = Vector{UInt8}(undef, 4096);
+                      while (n = read!(body, buf)) > 0; append!(out, view(buf, 1:n)); end; out)
+const MS = Nitro.Core.Messages
+body_bytes(resp::HTTP.Response) = resp.body isa HTTP.EmptyBody ? UInt8[] : drain(HTTP.body_read!, resp.body)
+body_bytes(resp::Nitro.Response) = _bytes(resp.body)
+_bytes(b::String) = Vector{UInt8}(codeunits(b))
+_bytes(b::Vector{UInt8}) = copy(b)
+_bytes(::MS.EmptyBody) = UInt8[]
+_bytes(b::MS.RangeBody) = Vector{UInt8}(b.data)
+_bytes(b::MS.AbstractBody) = drain(MS.body_read!, b)
 
 function open_source(cell::Cell, path::String)
     cell.source === :bytes && return copy(cell.data)
@@ -130,10 +138,12 @@ cell_summary(resp) = (resp.status, resp.reason, collect(resp.headers), resp.cont
 `nothing` when both answer the same, else both summaries. `path` holds `cell.data` for a file source.
 """
 function compare_cell(cell::Cell, path::String)
-    req = HTTP.Request(cell.method, "/f"; headers = cell.headers)
+    # The same request on each side: Nitro's, and HTTP.jl's for the oracle.
+    req = Nitro.Request(cell.method, "/f"; headers = cell.headers)
+    hreq = HTTP.Request(cell.method, "/f"; headers = cell.headers)
     theirs_src = open_source(cell, path)
     theirs = try
-        r = HTTP.servecontent(req, theirs_src; modtime = cell.modtime, etag = cell.etag,
+        r = HTTP.servecontent(hreq, theirs_src; modtime = cell.modtime, etag = cell.etag,
                               content_type = cell.content_type, name = cell.name,
                               headers = HTTP.Headers(copy(cell.extra)), allow_ranges = cell.allow_ranges)
         cell_summary(r)
@@ -144,7 +154,7 @@ function compare_cell(cell::Cell, path::String)
     ours = try
         r = Nitro.Res._servecontent(req, ours_src; modtime = cell.modtime, etag = cell.etag,
                                     content_type = cell.content_type, name = cell.name,
-                                    headers = HTTP.Headers(copy(cell.extra)), allow_ranges = cell.allow_ranges)
+                                    headers = Nitro.Headers(copy(cell.extra)), allow_ranges = cell.allow_ranges)
         cell_summary(r)
     finally
         ours_src isa IO && close(ours_src)
@@ -205,7 +215,7 @@ using Nitro
 counts = Dict{Int, Int}()
 for cell in precondition_cells()
     cell.source === :bytes || continue
-    req = HTTP.Request(cell.method, "/f"; headers = cell.headers)
+    req = Nitro.Request(cell.method, "/f"; headers = cell.headers)
     r = Nitro.Res._servecontent(req, copy(cell.data); modtime = cell.modtime, etag = cell.etag,
                                 content_type = cell.content_type)
     counts[r.status] = get(counts, r.status, 0) + 1

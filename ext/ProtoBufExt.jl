@@ -1,4 +1,6 @@
 ﻿module ProtoBufExt
+using Nitro.Core.Messages: Response, EmptyBody, RangeBody
+using Nitro.Core.Types: Request
 
 import HTTP
 import Nitro.Core.Messages
@@ -10,12 +12,12 @@ import ProtoBuf: encode, decode, ProtoEncoder
 
 export protobuf, extract
 
-# HTTP.jl v2 stores request bodies as `AbstractBody` and may keep response bodies as a
-# raw byte vector or string. Normalize any of these to bytes for protobuf decoding.
+# A request's body is its bytes; a response's is a `String`, bytes, `EmptyBody` or a `RangeBody`
+# view (#1049 step 5b). Normalize any of these to bytes for protobuf decoding.
 _pb_body_bytes(body::AbstractVector{UInt8}) = body
 _pb_body_bytes(body::AbstractString) = codeunits(String(body))
-_pb_body_bytes(::HTTP.EmptyBody) = UInt8[]
-_pb_body_bytes(body::HTTP.BytesBody) = body.data
+_pb_body_bytes(::EmptyBody) = UInt8[]
+_pb_body_bytes(body::RangeBody) = body.data
 
 # ---------------------------------------------------------------------------------------------
 # Bounded decoding (#325)
@@ -343,7 +345,7 @@ function PBC.decode!(d::_BoundedDecoder, buffer::Base.RefValue{T}, ::Type{Val{:g
 end
 
 """
-    protobuf(request::HTTP.Request, type::Type{T}) :: T where {T}
+    protobuf(request::Request, type::Type{T}) :: T where {T}
 
 Decode a protobuf message from the body of an HTTP request.
 
@@ -370,25 +372,25 @@ therefore catch every exception except `InterruptException`, `StackOverflowError
 # Returns
 - The decoded protobuf message of the specified type.
 """
-function protobuf(request::HTTP.Request, type::Type{T}) :: T where {T}
+function protobuf(request::Request, type::Type{T}) :: T where {T}
     return _decode_bounded(_pb_body_bytes(request.body), type)
 end
 
 """
-    protobuf(response::HTTP.Response, type::Type{T}) :: T where {T}
+    protobuf(response::Response, type::Type{T}) :: T where {T}
 
 Decode a protobuf message from the body of an HTTP response, under the same bounds as
 `protobuf(request, T)`. A response comes from whichever server answered, so it gets no more trust
 than a request does.
 """
-function protobuf(response::HTTP.Response, type::Type{T}) :: T where {T}
+function protobuf(response::Response, type::Type{T}) :: T where {T}
     return _decode_bounded(_pb_body_bytes(response.body), type)
 end
 
 """
-    protobuf(content::T, url::String, method::String = "POST") :: HTTP.Request where {T}
+    protobuf(content::T, url::String, method::String = "POST") :: Request where {T}
 
-Encode a protobuf message into the body of an HTTP.Request
+Encode a protobuf message into the body of a Request
 
 # Arguments
 - `content`: The protobuf message to encode.
@@ -397,14 +399,15 @@ Encode a protobuf message into the body of an HTTP.Request
 - `headers`: The HTTP headers for the request (default is an empty list).
 
 # Returns
-- An HTTP request object with the encoded protobuf message in its body.
+- A `Nitro.Request` with the encoded protobuf message in its body (an `HTTP.Request` until #1049
+  step 5b).
 """
-function protobuf(content::T, target::String; method = "POST", headers = []) :: HTTP.Request where {T}
+function protobuf(content::T, target::String; method = "POST", headers = []) :: Request where {T}
     io = IOBuffer()
     encode(ProtoEncoder(io), content)
     body = take!(io)
     # Format the request
-    request = HTTP.Request(method, target, headers, body)
+    request = Request(method, target, headers, body)
     Messages.setheader!(request, "Content-Type" => "application/octet-stream")
     Messages.setheader!(request, "Content-Length" => string(sizeof(body)))
     return request
@@ -412,9 +415,9 @@ end
 
 
 """
-    protobuf(content::T; status = 200, headers = []) :: HTTP.Response where {T}
+    protobuf(content::T; status = 200, headers = []) :: Response where {T}
 
-Encode a protobuf message into the body of an HTTP.Response
+Encode a protobuf message into the body of a Response
 
 # Arguments
 - `content`: The protobuf message to encode.
@@ -424,11 +427,11 @@ Encode a protobuf message into the body of an HTTP.Response
 # Returns
 - An HTTP response object with the encoded protobuf message in its body.
 """
-function protobuf(content::T; status = 200, headers = Res.NO_HEADERS) :: HTTP.Response where {T}
+function protobuf(content::T; status = 200, headers = Res.NO_HEADERS) :: Response where {T}
     io = IOBuffer()
     encode(ProtoEncoder(io), content)
     body = take!(io)
-    # Format the response through the field constructor, not `HTTP.Response(status, headers;
+    # Format the response through the field constructor, not `Response(status, headers;
     # body)` (#541). The caller's headers are read as that constructor read them, and the two
     # below still replace a caller's `Content-Type`/`Content-Length`.
     h = Res._owned_headers(headers)

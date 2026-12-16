@@ -13,7 +13,6 @@ reusable-package checklist in the *Extension Points* tutorial:
 """
 module ReportKit
 
-using HTTP
 using Nitro
 using Nitro.Workers: Job, Owner, TaskInfo, checkpoint!, get_task_status, register_job!,
                      scoped_task_key, submit_queued_task, update_progress!
@@ -74,7 +73,7 @@ is_report_id(id::AbstractString) = occursin(r"^[0-9a-f]{16}$", id)
 # The caller as a task owner, or `nothing` when `user_of` found no user. Anything other than a
 # string id is the host wiring `user_of` wrongly (an auth middleware that stores a dict at
 # `getuser` wants `req -> getuser(req)["id"]`), so it fails loudly with a message saying that.
-function request_owner(user_of::Function, req::HTTP.Request)
+function request_owner(user_of::Function, req::Request)
     user = user_of(req)
     user === nothing && return nothing
     user isa AbstractString || throw(ArgumentError(
@@ -86,7 +85,7 @@ end
 # queue, whose concurrency bounds how many threads reports can take at a time, and its
 # `checkpoint!` calls keep a long report from starving the request handlers sharing its thread.
 function submit(app::App, queue::String, user_of::Function, namespace::String)
-    return function (req::HTTP.Request, body::Json{ReportRequest})
+    return function (req::Request, body::Json{ReportRequest})
         owner = request_owner(user_of, req)
         owner === nothing && return unauthorized()
         report = body.payload
@@ -100,7 +99,7 @@ function submit(app::App, queue::String, user_of::Function, namespace::String)
 end
 
 function status(app::App, user_of::Function)
-    return function (req::HTTP.Request, id::String)
+    return function (req::Request, id::String)
         owner = request_owner(user_of, req)
         owner === nothing && return unauthorized()
         is_report_id(id) || return not_found()

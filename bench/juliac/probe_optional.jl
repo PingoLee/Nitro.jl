@@ -29,7 +29,7 @@ const app = App()
 
 # A user middleware in its documented shape, `handler -> (req -> response)`. Each `tag` is a
 # closure of its own type, as an application's middleware would be.
-tag(name::String) = handler -> function (req::HTTP.Request)
+tag(name::String) = handler -> function (req::Request)
     res = handler(req)
     return res
 end
@@ -59,12 +59,12 @@ const PEER = Nitro.Core.Sockets.IPv4("127.0.0.1")
 
 # The session handler writes one key; the second request reads it back through the cookie. Both
 # narrow what `getsession` returns, as a trimmed app's handler has to: it is an `Any`.
-function session_set(req::HTTP.Request)
+function session_set(req::Request)
     s = getsession(req)
     s isa Dict{String,Any} && (s["n"] = 1)
     return Res.send("set")
 end
-function session_get(req::HTTP.Request)
+function session_get(req::Request)
     s = getsession(req)
     s isa Dict{String,Any} || return Res.send("none")
     n = get(s, "n", 0)
@@ -144,9 +144,9 @@ const GLOBAL_TARGETS = (
 
 # The `Cookie` header a browser would send back: every `name=value` the response set (the session
 # id and the CSRF token both), or "". Never printed.
-# Takes the headers, not the response: `HTTP.Response` is abstract over its body, and a call on it
+# Takes the headers, not the response: `Response` is abstract over its body, and a call on it
 # would be this file's own dynamic call.
-function cookie_of(headers::HTTP.Headers)::String
+function cookie_of(headers::Headers)::String
     pairs = String[]
     for (k, v) in headers
         lowercase(k) == "set-cookie" && push!(pairs, String(first(split(v, ';'))))
@@ -154,12 +154,12 @@ function cookie_of(headers::HTTP.Headers)::String
     return join(pairs, "; ")
 end
 
-# The body as text, read at its concrete type: `res.body` on the `HTTP.Response` the pipeline
+# The body as text, read at its concrete type: `res.body` on the `Response` the pipeline
 # returns is an `Any`, which would add this file's own rows to the count.
-body_text(res::HTTP.Response)::String = Nitro.Core.Types.with_response(_body_text, res)
-_body_text(r::HTTP.Response{String}) = r.body
-_body_text(r::HTTP.Response{Vector{UInt8}}) = String(copy(r.body))
-_body_text(::HTTP.Response) = ""
+body_text(res::Response)::String = Nitro.Core.Types.with_response(_body_text, res)
+_body_text(r::Response{String}) = r.body
+_body_text(r::Response{Vector{UInt8}}) = String(copy(r.body))
+_body_text(::Response) = ""
 
 # Runs `probes` through `pipeline` and prints `method target status`, flagged when the status is
 # not the expected one. Returns the number of mismatches.
@@ -170,7 +170,7 @@ function run_probes(pipeline, probes, label::String)::Int
         headers = copy(p.headers)
         p.cookie_from > 0 && !isempty(cookies[p.cookie_from]) &&
             push!(headers, "Cookie" => cookies[p.cookie_from])
-        req = HTTP.Request(p.method, p.target, headers)
+        req = Request(p.method, p.target, headers)
         setip!(req, PEER)
         res = pipeline(req)
         push!(cookies, cookie_of(res.headers))
@@ -184,8 +184,8 @@ end
 
 # ── Optional parameters (#984, #987) ────────────────────────────────────────────────────────────
 # Every argument is passed: an absent one binds its literal default, read at registration.
-optpos(req::HTTP.Request, a::Int = 1) = Res.send(string(a))
-optkw(req::HTTP.Request; a::Int = 1, b::Int = 2, c::Int = 3) = Res.send(string(a + b + c))
+optpos(req::Request, a::Int = 1) = Res.send(string(a))
+optkw(req::Request; a::Int = 1, b::Int = 2, c::Int = 3) = Res.send(string(a + b + c))
 urlpatterns(app, "", path("/optpos", optpos; method = "GET"), path("/optkw", optkw; method = "GET"))
 const OPT_TARGETS = (
     Probe("GET", "/optpos?a=5", 200; body = "5"),
@@ -198,7 +198,7 @@ const OPT_TARGETS = (
 function (@main)(args::Vector{String})::Cint
     pipeline = Nitro.Core.setupmiddleware(app)
     for target in TARGETS
-        res = pipeline(HTTP.Request("GET", target))
+        res = pipeline(Request("GET", target))
         println(Core.stdout, target, " ", res.status)
     end
     bad = run_probes(pipeline, MW_ROUTES, "route")

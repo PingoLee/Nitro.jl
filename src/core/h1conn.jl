@@ -178,13 +178,13 @@ mutable struct H1Conn <: Types.AbstractH1Conn
     quiet_close::Bool
     linger_end::UInt8
     lingered::Int
-    ws_head::Types.EmptyRequest
+    ws_head::Request
     upgraded::Bool
 end
 
 # What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
-const _H1_NO_WS_HEAD = _transport_request("GET", "/", HTTP.Headers(), HTTP.Headers(), UInt8[], nothing,
-                                          0x01, 0x01, false, HTTP.RequestContext())::Types.EmptyRequest
+const _H1_NO_WS_HEAD = _transport_request("GET", "/", Headers(), nothing, Types.EMPTY_BODY, nothing,
+                                          0x01, 0x01, false)
 
 function H1Conn(tcp::Reseau.TCP.Conn)
     addr = _H1_TCP.remote_addr(tcp)
@@ -425,10 +425,10 @@ end
 
 # The trailers of the chunked body just read, handed to the request, and a fresh decoder for the
 # next one, since the request adopts the trailer vector.
-function _h1_take_trailers!(c::H1Conn)::HTTP.Headers
+function _h1_take_trailers!(c::H1Conn)::Union{Nothing, Headers}
     trailers = c.decoder.trailers
     c.decoder = HTTP1ChunkedDecoder()
-    return trailers
+    return isempty(trailers) ? nothing : trailers
 end
 
 # ── Refusals before the middleware chain ────────────────────────────────────────────────────────
@@ -520,7 +520,7 @@ function _h1_reject_oversized!(c::H1Conn, head::HTTP1Head, opts::H1Options, drai
     @debug("Request body exceeds max_body_bytes; refused with 413",
            method = head.method, declared_content_length = head.content_length, limit = limit)
     _h1_send_rejection!(c, head, opts,
-                        HTTP.Response(413, copy(opts.rejection_headers),
+                        Response(413, copy(opts.rejection_headers),
                                       "Request body exceeds the configured limit of $(limit) bytes"),
                         drain)
     return nothing
@@ -538,7 +538,7 @@ function _h1_reject_over_capacity!(c::H1Conn, head::HTTP1Head, opts::H1Options):
     @debug("Request refused: max_concurrent_requests already in flight; answered 503",
            method = head.method, limit = limit)
     # `vcat` builds a fresh vector, so the shared `rejection_headers` (#402) is never written through.
-    resp = HTTP.Response(503, vcat(Pair{String,String}["Retry-After" => "1"], opts.rejection_headers),
+    resp = Response(503, vcat(Pair{String,String}["Retry-After" => "1"], opts.rejection_headers),
                          "Server is at its limit of $(limit) concurrent requests; retry shortly")
     _h1_send_rejection!(c, head, opts, resp, !head.expect_continue)
     return nothing
@@ -547,7 +547,7 @@ end
 # The shared tail of the two refusals that answer before the middleware chain (`_send_rejection!`):
 # the bounded swallow first when `drain` and the declared length is within its budget (#894), then
 # the response with `Connection: close`, then the lingering close (#1027).
-function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::HTTP.Response{String},
+function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::Response,
                              drain::Bool)::Nothing
     if drain && _swallow_declared(head.content_length)
         _h1_swallow!(c, _MAX_SWALLOW_BYTES)
@@ -555,7 +555,7 @@ function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::
     resp.close = true
     try
         _h1_write_deadline!(c, opts.timeouts)
-        _h1_write_response!(c, resp, codeunits(resp.body), _H1Request(head))
+        _h1_write_response!(c, resp, codeunits(resp.body::String), _H1Request(head))
     catch err
         err isa InterruptException && rethrow()
     end

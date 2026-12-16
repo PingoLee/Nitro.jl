@@ -84,7 +84,7 @@ first) → route (`path(...; middleware)`) → handler**, each list top-down. Gr
 instances (one `SessionMiddleware` = one store, one janitor). They never run on a 404/405, so
 rate limiting, `ExtractIP` and access logging stay global.
 
-**A middleware is `handler -> (req -> response)` and returns an `HTTP.Response`**: the handler's
+**A middleware is `handler -> (req -> response)` and returns a `Response`**: the handler's
 own response, a new one (never a mutated copy of the inner one), or its own from `Res.*`. Whatever
 leaves the global chain as anything else (a `String`, a `Dict`, `nothing`) is a logged `500`.
 Under `serve(serialize = false)` a handler's raw value is fine *inside* the chain, as long as some
@@ -115,15 +115,18 @@ on purpose.
 
 ## 3. Handlers and the request object
 
-A handler takes `req::HTTP.Request` first, then path parameters in declaration order, typed to match
-the converter:
+A handler takes `req::Request` first, then path parameters in declaration order, typed to match
+the converter. `Request` and `Response` are Nitro's own types (`Nitro.Request`, `Nitro.Response`;
+not HTTP.jl's since #1049), and a handler typed `HTTP.Request` is refused at registration. When an
+app also uses HTTP.jl's client, write `import HTTP` rather than `using HTTP`: both packages export
+`Cookie` and `Form` bound to different things, so `using Nitro, HTTP` leaves those names ambiguous,
+and `import HTTP` keeps every HTTP.jl call qualified (`HTTP.get(…)`).
 
 ```julia
 module ProductHandlers
 using Nitro
-using HTTP
 
-function get_product(req::HTTP.Request, id::Int)
+function get_product(req::Request, id::Int)
     product = find_product(id)
     isnothing(product) && return Res.status(404)
     return Res.json(product)
@@ -131,8 +134,8 @@ end
 end
 ```
 
-Read the request through these exported **functions** — Nitro keeps no per-request value under a `req.context` key
-(#1049 step 5a):
+Read the request through these exported **functions** — the request has no `context` (#1049 step 5b),
+and Nitro's own per-request values are a typed state behind them:
 
 | Accessor | Gives you |
 |----------|-----------|
@@ -159,11 +162,12 @@ header with `Nitro.header(req, "Accept")` — the header verbs are public, not e
 
 **There is no `req.params` / `req.json` / `req.session` property sugar** — those shorthands were
 removed in #151 and `req.<prop>` now raises `FieldError`. `req.method`, `req.body`,
-`req.headers` and `req.target` are HTTP.jl's own and still work; `req.context` is too, but Nitro
-no longer reads it, so a value written there reaches no guard or accessor.
+`req.headers` and `req.target` are the request's fields; there is no `req.context` (keep your own
+values in `Nitro.extensions(req)`). `req.body` is the body's bytes: read it with `text(req)`, not
+`String(req.body)`, which takes the vector and empties it for every later reader.
 
 `getjson`/`getform` are the *cached accessors*; the bare `json(req)` / `formdata(req)` body parsers
-re-parse on every call, take keyword arguments, and also accept an `HTTP.Response`. `getfiles` and
+re-parse on every call, take keyword arguments, and also accept a `Response`. `getfiles` and
 `getpost` are filtered views of a multipart body — `multipart(req)` returns files and text fields
 together and is not a substitute for either.
 
@@ -224,7 +228,7 @@ struct ProductCreate
     price::Float64
 end
 
-function create_product(req::HTTP.Request, body::Json{ProductCreate})
+function create_product(req::Request, body::Json{ProductCreate})
     product = body.payload          # `.payload` is how every extractor unwraps
     return Res.json(save(product); status=201)
 end
@@ -302,7 +306,7 @@ Guards: `login_required(; redirect_url, session_key, denied)`, `role_required(ro
 `claim_required(claim, value; kind=:equals|:contains, denied)`, `kid_required(allowed; denied)`.
 `role_required` and `permission_required` are thin aliases over `claim_required`.
 
-An app with its own error shape passes a factory `(req, reason) -> HTTP.Response`:
+An app with its own error shape passes a factory `(req, reason) -> Response`:
 `BearerAuth(v; unauthorized = f)` / `CookieAuthMiddleware(v; unauthorized = f)` and
 `denied = f` on every guard above. A `Claims{T}` parameter's are
 `App(; claims_unauthorized = f, claims_denied = g)` for the whole app, overridable per route with
@@ -311,7 +315,7 @@ An app with its own error shape passes a factory `(req, reason) -> HTTP.Response
 is a `500`, never an admission). Do not write an outer middleware that rewrites Nitro's `401`/`403`.
 
 A **custom guard** passed to `GuardMiddleware` follows the same fail-closed rule: return `nothing`
-to admit or an `HTTP.Response` to deny. Anything else (`false`, a `Dict`, a status `Int`) is a
+to admit or a `Response` to deny. Anything else (`false`, a `Dict`, a status `Int`) is a
 `500`, never an admission.
 
 The authenticated principal is a `Principal` — an immutable, dict-like wrapper over *verified* claims
@@ -483,7 +487,7 @@ call or a file is not computing; it already gives the thread back. For real comp
   serve(app; middleware = [worker_startup(app;
       queues = ["compute" => max(Threads.nthreads(:default) - 2, 1)])])
 
-  function start_fit(req::HTTP.Request, id::Int)
+  function start_fit(req::Request, id::Int)
       task_id = submit_queued_task(app, "compute", "fit-$(id)",
                                    task_info -> fit_model(id), Owner(user_id))
       return Res.json(Dict("task_id" => task_id); status = 202)
@@ -504,7 +508,7 @@ resets the connection, or when `terminate` begins the drain. `cancel_reason(req)
 is the same function a worker callback polls as `cancel_requested(task_info)`.
 
 ```julia
-function export_report(req::HTTP.Request)
+function export_report(req::Request)
     rows = Row[]
     for page in 1:npages
         if cancel_requested(req)
@@ -640,7 +644,8 @@ query parameter with no default is **required**: omitting it is a 400, not `noth
 | `serveparallel()` | `serve()` — already multithreaded via `Threads.@spawn` |
 | `html(...)` / `js(...)` / `css(...)` / `xml(...)` / `text(...)` / `binary(...)` | `Res.html(...)` / `Res.send(...; content_type=...)` — the bare names are request parsers |
 | Unescaped interpolation into `Res.html()` or `Res.send(...; content_type=...)` | Escape first; or return JSON and render client-side |
-| `req.context[:session]`, `req.context[:user] = u`, `req.context[:k] = v` | `getsession(req)` (likewise `getuser`, `getip`, `getparams`), `setuser!(req, u)`, `Nitro.extensions(req)[:k] = v` |
+| `req.context[:session]`, `req.context[:user] = u`, `req.context[:k] = v` (no `context` since #1049) | `getsession(req)` (likewise `getuser`, `getip`, `getparams`), `setuser!(req, u)`, `Nitro.extensions(req)[:k] = v` |
+| `using Nitro, HTTP` | `using Nitro` and `import HTTP`, with HTTP.jl's calls qualified (#1060) |
 | Reaching into `getjson(req)["field"]` for a typed body | `Json{T}` extractor + `validate` |
 | Reading `getprincipal(req)["claim"]` (an `Any`) for typed token claims | `Claims{T}` extractor — verified claims only, `401` without a token, `403` when they do not bind |
 | Binding a request body to a struct with `is_admin` / `user_id` | A separate input struct; assign privileged fields server-side |

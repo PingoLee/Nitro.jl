@@ -15,15 +15,15 @@ import Nitro: App, path, text, urlpatterns
 const T = Nitro.Core.Types
 # The leaf the router holds for `method` and `route`.
 function leaf(app::App, method::String, route::String)
-    handler, _, _ = Nitro.Core.RouterHOF._gethandler(app.service.router, HTTP.Request(method, route))
+    handler, _, _ = Nitro.Core.RouterHOF._gethandler(app.service.router, Request(method, route))
     return handler
 end
 
-tagged(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(req))))
+tagged(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
 
 # A handler type and a middleware type of this item's own, for the #726 testset below.
 struct Issue726Handler <: Function end
-(::Issue726Handler)(req::HTTP.Request) = Res.send("726")
+(::Issue726Handler)(req::Request) = Res.send("726")
 struct Issue726Layer <: Function end
 (::Issue726Layer)(handler) = req -> handler(req)
 
@@ -38,7 +38,7 @@ struct Issue726Layer <: Function end
     @test leaf(app, "PATCH", "/any") isa DeclaredMethodHandler{RouteEndpoint}
     @test leaf(app, "GET", "/p/7") isa RouteEndpoint
     @test Nitro.Core._nitro_leaf(leaf(app, "GET", "/get"))
-    @test !Nitro.Core._nitro_leaf((req::HTTP.Request) -> "raw")
+    @test !Nitro.Core._nitro_leaf((req::Request) -> "raw")
 end
 
 @testset "a route's chain is recorded beside the entry it was folded from" begin
@@ -48,16 +48,16 @@ end
     rec = snapshot(app.service.route_chains)["GET|/mw"]
     @test rec.entry === entry
     @test rec.endpoint isa RouteEndpoint
-    @test text(Nitro.Core.internalrequest(app, HTTP.Request("GET", "/mw"))) == "a|h"
+    @test text(Nitro.Core.internalrequest(app, Request("GET", "/mw"))) == "a|h"
 end
 
 @testset "under the JIT an endpoint is the direct call, and nothing is exported" begin
     @test T._trimmed() === false
     before = length(T.ENDPOINT_EXPORTS)
-    e = RouteEndpoint((req::HTTP.Request) -> "direct")
+    e = RouteEndpoint((req::Request) -> "direct")
     @test e.sym == ""
     @test length(T.ENDPOINT_EXPORTS) == before
-    @test e(HTTP.Request("GET", "/")) == "direct"
+    @test e(Request("GET", "/")) == "direct"
     @test RouteEndpoint(e) === e                    # never wrapped twice
 end
 
@@ -73,7 +73,7 @@ end
     # A handler type no other item has seen, behind route middleware so its chain registers too.
     app = App()
     urlpatterns(app, "", path("/726", Issue726Handler(); method = "GET", middleware = [tagged("m")]))
-    @test text(Nitro.Core.internalrequest(app, HTTP.Request("GET", "/726"))) == "m|726"
+    @test text(Nitro.Core.internalrequest(app, Request("GET", "/726"))) == "m|726"
     H = Issue726Handler
     for f in (T._export_thunk, T._export_endpoint, T._endpoint_symbol, T.leaf_endpoint)
         @test isempty(named(f, H))
@@ -83,7 +83,7 @@ end
     lf = Nitro.Core.LifecycleMiddleware(middleware = Issue726Layer(), on_startup = () -> nothing)
     urlpatterns(app, "", path("/726lf", Issue726Handler(); method = "GET", middleware = [lf]))
     @test lf in [e.mw for e in app.service.route_lifecycle]
-    @test text(Nitro.Core.internalrequest(app, HTTP.Request("GET", "/726lf"))) == "726"
+    @test text(Nitro.Core.internalrequest(app, Request("GET", "/726lf"))) == "726"
     for f in (T._lifecycle_symbol, T._export_lifecycle_thunk)
         @test isempty(named(f, Issue726Layer))
     end
@@ -93,7 +93,7 @@ end
     app = App()
     urlpatterns(app, "", path("/mw", req -> Res.send("h"); method = "GET", middleware = [tagged("a")]))
     p = Nitro.Core.setupmiddleware(app)
-    req = HTTP.Request("GET", "/mw")
+    req = Request("GET", "/mw")
     @test text(p(req)) == "a|h"
     res = Nitro.Core._state(req).route_resolution
     @test res.pipeline.has_next
@@ -102,38 +102,40 @@ end
 end
 
 @testset "the trimmed path fails loudly where it cannot work" begin
-    e = RouteEndpoint((req::HTTP.Request) -> "x", "nitro_route_endpoint_missing", nothing, C_NULL, C_NULL)
+    e = RouteEndpoint((req::Request) -> "x", "nitro_route_endpoint_missing", nothing, C_NULL)
     # No exported code for it in this process: an error naming the fix, never a call through NULL.
-    @test_throws ErrorException T._call_exported(e, HTTP.Request("GET", "/"))
-    # A request body the transport never builds: refused, never a dynamic call.
-    odd = HTTP.Request("POST", "/", [], "body")
-    @test !(odd isa T.EmptyRequest) && !(odd isa T.BytesRequest)
-    @test_throws ArgumentError T._call_exported(e, odd)
+    @test_throws ErrorException T._call_exported(e, Request("GET", "/"))
+    # Since #1049 step 5b every request is the one type the transport builds (until then a request
+    # over another body type was refused here): a constructed one takes the same path, and fails
+    # the same way, at the missing symbol, never through a dynamic call.
+    odd = Request("POST", "/", [], "body")
+    @test typeof(odd) === typeof(Request("GET", "/")) === Request
+    @test_throws ErrorException T._call_exported(e, odd)
 end
 
 @testset "RouteNext outside a pipeline is an error, not a silent call" begin
-    @test_throws ArgumentError RouteNext(Nitro.Types.nitro_router())(HTTP.Request("GET", "/"))
+    @test_throws ArgumentError RouteNext(Nitro.Types.nitro_router())(Request("GET", "/"))
 end
 
 @testset "the trimmed call path, driven under the JIT" begin
     # `_ccall_endpoint` is what a trimmed image runs: a `ccall` into the exported thunk. Its pointer
     # here comes from `@cfunction` instead of the image's symbol table; the call is the same.
-    ok = (req::HTTP.Request) -> Res.send("via ccall")
-    function boom(req::HTTP.Request)
+    ok = (req::Request) -> Res.send("via ccall")
+    function boom(req::Request)
         throw(Nitro.Core.Errors.ValidationError("bad field"))
     end
     for (f, label) in ((ok, "ok"), (boom, "boom"))
         C = typeof(f)
-        p = @cfunction($(T.EndpointThunk{C, T.EmptyRequest}()), Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}))
+        p = @cfunction($(T.EndpointThunk{C, Request}()), Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}))
         e = RouteEndpoint(f)
         GC.@preserve p begin
             ptr = Base.unsafe_convert(Ptr{Cvoid}, p)
             if label == "ok"
-                @test text(T._ccall_endpoint(e, HTTP.Request("GET", "/"), ptr)) == "via ccall"
+                @test text(T._ccall_endpoint(e, Request("GET", "/"), ptr)) == "via ccall"
             else
                 # The exception comes back as itself, not wrapped, so `handlerequest` still maps a
                 # `ValidationError` to a 400; and it never unwound through the C frame.
-                @test_throws Nitro.Core.Errors.ValidationError T._ccall_endpoint(e, HTTP.Request("GET", "/"), ptr)
+                @test_throws Nitro.Core.Errors.ValidationError T._ccall_endpoint(e, Request("GET", "/"), ptr)
             end
         end
     end
@@ -144,7 +146,7 @@ end
     # `internalrequest`, then carries on. The nested call writes its own stash over the chain's;
     # the chain must still continue into its own pipeline, to the route it was chosen for.
     side_ran = Ref(0)
-    detour(target_app) = handler -> function (req::HTTP.Request)
+    detour(target_app) = handler -> function (req::Request)
         original = req.target
         req.target = "/side"
         Nitro.Core.internalrequest(target_app[], req)
@@ -160,11 +162,11 @@ end
         path("/side", req -> (side_ran[] += 1; Res.send("side")); method = "GET"))
     p = Nitro.Core.setupmiddleware(app)
     # Another App: its `/side` ran for the nested call, and this route's leaf answered.
-    @test text(p(HTTP.Request("GET", "/mw"))) == "this app"
+    @test text(p(Request("GET", "/mw"))) == "this app"
     @test side_ran[] == 1
     # The same App: its own `/side` ran, and the chain still ended in `/mw`'s leaf.
     target[] = app
-    @test text(p(HTTP.Request("GET", "/mw"))) == "this app"
+    @test text(p(Request("GET", "/mw"))) == "this app"
     @test side_ran[] == 2
 end
 
@@ -173,23 +175,23 @@ end
     # middleware that runs another app's pipeline on the same request object by hand.
     other = App()
     urlpatterns(other, "", path("/mw", req -> Res.send("other app"); method = "GET",
-                                middleware = [h -> (r::HTTP.Request -> h(r))]))
+                                middleware = [h -> (r::Request -> h(r))]))
     other_pipeline = Nitro.Core.setupmiddleware(other)
-    hijack = handler -> function (req::HTTP.Request)
+    hijack = handler -> function (req::Request)
         other_pipeline(req)               # leaves `other`'s stash on `req`
         return handler(req)
     end
     app = App()
     urlpatterns(app, "", path("/mw", req -> Res.send("this app"); method = "GET", middleware = [hijack]))
     p = Nitro.Core.setupmiddleware(app; catch_errors = false)
-    @test_throws ArgumentError p(HTTP.Request("GET", "/mw"))
+    @test_throws ArgumentError p(Request("GET", "/mw"))
 end
 
 @testset "a leaf not registered through Nitro" begin
     app = App()
     urlpatterns(app, "", path("/ok", req -> Res.send("ok"); method = "GET"))
     ran = Ref(false)
-    Nitro.Core.Types.register_route!(app.service.router, "GET", "/raw", (req::HTTP.Request) -> (ran[] = true; HTTP.Response(200, "raw")))
+    Nitro.Core.Types.register_route!(app.service.router, "GET", "/raw", (req::Request) -> (ran[] = true; Response(200, "raw")))
 
     # `serve` refuses to start, before it changes anything, and says what to do instead.
     err = try
@@ -206,14 +208,14 @@ end
     # Through `internalrequest` it is refused with a 500 and an error naming `path()`, and never run.
     logger = Test.TestLogger()
     r = Base.CoreLogging.with_logger(logger) do
-        Nitro.Core.internalrequest(app, HTTP.Request("GET", "/raw"))
+        Nitro.Core.internalrequest(app, Request("GET", "/raw"))
     end
     @test r.status == 500
     @test !ran[]
     @test any(rec -> rec.level == Base.CoreLogging.Error && occursin("path()", string(rec.message)),
               logger.logs)
     # The app's own routes are unaffected.
-    @test text(Nitro.Core.internalrequest(app, HTTP.Request("GET", "/ok"))) == "ok"
+    @test text(Nitro.Core.internalrequest(app, Request("GET", "/ok"))) == "ok"
 end
 end
 
@@ -228,9 +230,9 @@ import Nitro: App, path, urlpatterns
 # the serializer calls that one. `format_response` on the terminal's `Any` result was a runtime
 # dispatch per request and a call `juliac --trim` rejects (docs/design/juliac-trim.md §3.2).
 const T = Nitro.Core.Types
-const Bytes = HTTP.Request{HTTP.BytesBody{Vector{UInt8}}}
+const Bytes = Request            # one request type since #1049 step 5b (a byte body's, before)
 function leaf(app::App, method::String, route::String)
-    handler, _, _ = Nitro.Core.RouterHOF._gethandler(app.service.router, HTTP.Request(method, route))
+    handler, _, _ = Nitro.Core.RouterHOF._gethandler(app.service.router, Request(method, route))
     return handler
 end
 
@@ -243,20 +245,20 @@ end
     e = leaf(app, "GET", "/s")
     @test e isa RouteEndpoint && e.formatted isa RouteEndpoint
     @test e.formatted.obj isa FormattedLeaf
-    @test e(HTTP.Request("GET", "/s")) == "text"                      # the raw call
-    res = T.call_formatted(e, HTTP.Request("GET", "/s"))              # the formatted one
-    @test res isa HTTP.Response && res.status == 200 && String(res.body) == "text"
+    @test e(Request("GET", "/s")) == "text"                      # the raw call
+    res = T.call_formatted(e, Request("GET", "/s"))              # the formatted one
+    @test res isa Response && res.status == 200 && String(res.body) == "text"
     chain = snapshot(app.service.route_chains)["GET|/mw"].endpoint
     @test chain.formatted === nothing
 end
 
 @testset "inside the formatted half, `format_response` resolves" begin
     # A handler returning a `String` has a concrete return type, so the formatting is static there.
-    h = (req::HTTP.Request) -> "x"
+    h = (req::Request) -> "x"
     @test isempty(dynamic_calls(FormattedLeaf(h), (Bytes,)))
     # The serializer's call into the terminal returns a response, whatever the route.
     rt = only(Base.return_types(Nitro.Core._formatted_response, (RouterEntry, Bytes)))
-    @test rt <: HTTP.Response
+    @test rt <: Response
 end
 
 @testset "what reaches middleware and the client is unchanged" begin
@@ -268,24 +270,24 @@ end
         path("/d", req -> Dict("a" => 1); method = "GET"),
         path("/n", req -> 7; method = "GET"),
         path("/p/<int:id>", (req, id::Int) -> id + 1; method = "GET"))
-    res = Nitro.internalrequest(app, HTTP.Request("GET", "/s"))
-    @test seen[] isa HTTP.Response && String(seen[].body) == "text"   # route middleware: formatted, as before
-    @test HTTP.header(res, "Content-Type") == "text/plain; charset=utf-8"
-    res = Nitro.internalrequest(app, HTTP.Request("GET", "/d"))
-    @test HTTP.header(res, "Content-Type") == "application/json; charset=utf-8" && String(res.body) == "{\"a\":1}"
-    @test String(Nitro.internalrequest(app, HTTP.Request("GET", "/n")).body) == "7"
-    @test String(Nitro.internalrequest(app, HTTP.Request("GET", "/p/4")).body) == "5"
+    res = Nitro.internalrequest(app, Request("GET", "/s"))
+    @test seen[] isa Response && String(seen[].body) == "text"   # route middleware: formatted, as before
+    @test Nitro.header(res, "Content-Type") == "text/plain; charset=utf-8"
+    res = Nitro.internalrequest(app, Request("GET", "/d"))
+    @test Nitro.header(res, "Content-Type") == "application/json; charset=utf-8" && String(res.body) == "{\"a\":1}"
+    @test String(Nitro.internalrequest(app, Request("GET", "/n")).body) == "7"
+    @test String(Nitro.internalrequest(app, Request("GET", "/p/4")).body) == "5"
     # `serialize = false`: the handler's own value, through the raw call, to the response
     # boundary, which refuses it (test/response_type_tests.jl).
-    @test (@test_logs (:error, r"not an HTTP.Response") Nitro.Core.setupmiddleware(app; serialize = false)(
-        HTTP.Request("GET", "/d"))).status == 500
-    @test Nitro.internalrequest(app, HTTP.Request("GET", "/missing")).status == 404
+    @test (@test_logs (:error, r"not a Response") Nitro.Core.setupmiddleware(app; serialize = false)(
+        Request("GET", "/d"))).status == 500
+    @test Nitro.internalrequest(app, Request("GET", "/missing")).status == 404
 end
 
 @testset "a leaf built without the formatted half still formats under the JIT" begin
-    e = RouteEndpoint((req::HTTP.Request) -> "bare")
+    e = RouteEndpoint((req::Request) -> "bare")
     @test e.formatted === nothing
-    @test String(T.call_formatted(e, HTTP.Request("GET", "/")).body) == "bare"
+    @test String(T.call_formatted(e, Request("GET", "/")).body) == "bare"
 end
 
 @testset "the caught exception's response is chosen by a closed set of types" begin

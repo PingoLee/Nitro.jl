@@ -82,7 +82,7 @@ _is_mount_method(method::AbstractString) = method == GET || method == HEAD
 #
 # The router matched the catch-all, so it never took its own miss path; mark the miss here, or
 # every probe under a root `staticfiles` mount reads as answered to `route_missed` (#401).
-function _mount_miss(router::Types.NitroRouter, misses::Types.MissResponses, req::HTTP.Request)
+function _mount_miss(router::Types.NitroRouter, misses::Types.MissResponses, req::Request)
     _mark_route_miss!(req)
     allowed = _allowed_methods(router, req.target)
     return isempty(allowed) ? misses.not_found :
@@ -95,7 +95,7 @@ end
 #
 # A miss for `route_missed`, like the router's own 405 (#401); see `_mount_miss`.
 function _mount_method_not_allowed(router::Types.NitroRouter, misses::Types.MissResponses,
-                                   req::HTTP.Request)
+                                   req::Request)
     _mark_route_miss!(req)
     return _method_not_allowed(router, misses, req,
                                sort!(union(String[GET, HEAD], _allowed_methods(router, req.target))))
@@ -301,9 +301,9 @@ end
 # No `name` is passed (#549): it is read only to infer a `Content-Type` when none is given, and
 # `mf.content_type` always is, so the `basename` it used to take cost 13 allocations per hit for
 # nothing. `extra` becomes the response's own headers; it is built per request, never shared.
-function _serve_mounted(req::HTTP.Request, mf::MountedFile, policy::MountPolicy, cache,
+function _serve_mounted(req::Request, mf::MountedFile, policy::MountPolicy, cache,
                         headers::Vector, loadfile, cache_control)
-    extra = HTTP.Headers(1)
+    extra = Headers(1)
     isnothing(cache_control) || push!(extra, "Cache-Control" => String(cache_control))
 
     if mf.stream
@@ -387,7 +387,7 @@ function staticfiles(
     # under the mount.
     misses = Types.MissResponses(ctx.not_found, ctx.method_not_allowed)
 
-    handler = function (req::HTTP.Request)
+    handler = function (req::Request)
         mf = _lookup_mount(table, req.target, nprefix)
         # A miss gets the router's own answer for EVERY method -- the mount does not claim a path
         # it cannot serve (see `_register_mount` and `_mount_miss`).
@@ -454,7 +454,7 @@ function spafiles(
         # No fallback: behave exactly like `staticfiles`. Registering a catch-all that 404s is not
         # the same as not registering one — but it is here, because the handler defers to the
         # app's own not-found rather than inventing a response.
-        function (req::HTTP.Request)
+        function (req::Request)
             mf = _lookup_mount(table, req.target, nprefix)
             mf === nothing && return _mount_miss(router, misses, req)
             _is_mount_method(req.method) || return _mount_method_not_allowed(router, misses, req)
@@ -469,7 +469,7 @@ function spafiles(
         # cached revalidates a deep link with a 304 instead of refetching it.
         index_path = last(mounted[index_idx])
         index_mf   = MountedFile(index_path, policy; loadfile = loadfile)
-        function (req::HTTP.Request)
+        function (req::Request)
             mf = _lookup_mount(table, req.target, nprefix)
             # A miss — or an unnameable path (`..`, an encoded separator) — is a client asking for
             # something no mounted file can be called. Under history mode that is still a client
@@ -539,7 +539,7 @@ function dynamicfiles(
     nprefix  = length(segments)
     misses   = Types.MissResponses(ctx.not_found, ctx.method_not_allowed)
 
-    handler = function (req::HTTP.Request)
+    handler = function (req::Request)
         mf = _lookup_mount(table, req.target, nprefix)
         # A miss gets the router's own answer for EVERY method -- the mount does not claim a path
         # it cannot serve (see `_register_mount` and `_mount_miss`).

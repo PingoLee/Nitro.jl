@@ -4,8 +4,8 @@ import HTTP
 import Nitro
 
 @testset "Testing HTTP Reexports" begin
-    @test Nitro.Request        == HTTP.Request
-    @test Nitro.Response       == HTTP.Response
+    @test Nitro.Request        == Request
+    @test Nitro.Response       == Response
     # Gone with `method = "STREAM"` (#1021 step 6): `Res.stream` replaced it.
     @test :Stream ∉ names(Nitro)
     @test :startwrite ∉ names(Nitro)

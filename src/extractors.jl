@@ -1,4 +1,6 @@
 module Extractors
+using ..Messages: Headers, Response
+using ..Types: Request
 
 using JSON
 using Base: @kwdef
@@ -196,7 +198,7 @@ path("/report", report; claims_denied = REPORT_DENIED)   # this route only
 
 Each factory resolves on its own: the route's, then the `App`'s, then the built-in `401`/`403`. A
 parameter default that carries them, `claims = Claims(ApiClaims; denied = …)`, is refused when the
-route is registered. Each is a `(req, reason) -> HTTP.Response`, and is told only the reason.
+route is registered. Each is a `(req, reason) -> Response`, and is told only the reason.
 Which claim failed is logged at `@debug`; a factory of the app's own does not receive it.
 """
 Claims
@@ -772,8 +774,8 @@ function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
 end
 
 # The default `denied` names the claim that failed; an app's factory is told only the reason.
-function _claims_forbidden_response(denied::D, req::HTTP.Request, why::String) :: HTTP.Response where {D}
-    denied === _claims_forbidden && return HTTP.Response(403, "Forbidden: " * why)
+function _claims_forbidden_response(denied::D, req::Request, why::String) :: Response where {D}
+    denied === _claims_forbidden && return Response(403, "Forbidden: " * why)
     return _deny(denied, req, :forbidden)
 end
 

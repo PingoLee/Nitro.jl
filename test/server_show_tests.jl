@@ -15,9 +15,9 @@ const SECRET = "NITRO-TEST-SECRET-2f7c91"
 # value as a closure field, so a global would make the leak assertions vacuous.
 function secret_middleware(secret_key::String)
     return function (handle)
-        return function (req::HTTP.Request)
+        return function (req::Request)
             # An auth-style check, so `secret_key` is genuinely captured and used.
-            HTTP.header(req, "X-Api-Key", "") == secret_key || nothing
+            Nitro.header(req, "X-Api-Key", "") == secret_key || nothing
             return handle(req)
         end
     end

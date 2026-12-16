@@ -17,10 +17,9 @@ pkg> add https://github.com/PingoLee/Nitro.jl
 ## Quick Start
 
 ```julia
-using HTTP
 using Nitro
 
-function greet(req::HTTP.Request)
+function greet(req::Request)
     return Res.json(Dict("message" => "hello world"))
 end
 
@@ -36,19 +35,18 @@ serve()
 Nitro uses Django-style centralized route registration.
 
 ```julia
-using HTTP
 using Nitro
 using UUIDs
 
-function list_users(req::HTTP.Request)
+function list_users(req::Request)
     return Res.json(Dict("users" => ["alice", "bob"]))
 end
 
-function get_user(req::HTTP.Request, id::Int)
+function get_user(req::Request, id::Int)
     return Res.json(Dict("id" => id))
 end
 
-function get_key(req::HTTP.Request, key::UUID)
+function get_key(req::Request, key::UUID)
     return Res.json(Dict("key" => string(key)))
 end
 
@@ -110,10 +108,9 @@ method for the whole Julia process — run `Nitro.upgrade_guide(from = v"<your p
 [`upgrading/`](upgrading/) log, if you are migrating.
 
 ```julia
-using HTTP
 using Nitro
 
-function show_request(req::HTTP.Request, id::Int)
+function show_request(req::Request, id::Int)
     return Res.json(Dict(
         "id" => id,
         "params" => getparams(req),
@@ -132,7 +129,7 @@ urlpatterns("",
 serve()
 ```
 
-For direct handler access, use `getjson(req)`, `getform(req)`, and `payload(req)`. `LazyRequest` still exists for extractors and app-level wrappers, but handler code no longer needs to wrap `HTTP.Request` just to parse a body.
+For direct handler access, use `getjson(req)`, `getform(req)`, and `payload(req)`. `LazyRequest` still exists for extractors and app-level wrappers, but handler code no longer needs to wrap `Request` just to parse a body.
 
 ### Genie Migration
 
@@ -151,7 +148,6 @@ For complex validation or typed conversion, prefer Nitro extractors over manuall
 Application configuration belongs in your app, not in Nitro globals. Pass typed config through `serve(context=...)`.
 
 ```julia
-using HTTP
 using Nitro
 
 struct AppConfig
@@ -159,7 +155,7 @@ struct AppConfig
     environment::String
 end
 
-function health(req::HTTP.Request, ctx::Context{AppConfig})
+function health(req::Request, ctx::Context{AppConfig})
     return Res.json(Dict(
         "app" => ctx.payload.app_name,
         "environment" => ctx.payload.environment,
@@ -248,7 +244,6 @@ This is the recommended setup for package-based Nitro applications.
 startup helpers instead of reaching into the worker internals.
 
 ```julia
-using HTTP
 using Nitro
 
 queues = ["reports", "agendamento"]
@@ -277,15 +272,14 @@ with an `App` directly.
 `SessionMiddleware` manages server-side session state and now exposes cookie security settings directly.
 
 ```julia
-using HTTP
 using Nitro
 
-function login(req::HTTP.Request)
+function login(req::Request)
     getsession(req)["user_id"] = 42
     return Res.json(Dict("logged_in" => true))
 end
 
-function profile(req::HTTP.Request)
+function profile(req::Request)
     session = getsession(req)
     user_id = isnothing(session) ? nothing : get(session, "user_id", nothing)
     return isnothing(user_id) ? Res.send("Unauthorized", status=401) : Res.json(Dict("user_id" => user_id))
@@ -318,7 +312,6 @@ Use `secure=false` for local HTTP development only. Keep `secure=true` in produc
 `Nitro.Auth` contains higher-level security primitives without coupling Nitro core to a database layer.
 
 ```julia
-using HTTP
 using Nitro
 using Nitro.Auth
 
@@ -329,7 +322,7 @@ secret = ENV["JWT_SECRET"]
 token = encode_jwt(Dict("sub" => "42", "role" => "admin", "exp" => trunc(Int, time()) + 3600), secret)
 validator = jwt_validator(secret)
 
-function profile(req::HTTP.Request)
+function profile(req::Request)
     return Res.json(Dict("user" => getuser(req)))
 end
 

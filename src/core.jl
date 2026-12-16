@@ -19,17 +19,18 @@ import Base.Threads: lock, nthreads
 using Base.ScopedValues: ScopedValue, @with
 import ..has_revise_hooks, ..revise_hooks, ..ReviseWaitCancelled
 
+# Nitro's message types and header verbs (#1049 steps 5a and 5b), first: `Errors` names
+# `Response`, and every module after it can import them. `Headers` and `Response` are exported; the
+# verbs are public but not exported (`Nitro.header`), and each module calls them qualified
+# (`Messages.header`), so a local variable named `header` or `headers` cannot shadow them.
+include("messages.jl");     @reexport using .Messages
+using .Messages: AbstractRequest, AbstractBody, EmptyBody, RangeBody, SeekableFileBody, ResponseBody
 include("errors.jl");       @reexport using .Errors
 # `Constants` depends on nothing but HTTP, and loads this early so the body parsers (`Util`) can
 # read `REQUEST_SCOPE` (#327, #444).
 # Nitro's WebSocket (#1021 step 5): before `Constants`, whose method map names its type.
 include("websockets.jl");   @reexport using .WebSockets
 include("constants.jl");    @reexport using .Constants
-# Nitro's header verbs (#1049 step 5a), before `Res`, the first module that calls them. Not
-# re-exported: the verbs are public but not exported (`Nitro.header`), as HTTP.jl's are. Each module
-# imports `Messages` and calls them qualified (`Messages.header`), so a local variable named
-# `header` or `headers` cannot shadow them.
-include("messages.jl")
 # `Res` loads BEFORE `util.jl`: `Util`'s error formatter builds responses with `Res.json`,
 # and `Res` itself depends on nothing in Nitro (HTTP, MIMEs, JSON only).
 include("response.jl");     @reexport using .Res
@@ -40,7 +41,7 @@ include("crypto.jl");       @reexport using .Crypto
 include("types.jl");        @reexport using .Types
 using .Types: snapshot, DeclaredMethodHandler
 # The request's state and the types it holds (#1049 step 5a; src/requeststate.jl).
-using .Types: RequestState, _state, _new_state!, extensions, CancelToken, _H1Peer, _Admission
+using .Types: RequestState, _state, extensions, CancelToken, _H1Peer, _Admission
 include("cookies.jl");      @reexport using .Cookies
 include("environment.jl");  @reexport using .Environment
 include("context.jl");      @reexport using .AppContext
@@ -72,7 +73,7 @@ function with_session end
 function _peek_ip end
 function _peek_peer_ip end
 # One generic pair for both cooperative-cancellation tokens (#466): `core/request.jl` adds the
-# `HTTP.Request` methods, and Workers imports these and adds the `TaskInfo` ones, so
+# `Request` methods, and Workers imports these and adds the `TaskInfo` ones, so
 # `using Nitro, Nitro.Workers` binds one function rather than two that must be qualified.
 function cancel_requested end
 function cancel_reason end

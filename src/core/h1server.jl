@@ -519,9 +519,9 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
             end
             return false
         end
-        trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : HTTP.Headers()
+        trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : nothing
         req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
-                                 head.major, head.minor, head.close, HTTP.RequestContext())
+                                 head.major, head.minor, head.close)
         st = _state(req)
         st.ip = c.ip
         # The socket for a cancellation token's disconnect probe, the request's end (`_cancel_state`,
@@ -531,7 +531,7 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
         if opts.max_upgraded_connections > 0
             a = adm::_Admission
-            a.body_buffered = !(req.body isa HTTP.EmptyBody)
+            a.body_buffered = !isempty(req.body)
             st.admission = a
         end
         deadline = opts.handler_timeout_ns > 0 ?
@@ -594,12 +594,12 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         # response. Nothing more is written, and the connection closes.
         c.upgraded && return false
         return try
-            if !(result isa HTTP.Response)
+            if !(result isa Response)
                 _h1_send!(nothing, c, rq, opts)
             elseif adm === nothing
-                Types.with_response(_h1_send!, result, c, rq, opts)
+                _h1_send!(result, c, rq, opts)
             else
-                Types.with_response(_h1_send_admitted!, result, c, rq, opts, adm)
+                _h1_send_admitted!(result, c, rq, opts, adm)
             end
         catch err
             err isa InterruptException && rethrow()
@@ -631,10 +631,10 @@ end
 # it, so the connection is the handler's alone.
 
 # The head as the client sent it: a copy, as HTTP.jl's `stream.message` was the head it parsed.
-_ws_snapshot(req::HTTP.Request)::Types.EmptyRequest =
-    _transport_request(req.method, req.target, copy(req.headers), HTTP.Headers(), UInt8[], req.host,
-                       0x01, 0x01, false, HTTP.RequestContext())::Types.EmptyRequest
-_ws_head_request(c::H1Conn)::HTTP.Request = c.ws_head
+_ws_snapshot(req::Request)::Request =
+    _transport_request(req.method, req.target, copy(req.headers), nothing, Types.EMPTY_BODY, req.host,
+                       0x01, 0x01, false)
+_ws_head_request(c::H1Conn)::Request = c.ws_head
 
 # The handshake's answer goes straight to the socket, and the loop writes nothing after it; the
 # connection closes without lingering once the handler returns (the close handshake, or the refusal,
@@ -669,7 +669,7 @@ end
 # The handler's deadline bounds the handshake, not the session (#661). Under `serve`,
 # `_websocket(state)` reads the 101 off the stream; the loop's token has no stream, so the deadline
 # is disarmed here, and `_deadline_returned!` then sees none.
-function _ws_disarm_deadline!(req::HTTP.Request, ::H1Conn)::Nothing
+function _ws_disarm_deadline!(req::Request, ::H1Conn)::Nothing
     state = _state(req).cancel
     state === nothing || _disarm_deadline!(state)
     return nothing
@@ -679,7 +679,7 @@ end
 # slot back before a write that can last as long as the client stays connected (#298,
 # `_send_response!`'s rule, and only for a response that carries a body). A streamed file declares
 # its length and keeps its slot until its last chunk is written, as under HTTP.jl's server (before #1021 step 9) (#1021 step 4).
-function _h1_send_admitted!(produced::HTTP.Response, c::H1Conn, rq::_H1Request, opts::H1Options,
+function _h1_send_admitted!(produced::Response, c::H1Conn, rq::_H1Request, opts::H1Options,
                             adm::_Admission)::Bool
     !rq.is_head && _h1_body_allowed(produced.status) && _releases_slot_early(produced) &&
         _release_request_slot!(adm)
@@ -705,10 +705,9 @@ end
     return nothing
 end
 
-# The response body types `Types.with_response` dispatches over.
-const _H1_BODY_TYPES = (String, Vector{UInt8}, HTTP.EmptyBody, HTTP.BytesBody{Vector{UInt8}},
-                        HTTP.BytesBody{Types.RangeBytes}, Types.StreamedFileBody, Types.SSEBody,
-                        Types.StreamBody)
+# The response body types `Types.with_body` dispatches over: the members of `Messages.Body`.
+const _H1_BODY_TYPES = (String, Vector{UInt8}, EmptyBody, RangeBody, Types.StreamedFileBody,
+                        Types.SSEBody, Types.StreamBody)
 
 """
     _precompile_h1(::Type{P}) -> Bool
@@ -729,15 +728,14 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(_h1_conn_loop, (H1Server{P}, H1Conn))
     ok &= precompile(_h1_start, (P, String, Int, H1Options, Bool, Int))
     ok &= precompile(_h1_request!, (H1Server{P}, H1Conn, HTTP1Head))
-    for Q in (Types.EmptyRequest, Types.BytesRequest)
-        ok &= precompile(_h1_run_request!, (H1Server{P}, H1Conn, Q, _H1Request, _H1Lifecycle))
-        ok &= precompile(Tuple{H1RequestTask{P, Q}})
-        ok &= precompile(_h1_handle, (P, H1Conn, Q, _H1Request, H1Options, _H1Lifecycle))
-    end
+    ok &= precompile(_h1_run_request!, (H1Server{P}, H1Conn, Request, _H1Request, _H1Lifecycle))
+    ok &= precompile(Tuple{H1RequestTask{P, Request}})
+    ok &= precompile(_h1_handle, (P, H1Conn, Request, _H1Request, H1Options, _H1Lifecycle))
     ok &= precompile(_h1_send!, (Nothing, H1Conn, _H1Request, H1Options))
+    ok &= precompile(_h1_send!, (Response, H1Conn, _H1Request, H1Options))
+    ok &= precompile(_h1_send_admitted!, (Response, H1Conn, _H1Request, H1Options, _Admission))
     for B in _H1_BODY_TYPES
-        ok &= precompile(_h1_send!, (HTTP.Response{B}, H1Conn, _H1Request, H1Options))
-        ok &= precompile(_h1_send_admitted!, (HTTP.Response{B}, H1Conn, _H1Request, H1Options, _Admission))
+        ok &= precompile(_h1_send_body!, (B, Response, H1Conn, _H1Request, H1Options))
     end
     # The lingering close (#1027), and the drain `terminate` runs, through the handle
     # (`_shutdown_server`).

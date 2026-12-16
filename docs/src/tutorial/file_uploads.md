@@ -325,7 +325,7 @@ back to a runtime the app did not install.
 Use `HTTP.jl` to build multipart requests from the client:
 
 ```julia
-using HTTP
+import HTTP
 
 body = HTTP.Form(Dict(
     "file1" => open("data.dbf"),

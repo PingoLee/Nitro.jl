@@ -43,7 +43,7 @@ serve(middleware=[RateLimiter(rate_limit=3, window=Second(30))], port=port, host
     # First request: verify headers and countdown start
     r = HTTP.get("$localhost/ok")
     @test r.status == 200
-    @test text(r) == "ok"
+    @test text(from_http(r)) == "ok"
     @test HTTP.header(r, "X-RateLimit-Limit") == "3"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "2"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -116,7 +116,7 @@ serve(port=port, host=HOST, async=true, show_errors=false, show_banner=false, ac
     # First request: verify headers
     r = HTTP.get("$localhost/limited/greet")
     @test r.status == 200
-    @test text(r) == "hello"
+    @test text(from_http(r)) == "hello"
     @test HTTP.header(r, "X-RateLimit-Limit") == "3"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "2"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -146,7 +146,7 @@ end
     # the "Fixed Window Recovery" testset above, which covers the global-middleware case.
     r = HTTP.get("$localhost/limited/goodbye")
     @test r.status == 200
-    @test text(r) == "goodbye"
+    @test text(from_http(r)) == "goodbye"
     @test HTTP.header(r, "X-RateLimit-Limit") == "1"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "0"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -196,7 +196,7 @@ serve(middleware=[RateLimiter(rate_limit=3, window=Second(30), exempt_paths=["/e
     # First request to /limited should succeed with headers
     r = HTTP.get("$localhost/limited")
     @test r.status == 200
-    @test text(r) == "limited"
+    @test text(from_http(r)) == "limited"
     @test HTTP.header(r, "X-RateLimit-Limit") == "3"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "2"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -222,7 +222,7 @@ serve(middleware=[RateLimiter(rate_limit=3, window=Second(30), exempt_paths=["/e
     # Exempt path should succeed and have no rate limit headers
     r = HTTP.get("$localhost/exempt")
     @test r.status == 200
-    @test text(r) == "exempt"
+    @test text(from_http(r)) == "exempt"
     @test !HTTP.hasheader(r, "X-RateLimit-Limit")
     @test !HTTP.hasheader(r, "X-RateLimit-Remaining")
     @test !HTTP.hasheader(r, "X-RateLimit-Reset")
@@ -353,7 +353,7 @@ end # @testitem "Rate limiter"
 #
 # `@testitem` bodies do not share scope, so the preamble is repeated: `Dates` for the
 # `Period` keywords, `Sockets` for the `ip"…"` literals and `IPv4`, `HTTP` for the
-# synthetic `HTTP.Request`s.
+# synthetic `Request`s.
 @testitem "Rate limiter construction and keying" tags=[:middleware] setup=[NitroCommon] begin
 using HTTP
 using Dates
@@ -368,8 +368,8 @@ using Nitro: setip!
 # `nothing` reach the store and surface as a caught exception per request.
 
 @testset "Rate limiter: a request with no client IP" begin
-    bare() = HTTP.Request("GET", "/ok")
-    ok_handler = _ -> HTTP.Response(200, "ok")
+    bare() = Request("GET", "/ok")
+    ok_handler = _ -> Response(200, "ok")
 
     for strategy in (:fixed_window, :sliding_window)
         # Fails closed by default — a request that cannot be limited is not admitted.
@@ -384,7 +384,7 @@ using Nitro: setip!
         @test mwo(ok_handler)(bare()).status == 200
 
         # A request that DOES carry an IP is unaffected by the guard.
-        withip = HTTP.Request("GET", "/ok"); setip!(withip, ip"203.0.113.50")
+        withip = Request("GET", "/ok"); setip!(withip, ip"203.0.113.50")
         @test mw(ok_handler)(withip).status == 200
     end
 end
@@ -454,9 +454,9 @@ end
 # one is never counted and carries no rate-limit headers.
 
 @testset "Rate limiter: exempt_paths match whole path segments" begin
-    ok_handler = _ -> HTTP.Response(200, "ok")
-    req_to(target) = (r = HTTP.Request("GET", target); setip!(r, ip"203.0.113.60"); r)
-    exempt(resp) = resp.status == 200 && !HTTP.hasheader(resp, "X-RateLimit-Limit")
+    ok_handler = _ -> Response(200, "ok")
+    req_to(target) = (r = Request("GET", target); setip!(r, ip"203.0.113.60"); r)
+    exempt(resp) = resp.status == 200 && !Nitro.hasheader(resp, "X-RateLimit-Limit")
 
     for strategy in (:fixed_window, :sliding_window)
         # A fresh limiter per assertion, so each one sees a full quota of 1.
@@ -549,8 +549,8 @@ end
 # directly rather than being whatever the loopback socket reports.
 
 @testset "Rate limiter: rotating inside one IPv6 /64 cannot buy quota" begin
-    ok_handler = _ -> HTTP.Response(200, "ok")
-    req_from(ip) = (r = HTTP.Request("GET", "/ok"); setip!(r, ip); r)
+    ok_handler = _ -> Response(200, "ok")
+    req_from(ip) = (r = Request("GET", "/ok"); setip!(r, ip); r)
     for strategy in (:fixed_window, :sliding_window)
         limit = 5
         wrapped = RateLimiter(; strategy, rate_limit=limit, window=Minute(1),
@@ -566,8 +566,8 @@ end
 end
 
 @testset "Rate limiter: distinct IPv6 /64s keep independent buckets" begin
-    ok_handler = _ -> HTTP.Response(200, "ok")
-    req_from(ip) = (r = HTTP.Request("GET", "/ok"); setip!(r, ip); r)
+    ok_handler = _ -> Response(200, "ok")
+    req_from(ip) = (r = Request("GET", "/ok"); setip!(r, ip); r)
     for strategy in (:fixed_window, :sliding_window)
         limit = 3
         wrapped = RateLimiter(; strategy, rate_limit=limit, window=Minute(1),
@@ -585,8 +585,8 @@ end
 end
 
 @testset "Rate limiter: IPv4 keying is unchanged, and mapped peers fold onto it" begin
-    ok_handler = _ -> HTTP.Response(200, "ok")
-    req_from(ip) = (r = HTTP.Request("GET", "/ok"); setip!(r, ip); r)
+    ok_handler = _ -> Response(200, "ok")
+    req_from(ip) = (r = Request("GET", "/ok"); setip!(r, ip); r)
     for strategy in (:fixed_window, :sliding_window)
         # limit=3 is load-bearing: the 203.0.113.7 bucket receives exactly 4 requests
         # below, so only a limit of 3 makes the last one discriminate. At limit=4 the
@@ -610,8 +610,8 @@ end
 end
 
 @testset "Rate limiter: prefix lengths are configurable and validated" begin
-    ok_handler = _ -> HTTP.Response(200, "ok")
-    req_from(ip) = (r = HTTP.Request("GET", "/ok"); setip!(r, ip); r)
+    ok_handler = _ -> Response(200, "ok")
+    req_from(ip) = (r = Request("GET", "/ok"); setip!(r, ip); r)
     for strategy in (:fixed_window, :sliding_window)
         # Widened to /48: two DIFFERENT /64s inside one /48 now share a bucket.
         limit = 2
@@ -677,8 +677,8 @@ end
     # composed limiter chain, which admits a request under the limit and reaches the handler.
     bare_sliding = RateLimiter(strategy=:sliding_window, rate_limit=5, window=Minute(1),
                                auto_extract_ip=false)
-    req = HTTP.Request("GET", "/ok"); setip!(req, IPv4("198.51.100.9"))
-    @test bare_sliding.middleware(_ -> HTTP.Response(200, "reached"))(req).status == 200
+    req = Request("GET", "/ok"); setip!(req, IPv4("198.51.100.9"))
+    @test bare_sliding.middleware(_ -> Response(200, "reached"))(req).status == 200
 end
 
 @testset "the request closure boxes nothing (#364)" begin
@@ -692,8 +692,8 @@ end
     # `test/closure_boxing_tests.jl` catches a box anywhere in Nitro; this is the narrower check
     # that the values reaching the headers are concrete, which a box-free closure can still miss.
     for strategy in (:fixed_window, :sliding_window)
-        f = RateLimiter(; strategy, auto_extract_ip=false).middleware(_ -> HTTP.Response(200))
-        ci = only(code_typed(f, (HTTP.Request,); optimize = false)).first
+        f = RateLimiter(; strategy, auto_extract_ip=false).middleware(_ -> Response(200))
+        ci = only(code_typed(f, (Request,); optimize = false)).first
         @test (strategy, filter(T -> T === Core.Box, ci.slottypes)) == (strategy, [])
         for (name, T) in (:outcome => Int, :remaining_requests => Int, :reset_time => Int)
             # A name can own several slots; one that is never assigned infers `Union{}`.
@@ -716,8 +716,8 @@ end
 # pass -- follow the rename.
 cap_stripes(lf) = getfield(getfield(lf.middleware, :decide), :stripes)
 cap_buckets(lf) = sum(s -> lock(() -> length(s.store), s.lock), cap_stripes(lf))
-cap_req(ip) = (r = HTTP.Request("GET", "/"); setip!(r, ip); r)
-cap_ok = _ -> HTTP.Response(200, "ok")
+cap_req(ip) = (r = Request("GET", "/"); setip!(r, ip); r)
+cap_ok = _ -> Response(200, "ok")
 
 @testset "Rate limiter: a full store refuses a new client and keeps every live bucket" begin
     for strategy in (:fixed_window, :sliding_window)
@@ -733,7 +733,7 @@ cap_ok = _ -> HTTP.Response(200, "ok")
         @test (strategy, newcomer.status) == (strategy, 503)
         # Every bucket here was opened just now with a one-minute window, so the soonest a slot
         # frees is about a minute away.
-        @test (strategy, parse(Int, HTTP.header(newcomer, "Retry-After"))) in
+        @test (strategy, parse(Int, Nitro.header(newcomer, "Retry-After"))) in
               ((strategy, 59), (strategy, 60))
         @test cap_buckets(lf) == 4
 
@@ -762,7 +762,7 @@ end
         # otherwise make the second request a 429.
         for _ in 1:2
             r = w(cap_req(ip"198.51.100.200"))
-            @test (strategy, r.status, HTTP.hasheader(r, "X-RateLimit-Limit")) ==
+            @test (strategy, r.status, Nitro.hasheader(r, "X-RateLimit-Limit")) ==
                   (strategy, 200, false)
         end
         @test cap_buckets(lf) == 4
@@ -872,7 +872,7 @@ end
 # against that code -- with a 503, or with `calls == 2`.
 
 f421_ip = ip"203.0.113.1"
-f421_req(target = "/") = (r = HTTP.Request("GET", target); setip!(r, f421_ip); r)
+f421_req(target = "/") = (r = Request("GET", target); setip!(r, f421_ip); r)
 # Runs `f`, returning what it returned OR threw, plus every message logged at Warn and above.
 function f421_run(f)
     logger = Test.TestLogger(min_level = Base.CoreLogging.Warn)
@@ -914,7 +914,7 @@ end
         calls = Threads.Atomic{Int}(0)
         w = RateLimiter(; strategy, auto_extract_ip=false, fail_open).middleware(
             f421_counting(calls, _ -> error("no-ip boom")))
-        out, _ = f421_run(() -> w(HTTP.Request("GET", "/")))
+        out, _ = f421_run(() -> w(Request("GET", "/")))
         expected = fail_open ? (true, 1) : (false, 0)
         @test (:noip, strategy, fail_open, out isa ErrorException, calls[]) ==
               (:noip, strategy, fail_open, expected...)
@@ -939,11 +939,11 @@ end
         calls = Threads.Atomic{Int}(0)
         h = req -> getip(req) == newcomer ?
                    (Threads.atomic_add!(calls, 1); error("full-store boom")) :
-                   HTTP.Response(200, "ok")
+                   Response(200, "ok")
         w = RateLimiter(; strategy, max_clients=1, auto_extract_ip=false, fail_open=true).middleware(h)
-        first = HTTP.Request("GET", "/"); setip!(first, ip"198.51.100.1")
+        first = Request("GET", "/"); setip!(first, ip"198.51.100.1")
         @test w(first).status == 200                          # fills the only slot
-        late = HTTP.Request("GET", "/"); setip!(late, newcomer)
+        late = Request("GET", "/"); setip!(late, newcomer)
         out, _ = f421_run(() -> w(late))
         @test (strategy, out isa ErrorException, calls[]) == (strategy, true, 1)
     end
@@ -957,7 +957,7 @@ end
         with_ip = handle -> (req -> (setip!(req, f421_ip); handle(req)))
         below = handle -> f421_counting(calls, _ -> error("middleware below the limiter"))
         rl = RateLimiter(; strategy, auto_extract_ip=false, fail_open)
-        r, msgs = f421_run(() -> internalrequest(app, HTTP.Request("GET", "/ok");
+        r, msgs = f421_run(() -> internalrequest(app, Request("GET", "/ok");
                                                  middleware = [with_ip, rl, below]))
         @test (strategy, fail_open, r.status, calls[], f421_limiter_logged(msgs)) ==
               (strategy, fail_open, 500, 1, false)
@@ -973,34 +973,52 @@ end
         urlpatterns(app, "", path("/boom", () -> (Threads.atomic_add!(calls, 1); error("route boom"))))
         with_ip = handle -> (req -> (setip!(req, f421_ip); handle(req)))
         rl = RateLimiter(; strategy, auto_extract_ip=false, fail_open)
-        out, msgs = f421_run(() -> internalrequest(app, HTTP.Request("GET", "/boom");
+        out, msgs = f421_run(() -> internalrequest(app, Request("GET", "/boom");
                                                    middleware = [with_ip, rl], catch_errors = false))
         @test (strategy, fail_open, out isa ErrorException && out.msg == "route boom",
                calls[], f421_limiter_logged(msgs)) == (strategy, fail_open, true, 1, false)
     end
 end
 
-# A failure from INSIDE `decide`, i.e. inside the limiter's own `try`. These two tests used to store
-# a value of a test-owned type as the request's `:ip`, which `getip` refused (#1001); since #1049
-# step 5a that slot is a typed field and cannot hold one. A request over a test-owned body type
-# throws instead, the first time `decide` reads its target; the body type is test-owned, so the
-# `getproperty` method is not piracy.
-struct F421Body <: HTTP.AbstractBody end
-const F421_THROW = Ref{Any}(nothing)
-function Base.getproperty(r::HTTP.Request{F421Body}, f::Symbol)
-    if f === :target && F421_THROW[] !== nothing
-        e = F421_THROW[]
-        F421_THROW[] = nothing
-        throw(e)
+# A failure from INSIDE `decide`, i.e. inside the limiter's own `try`. These tests used to store a
+# value of a test-owned type as the request's `:ip` (#1001), then (#1049 step 5a) send a request
+# over a test-owned body type whose `target` read threw; since #1049 step 5b the request is one
+# concrete Nitro type, and neither can be built. The failure now comes from where `decide` really
+# waits: the test holds every lock stripe of the limiter, and throws `e` into the request's task
+# while it waits on one, inside `decide`. The stripes are closure-local, so they are found through
+# the middleware's captured values (test-only).
+const _RL = Nitro.Core.RateLimiterMiddleware
+function f421_stripes(f, depth = 0)
+    depth > 4 && return nothing
+    for name in fieldnames(typeof(f))
+        isdefined(f, name) || continue
+        v = getfield(f, name)
+        v isa Vector{<:_RL._Stripe} && return v
+        (v isa Function && !(v isa Core.Builtin)) || continue
+        found = f421_stripes(v, depth + 1)
+        found === nothing || return found
     end
-    return getfield(r, f)
+    return nothing
 end
-function f421_throwing_request(e)
-    r = HTTP._request_nocopy("GET", "/", HTTP.Headers(), HTTP.Headers(), F421Body(), nothing,
-                             Int64(0), UInt8(1), UInt8(1), false, HTTP.RequestContext())
-    setip!(r, f421_ip)
-    F421_THROW[] = e
-    return r
+# `w(r)`'s outcome, its returned value or what it threw, with `e` thrown inside `decide`.
+function f421_fault_in_decide(w, e)
+    stripes = f421_stripes(w)
+    stripes === nothing && error("f421: no lock stripes found in the limiter's closures")
+    foreach(st -> lock(st.lock), stripes)
+    task = Threads.@spawn w(f421_req())
+    waited = timedwait(() -> any(st -> !isempty(st.lock.cond_wait.waitq), stripes), 30.0)
+    try
+        waited === :ok || error("f421: the request never waited on a stripe")
+        schedule(task, e; error = true)
+    finally
+        foreach(st -> unlock(st.lock), stripes)
+    end
+    try
+        return fetch(task)
+    catch err
+        err isa TaskFailedException && throw(err.task.exception)
+        rethrow()
+    end
 end
 
 @testset "Rate limiter: an interrupt inside the limiter propagates, never a 503 (unpatched)" begin
@@ -1010,9 +1028,8 @@ end
     for strategy in (:fixed_window, :sliding_window), fail_open in (true, false)
         calls = Threads.Atomic{Int}(0)
         w = RateLimiter(; strategy, auto_extract_ip=false, fail_open).middleware(
-            f421_counting(calls, _ -> HTTP.Response(200, "ok")))
-        r = f421_throwing_request(InterruptException())
-        out, msgs = f421_run(() -> w(r))
+            f421_counting(calls, _ -> Response(200, "ok")))
+        out, msgs = f421_run(() -> f421_fault_in_decide(w, InterruptException()))
         @test (strategy, fail_open, out isa InterruptException, calls[], f421_limiter_logged(msgs)) ==
               (strategy, fail_open, true, 0, false)
     end
@@ -1024,9 +1041,8 @@ end
     for strategy in (:fixed_window, :sliding_window), fail_open in (true, false)
         calls = Threads.Atomic{Int}(0)
         w = RateLimiter(; strategy, auto_extract_ip=false, fail_open).middleware(
-            f421_counting(calls, _ -> HTTP.Response(200, "ok")))
-        bad = f421_throwing_request(ErrorException("limiter boom"))
-        out, msgs = f421_run(() -> w(bad))
+            f421_counting(calls, _ -> Response(200, "ok")))
+        out, msgs = f421_run(() -> f421_fault_in_decide(w, ErrorException("limiter boom")))
         expected = fail_open ? (200, 1) : (503, 0)
         @test (strategy, fail_open, out.status, calls[], f421_limiter_logged(msgs)) ==
               (strategy, fail_open, expected..., true)
@@ -1043,34 +1059,34 @@ f560_names(r) = [lowercase(h.first) for h in r.headers]
 @testset "Rate limiter: an admitted response carries no Retry-After (#560)" begin
     for strategy in (:fixed_window, :sliding_window)
         w = RateLimiter(; strategy, auto_extract_ip=false, rate_limit=2, window=Minute(1)).middleware(
-            _ -> HTTP.Response(200, H560, "ok"))
+            _ -> Response(200, H560, "ok"))
         ok = w(f421_req())
-        @test (strategy, ok.status, HTTP.hasheader(ok, "Retry-After")) == (strategy, 200, false)
-        @test HTTP.header(ok, "X-RateLimit-Limit") == "2"
-        @test HTTP.header(ok, "X-RateLimit-Remaining") == "1"
-        @test 0 <= parse(Int, HTTP.header(ok, "X-RateLimit-Reset")) <= 60
+        @test (strategy, ok.status, Nitro.hasheader(ok, "Retry-After")) == (strategy, 200, false)
+        @test Nitro.header(ok, "X-RateLimit-Limit") == "2"
+        @test Nitro.header(ok, "X-RateLimit-Remaining") == "1"
+        @test 0 <= parse(Int, Nitro.header(ok, "X-RateLimit-Reset")) <= 60
         # Each header once, after the handler's own.
         @test f560_names(ok) == ["content-type", "content-length", "date", "server", "vary",
                                  "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset"]
         w(f421_req())
         refused = w(f421_req())
         @test (strategy, refused.status) == (strategy, 429)
-        @test 1 <= parse(Int, HTTP.header(refused, "Retry-After")) <= 60
-        @test HTTP.header(refused, "Retry-After") == HTTP.header(refused, "X-RateLimit-Reset")
-        @test HTTP.header(refused, "X-RateLimit-Remaining") == "0"
+        @test 1 <= parse(Int, Nitro.header(refused, "Retry-After")) <= 60
+        @test Nitro.header(refused, "Retry-After") == Nitro.header(refused, "X-RateLimit-Reset")
+        @test Nitro.header(refused, "X-RateLimit-Remaining") == "0"
         @test count(==("retry-after"), f560_names(refused)) == 1
     end
 end
 
 @testset "Rate limiter: an inner layer's rate headers are kept, not duplicated (#560)" begin
-    inner = HTTP.Response(503, ["x-ratelimit-limit" => "7", "Retry-After" => "9"], "busy")
+    inner = Response(503, ["x-ratelimit-limit" => "7", "Retry-After" => "9"], "busy")
     w = RateLimiter(; auto_extract_ip=false, rate_limit=100).middleware(_ -> inner)
     r = w(f421_req())
-    @test HTTP.header(r, "X-RateLimit-Limit") == "7"
-    @test HTTP.header(r, "Retry-After") == "9"
+    @test Nitro.header(r, "X-RateLimit-Limit") == "7"
+    @test Nitro.header(r, "Retry-After") == "9"
     @test count(==("x-ratelimit-limit"), f560_names(r)) == 1
     @test count(==("retry-after"), f560_names(r)) == 1
-    @test HTTP.header(r, "X-RateLimit-Remaining") == "99"
+    @test Nitro.header(r, "X-RateLimit-Remaining") == "99"
     # The shared response the handler returned is untouched.
     @test f560_names(inner) == ["x-ratelimit-limit", "retry-after"]
 end
@@ -1080,9 +1096,9 @@ end
     # Three `string(Int)` values and the vector's growth are the floor: 7 at -O2. It was ~290 on
     # this 5-header response while each name compare went through `lowercase` (#542). The
     # positive control is that fold, once per header, for a single name.
-    fresh = [HTTP.Response(200, copy(H560), "ok") for _ in 1:22]
+    fresh = [Response(200, copy(H560), "ok") for _ in 1:22]
     i = Ref(0)
-    @testset let r = HTTP.Response(200, copy(H560), "ok"),
+    @testset let r = Response(200, copy(H560), "ok"),
                  added = allocs(() -> srh!(fresh[i[] += 1], 100, 99, 60)),
                  lowercasing = allocs(() -> count(h -> lowercase(h.first) == "retry-after", r.headers))
         @test added.count <= 12
@@ -1117,8 +1133,8 @@ using Nitro.Core.Middleware.RateLimiterMiddleware: BucketKey, _Stripe, _sweep_ex
 stripes_of(lf) = getfield(getfield(lf.middleware, :decide), :stripes)
 buckets(lf) = sum(s -> lock(() -> length(s.store), s.lock), stripes_of(lf))
 
-ok_handler = _ -> HTTP.Response(200, "ok")
-req_from(ip) = (r = HTTP.Request("GET", "/login"); setip!(r, ip); r)
+ok_handler = _ -> Response(200, "ok")
+req_from(ip) = (r = Request("GET", "/login"); setip!(r, ip); r)
 
 @testset "the sweep reaps a bucket once its window has ended, never before" begin
     # This pins the boundary, not the wiring: the comparison must be the request path's own

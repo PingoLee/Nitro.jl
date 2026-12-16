@@ -136,19 +136,18 @@ Handlers import the alias and use `appM.Product.objects` for queries:
 # src/Handlers/ProductHandlers.jl
 module ProductHandlers
 
-using HTTP
 using Nitro
 using PormG
 import ..appM   # the alias defined in MyApp.jl
 
 export list_products, get_product
 
-function list_products(req::HTTP.Request)
+function list_products(req::Request)
     query = appM.Product.objects
     return Res.json(list(query))
 end
 
-function get_product(req::HTTP.Request, id::Int)
+function get_product(req::Request, id::Int)
     query = appM.Product.objects
     query.filter("id" => id)
     result = list(query)
@@ -169,16 +168,15 @@ Handler functions live in plain Julia modules — one file per domain area.
 # src/Handlers/MathHandlers.jl
 module MathHandlers
 
-using HTTP
 using Nitro
 
 export multiply, divide
 
-function multiply(req::HTTP.Request, a::Float64, b::Float64)
+function multiply(req::Request, a::Float64, b::Float64)
     return Res.json(a * b)
 end
 
-function divide(req::HTTP.Request, a::Float64, b::Float64)
+function divide(req::Request, a::Float64, b::Float64)
     a == 0 && return Res.json(Dict("error" => "divisor cannot be zero"); status=400)
     return Res.json(a / b)
 end
@@ -549,14 +547,13 @@ Use `internalrequest` to call one of your own endpoints from within another
 handler — for example, to reuse validation logic or chain computations:
 
 ```julia
-using HTTP
 import ..app   # the handle src/MyApp.jl defines before it includes the handlers
 
-function process_and_fetch(req::HTTP.Request, id::Int)
+function process_and_fetch(req::Request, id::Int)
     # call another endpoint inside the same server. `/api/products` sits behind the `api`
     # group's BearerAuth above, which still runs, so pass the caller's credentials along.
-    inner = internalrequest(app, HTTP.Request("GET", "/api/products/$id",
-                                              ["Authorization" => HTTP.header(req, "Authorization", "")]))
+    inner = internalrequest(app, Request("GET", "/api/products/$id",
+                                              ["Authorization" => Nitro.header(req, "Authorization", "")]))
     data  = JSON3.read(inner.body)
     # ... further processing
     return Res.json(data)

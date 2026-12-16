@@ -35,7 +35,7 @@ serve(middleware=[RateLimiter(strategy=:sliding_window, rate_limit=3, window=Min
     # First request: verify headers and remaining countdown start
     r = HTTP.get("$localhost/ok")
     @test r.status == 200
-    @test text(r) == "ok"
+    @test text(from_http(r)) == "ok"
     @test HTTP.header(r, "X-RateLimit-Limit") == "3"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "2"
     @test parse(Int, HTTP.header(r, "X-RateLimit-Reset")) > 0
@@ -103,7 +103,7 @@ serve(port=port, host=HOST, async=true, show_errors=false, show_banner=false, ac
     # First request: verify headers
     r = HTTP.get("$localhost/limited/greet")
     @test r.status == 200
-    @test text(r) == "hello"
+    @test text(from_http(r)) == "hello"
     @test HTTP.header(r, "X-RateLimit-Limit") == "3"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "2"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -133,7 +133,7 @@ end
     # "Sliding Window Recovery" testset above, which covers the global-middleware case.
     r = HTTP.get("$localhost/limited/goodbye")
     @test r.status == 200
-    @test text(r) == "goodbye"
+    @test text(from_http(r)) == "goodbye"
     @test HTTP.header(r, "X-RateLimit-Limit") == "1"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "0"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -176,7 +176,7 @@ serve(middleware=[RateLimiter(strategy=:sliding_window, rate_limit=3, window=Sec
     # First request to /limited should succeed with headers
     r = HTTP.get("$localhost/limited")
     @test r.status == 200
-    @test text(r) == "limited"
+    @test text(from_http(r)) == "limited"
     @test HTTP.header(r, "X-RateLimit-Limit") == "3"
     @test HTTP.header(r, "X-RateLimit-Remaining") == "2"
     reset_time = parse(Int, HTTP.header(r, "X-RateLimit-Reset"))
@@ -202,7 +202,7 @@ serve(middleware=[RateLimiter(strategy=:sliding_window, rate_limit=3, window=Sec
     # Exempt path should succeed and have no rate limit headers
     r = HTTP.get("$localhost/exempt")
     @test r.status == 200
-    @test text(r) == "exempt"
+    @test text(from_http(r)) == "exempt"
     @test !HTTP.hasheader(r, "X-RateLimit-Limit")
     @test !HTTP.hasheader(r, "X-RateLimit-Remaining")
     @test !HTTP.hasheader(r, "X-RateLimit-Reset")
@@ -227,7 +227,7 @@ serve(middleware=[RateLimiter(strategy=:sliding_window, rate_limit=3, window=Sec
     for i in 1:3
         r = HTTP.get("$localhost/limited")
         @test r.status == 200
-        @test text(r) == "limited"
+        @test text(from_http(r)) == "limited"
         @test HTTP.header(r, "X-RateLimit-Limit") == "3"
         @test HTTP.header(r, "X-RateLimit-Remaining") == string(3 - i)
     end
@@ -244,7 +244,7 @@ serve(middleware=[RateLimiter(strategy=:sliding_window, rate_limit=3, window=Sec
     for path in ["/exempt1", "/exempt2"]
         r = HTTP.get("$localhost$path")
         @test r.status == 200
-        @test text(r) == split(path, "/")[2]  # "exempt1" or "exempt2"
+        @test text(from_http(r)) == split(path, "/")[2]  # "exempt1" or "exempt2"
         @test !HTTP.hasheader(r, "X-RateLimit-Limit")
         @test !HTTP.hasheader(r, "X-RateLimit-Remaining")
         @test !HTTP.hasheader(r, "X-RateLimit-Reset")
@@ -297,14 +297,14 @@ const N     = 8            # concurrent requests (must be < rate_limit, or the s
                            # is rejected with 429 and never reaches the sleep)
 
 make_request(ip) = begin
-    r = HTTP.Request("GET", "/")
+    r = Request("GET", "/")
     setip!(r, ip)
     return r
 end
 
 # ── 1. Concurrency: N slow requests must overlap, not serialize ────────────────
 @testset "Handler runs outside store_lock" begin
-    slow = req -> (sleep(DELAY); HTTP.Response(200, "ok"))
+    slow = req -> (sleep(DELAY); Response(200, "ok"))
     wrapped = RateLimiter(strategy=:sliding_window, rate_limit=100,
                           window=Minute(1), auto_extract_ip=false).middleware(slow)
     ip = IPv4("10.0.0.1")
@@ -314,7 +314,7 @@ end
     # otherwise exceed the budget below.
     @test wrapped(make_request(ip)).status == 200
 
-    responses = Vector{HTTP.Response}(undef, N)
+    responses = Vector{Response}(undef, N)
     elapsed = @elapsed begin
         # `@async`, not `Threads.@spawn`: half of the CI legs run the suite on one
         # thread, and `sleep` yields, so this exercises the lock
@@ -336,14 +336,14 @@ end
     limit = 100
     wrapped = RateLimiter(strategy=:sliding_window, rate_limit=limit,
                           window=Minute(1), auto_extract_ip=false).middleware(
-        req -> (yield(); HTTP.Response(200, "ok")))
+        req -> (yield(); Response(200, "ok")))
     ip = IPv4("10.0.0.2")
 
     remaining = Vector{Int}(undef, N)
     @sync for i in 1:N
         @async begin
             r = wrapped(make_request(ip))
-            remaining[i] = parse(Int, HTTP.header(r, "X-RateLimit-Remaining"))
+            remaining[i] = parse(Int, Nitro.header(r, "X-RateLimit-Remaining"))
         end
     end
 
@@ -358,7 +358,7 @@ end
     limit = 50
     wrapped = RateLimiter(strategy=:sliding_window, rate_limit=limit,
                           window=Minute(1), auto_extract_ip=false).middleware(
-        req -> (yield(); HTTP.Response(200, "ok")))
+        req -> (yield(); Response(200, "ok")))
     ip = IPv4("10.0.0.3")
 
     statuses = Vector{Int}(undef, 2 * limit)
@@ -375,14 +375,14 @@ end
     limit = 2
     wrapped = RateLimiter(strategy=:sliding_window, rate_limit=limit,
                           window=Minute(1), auto_extract_ip=false).middleware(
-        req -> (sleep(DELAY); HTTP.Response(200, "ok")))
+        req -> (sleep(DELAY); Response(200, "ok")))
 
     # Warm both the admit and reject paths on a throwaway limiter with a fast handler.
     # Closure specializations are shared across instances, so this JITs everything the
     # timed section below needs without spending the real limiter's quota — and keeps
     # this testset independent of whether testset 3 ran first.
     warmup = RateLimiter(strategy=:sliding_window, rate_limit=1, window=Minute(1),
-                         auto_extract_ip=false).middleware(req -> HTTP.Response(200, "ok"))
+                         auto_extract_ip=false).middleware(req -> Response(200, "ok"))
     @test warmup(make_request(IPv4("10.0.0.4"))).status == 200
     @test warmup(make_request(IPv4("10.0.0.4"))).status == 429
 
@@ -399,7 +399,7 @@ end
     elapsed = @elapsed (rejected = wrapped(make_request(ip)))
 
     @test rejected.status == 429
-    @test HTTP.header(rejected, "X-RateLimit-Remaining") == "0"
+    @test Nitro.header(rejected, "X-RateLimit-Remaining") == "0"
     @test elapsed < DELAY / 2
 
     # Drain the in-flight requests so the testset doesn't leak running tasks.
@@ -474,8 +474,8 @@ end
     limit = 1
     wrapped = RateLimiter(strategy=:sliding_window, rate_limit=limit, window=Minute(1),
                           max_clients=128, auto_extract_ip=false).middleware(
-        _ -> HTTP.Response(200, "ok"))
-    req_from(ip) = (r = HTTP.Request("GET", "/"); setip!(r, ip); r)
+        _ -> Response(200, "ok"))
+    req_from(ip) = (r = Request("GET", "/"); setip!(r, ip); r)
 
     # A victim on stripe 1 spends its single request.
     victim = by_stripe[1][1]

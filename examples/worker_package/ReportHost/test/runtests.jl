@@ -1,4 +1,4 @@
-using Test, HTTP, Nitro, ReportKit, ReportHost
+using Test, Nitro, ReportKit, ReportHost
 using Nitro.Workers: InMemoryWorkerStore, uninstall!
 
 @testset "ReportHost" begin
@@ -9,14 +9,14 @@ using Nitro.Workers: InMemoryWorkerStore, uninstall!
     tokens = [SecretString("alice-token") => "alice", SecretString("bob-token") => "bob"]
     urlpatterns(app, "", ReportHost.urls(app, tokens))
 
-    submit(headers) = internalrequest(app, HTTP.Request("POST", "/api/reports",
+    submit(headers) = internalrequest(app, Request("POST", "/api/reports",
         ["Content-Type" => "application/json", headers...], """{"title": "totals", "rows": 10}"""))
-    status(id, headers) = internalrequest(app, HTTP.Request("GET", "/api/reports/$id", headers))
+    status(id, headers) = internalrequest(app, Request("GET", "/api/reports/$id", headers))
     alice = ["Authorization" => "Bearer alice-token"]
     bob = ["Authorization" => "Bearer bob-token"]
 
     try
-        @test internalrequest(app, HTTP.Request("GET", "/health")).status == 200
+        @test internalrequest(app, Request("GET", "/health")).status == 200
         @test submit([]).status == 401                                          # no token
         @test submit(["Authorization" => "Bearer wrong"]).status == 401
 

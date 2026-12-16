@@ -1,4 +1,6 @@
 module CORSMiddleware
+using ...Messages: Headers, Response
+using ...Types: Request
 
 using HTTP
 import ...Messages
@@ -9,7 +11,7 @@ export Cors
 
 # Returns the request path with any query string stripped, e.g.
 # "/api/import?x=1" -> "/api/import".
-function _request_path(req::HTTP.Request)
+function _request_path(req::Request)
     target = req.target
     q = findfirst('?', target)
     return isnothing(q) ? target : target[1:prevind(target, q)]
@@ -152,10 +154,10 @@ function Cors(;
         end
 
         return function(handle::Function)
-            return function(req::HTTP.Request)
+            return function(req::Request)
                 applies(_request_path(req)) || return handle(req)
                 if req.method == "OPTIONS"
-                    return HTTP.Response(200, frozen_headers)
+                    return Response(200, frozen_headers)
                 end
                 # Return a fresh response with the CORS headers added — never mutate the
                 # handler's response in place, which may be a shared/`const` object.
@@ -168,7 +170,7 @@ function Cors(;
     # only when it is in the allow-list; otherwise omit Allow-Origin so the
     # browser blocks the response cleanly.
     return function(handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             applies(_request_path(req)) || return handle(req)
             request_origin = Messages.header(req, "Origin", "")
             headers = copy(static_headers)
@@ -180,7 +182,7 @@ function Cors(;
             push!(headers, "Vary" => "Origin")
 
             if req.method == "OPTIONS"
-                return HTTP.Response(200, headers)
+                return Response(200, headers)
             end
             # Fresh response with CORS headers added; `headers` carries this request's
             # echoed Origin, so mutating a shared response in place would leak it to others.
@@ -191,10 +193,10 @@ end
 
 # The inner layer's result with `headers` added. Only a response has headers: anything else (a raw
 # handler value under `serialize = false`) passes through untouched, as `SecurityHeaders` passes it.
-# At the response's concrete body type (`Types.with_response`), so the rebuild is a static call.
+# `Response` is one concrete type (#1049 step 5b), so the rebuild is a static call.
 function _with_cors_headers(resp, headers::Vector{Pair{String,String}})
-    resp isa HTTP.Response || return resp
-    return Types.with_response(add_response_headers, resp, headers)
+    resp isa Response || return resp
+    return add_response_headers(resp, headers)
 end
 
 end

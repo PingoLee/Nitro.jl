@@ -1,4 +1,5 @@
 module AppContext
+using ..Messages: Response
 import Base: @kwdef, wait, close, isopen
 import Base.Threads: ReentrantLock
 using HTTP
@@ -285,7 +286,7 @@ end
 end
 
 """
-    App(; mod = nothing, not_found = HTTP.Response(404), method_not_allowed = HTTP.Response(405),
+    App(; mod = nothing, not_found = Response(404), method_not_allowed = Response(405),
         claims_unauthorized = <401 Unauthorized>, claims_denied = <403 Forbidden>) -> App
 
 A Nitro application: its own router, middleware, cookie config, lifecycle hooks and app
@@ -312,16 +313,16 @@ otherwise have to mutate that global.
   can be correct, because a `@__MODULE__` *default* would expand where `App` is defined (inside
   Nitro) rather than where it is called. Only `revise` reads this; leaving it `nothing` is fine
   for everything else and `serve` says so if you ask for `revise` without it.
-- `not_found = HTTP.Response(404)`: the response to a request no route matches, static mounts
+- `not_found = Response(404)`: the response to a request no route matches, static mounts
   and a path outside `serve(prefix = …)` included.
-- `method_not_allowed = HTTP.Response(405)`: the response to a request whose path is served under
+- `method_not_allowed = Response(405)`: the response to a request whose path is served under
   other methods only. Nitro adds an `Allow` header listing those methods unless the response
   already carries one.
 
   Both are **fixed values**, shared by every request they answer, and never changed: `Allow`
   goes on a new response, and the server never writes to a response it sends. Each send reads
   the same body, so it must be one that can be sent any number
-  of times: **no body** (`HTTP.Response(404)`), a **`String`** or a
+  of times: **no body** (`Response(404)`), a **`String`** or a
   **`Vector{UInt8}`**, which is what `Res.json(…; status = 404)` and `Res.send(…; status = 404)`
   build. Another string or byte vector (a `SubString`, a `view`) is copied into one of those. A
   `Vector{UInt8}` body is kept as given, so do not resize or overwrite it afterwards.
@@ -334,7 +335,7 @@ otherwise have to mutate that global.
   any middleware passed to `serve`, a router or a route runs.
 - `claims_unauthorized`, `claims_denied`: the denial factories of every
   [`Claims`](@ref Nitro.Core.Extractors.Claims) parameter in this app, each a function
-  `(req, reason) -> HTTP.Response`, the signature `BearerAuth`'s `unauthorized` and the guards'
+  `(req, reason) -> Response`, the signature `BearerAuth`'s `unauthorized` and the guards'
   `denied` take. `claims_unauthorized` answers a request with no token principal (reason
   `:missing_credentials`), `claims_denied` one whose claims do not bind to the struct or fail its
   `validate` (reason `:forbidden`). By default they answer `401` and a `403` that names the claim
@@ -356,8 +357,8 @@ removed.
     # Only the three resendable body types (`Types.MissResponse`); the constructor below converts
     # or refuses anything else. Shared by every miss; the loop's write never mutates what it sends
     # (`_h1_send!`, nitro-core §4; #628 was the copy HTTP.jl's server needed).
-    not_found          :: MissResponse = HTTP.Response(404)
-    method_not_allowed :: MissResponse = HTTP.Response(405)
+    not_found          :: MissResponse = Response(404)
+    method_not_allowed :: MissResponse = Response(405)
     # The app-wide denial factories of every `Claims{T}` parameter (#988). Read once, when a route
     # is registered, and overridden per route by `path(…; claims_unauthorized, claims_denied)`.
     # `Function`, like the factory a `Claims` default carried before: it is called only on a

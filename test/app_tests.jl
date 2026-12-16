@@ -36,29 +36,29 @@ serve(app2; port=port2, async=true, show_errors=false, show_banner=false)
 
 try
     @testset "unique apps" begin
-        r = internalrequest(app1, HTTP.Request("GET", "/"))
+        r = internalrequest(app1, Request("GET", "/"))
         @test r.status == 200
         @test text(r) == "welcome to server #1"
 
-        r = internalrequest(app2, HTTP.Request("GET", "/"))
+        r = internalrequest(app2, Request("GET", "/"))
         @test r.status == 200
         @test text(r) == "welcome to server #2"
     end
 
     @testset "add and subtract endpoints" begin
-        r = internalrequest(app1, HTTP.Request("GET", "/subtract/10/5"))
+        r = internalrequest(app1, Request("GET", "/subtract/10/5"))
         @test r.status == 200
         @test json(r)["answer"] == 5
 
-        r = internalrequest(app2, HTTP.Request("GET", "/add/10/5"))
+        r = internalrequest(app2, Request("GET", "/add/10/5"))
         @test r.status == 200
         @test json(r)["answer"] == 15
 
-        r = internalrequest(app1, HTTP.Request("GET", "/subtract/5/10"))
+        r = internalrequest(app1, Request("GET", "/subtract/5/10"))
         @test r.status == 200
         @test json(r)["answer"] == -5
 
-        r = internalrequest(app2, HTTP.Request("GET", "/add/-10/-5"))
+        r = internalrequest(app2, Request("GET", "/add/-10/-5"))
         @test r.status == 200
         @test json(r)["answer"] == -15
     end
@@ -67,8 +67,8 @@ try
         # The instance() version never asserted this, because separate modules made it true
         # by construction. With one loaded Nitro it is a real claim about `App`, so pin it:
         # each app 404s the other's route.
-        @test internalrequest(app1, HTTP.Request("GET", "/add/1/2")).status == 404
-        @test internalrequest(app2, HTTP.Request("GET", "/subtract/1/2")).status == 404
+        @test internalrequest(app1, Request("GET", "/add/1/2")).status == 404
+        @test internalrequest(app2, Request("GET", "/subtract/1/2")).status == 404
     end
 
     @testset "neither app touched the global singleton" begin
@@ -77,8 +77,8 @@ try
         # The runner resets the global app after every item (#755), so this item starts from a
         # fresh one in any order. Before that reset, `original_tests.jl`'s `/add/{a}/{b}` on the
         # global app turned this red under `--shuffle`.
-        @test internalrequest(HTTP.Request("GET", "/subtract/1/2")).status == 404
-        @test internalrequest(HTTP.Request("GET", "/add/1/2")).status == 404
+        @test internalrequest(Request("GET", "/subtract/1/2")).status == 404
+        @test internalrequest(Request("GET", "/add/1/2")).status == 404
     end
 
     @testset "an App does not leak secrets when displayed" begin
@@ -162,19 +162,19 @@ try
         mountdir = mktempdir()
         write(joinpath(mountdir, "index.html"), "<p>app1 only</p>")
         staticfiles(app1, mountdir, "app1-assets")
-        @test internalrequest(app1, HTTP.Request("GET", "/app1-assets/index.html")).status == 200
+        @test internalrequest(app1, Request("GET", "/app1-assets/index.html")).status == 200
         # app2 never mounted it, and neither did the global.
-        @test internalrequest(app2, HTTP.Request("GET", "/app1-assets/index.html")).status == 404
-        @test internalrequest(HTTP.Request("GET", "/app1-assets/index.html")).status == 404
+        @test internalrequest(app2, Request("GET", "/app1-assets/index.html")).status == 404
+        @test internalrequest(Request("GET", "/app1-assets/index.html")).status == 404
 
         dynamicfiles(app2, mountdir, "dyn")
-        @test internalrequest(app2, HTTP.Request("GET", "/dyn/index.html")).status == 200
-        @test internalrequest(app1, HTTP.Request("GET", "/dyn/index.html")).status == 404
+        @test internalrequest(app2, Request("GET", "/dyn/index.html")).status == 200
+        @test internalrequest(app1, Request("GET", "/dyn/index.html")).status == 404
 
         spa = mktempdir()
         write(joinpath(spa, "index.html"), "<p>spa</p>")
         spafiles(app2, spa, "spa")
-        @test internalrequest(app2, HTTP.Request("GET", "/spa/index.html")).status == 200
+        @test internalrequest(app2, Request("GET", "/spa/index.html")).status == 200
 
         # `worker_startup` returns LIFECYCLE MIDDLEWARE for the `serve(middleware = [...])`
         # list, and since #322 it installs the app's runtime when it is BUILT: `serve` opens its

@@ -7,9 +7,9 @@
 # go in `extensions(req)`, the role of Rust `http`'s `Extensions` (the reference #1049 chose), keyed
 # by `Symbol` so that `req.context[:k]` moves to `Nitro.extensions(req)[:k]`.
 #
-# Until #1049 step 5b the state is stored under ONE key, `STATE_KEY`, of HTTP.jl's request context;
-# 5b makes it a field of `Nitro.Request`. Nothing in Nitro reads or writes any other key of that
-# context (`test/request_state_tests.jl` greps `src/` and `ext/` for it).
+# Since #1049 step 5b the state is a field of `Nitro.Request`, defined below it: every request is
+# built with one, and nothing in Nitro reads a context `Dict` any more (`test/request_state_tests.jl`
+# greps `src/` and `ext/` for one).
 #
 # The three types the state names below were defined in `Core` (src/core/request.jl and
 # src/core/transport.jl), after this module, and moved here so the fields that hold them are
@@ -43,7 +43,7 @@ _H1Peer(conn::AbstractH1Conn, tcp::Reseau.TCP.Conn) = _H1Peer(conn, tcp, false)
 """
     Nitro.CancelToken
 
-What [`cancel_token`](@ref Nitro.Core.cancel_token) returns: a request's cancellation token.
+What `cancel_token` returns: a request's cancellation token.
 Public so a signature can name it (`parent::Union{Nothing, Nitro.CancelToken}`), not exported, and
 opaque: `cancel_requested` and `cancel_reason` are its whole interface, and its fields are not API.
 
@@ -146,9 +146,8 @@ const _NO_APP_CONTEXT = _NoAppContext()
 
 Everything Nitro keeps about one request (#1049 step 5a): the router's result, the per-request
 caches, the transport's slots, the session's and CSRF's flags, the authenticated identity, and the
-application's own values (`extensions`). One allocation per request, made where the request is
-built (`_transport_request`; `internalrequest` for a request the caller built), and created on
-first use for any other request.
+application's own values (`extensions`). One allocation per request, made with the request: it is
+the request's `state` field (#1049 step 5b).
 
 Internal. An application reads and writes it through the accessors (`getuser`/`setuser!`,
 `getsession`/`setsession!`, `getsessionid`, `keep_session!`, `getcsrftoken`, `getip`/`setip!`,
@@ -237,29 +236,86 @@ end
 Base.show(io::IO, ::RequestState) = print(io, "RequestState(…)")
 
 """
-    STATE_KEY
+    Nitro.Request
+    Request(method, target, headers = [], body = UInt8[]; host = nothing, trailers = nothing,
+            proto_major = 1, proto_minor = 1, close = false)
+    Request(method, target; headers = [], body = UInt8[], …)
 
-The one key of HTTP.jl's request context Nitro writes (#1049 step 5a): its value is the request's
-`RequestState`. Internal; step 5b makes the state a field of `Nitro.Request` and drops it.
+An HTTP request: what a handler and a middleware receive. One concrete type (#1049 step 5b), in
+place of HTTP.jl's `Request{B}`:
+
+- `method`, `target`: the request line, as sent;
+- `headers`: a `Headers`; read them with `Nitro.header(req, name)`;
+- `trailers`: a chunked body's trailers, or `nothing`;
+- `body`: the body's bytes, read whole under `serve(max_body_bytes = …)`. An empty body is one shared
+  empty vector. **Read it, never mutate it**, and note that `String(req.body)` takes the vector and
+  empties it (Julia's `String(::Vector{UInt8})`): read text with `text(req)` or
+  `String(copy(req.body))`;
+- `host`, `proto_major`, `proto_minor`, `close`: the authority, the HTTP version, and whether the
+  connection closes after this request;
+- `state`: what Nitro keeps about the request (a `RequestState`). Internal: read it through the
+  accessors (`getparams`, `getsession`, `getuser`, …), and keep the application's own values in
+  `Nitro.extensions(req)`.
+
+The constructor is for tests and for `internalrequest`; the server builds every request it serves
+itself. `headers` is copied (`Headers(items)`), and a `String` body is copied into bytes.
 """
-const STATE_KEY = :__nitro_state
-
-# The request's state, created on first use for a request Nitro did not build (a test's, or an
-# application's own `HTTP.Request`). `getfield`, not `req.context`: HTTP.jl's property accessor
-# creates the metadata `Dict` on first touch, and `RequestContext`'s `get` returns early when
-# there is none.
-@inline function _state(req::HTTP.Request)::RequestState
-    ctx = getfield(req, :context)
-    s = get(ctx, STATE_KEY, nothing)
-    s isa RequestState && return s
-    return _new_state!(ctx)
+mutable struct Request <: Messages.AbstractRequest
+    method      :: String
+    target      :: String
+    headers     :: Headers
+    trailers    :: Union{Nothing, Headers}
+    body        :: Vector{UInt8}
+    host        :: Union{Nothing, String}
+    proto_major :: UInt8
+    proto_minor :: UInt8
+    close       :: Bool
+    state       :: RequestState
 end
 
-@noinline function _new_state!(ctx::HTTP.RequestContext)::RequestState
-    s = RequestState()
-    ctx[STATE_KEY] = s
-    return s
+# The body of every request that has none. Shared: nothing writes to a request's body.
+const EMPTY_BODY = UInt8[]
+
+_request_body(::Nothing)::Vector{UInt8} = EMPTY_BODY
+_request_body(body::Vector{UInt8})::Vector{UInt8} = isempty(body) ? EMPTY_BODY : body
+_request_body(body::AbstractVector{UInt8})::Vector{UInt8} = isempty(body) ? EMPTY_BODY : Vector{UInt8}(body)
+_request_body(body::AbstractString)::Vector{UInt8} =
+    isempty(body) ? EMPTY_BODY : Vector{UInt8}(codeunits(String(body)))
+_request_body(body) = throw(ArgumentError(
+    "a Nitro.Request body must be a String, a byte vector or `nothing`; got a $(typeof(body))"))
+
+_request_trailers(::Nothing) = nothing
+_request_trailers(t) = (h = copy(Messages.mkheaders(t)); isempty(h) ? nothing : h)
+
+function _make_request(method::AbstractString, target::AbstractString, headers, body;
+                       host::Union{Nothing, AbstractString} = nothing, trailers = nothing,
+                       proto_major::Integer = 1, proto_minor::Integer = 1, close::Bool = false)
+    isempty(method) && throw(ArgumentError("method must not be empty"))
+    isempty(target) && throw(ArgumentError("target must not be empty"))
+    (0 <= proto_major <= typemax(UInt8)) || throw(ArgumentError("proto_major must fit in UInt8"))
+    (0 <= proto_minor <= typemax(UInt8)) || throw(ArgumentError("proto_minor must fit in UInt8"))
+    return Request(String(method), String(target), copy(Messages.mkheaders(headers)),
+                   _request_trailers(trailers), _request_body(body),
+                   host === nothing ? nothing : String(host), UInt8(proto_major),
+                   UInt8(proto_minor), close, RequestState())
 end
+
+Request(method::AbstractString, target::AbstractString, headers, body = nothing; kwargs...) =
+    _make_request(method, target, headers, body; kwargs...)
+Request(method::AbstractString, target::AbstractString; headers = nothing, body = nothing, kwargs...) =
+    _make_request(method, target, headers, body; kwargs...)
+
+# A request's headers can carry a cookie or a bearer token, and its body the client's data: show
+# the request line and the shape, never a value (the rule `App`'s and `CancelToken`'s `show` follow).
+function Base.show(io::IO, req::Request)
+    print(io, "Nitro.Request(\"", req.method, " ", req.target, "\", ", length(req.headers),
+          " headers, ", length(req.body), " body bytes)")
+end
+
+Messages._request_type() = Request
+
+# The request's state. A field since #1049 step 5b: every request is built with one.
+@inline _state(req::Request)::RequestState = req.state
 
 """
     Nitro.extensions(req) -> Dict{Symbol, Any}
@@ -283,7 +339,7 @@ function barrier that keeps the code after it typed (nitro-core §7). Public, no
 `extensions` is too generic a name for every `using Nitro` namespace. It replaces writing to
 `req.context`, which Nitro no longer reads (#1049 step 5a).
 """
-function extensions(req::HTTP.Request)::Dict{Symbol,Any}
+function extensions(req::Request)::Dict{Symbol,Any}
     s = _state(req)
     d = s.ext
     d === nothing || return d

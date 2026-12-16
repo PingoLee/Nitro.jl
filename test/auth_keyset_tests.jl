@@ -426,8 +426,8 @@ end
     # The request path: the partner's forged admin token is a 401 from the auth layer, and
     # never reaches `role_required` -- nor the handler.
     reached = Ref(false)
-    handler = BearerAuth(validator)(GuardMiddleware(role_required("admin"))(req -> (reached[] = true; HTTP.Response(200))))
-    bearer(token) = HTTP.Request("GET", "/", ["Authorization" => "Bearer $token"])
+    handler = BearerAuth(validator)(GuardMiddleware(role_required("admin"))(req -> (reached[] = true; Response(200))))
+    bearer(token) = Request("GET", "/", ["Authorization" => "Bearer $token"])
     @test handler(bearer(as_partner(Dict("sub" => "p-1", "role" => "admin")))).status == 401
     @test !reached[]
     # A reader token authenticates and is then refused by the guard, as a reader should be.
@@ -535,7 +535,7 @@ end
     urlpatterns(app, "",
         guarded("/plain/import", jwt_validator(registry)),
         guarded("/app-user/import", jwt_validator(registry; user_validator = p -> Dict("uid" => p.id))))
-    call(prefix, token) = internalrequest(app, HTTP.Request("GET", "$prefix/import",
+    call(prefix, token) = internalrequest(app, Request("GET", "$prefix/import",
         token === nothing ? Pair{String,String}[] : ["Authorization" => "Bearer $token"]))
 
     for prefix in ("/plain", "/app-user")

@@ -47,7 +47,7 @@ function frame_ours(data, e, i, r)
     s = Nitro.Res.SSEStream()
     n = write(s, Nitro.SSEEvent(data; kw(e, i, r)...))
     close(s)
-    return n, drain_stream(HTTP.body_read!, s)
+    return n, drain_stream(Nitro.Core.Messages.body_read!, s)
 end
 
 # What a constructor call throws: `(type, message)`, or `nothing` if it builds.
@@ -135,11 +135,11 @@ end
 s = Nitro.Res.SSEStream()
 write(s, Nitro.SSEEvent("pending"))
 close(s)
-@test HTTP.body_closed(s)
+@test Nitro.Core.Messages.body_closed(s)
 buf = Vector{UInt8}(undef, 1024)
-n = HTTP.body_read!(s, buf)
+n = Nitro.Core.Messages.body_read!(s, buf)
 @test String(buf[1:n]) == "data: pending\n\n"
-@test HTTP.body_read!(s, buf) == 0
+@test Nitro.Core.Messages.body_read!(s, buf) == 0
 end
 
 @testitem "SSE: Res.sse's response is HTTP.jl's sse_stream's, with Nitro's header (#1049 step 4)" tags=[:core] setup=[NitroCommon] begin
@@ -156,7 +156,7 @@ try
     # Caller headers apply last and replace a default of the same name.
     custom = Nitro.Res.sse(; status = 201, headers = ["Cache-Control" => "no-store", "X-A" => "1"])
     @test custom.status == 201
-    @test HTTP.header(custom, "Cache-Control") == "no-store" && HTTP.header(custom, "X-A") == "1"
+    @test Nitro.header(custom, "Cache-Control") == "no-store" && Nitro.header(custom, "X-A") == "1"
     close(custom.body)
 finally
     close(ours.body)

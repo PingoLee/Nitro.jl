@@ -24,7 +24,7 @@ import Nitro: App, path, text
 # into a tautology. (That mistake shipped in an earlier draft of this file and hid a total
 # absence of coverage on the HOF write site.) Referencing `tag` in the body gives each
 # factory a distinct closure type and instance.
-mkmw(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(req))))
+mkmw(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
 
 @testset "re-registering a path overwrites, and a held snapshot does not" begin
     mwA, mwB = mkmw("A"), mkmw("B")
@@ -32,13 +32,13 @@ mkmw(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(r
 
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/lww", (req::HTTP.Request) -> Res.send("h"), middleware = [mwA])
+        path("/lww", (req::Request) -> Res.send("h"), middleware = [mwA])
     ])
     held = snapshot(ctx.service.custommiddleware)
     @test held["GET|/lww"][2][1] === mwA
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/lww", (req::HTTP.Request) -> Res.send("h"), middleware = [mwB])
+        path("/lww", (req::Request) -> Res.send("h"), middleware = [mwB])
     ])
 
     @test snapshot(ctx.service.custommiddleware)["GET|/lww"][2][1] === mwB   # LWW took effect
@@ -47,8 +47,8 @@ mkmw(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(r
 
     # Behavioral confirmation, immune to closure-identity subtleties: the request must run
     # through B's middleware, not A's.
-    body = text(Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/lww");
-                                           middleware = [h -> (r::HTTP.Request -> h(r))],
+    body = text(Nitro.Core.internalrequest(ctx, Request("GET", "/lww");
+                                           middleware = [h -> (r::Request -> h(r))],
                                            catch_errors = false))
     @test body == "B|h"
 end
@@ -88,26 +88,26 @@ import Nitro: App, path, text
 # a route's chain is folded once, at registration, and every pipeline runs that one.
 
 const K = 8
-mktag(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(req))))
+mktag(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
 
 factory_calls = Ref(0)
-counting_mw = handler -> (factory_calls[] += 1; req::HTTP.Request -> handler(req))
-global_mw   = handler -> (req::HTTP.Request -> handler(req))
+counting_mw = handler -> (factory_calls[] += 1; req::Request -> handler(req))
+global_mw   = handler -> (req::Request -> handler(req))
 
 ctx = App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/u/$i", (req::HTTP.Request) -> Res.send("h$i"), middleware = [mktag("r$i")])
+    path("/u/$i", (req::Request) -> Res.send("h$i"), middleware = [mktag("r$i")])
     for i in 1:K
 ])
 
 # Sequential on purpose — the point of this item is key→chain mapping and build counts, not
 # concurrency (that is the third item). Both the per-call-pipeline (`internalrequest`) and the
 # built-once (`serve`) shapes.
-results = [text(Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/u/$i");
+results = [text(Nitro.Core.internalrequest(ctx, Request("GET", "/u/$i");
                                            middleware = [global_mw], catch_errors = false))
            for _ in 1:3 for i in 1:K]
 served = Nitro.Core.setupmiddleware(ctx; middleware = [global_mw], catch_errors = false)
-served_results = [text(served(HTTP.Request("GET", "/u/$i"))) for _ in 1:3 for i in 1:K]
+served_results = [text(served(Request("GET", "/u/$i"))) for _ in 1:3 for i in 1:K]
 
 @testset "every request got its own route's chain" begin
     expected = [ "r$i|h$i" for _ in 1:3 for i in 1:K ]
@@ -123,18 +123,18 @@ end
     ctx2 = App()
     factory_calls[] = 0
     Nitro.Core.Routing.urlpatterns(ctx2, "", Nitro.RouteDefinition[
-        path("/counted", (req::HTTP.Request) -> Res.send("ok"), middleware = [counting_mw])
+        path("/counted", (req::Request) -> Res.send("ok"), middleware = [counting_mw])
     ])
     @test factory_calls[] == 1
 
     pipeline = Nitro.Core.setupmiddleware(ctx2; middleware = [global_mw], catch_errors = false)
     for _ in 1:5
-        pipeline(HTTP.Request("GET", "/counted"))
+        pipeline(Request("GET", "/counted"))
     end
     @test factory_calls[] == 1
 
     for _ in 1:5
-        Nitro.Core.internalrequest(ctx2, HTTP.Request("GET", "/counted");
+        Nitro.Core.internalrequest(ctx2, Request("GET", "/counted");
                                    middleware = [global_mw], catch_errors = false)
     end
     @test factory_calls[] == 1
@@ -148,7 +148,7 @@ end
     # failing test.
     ctx3 = App()
     Nitro.Core.Routing.urlpatterns(ctx3, "", Nitro.RouteDefinition[
-        path("/first", (req::HTTP.Request) -> Res.send("h1"), middleware = [mktag("r1")])
+        path("/first", (req::Request) -> Res.send("h1"), middleware = [mktag("r1")])
     ])
     # Route 1 exists BEFORE this call deliberately, and the reason changed with #71: the table
     # being non-empty is no longer what installs `compose` (it is always installed now), but it
@@ -158,11 +158,11 @@ end
     pipeline = Nitro.Core.setupmiddleware(ctx3; middleware = [global_mw], catch_errors = false)
 
     Nitro.Core.Routing.urlpatterns(ctx3, "", Nitro.RouteDefinition[
-        path("/second", (req::HTTP.Request) -> Res.send("h2"), middleware = [mktag("r2")])
+        path("/second", (req::Request) -> Res.send("h2"), middleware = [mktag("r2")])
     ])
 
-    @test text(pipeline(HTTP.Request("GET", "/second"))) == "r2|h2"
-    @test text(pipeline(HTTP.Request("GET", "/first")))  == "r1|h1"
+    @test text(pipeline(Request("GET", "/second"))) == "r2|h2"
+    @test text(pipeline(Request("GET", "/first")))  == "r1|h1"
 end
 end
 
@@ -290,41 +290,41 @@ import Nitro: App, path, text
 # this item fails while the guard in the item above — which composes against a NON-empty table —
 # stays green, along with the rest of this file. Do not merge the two items.
 
-mktag(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(req))))
-plain_global = handler -> (req::HTTP.Request -> handler(req))
+mktag(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
+plain_global = handler -> (req::Request -> handler(req))
 
 @testset "middleware registered after composition runs" begin
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/plain", (req::HTTP.Request) -> Res.send("plain"))
+        path("/plain", (req::Request) -> Res.send("plain"))
     ])
     # Composed while the table is EMPTY — the exact situation #71 is about.
     @test isempty(snapshot(ctx.service.custommiddleware))
     pipeline = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
 
-    @test text(pipeline(HTTP.Request("GET", "/plain"))) == "plain"
+    @test text(pipeline(Request("GET", "/plain"))) == "plain"
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/late", (req::HTTP.Request) -> Res.send("h"), middleware = [mktag("late")])
+        path("/late", (req::Request) -> Res.send("h"), middleware = [mktag("late")])
     ])
 
     # On unpatched main this returns "h" — the middleware never runs.
-    @test text(pipeline(HTTP.Request("GET", "/late"))) == "late|h"
-    @test text(pipeline(HTTP.Request("GET", "/plain"))) == "plain"
+    @test text(pipeline(Request("GET", "/late"))) == "late|h"
+    @test text(pipeline(Request("GET", "/plain"))) == "plain"
 end
 
 @testset "same with global middleware" begin
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/plain", (req::HTTP.Request) -> Res.send("plain"))
+        path("/plain", (req::Request) -> Res.send("plain"))
     ])
     pipeline = Nitro.Core.setupmiddleware(ctx; middleware = [plain_global], catch_errors = false)
-    @test text(pipeline(HTTP.Request("GET", "/plain"))) == "plain"
+    @test text(pipeline(Request("GET", "/plain"))) == "plain"
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/late", (req::HTTP.Request) -> Res.send("h"), middleware = [mktag("late")])
+        path("/late", (req::Request) -> Res.send("h"), middleware = [mktag("late")])
     ])
-    @test text(pipeline(HTTP.Request("GET", "/late"))) == "late|h"
+    @test text(pipeline(Request("GET", "/late"))) == "late|h"
 end
 
 @testset "an explicit middleware=[] does not publish an entry" begin
@@ -334,7 +334,7 @@ end
     # explicit `[]` normalizes to `Function[]`, which is not `nothing`.
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/a", (req::HTTP.Request) -> Res.send("a"), middleware = [])
+        path("/a", (req::Request) -> Res.send("a"), middleware = [])
     ])
     @test isempty(snapshot(ctx.service.custommiddleware))
 
@@ -347,10 +347,10 @@ end
     @test isempty(snapshot(inner.service.custommiddleware))
 
     # ...and real middleware still publishes, through both registrars.
-    real_mw = handler -> (req::HTTP.Request -> handler(req))
+    real_mw = handler -> (req::Request -> handler(req))
     r1 = App()
     Nitro.Core.Routing.urlpatterns(r1, "", Nitro.RouteDefinition[
-        path("/a", (req::HTTP.Request) -> Res.send("a"), middleware = [real_mw])
+        path("/a", (req::Request) -> Res.send("a"), middleware = [real_mw])
     ])
     @test !isempty(snapshot(r1.service.custommiddleware))
 
@@ -368,15 +368,15 @@ end
     # path and asserted nothing. What still tells the two apart is the `RouteResolution` stash:
     # `compose` writes one on every lookup that matches, and the fast path performs none.
     folds = Ref(0)
-    counting_global = handler -> (folds[] += 1; req::HTTP.Request -> handler(req))
+    counting_global = handler -> (folds[] += 1; req::Request -> handler(req))
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/a", (req::HTTP.Request) -> Res.send("a")),
-        path("/b", (req::HTTP.Request) -> Res.send("b")),
+        path("/a", (req::Request) -> Res.send("a")),
+        path("/b", (req::Request) -> Res.send("b")),
     ])
     pipeline = Nitro.Core.setupmiddleware(ctx; middleware = [counting_global], catch_errors = false)
     for _ in 1:3, p in ("/a", "/b")
-        req = HTTP.Request("GET", p)
+        req = Request("GET", p)
         @test text(pipeline(req)) == p[2:end]
         @test !(Nitro.Core._state(req).route_resolution !== nothing)
     end
@@ -406,7 +406,7 @@ import Nitro: App, path, text
 # count — the invariant is that installing `compose` must not change whether global
 # middleware runs.
 
-counting(ref) = handler -> (req::HTTP.Request -> (ref[] += 1; handler(req)))
+counting(ref) = handler -> (req::Request -> (ref[] += 1; handler(req)))
 
 @testset "404 — parity with and without per-route middleware" begin
     hits = Ref(0)
@@ -414,11 +414,11 @@ counting(ref) = handler -> (req::HTTP.Request -> (ref[] += 1; handler(req)))
     # compose IS installed (this ctx has per-route middleware)
     with_mw = App()
     Nitro.Core.Routing.urlpatterns(with_mw, "", Nitro.RouteDefinition[
-        path("/has", (req::HTTP.Request) -> Res.send("ok"),
-             middleware = [h -> (q::HTTP.Request -> h(q))])
+        path("/has", (req::Request) -> Res.send("ok"),
+             middleware = [h -> (q::Request -> h(q))])
     ])
     hits[] = 0
-    r = Nitro.Core.internalrequest(with_mw, HTTP.Request("GET", "/nope");
+    r = Nitro.Core.internalrequest(with_mw, Request("GET", "/nope");
                                    middleware = [counting(hits)], catch_errors = false)
     @test r.status == 404
     @test hits[] == 1          # 0 on unpatched main
@@ -426,10 +426,10 @@ counting(ref) = handler -> (req::HTTP.Request -> (ref[] += 1; handler(req)))
     # control: no per-route middleware anywhere
     without_mw = App()
     Nitro.Core.Routing.urlpatterns(without_mw, "", Nitro.RouteDefinition[
-        path("/has", (req::HTTP.Request) -> Res.send("ok"))
+        path("/has", (req::Request) -> Res.send("ok"))
     ])
     hits[] = 0
-    r2 = Nitro.Core.internalrequest(without_mw, HTTP.Request("GET", "/nope");
+    r2 = Nitro.Core.internalrequest(without_mw, Request("GET", "/nope");
                                     middleware = [counting(hits)], catch_errors = false)
     @test r2.status == 404
     @test hits[] == 1
@@ -442,11 +442,11 @@ end
     hits = Ref(0)
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/only-get", (req::HTTP.Request) -> Res.send("ok"), method = "GET",
-             middleware = [h -> (q::HTTP.Request -> h(q))])
+        path("/only-get", (req::Request) -> Res.send("ok"), method = "GET",
+             middleware = [h -> (q::Request -> h(q))])
     ])
     hits[] = 0
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("POST", "/only-get");
+    r = Nitro.Core.internalrequest(ctx, Request("POST", "/only-get");
                                    middleware = [counting(hits)], catch_errors = false)
     @test r.status == 405
     @test hits[] == 1
@@ -457,13 +457,13 @@ end
     route_folds, route_runs, global_folds = Ref(0), Ref(0), Ref(0)
     keyctx = App()
     Nitro.Core.Routing.urlpatterns(keyctx, "", Nitro.RouteDefinition[
-        path("/only-get", (req::HTTP.Request) -> Res.send("ok"), method = "GET",
-             middleware = [h -> (route_folds[] += 1; q::HTTP.Request -> (route_runs[] += 1; h(q)))])
+        path("/only-get", (req::Request) -> Res.send("ok"), method = "GET",
+             middleware = [h -> (route_folds[] += 1; q::Request -> (route_runs[] += 1; h(q)))])
     ])
     @test route_folds[] == 1
     p = Nitro.Core.setupmiddleware(keyctx; catch_errors = false,
-                                   middleware = [h -> (global_folds[] += 1; q::HTTP.Request -> h(q))])
-    @test p(HTTP.Request("POST", "/only-get")).status == 405
+                                   middleware = [h -> (global_folds[] += 1; q::Request -> h(q))])
+    @test p(Request("POST", "/only-get")).status == 405
     @test route_folds[] == 1
     @test route_runs[] == 0
     @test global_folds[] == 1
@@ -474,11 +474,11 @@ end
     hits = Ref(0)
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/has", (req::HTTP.Request) -> Res.send("ok"),
-             middleware = [h -> (q::HTTP.Request -> h(q))])
+        path("/has", (req::Request) -> Res.send("ok"),
+             middleware = [h -> (q::Request -> h(q))])
     ])
     hits[] = 0
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/has");
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/has");
                                    middleware = [counting(hits)], catch_errors = false)
     @test r.status == 200
     @test text(r) == "ok"
@@ -494,14 +494,14 @@ end
     route_folds, route_runs = Ref(0), Ref(0)
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/has", (req::HTTP.Request) -> Res.send("ok"),
-             middleware = [h -> (route_folds[] += 1; q::HTTP.Request -> (route_runs[] += 1; h(q)))])
+        path("/has", (req::Request) -> Res.send("ok"),
+             middleware = [h -> (route_folds[] += 1; q::Request -> (route_runs[] += 1; h(q)))])
     ])
     @test route_folds[] == 1
     p = Nitro.Core.setupmiddleware(ctx; catch_errors = false,
-                                   middleware = [h -> (q::HTTP.Request -> h(q))])
+                                   middleware = [h -> (q::Request -> h(q))])
     for _ in 1:3
-        req = HTTP.Request("GET", "/nope")
+        req = Request("GET", "/nope")
         @test p(req).status == 404
         @test Nitro.Core._state(req).route_resolution === nothing
     end
@@ -528,7 +528,7 @@ import Nitro: App, path, text
 # the global-middleware one did not cache at all before #255. Since #718 the chain itself is
 # folded at registration; the cache holds the endpoint registration built.
 
-mktag(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(req))))
+mktag(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
 
 @testset "a warmed route picks up middleware registered afterwards" begin
     # This used to observe "warm" through a counting GLOBAL factory, which every chain
@@ -537,26 +537,26 @@ mktag(tag) = handler -> (req::HTTP.Request -> Res.send(tag * "|" * text(handler(
     # The pipeline keeps a global layer so the global-middleware shape stays covered.
     late_folds = Ref(0)
     late = handler -> (late_folds[] += 1; mktag("late")(handler))
-    plain_global = handler -> (req::HTTP.Request -> handler(req))
+    plain_global = handler -> (req::Request -> handler(req))
     ctx = App()
     # Two routes so the table is non-empty from the start: this exercises the CACHE path, not
     # the empty-table fast path covered by the item above.
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/other", (req::HTTP.Request) -> Res.send("o"), middleware = [mktag("other")]),
-        path("/warm",  (req::HTTP.Request) -> Res.send("h")),
+        path("/other", (req::Request) -> Res.send("o"), middleware = [mktag("other")]),
+        path("/warm",  (req::Request) -> Res.send("h")),
     ])
     pipeline = Nitro.Core.setupmiddleware(ctx; middleware = [plain_global], catch_errors = false)
     for _ in 1:2
-        @test text(pipeline(HTTP.Request("GET", "/warm"))) == "h"
+        @test text(pipeline(Request("GET", "/warm"))) == "h"
     end
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/warm", (req::HTTP.Request) -> Res.send("h"), middleware = [late])
+        path("/warm", (req::Request) -> Res.send("h"), middleware = [late])
     ])
 
     # Were the warm bare chain still served, this would be "h".
-    @test text(pipeline(HTTP.Request("GET", "/warm"))) == "late|h"
-    @test text(pipeline(HTTP.Request("GET", "/warm"))) == "late|h"
+    @test text(pipeline(Request("GET", "/warm"))) == "late|h"
+    @test text(pipeline(Request("GET", "/warm"))) == "late|h"
     @test late_folds[] == 1          # folded once, when it was registered (#718)
 end
 
@@ -566,23 +566,23 @@ end
     # route up again; it does not fold any other route's chain again. This pins both: the counts,
     # and that every route still gets its own chain afterwards.
     builds = Ref(0)
-    keep = handler -> (builds[] += 1; req::HTTP.Request -> Res.send("keep|" * text(handler(req))))
+    keep = handler -> (builds[] += 1; req::Request -> Res.send("keep|" * text(handler(req))))
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/keep", (req::HTTP.Request) -> Res.send("k"), middleware = [keep]),
-        path("/drop", (req::HTTP.Request) -> Res.send("d")),
+        path("/keep", (req::Request) -> Res.send("k"), middleware = [keep]),
+        path("/drop", (req::Request) -> Res.send("d")),
     ])
     @test builds[] == 1
     pipeline = Nitro.Core.setupmiddleware(ctx; catch_errors = false)
-    pipeline(HTTP.Request("GET", "/keep")); pipeline(HTTP.Request("GET", "/drop"))
+    pipeline(Request("GET", "/keep")); pipeline(Request("GET", "/drop"))
     @test builds[] == 1
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/drop", (req::HTTP.Request) -> Res.send("d"), middleware = [mktag("new")])
+        path("/drop", (req::Request) -> Res.send("d"), middleware = [mktag("new")])
     ])
-    @test text(pipeline(HTTP.Request("GET", "/keep"))) == "keep|k"
-    @test text(pipeline(HTTP.Request("GET", "/drop"))) == "new|d"
-    pipeline(HTTP.Request("GET", "/keep"))
+    @test text(pipeline(Request("GET", "/keep"))) == "keep|k"
+    @test text(pipeline(Request("GET", "/drop"))) == "new|d"
+    pipeline(Request("GET", "/keep"))
     @test builds[] == 1                  # /keep was never folded again
 end
 end
@@ -603,17 +603,17 @@ import Nitro: App, path, text
 # order-independent within runtests.jl.
 
 invocation = Int[]
-mk(i) = handler -> (req::HTTP.Request -> (push!(invocation, i); handler(req)))
-route_mw = handler -> (req::HTTP.Request -> (push!(invocation, 99); handler(req)))
+mk(i) = handler -> (req::Request -> (push!(invocation, i); handler(req)))
+route_mw = handler -> (req::Request -> (push!(invocation, 99); handler(req)))
 globals() = [mk(1), mk(2), mk(3)]
 
 @testset "empty table — the fast path" begin
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/x", (req::HTTP.Request) -> Res.send("ok"))
+        path("/x", (req::Request) -> Res.send("ok"))
     ])
     empty!(invocation)
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/x");
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/x");
                                    middleware = globals(), catch_errors = false)
     @test r.status == 200
     @test invocation == [1, 2, 3]
@@ -622,11 +622,11 @@ end
 @testset "non-empty table, route without middleware — the gethandler path" begin
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/x",     (req::HTTP.Request) -> Res.send("ok")),
-        path("/other", (req::HTTP.Request) -> Res.send("o"), middleware = [route_mw]),
+        path("/x",     (req::Request) -> Res.send("ok")),
+        path("/other", (req::Request) -> Res.send("o"), middleware = [route_mw]),
     ])
     empty!(invocation)
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/x");
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/x");
                                    middleware = globals(), catch_errors = false)
     @test r.status == 200
     @test invocation == [1, 2, 3]
@@ -642,13 +642,13 @@ end
     for with_route_mw in (false, true)
         ctx = App()
         routes = with_route_mw ?
-            Nitro.RouteDefinition[path("/x", (req::HTTP.Request) -> Res.send("ok"),
+            Nitro.RouteDefinition[path("/x", (req::Request) -> Res.send("ok"),
                                        middleware = [route_mw])] :
-            Nitro.RouteDefinition[path("/x", (req::HTTP.Request) -> Res.send("ok"))]
+            Nitro.RouteDefinition[path("/x", (req::Request) -> Res.send("ok"))]
         Nitro.Core.Routing.urlpatterns(ctx, "", routes)
         for serialize in (true, false)
             empty!(invocation)
-            r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/x");
+            r = Nitro.Core.internalrequest(ctx, Request("GET", "/x");
                                            middleware = globals(), serialize = serialize,
                                            catch_errors = false)
             @test r.status == 200
@@ -660,10 +660,10 @@ end
 @testset "route WITH middleware — globals stay outermost" begin
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/x", (req::HTTP.Request) -> Res.send("ok"), middleware = [route_mw])
+        path("/x", (req::Request) -> Res.send("ok"), middleware = [route_mw])
     ])
     empty!(invocation)
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/x");
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/x");
                                    middleware = globals(), catch_errors = false)
     @test r.status == 200
     # Route middleware runs INSIDE the globals — `compose` folds the globals around route
@@ -693,7 +693,7 @@ import Nitro: App, path, text, getparams
 # hand-off must not change — they pass either way, by design.
 
 # The default miss pair, so a miss below is the bare 404/405 an `App()` answers with (#625).
-const MISSES = Nitro.Types.MissResponses(HTTP.Response(404), HTTP.Response(405))
+const MISSES = Nitro.Types.MissResponses(Response(404), Response(405))
 DISPATCH(r, req) = Nitro.Core._dispatch_resolved(r, MISSES, req)
 
 # `RouteResolution.router` is the concrete `NitroRouter`, so the stashed router is one too.
@@ -703,11 +703,11 @@ leaf(f) = Nitro.Core.Types.RouteEndpoint(f)
 
 function router_with(body::String)
     r = Nitro.Types.nitro_router()
-    Nitro.Core.Types.register_route!(r, "GET", "/x", leaf((::HTTP.Request) -> HTTP.Response(200, body)))
+    Nitro.Core.Types.register_route!(r, "GET", "/x", leaf((::Request) -> Response(200, body)))
     return r
 end
 
-stash_handler(body::String) = leaf((::HTTP.Request) -> HTTP.Response(200, body))
+stash_handler(body::String) = leaf((::Request) -> Response(200, body))
 
 # Builds a stash that legitimately matches: THIS router, and this request's own method and
 # target objects. Each testset below then perturbs exactly one of the three guarded inputs, so
@@ -723,7 +723,7 @@ stash!(req, router; handler, route = "/stashroute", params = Dict{String,String}
 
 @testset "a matching stash is used, and the router is not consulted" begin
     router = router_with("ROUTER")
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     stash!(req, router; handler = stash_handler("STASH"))
 
     @test text(DISPATCH(router, req)) == "STASH"
@@ -737,7 +737,7 @@ end
 
 @testset "non-empty params land on the request" begin
     router = router_with("ROUTER")
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     stash!(req, router; handler = stash_handler("STASH"), route = "/p/{id}",
            params = Dict("id" => "7"))
 
@@ -748,7 +748,7 @@ end
 
 @testset "a rewritten target declines the stash and re-resolves" begin
     router = router_with("ROUTER")
-    req = HTTP.Request("GET", "/y")
+    req = Request("GET", "/y")
     stash!(req, router; handler = stash_handler("STASH"))
 
     # The rewrite `PrefixStripMiddleware` performs: assign a different target. The guard is a
@@ -764,7 +764,7 @@ end
     # a middleware that reassigns an equal target has not changed the route, so re-resolving
     # would be pure waste. A freshly built object is used so this is not testing `x === x`.
     router = router_with("ROUTER")
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     stash!(req, router; handler = stash_handler("STASH"))
 
     suffix = "x"
@@ -778,10 +778,10 @@ end
     # #80 the router resolved after every middleware layer, so such a rewrite changed which
     # handler ran; guarding on the method is what keeps that true.
     router = Nitro.Types.nitro_router()
-    Nitro.Core.Types.register_route!(router, "GET",  "/x", leaf((::HTTP.Request) -> HTTP.Response(200, "GET-ROUTER")))
-    Nitro.Core.Types.register_route!(router, "POST", "/x", leaf((::HTTP.Request) -> HTTP.Response(200, "POST-ROUTER")))
+    Nitro.Core.Types.register_route!(router, "GET",  "/x", leaf((::Request) -> Response(200, "GET-ROUTER")))
+    Nitro.Core.Types.register_route!(router, "POST", "/x", leaf((::Request) -> Response(200, "POST-ROUTER")))
 
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     stash!(req, router; handler = stash_handler("STASH"))
     req.method = "POST"
 
@@ -797,7 +797,7 @@ end
     router_a = router_with("A-ROUTER")
     router_b = router_with("B-ROUTER")
 
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     stash!(req, router_a; handler = stash_handler("A-STASH"))
 
     @test text(DISPATCH(router_a, req)) == "A-STASH"     # its own router still honours it
@@ -810,7 +810,7 @@ end
     router_a = router_with("A-ROUTER")
     empty_router = Nitro.Types.nitro_router()
 
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     stash!(req, router_a; handler = stash_handler("A-STASH"))
 
     @test DISPATCH(empty_router, req).status == 404
@@ -818,9 +818,9 @@ end
 
 @testset "no stash at all falls through to the router" begin
     router = router_with("ROUTER")
-    @test text(DISPATCH(router, HTTP.Request("GET", "/x"))) == "ROUTER"
+    @test text(DISPATCH(router, Request("GET", "/x"))) == "ROUTER"
     # And an unmatched target still reaches the router's own 404.
-    @test DISPATCH(router, HTTP.Request("GET", "/nope")).status == 404
+    @test DISPATCH(router, Request("GET", "/nope")).status == 404
 end
 
 @testset "a middleware that rewrites req.target still reaches the rewritten route" begin
@@ -829,27 +829,27 @@ end
     # is what keeps that true. Since #291 that holds only because `/b` has no middleware of its
     # own; a reroute onto a guarded route is refused, see the #291 item.
     ctx = App()
-    rewrite = handler -> (req::HTTP.Request -> begin
+    rewrite = handler -> (req::Request -> begin
         suffix = "b"
         req.target = "/" * suffix
         handler(req)
     end)
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/a", (req::HTTP.Request) -> Res.send("A"), middleware = [rewrite]),
-        path("/b", (req::HTTP.Request) -> Res.send("B")),
+        path("/a", (req::Request) -> Res.send("A"), middleware = [rewrite]),
+        path("/b", (req::Request) -> Res.send("B")),
     ])
 
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/a"); catch_errors = false)
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/a"); catch_errors = false)
     @test r.status == 200
     @test text(r) == "B"
 end
 
 @testset "params and route are unchanged on a parametrized route with per-route middleware" begin
     ctx = App()
-    passthrough = handler -> (req::HTTP.Request -> handler(req))
+    passthrough = handler -> (req::Request -> handler(req))
     seen = Dict{String,Any}()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/p/<int:id>", function (req::HTTP.Request, id::Int)
+        path("/p/<int:id>", function (req::Request, id::Int)
             seen["id"] = id
             seen["route"] = Nitro.Core._state(req).route
             seen["raw"] = Nitro.Core._state(req).params
@@ -858,7 +858,7 @@ end
         end, method = "GET", middleware = [passthrough]),
     ])
 
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/p/42"); catch_errors = false)
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/p/42"); catch_errors = false)
     @test r.status == 200
     @test seen["id"] == 42
     @test seen["route"] == "/p/{id}"
@@ -873,16 +873,16 @@ end
     # that rule fires at the wrong moment.
     ctx = App()
     params_in_mw = Ref{Any}(:unset)
-    probe = handler -> (req::HTTP.Request -> begin
+    probe = handler -> (req::Request -> begin
         params_in_mw[] = Nitro.Core._state(req).params
         handler(req)
     end)
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/q/<int:id>", (req::HTTP.Request, id::Int) -> Res.send(string(id)),
+        path("/q/<int:id>", (req::Request, id::Int) -> Res.send(string(id)),
              method = "GET", middleware = [probe]),
     ])
 
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/q/9"); catch_errors = false)
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/q/9"); catch_errors = false)
     @test text(r) == "9"
     @test params_in_mw[] === nothing
 end
@@ -894,16 +894,16 @@ end
     # and the cached chain stays valid — and the second call must still reach the new handler.
     # A design that baked the resolved handler into the cached chain returns "v1" here.
     ctx = App()
-    passthrough = handler -> (req::HTTP.Request -> handler(req))
+    passthrough = handler -> (req::Request -> handler(req))
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/x", (req::HTTP.Request) -> Res.send("v1"), middleware = [passthrough]),
+        path("/x", (req::Request) -> Res.send("v1"), middleware = [passthrough]),
     ])
 
-    req = HTTP.Request("GET", "/x")
+    req = Request("GET", "/x")
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "v1"
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/x", (req::HTTP.Request) -> Res.send("v2")),
+        path("/x", (req::Request) -> Res.send("v2")),
     ])
     # Same request OBJECT, so it still carries the first pass's stash on entry.
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "v2"
@@ -913,22 +913,22 @@ end
     # The end-to-end form of the cross-App regression above, through public `internalrequest`.
     # App A has per-route middleware (so it stashes); App B registers the same path with a
     # different handler and no per-route middleware anywhere; App C never registers it.
-    passthrough = handler -> (req::HTTP.Request -> handler(req))
+    passthrough = handler -> (req::Request -> handler(req))
 
     a = App()
     Nitro.Core.Routing.urlpatterns(a, "", Nitro.RouteDefinition[
-        path("/shared", (req::HTTP.Request) -> Res.send("A-HANDLER"), middleware = [passthrough]),
+        path("/shared", (req::Request) -> Res.send("A-HANDLER"), middleware = [passthrough]),
     ])
     b = App()
     Nitro.Core.Routing.urlpatterns(b, "", Nitro.RouteDefinition[
-        path("/shared", (req::HTTP.Request) -> Res.send("B-HANDLER")),
+        path("/shared", (req::Request) -> Res.send("B-HANDLER")),
     ])
     c = App()
     Nitro.Core.Routing.urlpatterns(c, "", Nitro.RouteDefinition[
-        path("/elsewhere", (req::HTTP.Request) -> Res.send("C-HANDLER")),
+        path("/elsewhere", (req::Request) -> Res.send("C-HANDLER")),
     ])
 
-    req = HTTP.Request("GET", "/shared")
+    req = Request("GET", "/shared")
     @test text(Nitro.Core.internalrequest(a, req; catch_errors = false)) == "A-HANDLER"
     @test (Nitro.Core._state(req).route_resolution !== nothing)          # A really did stash
 
@@ -947,18 +947,18 @@ end
     # The fast path returns before `gethandler`, so nothing is stashed; a later pass on the
     # same object, after the table has become non-empty, must resolve normally.
     ctx = App()
-    passthrough = handler -> (req::HTTP.Request -> handler(req))
+    passthrough = handler -> (req::Request -> handler(req))
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/r", (req::HTTP.Request) -> Res.send("r")),
+        path("/r", (req::Request) -> Res.send("r")),
     ])
 
-    req = HTTP.Request("GET", "/r")
+    req = Request("GET", "/r")
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "r"
     @test !(Nitro.Core._state(req).route_resolution !== nothing)
 
     # Publishing on a DIFFERENT route is enough to make the table non-empty app-wide.
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/other", (req::HTTP.Request) -> Res.send("o"), middleware = [passthrough]),
+        path("/other", (req::Request) -> Res.send("o"), middleware = [passthrough]),
     ])
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "r"
     @test (Nitro.Core._state(req).route_resolution !== nothing)
@@ -971,24 +971,24 @@ end
     # registration REPLACES a wildcard-method one — removing the route for every other method —
     # and `path(…; method = "*")` reaches that from ordinary Nitro code. `compose` therefore
     # clears the stash on the 404/405 path rather than relying on the argument.
-    passthrough = handler -> (req::HTTP.Request -> handler(req))
+    passthrough = handler -> (req::Request -> handler(req))
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/w", (req::HTTP.Request) -> Res.send("WILDCARD"), method = "*",
+        path("/w", (req::Request) -> Res.send("WILDCARD"), method = "*",
              middleware = [passthrough]),
     ])
 
-    req = HTTP.Request("POST", "/w")
+    req = Request("POST", "/w")
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "WILDCARD"
     @test (Nitro.Core._state(req).route_resolution !== nothing)
 
     # Replaces the "*" leaf, so POST is no longer routed. (HTTP.jl warns on the replacement.)
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/w", (req::HTTP.Request) -> Res.send("GET-ONLY"), method = "GET",
+        path("/w", (req::Request) -> Res.send("GET-ONLY"), method = "GET",
              middleware = [passthrough]),
     ])
 
-    fresh = Nitro.Core.internalrequest(ctx, HTTP.Request("POST", "/w"); catch_errors = false)
+    fresh = Nitro.Core.internalrequest(ctx, Request("POST", "/w"); catch_errors = false)
     reused = Nitro.Core.internalrequest(ctx, req; catch_errors = false)
     # The reused object must agree with the fresh one. Before the clear it answered 200
     # "WILDCARD" — the old handler — while a fresh request correctly got 405.
@@ -999,19 +999,19 @@ end
 
 @testset "404 and 405 write no stash" begin
     ctx = App()
-    passthrough = handler -> (req::HTTP.Request -> handler(req))
+    passthrough = handler -> (req::Request -> handler(req))
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/only", (req::HTTP.Request) -> Res.send("ok"), method = "GET",
+        path("/only", (req::Request) -> Res.send("ok"), method = "GET",
              middleware = [passthrough]),
     ])
 
-    miss = HTTP.Request("GET", "/absent")
+    miss = Request("GET", "/absent")
     @test Nitro.Core.internalrequest(ctx, miss; catch_errors = false).status == 404
     @test !(Nitro.Core._state(miss).route_resolution !== nothing)
 
     # `missing` is the method-mismatch sentinel and carries an EMPTY path — stashing it would
     # hand the terminal a resolution for the route registered at "".
-    mismatch = HTTP.Request("POST", "/only")
+    mismatch = Request("POST", "/only")
     @test Nitro.Core.internalrequest(ctx, mismatch; catch_errors = false).status == 405
     @test !(Nitro.Core._state(mismatch).route_resolution !== nothing)
 end
@@ -1066,12 +1066,12 @@ end
 end
 
 @testset "both real write sites produce a value of that type" begin
-    mw = handler -> (req::HTTP.Request -> handler(req))
+    mw = handler -> (req::Request -> handler(req))
 
     # Declarative: `register_route` stores `(nothing, processed)`.
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/d", (req::HTTP.Request) -> Res.send("d"), middleware = [mw]),
+        path("/d", (req::Request) -> Res.send("d"), middleware = [mw]),
     ])
     @test snapshot(ctx.service.custommiddleware)[genkey("GET", "/d")] isa RouteMiddleware
 
@@ -1116,13 +1116,13 @@ end
 @testset "behavior is unchanged: both slots still compose, in the same order" begin
     ctx = App()
     order = Int[]
-    mk(i) = handler -> (req::HTTP.Request -> (push!(order, i); handler(req)))
+    mk(i) = handler -> (req::Request -> (push!(order, i); handler(req)))
     outer = router(ctx, "/h"; middleware = [mk(1)])
     inner = outer("/x"; middleware = [mk(2)])
     route = inner("GET")
-    Nitro.Core.register(ctx, "GET", route, (req::HTTP.Request) -> Res.send("ok"))
+    Nitro.Core.register(ctx, "GET", route, (req::Request) -> Res.send("ok"))
 
-    r = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/h/x"); catch_errors = false)
+    r = Nitro.Core.internalrequest(ctx, Request("GET", "/h/x"); catch_errors = false)
     @test text(r) == "ok"
     # Router-level outside route-level — `buildmiddleware` passes router first, and
     # `foldlayers` runs its arguments outermost first (#312).
@@ -1149,13 +1149,13 @@ import Nitro: App, path, text
 # reached and need no stream. (`STREAM` routes, which shared this bug, were removed in #1021 step 6:
 # `Res.stream` is a response, so its route is an ordinary `GET`.)
 
-status(ctx, method, target) = internalrequest(ctx, HTTP.Request(method, target)).status
-leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(method, target)))
+status(ctx, method, target) = internalrequest(ctx, Request(method, target)).status
+leaf(ctx, method, target) = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, Request(method, target)))
 
-deny = handle -> (req -> HTTP.Response(403))
+deny = handle -> (req -> Response(403))
 # `value` is captured, so every `tag(...)` is a distinct closure.
 tag(value) = handle -> (req -> Nitro.Core.Util.add_response_headers(handle(req), "X-Tag" => value))
-ok(req::HTTP.Request) = Res.send("ran")
+ok(req::Request) = Res.send("ran")
 
 @testset "a guard on a method=\"*\" route runs for every method" begin
     ctx = App()
@@ -1184,10 +1184,10 @@ end
         path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET",
              middleware = [tag("route")]),
     )
-    resp = internalrequest(ctx, HTTP.Request("GET", "/ws"))
+    resp = internalrequest(ctx, Request("GET", "/ws"))
     @test resp.status == 426
-    @test HTTP.header(resp, "Upgrade") == "websocket"
-    @test HTTP.header(resp, "X-Tag") == "route"      # the route middleware ran around it
+    @test Nitro.header(resp, "Upgrade") == "websocket"
+    @test Nitro.header(resp, "X-Tag") == "route"      # the route middleware ran around it
 end
 
 @testset "router-level middleware gates the same two methods" begin
@@ -1224,14 +1224,14 @@ end
     ctx = App()
     urlpatterns(ctx, "", path("/w", ok; method = "*", middleware = [tag("one")]))
     # The first request warms the chain under `*|/w`; the second method hits the cache.
-    @test HTTP.header(internalrequest(ctx, HTTP.Request("GET", "/w")), "X-Tag") == "one"
-    @test HTTP.header(internalrequest(ctx, HTTP.Request("POST", "/w")), "X-Tag") == "one"
+    @test Nitro.header(internalrequest(ctx, Request("GET", "/w")), "X-Tag") == "one"
+    @test Nitro.header(internalrequest(ctx, Request("POST", "/w")), "X-Tag") == "one"
 
     # Re-registering (what Revise does) re-publishes `*|/w` and must invalidate that cached chain
     # for every method, not only the one that warmed it.
     urlpatterns(ctx, "", path("/w", ok; method = "*", middleware = [tag("two")]))
-    @test HTTP.header(internalrequest(ctx, HTTP.Request("GET", "/w")), "X-Tag") == "two"
-    @test HTTP.header(internalrequest(ctx, HTTP.Request("POST", "/w")), "X-Tag") == "two"
+    @test Nitro.header(internalrequest(ctx, Request("GET", "/w")), "X-Tag") == "two"
+    @test Nitro.header(internalrequest(ctx, Request("POST", "/w")), "X-Tag") == "two"
 end
 
 @testset "a guarded \"*\" or WEBSOCKET route registers with its leaf visible (#625)" begin
@@ -1243,7 +1243,7 @@ end
                                      ("WEBSOCKET", (ws::Nitro.WebSocket) -> nothing, "GET"))
         ctx = App()
         urlpatterns(ctx, "", path("/g", handler; method = method, middleware = [deny]))
-        leaf = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, HTTP.Request(probe, "/g")))
+        leaf = first(Nitro.Core.RouterHOF._gethandler(ctx.service.router, Request(probe, "/g")))
         @test leaf isa Nitro.Types.DeclaredMethodHandler
         @test leaf.method == method
     end
@@ -1275,18 +1275,18 @@ import Nitro: App, path, include_routes, text
 # different middleware is refused with a 500.
 
 deleted = Ref(false)
-deny = handle -> (req -> HTTP.Response(403))
-override = handle -> function (req::HTTP.Request)
-    m = HTTP.header(req, "X-HTTP-Method-Override", "")
+deny = handle -> (req -> Response(403))
+override = handle -> function (req::Request)
+    m = Nitro.header(req, "X-HTTP-Method-Override", "")
     isempty(m) || (req.method = uppercase(m))
     return handle(req)
 end
-alias(from, to) = handle -> function (req::HTTP.Request)
+alias(from, to) = handle -> function (req::Request)
     startswith(req.target, from) && (req.target = replace(req.target, from => to; count = 1))
     return handle(req)
 end
-read_item(req::HTTP.Request, id::Int) = Res.send("read $id")
-delete_item(req::HTTP.Request, id::Int) = (deleted[] = true; Res.send("DELETED $id"))
+read_item(req::Request, id::Int) = Res.send("read $id")
+delete_item(req::Request, id::Int) = (deleted[] = true; Res.send("DELETED $id"))
 
 # The issue's app: a public GET and a guarded DELETE at one path.
 function items_app(; get_mw = Function[])
@@ -1298,13 +1298,13 @@ function items_app(; get_mw = Function[])
     return app
 end
 hit(app, method, target, headers = Pair{String,String}[]; middleware = Function[]) =
-    internalrequest(app, HTTP.Request(method, target, headers); middleware)
+    internalrequest(app, Request(method, target, headers); middleware)
 
 OVERRIDE_DELETE = ["X-HTTP-Method-Override" => "DELETE"]
 
 # A router leaf that is callable but not a `Function`.
 struct CallableLeaf end
-(::CallableLeaf)(req::HTTP.Request) = HTTP.Response(200, "raw")
+(::CallableLeaf)(req::Request) = Response(200, "raw")
 
 @testset "global method override gets the overridden route's guard" begin
     app = items_app()
@@ -1321,7 +1321,7 @@ struct CallableLeaf end
     @test r.status == 200 && text(r) == "read 1"
     r = hit(app, "POST", "/items/1"; middleware = [override])
     @test r.status == 405
-    @test HTTP.header(r, "Allow") == "DELETE, GET, HEAD"
+    @test Nitro.header(r, "Allow") == "DELETE, GET, HEAD"
 end
 
 @testset "global path alias gets the aliased route's guard" begin
@@ -1362,10 +1362,10 @@ end
 @testset "route-level target rewrite: refused onto a guarded route, allowed onto an open one" begin
     app = App()
     urlpatterns(app, "",
-        path("/old-admin", (req::HTTP.Request) -> Res.send("old"); middleware = [alias("/old-admin", "/admin")]),
-        path("/admin", (req::HTTP.Request) -> Res.send("ADMIN"); middleware = [deny]),
-        path("/old-page", (req::HTTP.Request) -> Res.send("old"); middleware = [alias("/old-page", "/page")]),
-        path("/page", (req::HTTP.Request) -> Res.send("page")),
+        path("/old-admin", (req::Request) -> Res.send("old"); middleware = [alias("/old-admin", "/admin")]),
+        path("/admin", (req::Request) -> Res.send("ADMIN"); middleware = [deny]),
+        path("/old-page", (req::Request) -> Res.send("old"); middleware = [alias("/old-page", "/page")]),
+        path("/page", (req::Request) -> Res.send("page")),
     )
     r = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         hit(app, "GET", "/old-admin")
@@ -1379,18 +1379,18 @@ end
 end
 
 @testset "a rewrite that stays on the same chain is served" begin
-    strip_slash = handle -> function (req::HTTP.Request)
+    strip_slash = handle -> function (req::Request)
         endswith(req.target, "/") && (req.target = chop(req.target))
         return handle(req)
     end
-    head_as_get = handle -> function (req::HTTP.Request)
+    head_as_get = handle -> function (req::Request)
         req.method == "HEAD" && (req.method = "GET")
         return handle(req)
     end
     app = App()
     urlpatterns(app, "",
-        path("/s", (req::HTTP.Request) -> Res.send("s"); middleware = [strip_slash]),
-        path("/h", (req::HTTP.Request) -> Res.send(req.method); middleware = [head_as_get]),
+        path("/s", (req::Request) -> Res.send("s"); middleware = [strip_slash]),
+        path("/h", (req::Request) -> Res.send(req.method); middleware = [head_as_get]),
     )
     # Same leaf, different target string.
     r = hit(app, "GET", "/s/")
@@ -1403,8 +1403,8 @@ end
     # has already run everything the target requires.
     shared = App()
     admin = router(shared, "/r"; middleware = [override])
-    Nitro.Core.register(shared, "GET", admin("/x"), (req::HTTP.Request) -> Res.send("get"))
-    Nitro.Core.register(shared, "DELETE", admin("/x"), (req::HTTP.Request) -> Res.send("delete"))
+    Nitro.Core.register(shared, "GET", admin("/x"), (req::Request) -> Res.send("get"))
+    Nitro.Core.register(shared, "DELETE", admin("/x"), (req::Request) -> Res.send("delete"))
     r = hit(shared, "GET", "/r/x", OVERRIDE_DELETE)
     @test r.status == 200 && text(r) == "delete"
 end
@@ -1412,9 +1412,9 @@ end
 @testset "a router-level override onto a differently guarded route is refused" begin
     app = App()
     open_r = router(app, "/r"; middleware = [override])
-    Nitro.Core.register(app, "GET", open_r("/x"), (req::HTTP.Request) -> Res.send("get"))
+    Nitro.Core.register(app, "GET", open_r("/x"), (req::Request) -> Res.send("get"))
     Nitro.Core.register(app, "DELETE", open_r("/x"; middleware = [deny]),
-                        (req::HTTP.Request) -> Res.send("delete"))
+                        (req::Request) -> Res.send("delete"))
     r = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         hit(app, "GET", "/r/x", OVERRIDE_DELETE)
     end
@@ -1428,8 +1428,8 @@ end
     app = App()
     group_deleted = Ref(false)
     urlpatterns(app, "", include_routes("/g", [
-        path("/x", (req::HTTP.Request) -> Res.send("get"); method = "GET"),
-        path("/x", (req::HTTP.Request) -> (group_deleted[] = true; Res.send("delete")); method = "DELETE"),
+        path("/x", (req::Request) -> Res.send("get"); method = "GET"),
+        path("/x", (req::Request) -> (group_deleted[] = true; Res.send("delete")); method = "DELETE"),
     ]; middleware = [override]))
     logger = Test.TestLogger(min_level = Base.CoreLogging.Error)
     r = Base.CoreLogging.with_logger(logger) do
@@ -1454,15 +1454,15 @@ end
     # `compose` does. Keyed on `req.method` instead, both lookups below miss, read as "no
     # middleware", and serve the guarded handler. Found in review.
     guarded = Ref(false)
-    to_star = handle -> (req::HTTP.Request -> (req.target = "/star"; handle(req)))
-    to_head = handle -> (req::HTTP.Request -> (req.method = "HEAD"; req.target = "/g"; handle(req)))
+    to_star = handle -> (req::Request -> (req.target = "/star"; handle(req)))
+    to_head = handle -> (req::Request -> (req.method = "HEAD"; req.target = "/g"; handle(req)))
     app = App()
     urlpatterns(app, "",
-        path("/star", (req::HTTP.Request) -> (guarded[] = true; Res.send("STAR"));
+        path("/star", (req::Request) -> (guarded[] = true; Res.send("STAR"));
              method = "*", middleware = [deny]),
-        path("/g", (req::HTTP.Request) -> (guarded[] = true; Res.send("G")); middleware = [deny]),
-        path("/to-star", (req::HTTP.Request) -> Res.send("open"); middleware = [to_star]),
-        path("/to-head", (req::HTTP.Request) -> Res.send("open"); middleware = [to_head]),
+        path("/g", (req::Request) -> (guarded[] = true; Res.send("G")); middleware = [deny]),
+        path("/to-star", (req::Request) -> Res.send("open"); middleware = [to_star]),
+        path("/to-head", (req::Request) -> Res.send("open"); middleware = [to_head]),
     )
     Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         @test hit(app, "GET", "/to-star").status == 500        # "*|/star", not "GET|/star"
@@ -1480,10 +1480,10 @@ end
     guarded = Ref(false)
     app = App()
     urlpatterns(app, "",
-        path("/g", (req::HTTP.Request) -> (guarded[] = true; Res.send("GUARDED")); middleware = [deny]))
+        path("/g", (req::Request) -> (guarded[] = true; Res.send("GUARDED")); middleware = [deny]))
     Nitro.Core.Types.register_route!(app.service.router, "GET", "/raw", CallableLeaf())
     Nitro.Core.RouterHOF.publish_route_middleware!(app, "GET|/raw",
-        (nothing, Function[handle -> (req::HTTP.Request -> (req.target = "/g"; handle(req)))]))
+        (nothing, Function[handle -> (req::Request -> (req.target = "/g"; handle(req)))]))
     r = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         hit(app, "GET", "/raw")
     end
@@ -1492,8 +1492,8 @@ end
     # Without the reroute it reaches the terminal through the stash, which refuses it: the leaf
     # never runs, whatever chain was chosen for it.
     Nitro.Core.RouterHOF.publish_route_middleware!(app, "GET|/raw",
-        (nothing, Function[handle -> (req::HTTP.Request -> handle(req))]))
-    req = HTTP.Request("GET", "/raw")
+        (nothing, Function[handle -> (req::Request -> handle(req))]))
+    req = Request("GET", "/raw")
     r = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         internalrequest(app, req)
     end
@@ -1507,13 +1507,13 @@ end
     # would be served unguarded. Made deterministic by registering from inside the middleware.
     guarded = Ref(false)
     app = App()
-    register_then_go = handle -> function (req::HTTP.Request)
+    register_then_go = handle -> function (req::Request)
         urlpatterns(app, "",
-            path("/late", (r::HTTP.Request) -> (guarded[] = true; Res.send("LATE")); middleware = [deny]))
+            path("/late", (r::Request) -> (guarded[] = true; Res.send("LATE")); middleware = [deny]))
         req.target = "/late"
         return handle(req)
     end
-    urlpatterns(app, "", path("/early", (req::HTTP.Request) -> Res.send("early"); middleware = [register_then_go]))
+    urlpatterns(app, "", path("/early", (req::Request) -> Res.send("early"); middleware = [register_then_go]))
     r = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
         hit(app, "GET", "/early")
     end
@@ -1536,13 +1536,13 @@ import Nitro: App, path, text
 # `[BearerAuth(v), GuardMiddleware(...)]` therefore guarded before it authenticated. None of
 # the existing tests used a list with two entries, so none of them saw it.
 
-tag(order, name) = handle -> (req::HTTP.Request -> (push!(order, name); handle(req)))
+tag(order, name) = handle -> (req::Request -> (push!(order, name); handle(req)))
 
 @testset "a route list runs in list order — the issue's reproduction" begin
     app = App(mod = @__MODULE__)
     order = String[]
     urlpatterns(app, "", path("/x", req -> "ok"; middleware = [tag(order, "route1"), tag(order, "route2")]))
-    r = internalrequest(app, HTTP.Request("GET", "/x");
+    r = internalrequest(app, Request("GET", "/x");
                         middleware = [tag(order, "global1"), tag(order, "global2")])
     @test r.status == 200
     @test order == ["global1", "global2", "route1", "route2"]
@@ -1553,15 +1553,15 @@ end
     order = String[]
     outer = router(ctx, "/h"; middleware = [tag(order, "router1"), tag(order, "router2")])
     inner = outer("/x"; middleware = [tag(order, "route1"), tag(order, "route2")])
-    Nitro.Core.register(ctx, "GET", inner("GET"), (req::HTTP.Request) -> Res.send("ok"))
-    r = internalrequest(ctx, HTTP.Request("GET", "/h/x");
+    Nitro.Core.register(ctx, "GET", inner("GET"), (req::Request) -> Res.send("ok"))
+    r = internalrequest(ctx, Request("GET", "/h/x");
                         middleware = [tag(order, "global1"), tag(order, "global2")], catch_errors = false)
     @test text(r) == "ok"
     @test order == ["global1", "global2", "router1", "router2", "route1", "route2"]
 
     # A cache hit replays the same chain, so the order is not a property of the first build.
     empty!(order)
-    internalrequest(ctx, HTTP.Request("GET", "/h/x");
+    internalrequest(ctx, Request("GET", "/h/x");
                     middleware = [tag(order, "global1"), tag(order, "global2")], catch_errors = false)
     @test order == ["global1", "global2", "router1", "router2", "route1", "route2"]
 end
@@ -1579,13 +1579,13 @@ end
     bearer(t) = ["Authorization" => "Bearer $t"]
 
     # Before #312 the guard ran first, on no principal: 302 here, 403 on /role-only.
-    @test internalrequest(app, HTTP.Request("GET", "/admin", bearer("admin-token"))).status == 200
-    @test internalrequest(app, HTTP.Request("GET", "/role-only", bearer("admin-token"))).status == 200
+    @test internalrequest(app, Request("GET", "/admin", bearer("admin-token"))).status == 200
+    @test internalrequest(app, Request("GET", "/role-only", bearer("admin-token"))).status == 200
     # Authenticated but not authorized is the guard's 403.
-    @test internalrequest(app, HTTP.Request("GET", "/admin", bearer("user-token"))).status == 403
+    @test internalrequest(app, Request("GET", "/admin", bearer("user-token"))).status == 403
     # Unauthenticated is the auth layer's 401 — it runs first now, so it answers.
-    @test internalrequest(app, HTTP.Request("GET", "/admin")).status == 401
-    @test internalrequest(app, HTTP.Request("GET", "/admin", bearer("bogus"))).status == 401
+    @test internalrequest(app, Request("GET", "/admin")).status == 401
+    @test internalrequest(app, Request("GET", "/admin", bearer("bogus"))).status == 401
 end
 
 # Why #312 had to land with #313: once the auth layer runs first, `login_required` is the only
@@ -1595,7 +1595,7 @@ end
     reached = Ref(false)
     urlpatterns(app, "", path("/c", req -> (reached[] = true; "in");
         middleware = [BearerAuth(t -> t == "s3cr3t"), GuardMiddleware(login_required())]))
-    r = internalrequest(app, HTTP.Request("GET", "/c", ["Authorization" => "Bearer WRONG"]))
+    r = internalrequest(app, Request("GET", "/c", ["Authorization" => "Bearer WRONG"]))
     @test r.status == 401
     @test !reached[]
 end
@@ -1609,7 +1609,7 @@ using Nitro.Core: internalrequest
 using Nitro.Core.Types: MemoryStore
 import Nitro: App, path, include_routes, text
 
-tag(order, name) = handle -> (req::HTTP.Request -> (push!(order, name); handle(req)))
+tag(order, name) = handle -> (req::Request -> (push!(order, name); handle(req)))
 globals(order) = [tag(order, "global1"), tag(order, "global2")]
 
 @testset "global → group → route, each list top-down" begin
@@ -1620,18 +1620,18 @@ globals(order) = [tag(order, "global1"), tag(order, "global2")]
         path("/y", req -> "ok"),
     ]; middleware = [tag(order, "group1"), tag(order, "group2")]))
 
-    r = internalrequest(app, HTTP.Request("GET", "/g/x"); middleware = globals(order))
+    r = internalrequest(app, Request("GET", "/g/x"); middleware = globals(order))
     @test text(r) == "ok"
     @test order == ["global1", "global2", "group1", "group2", "route1", "route2"]
 
     # A route with no list of its own still gets the group's.
     empty!(order)
-    internalrequest(app, HTTP.Request("GET", "/g/y"); middleware = globals(order))
+    internalrequest(app, Request("GET", "/g/y"); middleware = globals(order))
     @test order == ["global1", "global2", "group1", "group2"]
 
     # A cache hit replays the same chain.
     empty!(order)
-    internalrequest(app, HTTP.Request("GET", "/g/x"); middleware = globals(order))
+    internalrequest(app, Request("GET", "/g/x"); middleware = globals(order))
     @test order == ["global1", "global2", "group1", "group2", "route1", "route2"]
 end
 
@@ -1641,7 +1641,7 @@ end
     inner = include_routes("/in", [path("/x", req -> "ok"; middleware = [tag(order, "route")])];
                            middleware = [tag(order, "inner")])
     urlpatterns(app, "", include_routes("/out", inner; middleware = [tag(order, "outer")]))
-    r = internalrequest(app, HTTP.Request("GET", "/out/in/x"); middleware = globals(order))
+    r = internalrequest(app, Request("GET", "/out/in/x"); middleware = globals(order))
     @test text(r) == "ok"
     @test order == ["global1", "global2", "outer", "inner", "route"]
 end
@@ -1651,10 +1651,10 @@ end
     order = String[]
     urlpatterns(app, "", include_routes("/g", [path("/x", req -> "ok"; method = "GET")];
                                         middleware = [tag(order, "group")]))
-    @test internalrequest(app, HTTP.Request("GET", "/g/nope"); middleware = globals(order)).status == 404
+    @test internalrequest(app, Request("GET", "/g/nope"); middleware = globals(order)).status == 404
     @test order == ["global1", "global2"]
     empty!(order)
-    @test internalrequest(app, HTTP.Request("POST", "/g/x"); middleware = globals(order)).status == 405
+    @test internalrequest(app, Request("POST", "/g/x"); middleware = globals(order)).status == 405
     @test order == ["global1", "global2"]
 end
 
@@ -1675,16 +1675,16 @@ end
     bearer = "Authorization" => "Bearer api-token"
 
     # The API: no token, a cookie along for the ride, and still no CSRF check and no session.
-    r = internalrequest(app, HTTP.Request("POST", "/api/things", [bearer, cookie]))
+    r = internalrequest(app, Request("POST", "/api/things", [bearer, cookie]))
     @test r.status == 200
     @test text(r) == "made"
     @test isempty(store.data)
     @test !any(h -> lowercase(h.first) == "set-cookie", r.headers)
     # ...and the API's own authentication still applies.
-    @test internalrequest(app, HTTP.Request("POST", "/api/things", [cookie])).status == 401
+    @test internalrequest(app, Request("POST", "/api/things", [cookie])).status == 401
 
     # The browser routes are checked: a cookie-carrying POST with no token is refused.
-    @test internalrequest(app, HTTP.Request("POST", "/login", [cookie])).status == 403
-    @test internalrequest(app, HTTP.Request("GET", "/login")).status == 200
+    @test internalrequest(app, Request("POST", "/login", [cookie])).status == 403
+    @test internalrequest(app, Request("GET", "/login")).status == 200
 end
 end

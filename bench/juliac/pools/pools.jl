@@ -110,7 +110,7 @@ function (@main)(args::Vector{String})::Cint
         failed("serve", e); return Cint(3)
     end
     try
-        res = internalrequest(app, HTTP.Request("GET", "/plaintext"))
+        res = internalrequest(app, Request("GET", "/plaintext"))
         say("request", string(res.status))
     catch e
         failed("request", e); return Cint(4)

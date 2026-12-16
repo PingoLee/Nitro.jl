@@ -43,7 +43,7 @@ to the request, read with `getuser(req)` (a custom middleware attaches one with 
 is a `Principal` — an immutable, dict-like wrapper over the **verified** claims:
 
 ```julia
-function whoami(req::HTTP.Request)
+function whoami(req::Request)
     user = getuser(req)
     user["sub"]      # claims read through dict-style
     user.id          # normalized identity (the configured identity claim, default "sub")
@@ -216,7 +216,7 @@ same 401 as any other invalid credential. This matches RFC 6750: `invalid_token`
 
 A JSON API usually has a published error shape, and its clients may only know `401`. Every
 auth middleware takes `unauthorized`, and every shipped guard takes `denied`: a factory
-`(req, reason) -> HTTP.Response` that builds the refusal. It is told *why*, coarsely:
+`(req, reason) -> Response` that builds the refusal. It is told *why*, coarsely:
 
 | `reason` | Passed by | When |
 |---|---|---|
@@ -290,7 +290,7 @@ The rules:
     both `:invalid_credentials`, so no factory can leak which — the leak the error contract
     exists to prevent.
   * **The factory shapes the refusal, it does not decide it.** It must return an
-    `HTTP.Response`. Anything else — `nothing`, a `Dict` meant as the body — is an error and a
+    `Response`. Anything else — `nothing`, a `Dict` meant as the body — is an error and a
     `500`, never an admission. A factory returning `nothing` would otherwise turn the denial into
     an admission. The same rule covers a guard's own result (§6 below).
   * **It takes `(req, reason)`.** A one-argument function is an `ArgumentError` when the

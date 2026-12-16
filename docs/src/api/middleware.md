@@ -9,7 +9,7 @@ a chain by hand needs the `.middleware` field. The type is not exported, so cons
 of Nitro's own hook runner no longer skips the hooks after it either: the lifecycle finishes, and
 `serve()` or `terminate()` raises the failure then.
 
-**A middleware returns an `HTTP.Response`.** Nitro checks that once, where the global middleware
+**A middleware returns a `Response`.** Nitro checks that once, where the global middleware
 chain hands its result to the framework's own outer layers (the error handling, `SecurityHeaders`,
 the access log, the transport). A value that is anything else is answered with a `500`
 (`{"message": "500: Internal Server Error"}`). One `@error` record names the value's type and the

@@ -25,12 +25,15 @@ include(joinpath(H1_HELPERS, "h1", "raw_client.jl"))
 include(joinpath(H1_HELPERS, "http1", "verdict.jl"))
 include(joinpath(H1_HELPERS, "http1", "corpus_smuggling.jl"))
 include(joinpath(H1_HELPERS, "http1", "httpjl_diverges.jl"))
+# The converters between Nitro's messages and HTTP.jl's (#1049 step 5b): the oracle server runs the
+# pipeline through them (`http_handler`).
+include(joinpath(H1_HELPERS, "http_oracle.jl"))
 
 export NC, HTTP, free_port, h1_exchange, h1_statuses, fixture_app, serve_both, stop_both, stop_h1, both, CORPUS_SMUGGLING,
        HTTPJL_DIVERGES, input_bytes, Refused, H1_LOOP_DIFFERS, FIXTURE_FILE, FIXTURE_BYTES
 
 # A file under the static mount's streaming threshold, so both servers answer it from memory
-# (`BytesBody`, a `RangeBytes` view for a range). A streamed file has its own differential below
+# (the bytes, a `RangeBody` view for a range). A streamed file has its own differential below
 # (#1021 step 4).
 const FIXTURE_BYTES = Vector{UInt8}(codeunits(join(("line $i of the fixture file" for i in 1:40), '\n')))
 const FIXTURE_FILE = "fixture.txt"
@@ -51,10 +54,10 @@ function fixture_app(dir::String)
         Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"),
         # A response that closes the connection itself, with its own lowercase `connection` header:
         # the framing headers are written in HTTP.jl's spelling and order.
-        Nitro.path("/closing", req -> (r = HTTP.Response(200, ["connection" => "keep-alive", "X-A" => "1"], "closing");
+        Nitro.path("/closing", req -> (r = Response(200, ["connection" => "keep-alive", "X-A" => "1"], "closing");
                                        r.close = true; r); method = "GET"),
         # An HTTP/1.0 response to an HTTP/1.1 request (H1_LOOP_DIFFERS).
-        Nitro.path("/http10resp", req -> (r = HTTP.Response(200, "ten"); r.proto_minor = 0x00; r); method = "GET"),
+        Nitro.path("/http10resp", req -> (r = Response(200, "ten"); r.proto_minor = 0x00; r); method = "GET"),
     )
     Nitro.staticfiles(app, dir, "static")
     return app
@@ -89,8 +92,8 @@ function serve_both(app; max_body_bytes::Int = 4096, read_header_timeout::Real =
                     idle_timeout::Real = 5.0)
     port = free_port()
     pipeline = NC._pipeline_for(app; access_log = nothing)
-    oracle = HTTP.serve!(pipeline, "127.0.0.1", port; max_body_bytes, read_header_timeout, idle_timeout,
-                         allow_h2c = false)
+    oracle = HTTP.serve!(http_handler(pipeline), "127.0.0.1", port; max_body_bytes, read_header_timeout,
+                         idle_timeout, allow_h2c = false)
     h1 = NC._listen_h1(pipeline, "127.0.0.1", 0;
                        timeouts = NC.H1Timeouts(read_header_ns = round(Int64, read_header_timeout * 1e9),
                                                 idle_ns = round(Int64, idle_timeout * 1e9)),
@@ -213,9 +216,9 @@ write(joinpath(dir, "large.bin"), pattern)
 app = Nitro.App()
 big_string = String(copy(pattern))
 Nitro.urlpatterns(app, "",
-    Nitro.path("/string", req -> HTTP.Response(200, big_string); method = "GET"),
-    Nitro.path("/vector", req -> HTTP.Response(200, copy(pattern)); method = "GET"),
-    Nitro.path("/chunked", req -> HTTP.Response(200, ["Transfer-Encoding" => "chunked"], big_string); method = "GET"),
+    Nitro.path("/string", req -> Response(200, big_string); method = "GET"),
+    Nitro.path("/vector", req -> Response(200, copy(pattern)); method = "GET"),
+    Nitro.path("/chunked", req -> Response(200, ["Transfer-Encoding" => "chunked"], big_string); method = "GET"),
 )
 Nitro.staticfiles(app, dir, "static")
 port, h1 = serve_both(app)
@@ -268,7 +271,7 @@ end
 @testitem "HTTP/1.1 server: 100-continue, chunked trailers, the header cap, WEBSOCKET 501 (#1021 step 2)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
 using Test
 using Sockets
-const SHARED = HTTP.Response(200, ["Content-Type" => "text/plain"], "shared")   # nitro-core §4
+const SHARED = Response(200, ["Content-Type" => "text/plain"], "shared")   # nitro-core §4
 app = Nitro.App()
 Nitro.urlpatterns(app, "",
     Nitro.path("/echo", req -> Nitro.text(req); method = "POST"),
@@ -517,9 +520,9 @@ app = Nitro.App()
 Nitro.urlpatterns(app, "", Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"))
 upgrade = ["Upgrade" => "websocket", "Connection" => "Upgrade", "Sec-WebSocket-Version" => "13",
            "Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ=="]
-@test Nitro.internalrequest(app, HTTP.Request("GET", "/ws", upgrade)).status == 501
+@test Nitro.internalrequest(app, Request("GET", "/ws", upgrade)).status == 501
 # Not an upgrade: the documented 426/400, as before (#384).
-@test Nitro.internalrequest(app, HTTP.Request("GET", "/ws")).status == 426
+@test Nitro.internalrequest(app, Request("GET", "/ws")).status == 426
 end
 
 @testitem "HTTP/1.1 server: the lingering close, on every path where the client may still be sending (#1027)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
@@ -1015,4 +1018,16 @@ end
     @test only(failed).kwargs[:exception] isa Nitro.Core.Errors.LoggedException
     Nitro.Core.terminate(app)
 end
+end
+
+@testitem "HTTP/1.1 server: the bodyless-status rule is HTTP.jl's (#671, #1049)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    using HTTP
+    # The loop never writes or drains a body for a status RFC 9110 gives no content (1xx, 204, 304):
+    # draining one of those, an open-ended body would pin the request, connection and producer tasks
+    # (#160). The rule (`_h1_body_allowed`, src/core/h1write.jl) is ported from HTTP.jl, the oracle,
+    # and held to it here, past 100..599 too: `Res.sse(; status::Int)` takes any `Int`. (The contract
+    # test pinned it until #1049 step 5b.)
+    @test isdefined(HTTP, :_body_allowed_for_status)
+    @test all(s -> Nitro.Core._h1_body_allowed(s) == HTTP._body_allowed_for_status(s), 0:999)
 end

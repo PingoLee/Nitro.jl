@@ -21,7 +21,7 @@ extract_auth_token(req; cookie_name = "auth_token")  # header, then the auth coo
 `"auth_token"` is the name [`set_auth_cookie!`](@ref) writes by default. Pair a cookie
 credential with `CSRFMiddleware` on state-changing routes.
 """
-function extract_auth_token(req::HTTP.Request; header::String="Authorization", scheme::String="Bearer", cookie_name::Union{String, Nothing}=nothing)
+function extract_auth_token(req::Request; header::String="Authorization", scheme::String="Bearer", cookie_name::Union{String, Nothing}=nothing)
     # The parser `BearerAuth` uses (#470), so the helper and the middleware cannot disagree
     # about which spellings of the scheme count.
     token = _auth_credential(Messages.header(req, header, ""), scheme)
@@ -74,13 +74,13 @@ set_auth_cookie!(res, token; ttl = ttl)
 The cookie is written unencrypted: it carries a signed token, which is already tamper-evident.
 Use `clear_auth_cookie!` to expire it.
 """
-function set_auth_cookie!(res::HTTP.Response, token::AbstractString; ttl::Int, cookie_name::String=DEFAULT_AUTH_COOKIE_NAME, secure::Bool=true, httponly::Bool=true, samesite::String="Lax", path::String="/", domain=nothing)
+function set_auth_cookie!(res::Response, token::AbstractString; ttl::Int, cookie_name::String=DEFAULT_AUTH_COOKIE_NAME, secure::Bool=true, httponly::Bool=true, samesite::String="Lax", path::String="/", domain=nothing)
     config = CookieConfig(secure=secure, httponly=httponly, samesite=samesite, path=path, domain=domain, maxage=ttl)
     _set_framework_cookie!(res, cookie_name, String(token), config, false, ttl)
     return res
 end
 
-function clear_auth_cookie!(res::HTTP.Response; cookie_name::String=DEFAULT_AUTH_COOKIE_NAME, secure::Bool=true, httponly::Bool=true, samesite::String="Lax", path::String="/", domain=nothing)
+function clear_auth_cookie!(res::Response; cookie_name::String=DEFAULT_AUTH_COOKIE_NAME, secure::Bool=true, httponly::Bool=true, samesite::String="Lax", path::String="/", domain=nothing)
     config = CookieConfig(secure=secure, httponly=httponly, samesite=samesite, path=path, domain=domain)
     _set_framework_cookie!(res, cookie_name, "", config, false, 0)
     return res

@@ -4,7 +4,7 @@
 # lands in the build log.
 #
 # A signature is evaluated in a module that binds every loaded package by name, since the trace
-# names types by their package path (`HTTP.Request`, `Nitro.Core.…`) and the app's `Main` does not
+# names types by their package path (`Request`, `Nitro.Core.…`) and the app's `Main` does not
 # import all of them. Counted, not rooted:
 #   - unresolved: evaluating the line threw (a name the build process cannot see);
 #   - nonconcrete: the value is not a dispatch tuple (an abstract argument, a `Vararg`);

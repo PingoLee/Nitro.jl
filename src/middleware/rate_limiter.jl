@@ -1,4 +1,6 @@
 module RateLimiterMiddleware
+using ...Messages: Response
+using ...Types: Request
 using HTTP
 import ...Messages
 using Dates
@@ -15,7 +17,7 @@ export RateLimiter
 
 # Response returned when the limiter fails closed (its default). Built fresh per
 # call so callers can't mutate a shared response object's headers.
-SERVICE_UNAVAILABLE() = HTTP.Response(503, "Service Unavailable")
+SERVICE_UNAVAILABLE() = Response(503, "Service Unavailable")
 
 """
     RateLimiter(; strategy::Symbol = :fixed_window, kwargs...)
@@ -472,7 +474,7 @@ const _UNDECIDED = 4
 # without a log line per refused request. It names no address: the point is the capacity event.
 # `fail_open` lets the client through UNRECORDED; it already means "prefer availability when the
 # limiter cannot do its job", and a full store is that case.
-function _refuse_new_client(handle::Function, req::HTTP.Request, fail_open::Bool,
+function _refuse_new_client(handle::Function, req::Request, fail_open::Bool,
                             retry_after::Int, max_clients::Int)
     @warn "RateLimiter: the client store is full, so new clients are being refused until a " *
           "bucket's window ends. One host rotating through many addresses (e.g. IPv6 /64s " *
@@ -491,7 +493,7 @@ end
 # answered `503`, or under `fail_open` sent through the chain a second time.
 #
 # `limit_body` is the strategy's own 429 text; the two have always differed.
-function _respond(handle::Function, req::HTTP.Request, outcome::Int, remaining::Int,
+function _respond(handle::Function, req::Request, outcome::Int, remaining::Int,
                   reset_time::Int, rate_limit::Int, fail_open::Bool, max_clients::Int,
                   limit_body::String)
     outcome == _EXEMPT && return handle(req)
@@ -500,7 +502,7 @@ function _respond(handle::Function, req::HTTP.Request, outcome::Int, remaining::
     outcome == _UNDECIDED && return fail_open ? handle(req) : SERVICE_UNAVAILABLE()
     outcome == _FULL && return _refuse_new_client(handle, req, fail_open, reset_time, max_clients)
     if outcome == _LIMIT
-        resp = HTTP.Response(429, limit_body)
+        resp = Response(429, limit_body)
         set_rate_headers!(resp, rate_limit, 0, reset_time)
         # Only a refusal says when to retry; an admitted response has nothing to wait for (#560).
         push!(resp.headers, "Retry-After" => string(reset_time))
@@ -508,13 +510,13 @@ function _respond(handle::Function, req::HTTP.Request, outcome::Int, remaining::
     end
     response = handle(req)
     # Only a response has headers: anything else (a raw handler value under `serialize = false`)
-    # passes through untouched, as `SecurityHeaders` passes it. At its concrete body type
-    # (`Types.with_response`), so the calls below are static.
-    response isa HTTP.Response || return response
-    return Types.with_response(_with_rate_headers, response, rate_limit, remaining, reset_time)
+    # passes through untouched, as `SecurityHeaders` passes it. `Response` is one concrete type
+    # (#1049 step 5b), so the calls below are static.
+    response isa Response || return response
+    return _with_rate_headers(response, rate_limit, remaining, reset_time)
 end
 
-function _with_rate_headers(resp::HTTP.Response, rate_limit::Int, remaining::Int, reset_time::Int)
+function _with_rate_headers(resp::Response, rate_limit::Int, remaining::Int, reset_time::Int)
     # Own the handler's (possibly shared/`const`) response before adding headers.
     response = own_response_headers(resp)
     set_rate_headers!(response, rate_limit, remaining, reset_time)
@@ -647,7 +649,7 @@ function FixedRateLimiter(;
     # The limiter's own work for one request, and nothing else: it never calls `handle`, so the
     # `try` around it in `rate_limit_only` catches only the limiter's failures (#421). Returns
     # `(outcome, remaining_requests, reset_time)`; see `_ADMIT` and `_respond`.
-    function decide(req::HTTP.Request)::Tuple{Int,Int,Int}
+    function decide(req::Request)::Tuple{Int,Int,Int}
         _is_exempt(req.target, exempt_paths) && return (_EXEMPT, 0, 0)
 
         # No client address means there is no bucket to key on. Without this guard the
@@ -717,7 +719,7 @@ function FixedRateLimiter(;
     end
 
     function rate_limit_only(handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             # The `try` covers `decide` ONLY. It used to wrap the whole request, `handle(req)`
             # included, which is #421 -- see `_respond`.
             outcome, remaining_requests, reset_time = try
@@ -856,7 +858,7 @@ function SlidingRateLimiter(;
 
     # The limiter's own work for one request; it never calls `handle` (#421). See the fixed
     # limiter's `decide`.
-    function decide(req::HTTP.Request)::Tuple{Int,Int,Int}
+    function decide(req::Request)::Tuple{Int,Int,Int}
         # Check exempt paths first (most efficient early return)
         _is_exempt(req.target, exempt_paths) && return (_EXEMPT, 0, 0)
 
@@ -936,7 +938,7 @@ function SlidingRateLimiter(;
     end
 
     function rate_limit_only(handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             # The `try` covers `decide` ONLY (#421) -- the response, and with it the
             # downstream chain, is `_respond`'s, outside the lock and outside the `try`.
             outcome, remaining_requests, reset_time = try
@@ -991,7 +993,7 @@ end
 
 
 """
-    set_rate_headers!(resp::HTTP.Response, rate_limit::Int, remaining_requests::Int, reset_time::Int)
+    set_rate_headers!(resp::Response, rate_limit::Int, remaining_requests::Int, reset_time::Int)
 
 Adds the three `X-RateLimit-*` headers to `resp`, each one only if it is not already present.
 That keeps a header an inner layer wrote, such as a route-level limiter inside a router-level one,
@@ -1002,14 +1004,14 @@ refusal answers (RFC 9110 §10.2.3, RFC 6585 §4), so the limiter adds it to its
 and never to an admitted response (#560).
 
 # Arguments
-- `resp::HTTP.Response`: the response to modify, in place. A caller that did not build it owns its
+- `resp::Response`: the response to modify, in place. A caller that did not build it owns its
   headers first (`own_response_headers`).
 - `rate_limit::Int`: the requests allowed per window, for `X-RateLimit-Limit`.
 - `remaining_requests::Int`: the requests left in the window, for `X-RateLimit-Remaining`. A
   negative value is written as 0.
 - `reset_time::Int`: the seconds until a slot frees, for `X-RateLimit-Reset`.
 """
-function set_rate_headers!(resp::HTTP.Response, rate_limit::Int, remaining_requests::Int, reset_time::Int)
+function set_rate_headers!(resp::Response, rate_limit::Int, remaining_requests::Int, reset_time::Int)
     has_limit = has_remaining = has_reset = false
     for (k, _) in resp.headers
         if !has_limit && header_name_isequal(k, "X-RateLimit-Limit")

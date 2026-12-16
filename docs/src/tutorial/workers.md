@@ -17,10 +17,9 @@ It is not a separate worker service or distributed job system. The runtime lives
 Without workers, a handler like this keeps the HTTP request open until the slow work finishes:
 
 ```julia
-using HTTP
 using Nitro
 
-function slow_report(req::HTTP.Request)
+function slow_report(req::Request)
     sleep(10)
     return Res.json(Dict("status" => "done"))
 end
@@ -31,13 +30,12 @@ That is fine for very short work, but it becomes a poor fit when the job takes s
 With `Nitro.Workers`, the handler can submit the work and return immediately:
 
 ```julia
-using HTTP
 using Nitro
 using Nitro.Workers
 
 app = App(mod = @__MODULE__)
 
-function start_report(req::HTTP.Request)
+function start_report(req::Request)
     task_id = submit_task(app, "report-42", task_info -> begin
         sleep(10)
         return Dict("report_id" => 42, "status" => "ready")
@@ -457,13 +455,12 @@ The recommended app-level entrypoint is the exported `worker_startup(app; ...)` 
 Add it to the `serve(app; middleware=[...])` list so Nitro starts the worker runtime on server startup and shuts it down when the server stops.
 
 ```julia
-using HTTP
 using Nitro
 using Nitro.Workers
 
 app = App(mod = @__MODULE__)
 
-function create_report(req::HTTP.Request)
+function create_report(req::Request)
     report_id = string(getparams(req)["id"])
     task_id = submit_queued_task(app, "reports", "report-" * report_id, task_info -> begin
         sleep(3)
@@ -473,7 +470,7 @@ function create_report(req::HTTP.Request)
     return Res.json(Dict("task_id" => task_id); status=202)
 end
 
-function report_status(req::HTTP.Request)
+function report_status(req::Request)
     task_id = string(getparams(req)["task_id"])
     status = get_task_status(app, task_id, Owner("user-1"))
     # "NOT_FOUND" covers a task that does not exist AND one this caller may not see -- the

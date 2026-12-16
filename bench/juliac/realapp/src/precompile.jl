@@ -23,16 +23,16 @@ using PrecompileTools: @setup_workload, @compile_workload
             path("/bad", MiscHandlers.bad, method = "GET"),
         ])
         # The POSTs are built with `Nitro.precompile_request`, so their body is held as a socket's
-        # request holds it (#921). `HTTP.Request(…, ::String)` is a `BytesBody{CodeUnits}`
+        # request holds it (#921). `Request(…, ::String)` is a `BytesBody{CodeUnits}`
         # request, and the first served POST compiled the `Json{ItemIn}` binder and the route's
         # leaf again for the served type. The GETs carry no body and are that type already.
-        for r in (HTTP.Request("GET", "/health"),
+        for r in (Request("GET", "/health"),
                   Nitro.precompile_request("POST", "/items/validated"; headers = json, body = item),
                   Nitro.precompile_request("POST", "/items/validated"; headers = json,
                                            body = replace(item, "3" => "-1")),
-                  HTTP.Request("GET", "/search/tools?limit=5&min_qty=1"),
-                  HTTP.Request("GET", "/me", ["Authorization" => "Bearer " * token]),
-                  HTTP.Request("GET", "/bad"))
+                  Request("GET", "/search/tools?limit=5&min_qty=1"),
+                  Request("GET", "/me", ["Authorization" => "Bearer " * token]),
+                  Request("GET", "/bad"))
             Nitro.internalrequest(wapp, r)
         end
 
@@ -103,7 +103,7 @@ _partB(precompile(Core.kwcall, (NamedTuple{(:defaults,), Tuple{Vector{Pair{Strin
                                 secure = false)
         urlpatterns(sapp, "", RouteDefinition[
             path("/session", MiscHandlers.session_visits, method = "GET", middleware = [smw])])
-        Nitro.internalrequest(sapp, HTTP.Request("GET", "/session"))
+        Nitro.internalrequest(sapp, Request("GET", "/session"))
     end
 end
 

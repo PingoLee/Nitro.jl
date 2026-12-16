@@ -69,11 +69,10 @@ Here's an example of what a simple Nitro server could look like
 ```julia
 module Greeter
 using Nitro
-using HTTP
 
 const app = App(mod = @__MODULE__)
 
-function greet(req::HTTP.Request)
+function greet(req::Request)
     return "hello world!"
 end
 
@@ -95,11 +94,10 @@ include("src/main.jl")
 
 ```julia
 using Nitro
-using HTTP
 ```
 
 Here we pull in the both libraries our api depends on. The `App` type and the `path()`,
-`urlpatterns()` and `serve()` functions come from Nitro, and the `HTTP.Request` type comes from the
+`urlpatterns()` and `serve()` functions come from Nitro, and the `Request` type comes from the
 HTTP library.
 
 ```julia
@@ -114,7 +112,7 @@ Next we define the handler. It is an ordinary function that takes a request and 
 nothing about it is Nitro-specific, which is what makes it easy to test on its own.
 
 ```julia
-function greet(req::HTTP.Request)
+function greet(req::Request)
     return "hello world!"
 end
 ```

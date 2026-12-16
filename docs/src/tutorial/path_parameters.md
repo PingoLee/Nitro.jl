@@ -9,14 +9,13 @@ The values extracted from the URL are passed directly to your request handler as
 The recommended way to define paths is using the Django-style syntax `<converter:name>`. Nitro converts the incoming value using the converter type before calling your handler, even when the handler parameter itself is untyped. If you also annotate the handler parameter, Nitro checks that the route converter and handler type are compatible during registration.
 
 ```julia
-using HTTP
 using Nitro
 
-function multiply(req::HTTP.Request, a::Float64, b::Float64)
+function multiply(req::Request, a::Float64, b::Float64)
     return Res.json(Dict("result" => a * b))
 end
 
-function get_user(req::HTTP.Request, id)
+function get_user(req::Request, id)
     return Res.json(Dict(
         "id" => id,
         "type" => string(typeof(id)),
@@ -32,7 +31,7 @@ function urlpatterns()
 end
 ```
 
-That means `/user/42` reaches `get_user` with `id == 42` and `typeof(id) == Int`. A mismatched definition such as `function get_user(req::HTTP.Request, id::String)` with `path("/user/<int:id>", get_user)` now fails during route registration instead of drifting into runtime parsing errors.
+That means `/user/42` reaches `get_user` with `id == 42` and `typeof(id) == Int`. A mismatched definition such as `function get_user(req::Request, id::String)` with `path("/user/<int:id>", get_user)` now fails during route registration instead of drifting into runtime parsing errors.
 
 The available converters are:
 - `<int:name>` (e.g., `123`)
@@ -67,13 +66,12 @@ rather than server faults — only a genuine handler error produces a `500` and 
 Use the `name=` keyword when you want to refer to a route later without hard-coding the path string again.
 
 ```julia
-using HTTP
 using Nitro
 using UUIDs
 
 const app = App(mod = @__MODULE__)
 
-function get_user(req::HTTP.Request, id::Int)
+function get_user(req::Request, id::Int)
     return Res.json(Dict("id" => id))
 end
 
@@ -102,7 +100,7 @@ You can also use the older bracket syntax. Without a converter, Nitro uses the h
 
 ```julia
 # Route: /greet/{name}
-function greet(req::HTTP.Request, name::String)
+function greet(req::Request, name::String)
     return Res.send("Hello $name")
 end
 ```
@@ -397,8 +395,8 @@ DELETE /api/products  →  405, Allow: GET, HEAD, POST
   and Nitro never changes it: it adds `Allow` to a new `405` built from yours, and if your `405`
   already sets `Allow`, Nitro leaves it alone. The server sends a copy of every response, and those
   copies share the body, so it must be one that can be sent any number of times: none
-  (`HTTP.Response(404)`), a `String` or a `Vector{UInt8}`, which is what `Res.json` and `Res.send`
-  build. Anything else, a streaming or cursor body such as `HTTP.BytesBody` included, is refused
+  (`Response(404)`), a `String` or a `Vector{UInt8}`, which is what `Res.json` and `Res.send`
+  build. Anything else, a range or a streaming body included, is refused
   with an `ArgumentError` when the `App` is built. These are fixed values, not handlers, which
   keeps `App` compilable with `juliac --trim`. To vary a miss per request, wrap the app in a
   middleware that checks `route_missed(req)` on the response's way out. That reaches every miss

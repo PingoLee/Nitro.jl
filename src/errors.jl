@@ -3,6 +3,7 @@ module Errors
 
 import JSON
 import HTTP
+using ..Messages: Response
 
 export ValidationError, CookieError, AuthorizationError, StoreInterfaceError, UnsupportedMediaTypeError,
     WorkerUnavailableError, WorkerCapacityError, ClaimPoisonedError, RefreshTokenError
@@ -220,7 +221,7 @@ AddressInUseError(address::AbstractString) = AddressInUseError(String(address))
 Base.showerror(io::IO, e::AddressInUseError) = print(io, "address already in use: ", e.address)
 
 """
-    AuthDenial(response::HTTP.Response)
+    AuthDenial(response::Response)
 
 A refusal that a denial factory has already built, thrown from where a response cannot be
 returned: an extractor runs before the handler, and it can only throw. `Claims{T}` (#527) throws
@@ -233,7 +234,7 @@ Thrown from anywhere else it is a server fault, a `500`.
 Deliberately **not exported**: an application builds the response, never this.
 """
 struct AuthDenial <: Exception
-    response::HTTP.Response
+    response::Response
 end
 
 Base.showerror(io::IO, e::AuthDenial) = print(io, "Auth Denial: ", e.response.status)

@@ -28,7 +28,7 @@ leaks(s) = occursin("S3NT1NEL", s)
 # `MethodError` whose arguments are exactly what must not reach the log.
 needs_int(::Int) = 1
 
-credentialed(path = "/h") = HTTP.Request("GET", "$path?api_key=$query_sentinel",
+credentialed(path = "/h") = Request("GET", "$path?api_key=$query_sentinel",
     ["Authorization" => "Bearer S3NT1NEL-auth", "Cookie" => "sid=S3NT1NEL-cookie",
      "User-Agent" => ua_sentinel])
 
@@ -62,10 +62,10 @@ urlpatterns(app, "",
 cases = (
     ("a handler", credentialed("/h"), [], "no method matching needs_int"),
     ("a handler's typeassert (TypeError.got)", credentialed("/typed"), [], "TypeError"),
-    ("a handler, over the parsed body", HTTP.Request("POST", "/body", ["Content-Type" => "application/json"],
+    ("a handler, over the parsed body", Request("POST", "/body", ["Content-Type" => "application/json"],
                                                      "{\"password\":\"$body_sentinel\"}"),
      [], "no method matching needs_int(::JSON.Object"),
-    ("an `unauthorized` factory", HTTP.Request("GET", "/ok?api_key=$query_sentinel"),
+    ("an `unauthorized` factory", Request("GET", "/ok?api_key=$query_sentinel"),
      [BearerAuth(t -> nothing; unauthorized = (req, reason) -> needs_int(req))],
      "no method matching needs_int"),
     ("a guard", credentialed("/ok"), [GuardMiddleware(req -> needs_int(req))],
@@ -102,7 +102,7 @@ hook_cases = (
     lf = mk(recs -> nothing)
     logs = access_logs() do
         startup(lf)
-        @test lf.middleware(req -> HTTP.Response(200, "ok"))(credentialed("/ok")).status == 200
+        @test lf.middleware(req -> Response(200, "ok"))(credentialed("/ok")).status == 200
         full_stop!(lf)                                    # drains the buffer, waits for the writer
     end
     warned = [l for l in logs if occursin(message, string(l.message))]
@@ -114,7 +114,7 @@ end
 @testset "access_log_skip (the console line): the request reaches no log record" begin
     mw = Nitro.Core.AccessLogMiddleware(skip = (req, resp) -> needs_int(req))
     logs = access_logs() do
-        mw(_req -> HTTP.Response(200))(credentialed("/ok"))
+        mw(_req -> Response(200))(credentialed("/ok"))
     end
     warned = [l for l in logs if occursin("access_log_skip hook errored", string(l.message))]
     @test length(warned) == 1

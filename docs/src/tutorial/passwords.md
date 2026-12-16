@@ -163,7 +163,7 @@ const app = App(mod = @__MODULE__)
 jwt_secret = get(ENV, "JWT_SECRET", nothing)
 isnothing(jwt_secret) && error("JWT_SECRET must be set")
 
-function login(req::HTTP.Request)
+function login(req::Request)
     body = json(req)
     stored_hash = lookup_user_hash(body["username"])  # your DB lookup; `nothing` for an unknown user
 

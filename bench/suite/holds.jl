@@ -77,12 +77,12 @@ const HOLDS_MULTIPART_HEADERS = ["Content-Type" => "multipart/form-data; boundar
 for (size, total) in (("1mb", 1_000_000), ("10mb", 10_000_000),
                       ("64mib", Int(Nitro.Core.Constants.DEFAULT_MAX_BODY_BYTES)))
     body, file_bytes = _holds_multipart_body(total)
-    parsed = _HOLDS_BP.multipart(HTTP.Request("POST", "/bench/upload", HOLDS_MULTIPART_HEADERS, copy(body)))
+    parsed = _HOLDS_BP.multipart(Request("POST", "/bench/upload", HOLDS_MULTIPART_HEADERS, copy(body)))
     (get(parsed, "note", nothing) == "hello" && haskey(parsed, "upload") &&
      length(parsed["upload"].data) == file_bytes) ||
         error("holds: multipart_$size does not parse its body")
     SUITE["holds"]["multipart_$size"] = @benchmarkable _HOLDS_BP.multipart(req) setup=(
-        req = HTTP.Request("POST", "/bench/upload", HOLDS_MULTIPART_HEADERS, copy($body))) evals=1
+        req = Request("POST", "/bench/upload", HOLDS_MULTIPART_HEADERS, copy($body))) evals=1
 end
 
 # ── `Res.file` of a file already in page cache ──────────────────────────────────────────────────
@@ -105,28 +105,28 @@ const HOLDS_FILE = let dir = mktempdir()   # removed at exit
 end
 const HOLDS_CHUNK_BYTES = Nitro.Core._STREAM_CHUNK_BYTES
 
-function _holds_drain(resp::HTTP.Response)
+function _holds_drain(resp::Response)
     body = resp.body
     buffer = Vector{UInt8}(undef, HOLDS_CHUNK_BYTES)
     total = 0
     try
-        while (n = HTTP.body_read!(body, buffer)::Int) > 0
+        while (n = Nitro.body_read!(body, buffer)::Int) > 0
             total += n
         end
     finally
-        HTTP.body_close!(body)
+        Nitro.body_close!(body)
     end
     total == HOLDS_FILE_BYTES || error("drained $total bytes, expected $HOLDS_FILE_BYTES")
     return total
 end
 
-let resp = Res.file(HTTP.Request("GET", "/bench/file"), HOLDS_FILE; stream = false)
-    resp.status == 200 && HTTP.header(resp, "Content-Length") == string(HOLDS_FILE_BYTES) ||
+let resp = Res.file(Request("GET", "/bench/file"), HOLDS_FILE; stream = false)
+    resp.status == 200 && Nitro.header(resp, "Content-Length") == string(HOLDS_FILE_BYTES) ||
         error("holds: file_100mib does not serve the whole file")
 end
-_holds_drain(Res.file(HTTP.Request("GET", "/bench/file"), HOLDS_FILE; stream = true))   # checks the length
+_holds_drain(Res.file(Request("GET", "/bench/file"), HOLDS_FILE; stream = true))   # checks the length
 
 SUITE["holds"]["file_100mib"] = @benchmarkable Res.file(req, HOLDS_FILE; stream = false) setup=(
-    req = HTTP.Request("GET", "/bench/file")) evals=1
+    req = Request("GET", "/bench/file")) evals=1
 SUITE["holds"]["file_100mib_stream_read"] = @benchmarkable _holds_drain(Res.file(req, HOLDS_FILE; stream = true)) setup=(
-    req = HTTP.Request("GET", "/bench/file")) evals=1
+    req = Request("GET", "/bench/file")) evals=1

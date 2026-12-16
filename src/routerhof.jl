@@ -1,4 +1,6 @@
 ﻿module RouterHOF
+using ..Messages: Response
+using ..Types: Request
 
 using HTTP
 import ..Res
@@ -48,7 +50,7 @@ The `%` rule (#868): the tree stores literal segments percent-decoded and decode
 segments before matching, while this walk compares the raw target. Without `%` the two are the same
 bytes; with one they are not (`/a%252F` is stored `a%2F`, which a raw `/a%2F` would hit here).
 """
-function _gethandler(r::NitroRouter, req::HTTP.Request)
+function _gethandler(r::NitroRouter, req::Request)
     leaf = _exact_leaf(r.routes, req.method, req.target)
     leaf === nothing || return leaf.handler, leaf.path, EMPTY_PARAMS
     return route_lookup(r, req.method, req.target)
@@ -309,7 +311,7 @@ and it can only be taken by a request whose every earlier pass also took it, bec
 `CopyOnWriteDict` has no `delete!` or `empty!` to do it with. That one invariant is load-bearing
 and holds; the route-table one did not, which is why this function exists.
 """
-function _clear_resolution!(req::HTTP.Request)
+function _clear_resolution!(req::Request)
     _state(req).route_resolution = nothing
     return nothing
 end
@@ -468,7 +470,7 @@ function compose(service::Service, globalmiddleware::Tuple)
         # would silently run without their middleware, and the emptiness verdict would freeze
         # with it (#71). The "sees routes registered after it was composed" and "composed
         # against an EMPTY table" items in test/custommiddleware_tests.jl catch each half.
-        select = function (req::HTTP.Request)
+        select = function (req::Request)
 
             # #71: `compose` is now installed unconditionally, and THIS is the emptiness test
             # that used to live in `setupmiddleware` — evaluated once there, per request here.
@@ -610,7 +612,7 @@ function compose(service::Service, globalmiddleware::Tuple)
         # made it fail before, rather than on every request.
         #
         # `ResponseBoundary` holds what comes out to the middleware contract, so every layer
-        # outside it sees an `HTTP.Response` rather than `Any`.
+        # outside it sees a `Response` rather than `Any`.
         return ResponseBoundary(_foldtuple(select, globalmiddleware)::Function)
     end
 end
@@ -618,7 +620,7 @@ end
 # What a cache holds since #718: a route's `RouteEndpoint`, or `NO_ROUTE_CHAIN` for a route with
 # no router or route middleware of its own, which continues straight into `handler`. Both calls
 # are static.
-_call_chain(func::Function, handler, req::HTTP.Request) =
+_call_chain(func::Function, handler, req::Request) =
     func isa RouteEndpoint ? call_chain(func, req) : handler(req)
 
 # The chain of a route with no middleware of its own: none. Cached like an endpoint, so a warm
@@ -670,7 +672,7 @@ end
 
 @noinline function _unbuilt_chain(mw_method::String, path::String)
     @error "Route middleware was published without its chain; refusing the request. Register route middleware through path()/urlpatterns(), which build it." route = path method = mw_method
-    return HTTP.Response(500, "500: Internal Server Error")
+    return Response(500, "500: Internal Server Error")
 end
 
 # `first(layers)(…(last(layers)(handler)))`: the first element outermost, as `foldlayers` orders
@@ -683,11 +685,11 @@ _foldtuple(handler, layers::Tuple) = first(layers)(_foldtuple(handler, Base.tail
     ResponseBoundary(chain)
 
 The pipeline's global middleware chain, as `compose` returns it: `chain(req)`, which is
-user code, with what it returns held to the middleware contract — an `HTTP.Response`.
+user code, with what it returns held to the middleware contract — a `Response`.
 
 Everything outside this point is framework code (the error boundary, `SecurityHeaders`, the
 access log, the transport), and each of them reads the response. With the contract checked
-once here, they see `HTTP.Response` rather than `Any`, which is what lets `juliac --trim` and the
+once here, they see `Response` rather than `Any`, which is what lets `juliac --trim` and the
 JIT resolve their calls (docs/design/juliac-trim.md §3.7).
 
 What breaks the contract is answered here, not passed on:
@@ -703,9 +705,9 @@ struct ResponseBoundary{F} <: Function
     chain :: F
 end
 
-function (b::ResponseBoundary)(req::HTTP.Request)
+function (b::ResponseBoundary)(req::Request)
     resp = b.chain(req)
-    resp isa HTTP.Response && return resp
+    resp isa Response && return resp
     return _not_a_response(resp, req)
 end
 
@@ -715,11 +717,11 @@ end
 # line, once per (type, route) (#883): the value's type name, and the pattern `_failure_route`
 # reads (the router's `route`, else the stash `compose` wrote before a route chain ran, else none:
 # a global layer before `compose`, or a request that missed every route).
-@noinline function _not_a_response(@nospecialize(value), req::HTTP.Request)::HTTP.Response
+@noinline function _not_a_response(@nospecialize(value), req::Request)::Response
     # A WebSocket took the connection: nothing is written after its handshake, so its handler's
     # return value is not a missing response (#1021 step 9; `serve` read the started stream before).
-    _state(req).ws_taken && return HTTP.Response(200)
-    @error("A middleware returned a value that is not an HTTP.Response; answering 500. Every " *
+    _state(req).ws_taken && return Response(200)
+    @error("A middleware returned a value that is not a Response; answering 500. Every " *
            "middleware returns a response, and under `serialize = false` so does every handler.",
            type = typeof(value), route = _state(req).route)
     _trimmed_request_failure("a middleware returned a non-response", value, req)

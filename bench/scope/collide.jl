@@ -26,17 +26,17 @@ using Nitro.Core.Constants: REQUEST_SCOPE, RequestScope
 app = App(mod = @__MODULE__)
 const REF_VALUE = RequestScope(nothing, Ref{Int64}(0))
 const OLD_SCOPE = ScopedValue{RequestScope}(RequestScope(nothing, Ref{Int64}(0)))
-reference(req::HTTP.Request) = @with REQUEST_SCOPE => REF_VALUE nothing
-old_reference(req::HTTP.Request) = @with OLD_SCOPE => REF_VALUE nothing
+reference(req::Request) = @with REQUEST_SCOPE => REF_VALUE nothing
+old_reference(req::Request) = @with OLD_SCOPE => REF_VALUE nothing
 const SECOND_SCOPE = ScopedValue{RequestScope}(REF_VALUE)
-two_keys(req::HTTP.Request) = @with REQUEST_SCOPE => REF_VALUE SECOND_SCOPE => REF_VALUE nothing
+two_keys(req::Request) = @with REQUEST_SCOPE => REF_VALUE SECOND_SCOPE => REF_VALUE nothing
 function per_call(f)
-    reqs = [HTTP.Request("GET", "/") for _ in 1:10_001]
+    reqs = [Request("GET", "/") for _ in 1:10_001]
     foreach(r -> r.context[Nitro.Core.REQUEST_CONTEXT_KEY] = nothing, reqs)
     i = Ref(0); g = () -> f(reqs[i[] += 1]); g()
     minimum(@allocations(for _ in 1:1000; Base.donotdelete(g()); end) for _ in 1:5) / 1000
 end
-seed_layer = _app_context_seed(app)((req::HTTP.Request) -> nothing)
+seed_layer = _app_context_seed(app)((req::Request) -> nothing)
 slot(k) = objectid(k) & 0x1f
 measure(label) = println(rpad(label, 40), " seed=", per_call(seed_layer), " ref(same key)=", per_call(reference),
                          " old ref=", per_call(old_reference), " two keys=", per_call(two_keys))

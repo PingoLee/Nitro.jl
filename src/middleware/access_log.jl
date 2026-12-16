@@ -3,6 +3,8 @@
 # *structured* counterpart (records to an app-supplied sink), so it carries a
 # distinct name to keep the two from shadowing each other.
 module StructuredAccessLogMiddleware
+using ...Messages: Response
+using ...Types: Request
 
 # Generic HTTP access logging for any Nitro app (API, SPA, or hybrid).
 #
@@ -116,7 +118,7 @@ end
 
 # ── App-hook guards: a buggy skip/annotate hook must never break a request ──────
 #
-# `skip` runs AFTER the handler and sees the response (#401): `resp` is the `HTTP.Response`, or
+# `skip` runs AFTER the handler and sees the response (#401): `resp` is the `Response`, or
 # `nothing` when the handler threw. A pre-handler `req -> Bool` could not tell a scanner's
 # unmatched 404 from a real request, which is the one distinction a probe filter needs.
 #
@@ -160,7 +162,7 @@ end
 # in the small unmatched budget, and dropped it under the documented filter (review of #401).
 # Unknown therefore counts as matched -- the audit log never sheds a record it cannot prove was
 # a probe.
-_matched(req::HTTP.Request)::Bool = !route_missed(req)
+_matched(req::Request)::Bool = !route_missed(req)
 
 # ── Enqueue (request task): reserve a slot without blocking, else drop ──────────
 function _enqueue!(r::_Run, rec::AccessRecord)
@@ -251,7 +253,7 @@ _client_ip_string(ip::Union{IPv4, IPv6, Nothing})::Union{Nothing,String} =
 # app code and cannot un-see a secret it was handed; the only safe default is to never hand it.
 # `resp` unspecialized: it is whatever the inner layer returned, an `Any`, and only its status is
 # read, after an `isa`. One method for every call, so the call into it is static.
-function _capture!(r::_Run, req::HTTP.Request, @nospecialize(resp), t0::UInt64, annotate,
+function _capture!(r::_Run, req::Request, @nospecialize(resp), t0::UInt64, annotate,
                    log_query::Bool, max_field_bytes::Int)
     try
         # t0 is a `time_ns()` reading; the monotonic delta can never go negative.
@@ -259,7 +261,7 @@ function _capture!(r::_Run, req::HTTP.Request, @nospecialize(resp), t0::UInt64, 
         target = String(req.target)
         path = _truncate_field(_log_target_path(target), max_field_bytes)
         query = log_query ? _truncate_field(_raw_query(target), max_field_bytes) : nothing
-        status = resp isa HTTP.Response ? Int(resp.status) : (resp === nothing ? 500 : 200)
+        status = resp isa Response ? Int(resp.status) : (resp === nothing ? 500 : 200)
         ip = _client_ip_string(_peek_ip(req))
         ua = Messages.header(req, "User-Agent", "")
         user_agent = isempty(ua) ? nothing : _truncate_field(ua, max_field_bytes)
@@ -383,7 +385,7 @@ reach `sink`, and that wait adds to the exit time after the drain.
                 see *Scanner traffic* below. An integer in `1:capacity`
 - `batch`     — max records delivered to `sink` per call
 - `skip`      — optional `(req, resp) -> Bool`, called **after** the handler; return `true` to
-                NOT log the request. `resp` is the `HTTP.Response`, or `nothing` when the
+                NOT log the request. `resp` is the `Response`, or `nothing` when the
                 handler threw. A one-argument `req -> Bool` hook is an `ArgumentError`
 - `annotate`  — optional `req -> Dict{Symbol,Any}`; its result becomes `record.context`
                 (e.g. `req -> Dict(:user => current_user_id(req))`)
@@ -517,7 +519,7 @@ function AccessLog(sink::Function; capacity::Integer=10_000,
                 _Run(Int(capacity), Int(unmatched_capacity)), nothing)
 
     middleware = function (handle::Function)
-        return function (req::HTTP.Request)
+        return function (req::Request)
             w.active[] || return handle(req)
             r  = w.run       # snapshot this request's activation; a mid-request restart
             t0 = time_ns()   # can only cost this record, never corrupt the new generation.

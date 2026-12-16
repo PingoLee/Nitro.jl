@@ -4,7 +4,7 @@
 # (src/utilities/misc.jl) takes the same `JSON.json` path for a handler that returns a bare value. Named rather than line-numbered on purpose — the line numbers this comment
 # used to carry had rotted by the time anyone read them.
 #
-# NOT measuring "full-String materialization" (#38 box 4, refuted). `HTTP.Response(200, body=str)`
+# NOT measuring "full-String materialization" (#38 box 4, refuted). `Response(200, body=str)`
 # wraps the string's code units zero-copy, so there is no second copy to remove; serializing
 # through an `IOBuffer` instead was implemented, measured WORSE, and reverted. See #38's disposition
 # comment and docs/design/response-body-lifecycle.md §4. What these two do measure is the

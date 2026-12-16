@@ -451,13 +451,13 @@ end
     app = App()
     urlpatterns(app, "",
         path("/auth/refresh", req -> begin
-            presented = HTTP.header(req, "X-Refresh", "")
+            presented = Nitro.header(req, "X-Refresh", "")
             r = rotate_refresh_token(store, presented; secret)
             Res.json(Dict("refresh_token" => r.refresh_token))
         end; method = "POST"))
     logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
     response = Base.CoreLogging.with_logger(logger) do
-        internalrequest(app, HTTP.Request("POST", "/auth/refresh", ["X-Refresh" => token]))
+        internalrequest(app, Request("POST", "/auth/refresh", ["X-Refresh" => token]))
     end
     @test response.status == 401
     body = String(response.body)

@@ -76,17 +76,17 @@ import Nitro.Auth: is_password_usable, set_default_algorithm!, SUPPORTED_ALGORIT
 const NOW_TS = trunc(Int, time())
 
 @testset "Auth module cookie helpers" begin
-    res = HTTP.Response(200)
+    res = Response(200)
     Nitro.Auth.set_auth_cookie!(res, "token-123"; ttl=900, secure=false)
-    cookie_header = HTTP.header(res, "Set-Cookie")
+    cookie_header = Nitro.header(res, "Set-Cookie")
     @test occursin("auth_token=token-123", cookie_header)
     @test !occursin("Secure", cookie_header)
     # The caller's `ttl` reaches the wire verbatim -- nothing rounds it or clamps it.
     @test occursin("Max-Age=900", cookie_header)
 
-    logout = HTTP.Response(200)
+    logout = Response(200)
     Nitro.Auth.clear_auth_cookie!(logout; secure=false)
-    cleared = HTTP.header(logout, "Set-Cookie")
+    cleared = Nitro.header(logout, "Set-Cookie")
     @test occursin("Max-Age=0", cleared)
 end
 
@@ -96,7 +96,7 @@ end
     # 401, which reads as a server fault rather than an expired session. The fix is that
     # `ttl` has no default at all, so the two regression guards are (a) omitting it is an
     # error and (b) no constant exists for anyone to restore one from.
-    res = HTTP.Response(200)
+    res = Response(200)
     @test_throws UndefKeywordError Nitro.Auth.set_auth_cookie!(res, "token-123"; secure=false)
 
     # Asserted on the MODULE, not on a call: a reintroduced default would otherwise only
@@ -105,9 +105,9 @@ end
 
     # A caller that mints with its own lifetime gets that lifetime on the cookie, which is
     # the case the old default was always wrong for.
-    minted = HTTP.Response(200)
+    minted = Response(200)
     Nitro.Auth.set_auth_cookie!(minted, "token-abc"; ttl=60, secure=false)
-    @test occursin("Max-Age=60", HTTP.header(minted, "Set-Cookie"))
+    @test occursin("Max-Age=60", Nitro.header(minted, "Set-Cookie"))
 end
 
 @testset "JWT encode/decode and validation" begin
@@ -1334,9 +1334,9 @@ end
     # `user_key = "user"` is explicit since #310 moved the default to "user_id".
     session_validator = Nitro.Auth.session_user_validator(store; user_key = "user")
     @test session_validator("sess-1")["id"] == 5
-    # The optional second argument is the middleware arity-dispatch slot; an HTTP.Request
+    # The optional second argument is the middleware arity-dispatch slot; a Request
     # there must not be mistaken for session data.
-    @test session_validator("sess-1", HTTP.Request("GET", "/"))["id"] == 5
+    @test session_validator("sess-1", Request("GET", "/"))["id"] == 5
 end
 
 @testset "session_user_validator: only the login marker is an identity (#310)" begin
@@ -1349,13 +1349,13 @@ end
 
     # The default key is the one `login_required` and `SessionMiddleware` read.
     @test validator("logged-in") == 42
-    @test validator("logged-in", HTTP.Request("GET", "/")) == 42
+    @test validator("logged-in", Request("GET", "/")) == 42
 
     # An anonymous session is not a login, however much it holds. Before #310 each of these
     # returned the whole session dict, which auth middleware then accepted as the user.
     @test validator("anon-cart") === nothing
     @test validator("anon-empty") === nothing
-    @test validator("anon-cart", HTTP.Request("GET", "/")) === nothing
+    @test validator("anon-cart", Request("GET", "/")) === nothing
     # A marker explicitly set to `nothing` is no login either.
     @test validator("logged-out") === nothing
     # And no session at all.
@@ -1387,9 +1387,9 @@ end
 
     # Read from the store -- `CookieAuthMiddleware`'s call shape, with or without the request.
     @test validator("current") == 42
-    @test validator("current", HTTP.Request("GET", "/")) == 42
+    @test validator("current", Request("GET", "/")) == 42
     @test validator("stale") === nothing
-    @test validator("stale", HTTP.Request("GET", "/")) === nothing
+    @test validator("stale", Request("GET", "/")) === nothing
     @test validator("unstamped") === nothing
     # Refused, not deleted: the validator only reads.
     @test Nitro.Types.get_session(store, "stale") !== nothing
@@ -2079,21 +2079,21 @@ end
     bearer_app = App(mod = @__MODULE__)
     urlpatterns(bearer_app, "", path("/me", req -> "me";
         middleware = [BearerAuth(jwt_validator(key; max_lifetime = 300))]))
-    via_bearer(tok) = internalrequest(bearer_app, HTTP.Request("GET", "/me", ["Authorization" => "Bearer " * tok])).status
+    via_bearer(tok) = internalrequest(bearer_app, Request("GET", "/me", ["Authorization" => "Bearer " * tok])).status
     @test via_bearer(fresh) == 200
     @test via_bearer(old) == 401
 
     cookie_app = App(mod = @__MODULE__)
     urlpatterns(cookie_app, "", path("/me", req -> "me";
         middleware = [CookieAuthMiddleware(jwt_validator(key; max_lifetime = 300))]))
-    via_cookie(tok) = internalrequest(cookie_app, HTTP.Request("GET", "/me", ["Cookie" => "auth_token=" * tok])).status
+    via_cookie(tok) = internalrequest(cookie_app, Request("GET", "/me", ["Cookie" => "auth_token=" * tok])).status
     @test via_cookie(fresh) == 200
     @test via_cookie(old) == 401
 
     # Without the cap, the same old token authenticates: its exp is a month away.
     open_app = App(mod = @__MODULE__)
     urlpatterns(open_app, "", path("/me", req -> "me"; middleware = [BearerAuth(jwt_validator(key))]))
-    @test internalrequest(open_app, HTTP.Request("GET", "/me", ["Authorization" => "Bearer " * old])).status == 200
+    @test internalrequest(open_app, Request("GET", "/me", ["Authorization" => "Bearer " * old])).status == 200
 end
 
 end

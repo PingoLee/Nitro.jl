@@ -11,7 +11,7 @@ using .test_pb: MyMessage
 
 @testset "Protobuf decoder test" begin
     message = MyMessage(-1, ["a", "b"])
-    req::HTTP.Request = protobuf(message, "/data")
+    req::Request = protobuf(message, "/data")
 
     decoded_msg = protobuf(req, MyMessage)
 
@@ -29,7 +29,7 @@ end
         Person("Charlie", 40)
     ])
 
-    req::HTTP.Request = protobuf(message, "/data", method="POST")
+    req::Request = protobuf(message, "/data", method="POST")
 
     decoded_msg = protobuf(req, People)
 
@@ -45,11 +45,11 @@ end
     message = MyMessage(-1, ["a", "b"])
     response = protobuf(message)
 
-    @test response isa HTTP.Response
+    @test response isa Response
     @test response.status == 200
     @test response.body isa Vector{UInt8}
-    @test HTTP.header(response, "Content-Type") == "application/octet-stream"
-    @test HTTP.header(response, "Content-Length") == string(sizeof(response.body))
+    @test Nitro.header(response, "Content-Type") == "application/octet-stream"
+    @test Nitro.header(response, "Content-Length") == string(sizeof(response.body))
 end
 
 
@@ -64,16 +64,17 @@ end
 
     response = protobuf(message)
 
-    @test response isa HTTP.Response
+    @test response isa Response
     @test response.status == 200
     @test response.body isa Vector{UInt8}
-    @test HTTP.header(response, "Content-Type") == "application/octet-stream"
-    @test HTTP.header(response, "Content-Length") == string(sizeof(response.body))
+    @test Nitro.header(response, "Content-Type") == "application/octet-stream"
+    @test Nitro.header(response, "Content-Length") == string(sizeof(response.body))
 end
 
 @testset "protobuf(msg) builds through the field constructor, headers as before (#541)" begin
     message = MyMessage(-1, ["a", "b"])
-    # What it did before: HTTP's constructor with the caller's headers, then two `setheader`s.
+    # What it did before #541: HTTP.jl's constructor with the caller's headers, then two
+    # `setheader`s (HTTP.jl's `Response` was Nitro's until #1049 step 5b; it stays the baseline).
     function positional(content, headers)
         io = IOBuffer(); encode(ProtoEncoder(io), content); body = take!(io)
         response = HTTP.Response(200, headers, body = body)
@@ -91,18 +92,18 @@ end
         ours = protobuf(message; headers)
         @test ours.headers.entries == positional(message, headers).headers.entries
         # The builder's own type still wins over a caller's, as it always did.
-        @test HTTP.header(ours, "Content-Type") == "application/octet-stream"
+        @test Nitro.header(ours, "Content-Type") == "application/octet-stream"
     end
     # A single `Pair`, or a `Vector{Any}` (`Any[...]`, or pairs `push!`ed onto a `[]`), matched
     # none of HTTP's header-taking constructors, so it landed in the positional BODY slot and the
     # `body` keyword overrode it: the headers were dropped without a word. They are headers now.
-    @test HTTP.header(protobuf(message; headers = "X-P" => "1"), "X-P") == "1"
+    @test Nitro.header(protobuf(message; headers = "X-P" => "1"), "X-P") == "1"
     untyped = []
     push!(untyped, "X-U" => "1", ("X-T", "2"))
     resp = protobuf(message; headers = untyped)
-    @test HTTP.header(resp, "X-U") == "1"
-    @test HTTP.header(resp, "X-T") == "2"
-    @test HTTP.header(resp, "Content-Type") == "application/octet-stream"
+    @test Nitro.header(resp, "X-U") == "1"
+    @test Nitro.header(resp, "X-T") == "2"
+    @test Nitro.header(resp, "Content-Type") == "application/octet-stream"
 end
 
 # -- #325: the decode is bounded ---------------------------------------------------------------
@@ -125,7 +126,7 @@ include(".messages/bounds3_pb.jl");      # proto2, `parametrize_oneofs = true`
 using .bounds3_pb: Mark, Choice, Grouped
 
 @testset "Protobuf bounded decoding (#325)" begin
-    req(bytes) = HTTP.Request("POST", "/data", [], bytes)
+    req(bytes) = Request("POST", "/data", [], bytes)
     decoded(bytes, T) = protobuf(req(bytes), T)
     refused(bytes, T) = try
         protobuf(req(bytes), T)
@@ -376,7 +377,7 @@ using .bounds3_pb: Mark, Choice, Grouped
                 return string(data.payload.item.k)
             end, method = "POST"),
         )
-        post(body) = internalrequest(app, HTTP.Request("POST", "/row", [], body))
+        post(body) = internalrequest(app, Request("POST", "/row", [], body))
         @test post(UInt8[]).status == 400
         r = post(protobuf(Row(Labeled(nothing, 5))).body)
         @test r.status == 200 && String(r.body) == "5"

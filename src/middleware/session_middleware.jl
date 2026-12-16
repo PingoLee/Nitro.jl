@@ -1,4 +1,6 @@
 module SessionMiddleware_
+using ...Messages: Response
+using ...Types: Request
 
 using HTTP
 using Dates
@@ -7,7 +9,7 @@ using UUIDs
 using ...Types: AbstractSessionStore, MemoryStore, SessionPayload, Nullable, is_expired,
     update_session!, delete_session!, session_store_full, SESSION_AUTH_HASH_KEY,
     _session_auth_hash_current, _session_auth_hash_of, _store_call, _store_bool
-using ...Types: CookieConfig, LifecycleMiddleware, with_response, _stored_session, _stored_session_id,
+using ...Types: CookieConfig, LifecycleMiddleware, _stored_session, _stored_session_id,
     _trimmed, _json_equal, _json_copy, _state
 using ..JanitorMiddleware: _janitor
 using ...Cookies: get_cookie, set_cookie!, storesession!, prunesessions!, regenerate_session!,
@@ -422,7 +424,7 @@ function SessionMiddleware(;
     warned_bare = Threads.Atomic{Bool}(false)
 
     middleware = function(handle::Function)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             # Load the current payload and remember the auth marker before the handler runs.
             session_id = _get_session_id(req, session_cookie)
             session_data, is_new, created, unconfirmed, baseline =
@@ -589,25 +591,24 @@ function SessionMiddleware(;
             # Only a response carries a cookie. A raw handler value under `serialize = false`
             # cannot, and the session is already stored, so this fails loudly rather than pass
             # the value through without the cookie that names that session.
-            response isa HTTP.Response || throw(_cookie_on_raw_value("SessionMiddleware", response))
+            response isa Response || throw(_cookie_on_raw_value("SessionMiddleware", response))
             # Own the headers before adding Set-Cookie: `response` may be a shared/`const`
             # object (e.g. an auth-rejection response). Mutating it in place would attach
             # this visitor's session cookie to every later request that returns the same
             # object — a cross-request session leak — and races other threads. The cookie and
-            # the `private` marking go on the copy, whose type is the same whatever the body, and
-            # the new response is built from it once, at its body type (`with_response`).
+            # the `private` marking go on the copy, and the new response is built from it once.
             headers = copy(response.headers)
             # Append the session cookie without clobbering any sibling Set-Cookie headers.
             _set_framework_cookie!(headers, session_cookie, final_session_id, config, false, ttl)
             _mark_private!(headers)
-            return with_response(_rebuild_with_headers, response, headers)
+            return _rebuild_with_headers(response, headers)
         end
     end
 
     return LifecycleMiddleware(; middleware, on_startup, on_shutdown)
 end
 
-function _get_session_id(req::HTTP.Request, cookie_name::String)
+function _get_session_id(req::Request, cookie_name::String)
     return get_cookie(req, cookie_name)
 end
 
@@ -796,7 +797,7 @@ function _stamp_auth_hash!(session::Dict{String,Any}, session_id::String, origin
 end
 
 """
-    rehash_session!(req::HTTP.Request) -> Nothing
+    rehash_session!(req::Request) -> Nothing
 
 Re-stamp the current session with the user's current `session_auth_hash` value at the end of this
 request, so a change that revokes the user's other sessions does not revoke this one (#391). This
@@ -824,7 +825,7 @@ it, and this session survives. The re-stamp really did happen after the logout.
 This call only sets a flag. It has no effect without `SessionMiddleware(session_auth_hash = …)`,
 or when the session has no signed-in identity.
 """
-function rehash_session!(req::HTTP.Request)
+function rehash_session!(req::Request)
     _state(req).session_auth_rehash = true
     return nothing
 end

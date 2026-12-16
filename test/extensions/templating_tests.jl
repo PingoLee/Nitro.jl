@@ -130,15 +130,15 @@ Well, 6000.0 dollars, after taxes.
             path("/mustache/file",     function() return mus_file(data) end, method="GET"),
         )
         
-        r = internalrequest(HTTP.Request("GET", "/mustache/string"))
+        r = internalrequest(Request("GET", "/mustache/string"))
         @test r.status == 200
         @test r.body |> String |> clean_output == expected_output
         
-        r = internalrequest(HTTP.Request("GET", "/mustache/template"))
+        r = internalrequest(Request("GET", "/mustache/template"))
         @test r.status == 200
         @test r.body |> String |> clean_output == expected_output
         
-        r = internalrequest(HTTP.Request("GET", "/mustache/file"))
+        r = internalrequest(Request("GET", "/mustache/file"))
         @test r.status == 200
         @test r.body |> String |> clean_output == expected_output
         

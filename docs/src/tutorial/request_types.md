@@ -33,14 +33,13 @@ path or query string — never from the body.
 # src/Handlers/ProductHandlers.jl
 module ProductHandlers
 
-using HTTP
 using Nitro
 using PormG
 import ..appM  # your app's model module
 
 export list_by_category
 
-function list_by_category(req::HTTP.Request, category::String)
+function list_by_category(req::Request, category::String)
     # PormG pipe idiom — Model.objects returns a chainable query builder
     query = appM.Product.objects.filter("category" => category)
     return Res.json(list(query))
@@ -61,7 +60,7 @@ preferred for lookups when the input is too large for a URL (e.g. a batch of IDs
 
 ```julia
 # src/Handlers/ProductHandlers.jl
-function find_by_skus(req::HTTP.Request)
+function find_by_skus(req::Request)
     payload = getjson(req)
     skus = get(payload, "skus", String[])
 

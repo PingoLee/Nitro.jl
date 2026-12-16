@@ -210,7 +210,7 @@ end
 
 function ReviseHandler()
     return function(handle)
-        return function(req::HTTP.Request)
+        return function(req::Request)
             hooks = revise_hooks()
             if hooks !== nothing && Base.invokelatest(hooks.has_pending_revisions)
                 @info "🔴 Starting pre-request revision"

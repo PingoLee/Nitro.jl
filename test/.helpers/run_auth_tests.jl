@@ -10,15 +10,15 @@ const NOW_TS = trunc(Int, time())
 
 @testset "All Auth Module Tests" begin
   @testset "Auth module cookie helpers" begin
-    res = HTTP.Response(200)
+    res = Response(200)
     Nitro.Auth.set_auth_cookie!(res, "token-123"; ttl=900, secure=false)
-    cookie_header = HTTP.header(res, "Set-Cookie")
+    cookie_header = Nitro.header(res, "Set-Cookie")
     @test occursin("auth_token=token-123", cookie_header)
     @test !occursin("Secure", cookie_header)
 
-    logout = HTTP.Response(200)
+    logout = Response(200)
     Nitro.Auth.clear_auth_cookie!(logout; secure=false)
-    cleared = HTTP.header(logout, "Set-Cookie")
+    cleared = Nitro.header(logout, "Set-Cookie")
     @test occursin("Max-Age=0", cleared)
   end
 

@@ -23,7 +23,7 @@ import .models as M
 store = pormg_nitro_session(db_key="db")
 
 # 3. Define handlers
-function login_handler(req::HTTP.Request)
+function login_handler(req::Request)
     payload = getjson(req)
     username = get(payload, "username", "")
     password = get(payload, "password", "")
@@ -46,7 +46,7 @@ function login_handler(req::HTTP.Request)
     return Res.json(Dict("message" => "Welcome $(user[:username])!"))
 end
 
-function me_handler(req::HTTP.Request)
+function me_handler(req::Request)
     user_id = get(getsession(req), "user_id", nothing)
     if isnothing(user_id)
         return Res.json(Dict("error" => "Not authenticated"); status=401)
@@ -58,7 +58,7 @@ function me_handler(req::HTTP.Request)
     ))
 end
 
-function logout_handler(req::HTTP.Request)
+function logout_handler(req::Request)
     empty!(getsession(req))
     regenerate_session!(req, store; ttl=3600)
     return Res.json(Dict("message" => "Logged out"))
@@ -316,7 +316,7 @@ current handler or if your authenticated principal uses a different session key.
 ### Store data
 
 ```julia
-function login_handler(req::HTTP.Request)
+function login_handler(req::Request)
     # ... validate credentials ...
     getsession(req)["user_id"]   = user[:id]
     getsession(req)["username"]  = user[:username]
@@ -328,7 +328,7 @@ end
 ### Read data
 
 ```julia
-function dashboard_handler(req::HTTP.Request)
+function dashboard_handler(req::Request)
     user_id = get(getsession(req), "user_id", nothing)
     if isnothing(user_id)
         return Res.json(Dict("error" => "Login required"); status=401)
@@ -345,7 +345,7 @@ the same Julia idioms you would use on any dictionary.
 **Overwrite a key:**
 
 ```julia
-function update_role_handler(req::HTTP.Request)
+function update_role_handler(req::Request)
     getsession(req)["role"] = "admin"       # replaces previous value
     return Res.json(Dict("status" => "role updated"))
 end
@@ -354,7 +354,7 @@ end
 **Append to a list stored in the session:**
 
 ```julia
-function add_to_cart_handler(req::HTTP.Request, product_id::Int)
+function add_to_cart_handler(req::Request, product_id::Int)
     cart = get(getsession(req), "cart", Int[])   # default to empty list
     push!(cart, product_id)
     getsession(req)["cart"] = cart               # write back
@@ -365,7 +365,7 @@ end
 **Merge a sub-dict (bulk update):**
 
 ```julia
-function update_prefs_handler(req::HTTP.Request)
+function update_prefs_handler(req::Request)
     patch = getjson(req)                         # e.g. Dict("theme" => "dark")
     prefs = get(getsession(req), "prefs", Dict{String,Any}())
     merge!(prefs, patch)
@@ -379,7 +379,7 @@ All changes are automatically persisted at the end of the request by `SessionMid
 ### Delete keys
 
 ```julia
-function remove_cart_handler(req::HTTP.Request)
+function remove_cart_handler(req::Request)
     delete!(getsession(req), "cart")
     return Res.json(Dict("status" => "cart cleared"))
 end
@@ -388,7 +388,7 @@ end
 ### Flush / logout
 
 ```julia
-function logout_handler(req::HTTP.Request)
+function logout_handler(req::Request)
     empty!(getsession(req))
     regenerate_session!(req, store; ttl=3600)
     return Res.json(Dict("message" => "Logged out"))
@@ -406,7 +406,7 @@ configure `SessionMiddleware(session_auth_hash = …)`; see
 After login or any privilege change, regenerate the session ID to prevent session-fixation attacks:
 
 ```julia
-function login_handler(req::HTTP.Request)
+function login_handler(req::Request)
     # ... validate credentials ...
     getsession(req)["user_id"] = user[:id]
 
@@ -440,7 +440,7 @@ populate `getuser(req)`. Write a small middleware to bridge them:
 is_login_marker(uid) = !(uid === nothing || uid === missing || uid isa Bool || uid == "")
 
 function SessionAuthMiddleware(handle)
-    return function(req::HTTP.Request)
+    return function(req::Request)
         session = getsession(req)
         # Check the VALUE, not just the key: a logout that set `user_id` to `nothing`, `false`
         # or `""` must not leave a `Dict("id" => "", "role" => "admin")` behind — a non-empty
@@ -477,7 +477,7 @@ isnothing(jwt_secret) && error("JWT_SECRET must be set")
 
 validator = jwt_validator(jwt_secret)
 
-function profile(req::HTTP.Request)
+function profile(req::Request)
     return Res.json(Dict("sub" => getuser(req)["sub"]))
 end
 
@@ -540,7 +540,7 @@ keys = JWTKeyset(
 )
 service_auth = BearerAuth(jwt_validator(keys; identity_from = :kid))
 
-function sync_invoices(req::HTTP.Request)
+function sync_invoices(req::Request)
     # getuser(req).id == "billing": decided by the key that verified, not by a claim
     return Res.json(Dict("status" => "queued", "caller" => getuser(req).id))
 end
@@ -606,7 +606,7 @@ To authorize the specific action, declare it with `claim_required`:
 # 403 unless getuser(req)["action"] == "reports:generate"
 authorize_generate = claim_required("action", "reports:generate")
 
-function generate_report(req::HTTP.Request)
+function generate_report(req::Request)
     return Res.json(Dict("status" => "queued"))
 end
 
@@ -780,7 +780,7 @@ Use the higher-level cookie helpers for auth tokens:
 ```julia
 using Nitro.Auth
 
-res = HTTP.Response(200)
+res = Response(200)
 token = encode_jwt(Dict("sub" => "42"), secret; expires_in = 900)
 set_auth_cookie!(res, token; ttl = 900, secure = false)
 ```
@@ -849,7 +849,7 @@ Call `csrf_token!` where the form is built, and put the value in a hidden `_csrf
 on the very first visit: the token exists as soon as the handler asks for it.
 
 ```julia
-function login_form(req::HTTP.Request)
+function login_form(req::Request)
     return Res.html("""
         <form method="post" action="/login">
           <input type="hidden" name="_csrf" value="$(csrf_token!(req))">
@@ -889,7 +889,7 @@ An SPA shell served by [`spafiles`](@ref) has no handler to call `csrf_token!`. 
 endpoint that does, and call it once at startup:
 
 ```julia
-csrf(req::HTTP.Request) = Res.json(Dict("token" => csrf_token!(req)))
+csrf(req::Request) = Res.json(Dict("token" => csrf_token!(req)))
 
 urlpatterns(app, "", path("/api/csrf", csrf, method="GET"))
 ```

@@ -1,4 +1,6 @@
 module Cookies
+using ..Messages: Headers, Response
+using ..Types: Request
 
 using HTTP
 using Dates
@@ -228,7 +230,7 @@ Reads the request `Cookie` header(s) only -- every one of them, since HTTP/2 may
 cookie list across several. A name sent twice keeps its **first** value, as `get_cookie` does
 (#329): this used to keep the last, so the two helpers disagreed on the same request.
 """
-function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, HTTP.Headers})
+function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, Headers})
     cookies = Dict{SubString{String}, SubString{String}}()
 
     if headers isa Dict
@@ -271,11 +273,11 @@ function _parse_cookie_header!(cookies::Dict{SubString{String}, SubString{String
     return cookies
 end
 
-function parse_cookies(req::HTTP.Request)
+function parse_cookies(req::Request)
     return parse_cookies(req.headers)
 end
 
-function parse_cookies(res::HTTP.Response)
+function parse_cookies(res::Response)
     # Set-Cookie is different as it can have name=value; attr1=val1; ...
     cookies = Dict{SubString{String}, SubString{String}}()
     for (k, v) in res.headers
@@ -449,7 +451,7 @@ function _get_cookie_lazy(headers::Any, target_name::String; set_cookie::Bool = 
         return isnothing(cookie_val) ? nothing : _extract_value_from_header(cookie_val, target_name)
     end
 
-    # Iterate through headers (Vector{Pair} or HTTP.Headers)
+    # Iterate through headers (Vector{Pair} or Headers)
     wanted = set_cookie ? "set-cookie" : "cookie"
     for (k, v) in headers
         _ascii_casefold_eq(k, wanted) || continue
@@ -507,13 +509,13 @@ function get_cookie(
     final_secret = isnothing(secret_key) ? config.cookie_key : _cookie_secret(secret_key)
 
     target_name = string(name)
-    headers = if source isa HTTP.Request || source isa HTTP.Response
+    headers = if source isa Request || source isa Response
         source.headers
     else
         source
     end
 
-    found_value = _get_cookie_lazy(headers, target_name; set_cookie = source isa HTTP.Response)
+    found_value = _get_cookie_lazy(headers, target_name; set_cookie = source isa Response)
 
     if isnothing(found_value)
         return final_default
@@ -581,11 +583,11 @@ function get_cookie(
 end
 
 """
-Set a cookie on an HTTP response, or on an `HTTP.Headers` a response will be built from.
+Set a cookie on an HTTP response, or on a `Headers` a response will be built from.
 If secret_key is provided in the config, the value will be encrypted.
 """
 function set_cookie!(
-    res::Union{HTTP.Response, HTTP.Headers}, 
+    res::Union{Response, Headers}, 
     name::Union{String, Symbol}, 
     value::Any; 
     config::CookieConfig = CookieConfig(),
@@ -638,7 +640,7 @@ function set_cookie!(
 end
 
 # `set_cookie!` with no `attrs`: each attribute is the explicit one, else the config's.
-function _set_cookie_plain!(res::Union{HTTP.Response, HTTP.Headers}, name, value, config::CookieConfig,
+function _set_cookie_plain!(res::Union{Response, Headers}, name, value, config::CookieConfig,
                             path, domain, expires, maxage, httponly, secure, samesite, encrypted,
                             secret_key)
     return _set_cookie!(res, name, value, config,
@@ -660,7 +662,7 @@ id, the CSRF token, the auth cookie. Each passes only those three, so this goes 
 `Dict{Symbol,Any}` values a trimmed image cannot read (#748, docs/design/juliac-trim.md §3.11).
 `value` is a `String`, which `set_cookie!`'s refusal of a secret never applies to.
 """
-_set_framework_cookie!(res::Union{HTTP.Response, HTTP.Headers}, name::String, value::String,
+_set_framework_cookie!(res::Union{Response, Headers}, name::String, value::String,
                        config::CookieConfig, encrypted::Bool, maxage::Int) =
     _set_cookie_plain!(res, name, value, config, nothing, nothing, nothing, maxage, nothing,
                        nothing, nothing, encrypted, nothing)
@@ -669,7 +671,7 @@ _set_framework_cookie!(res::Union{HTTP.Response, HTTP.Headers}, name::String, va
 # `domain` normalized), and `nothing` means "none", not "the config's". Untyped, so it
 # specializes on the keywords' own types when `attrs` was empty and takes the Dict's `Any` values
 # when it was not.
-function _set_cookie!(res::Union{HTTP.Response, HTTP.Headers}, name, value, config::CookieConfig, final_path,
+function _set_cookie!(res::Union{Response, Headers}, name, value, config::CookieConfig, final_path,
                       final_domain, expires, maxage, httponly, secure, samesite, encrypted,
                       secret_key)
     # 2. Normalize the rest
@@ -745,8 +747,8 @@ function _set_cookie!(res::Union{HTTP.Response, HTTP.Headers}, name, value, conf
     return res
 end
 
-_cookie_headers(res::HTTP.Response) = res.headers
-_cookie_headers(headers::HTTP.Headers) = headers
+_cookie_headers(res::Response) = res.headers
+_cookie_headers(headers::Headers) = headers
 
 """
 Load cookie settings from a dictionary into a CookieConfig object.
@@ -848,7 +850,7 @@ function prunesessions!(store::AbstractSessionStore)
 end
 
 """
-    regenerate_session!(req::HTTP.Request, store::AbstractSessionStore{String, Dict{String,Any}}; ttl::Int=3600) -> Union{String, Nothing}
+    regenerate_session!(req::Request, store::AbstractSessionStore{String, Dict{String,Any}}; ttl::Int=3600) -> Union{String, Nothing}
 
 Regenerate the session ID to prevent session-fixation attacks.
 
@@ -870,7 +872,7 @@ The new ID keeps the session's creation instant, which is what `SessionMiddlewar
 which is what the logout recipe `empty!(getsession(req))` + `regenerate_session!` leaves, gets a
 fresh clock from `SessionMiddleware` when it is written back.
 """
-function regenerate_session!(req::HTTP.Request, store::AbstractSessionStore{String, Dict{String,Any}}; ttl::Int=3600)
+function regenerate_session!(req::Request, store::AbstractSessionStore{String, Dict{String,Any}}; ttl::Int=3600)
     # Checked to what `SessionMiddleware` stores, so the store calls below are static.
     st = _state(req)
     old_id = st.session_id

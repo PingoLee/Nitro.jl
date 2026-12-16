@@ -1,4 +1,4 @@
-using Test, HTTP, Nitro, AuthKit
+using Test, Nitro, AuthKit
 
 # A cheap hash keeps the suite fast; production code takes `make_password`'s default cost.
 cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
@@ -18,9 +18,9 @@ cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
     app = App(mod = AuthKit)
     urlpatterns(app, "", routes(config))
 
-    login(username, password) = internalrequest(app, HTTP.Request("POST", "/auth/login",
+    login(username, password) = internalrequest(app, Request("POST", "/auth/login",
         ["Content-Type" => "application/json"], """{"username": "$username", "password": "$password"}"""))
-    me(token) = internalrequest(app, HTTP.Request("GET", "/auth/me", ["Authorization" => "Bearer $token"]))
+    me(token) = internalrequest(app, Request("GET", "/auth/me", ["Authorization" => "Bearer $token"]))
     token_for(username, password) = Nitro.json(login(username, password))["token"]
 
     @testset "routes() returns definitions and registers nothing" begin
@@ -33,7 +33,7 @@ cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
         ]
         # Building them registered nothing: not on the app-less global layer, the one place a
         # package without an `App` argument could register.
-        @test internalrequest(HTTP.Request("POST", "/accounts/login")).status == 404
+        @test internalrequest(Request("POST", "/accounts/login")).status == 404
         @test url(app, "auth.me") == "/auth/me"
     end
 
@@ -48,7 +48,7 @@ cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
         body = Nitro.json(res)
         @test body["token_type"] == "Bearer"
         @test body["expires_in"] == 600
-        @test HTTP.header(res, "Cache-Control") == "no-store"
+        @test Nitro.header(res, "Cache-Control") == "no-store"
         claims = Auth.decode_jwt(body["token"], secret)
         @test claims["sub"] == "1"
         @test claims["iss"] == "authkit"
@@ -57,7 +57,7 @@ cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
 
         @test login("alice", "wrong").status == 401
         @test login("nobody", "wonderland").status == 401   # same answer as a wrong password
-        res = internalrequest(app, HTTP.Request("POST", "/auth/login",
+        res = internalrequest(app, Request("POST", "/auth/login",
             ["Content-Type" => "application/json"], """{"username": "alice"}"""))
         @test res.status == 400                              # Json{Credentials} refused it
     end
@@ -67,7 +67,7 @@ cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
         @test res.status == 200
         @test Nitro.json(res) == Dict("id" => "1", "username" => "alice", "role" => "member")
 
-        @test internalrequest(app, HTTP.Request("GET", "/auth/me")).status == 401
+        @test internalrequest(app, Request("GET", "/auth/me")).status == 401
         @test me("not-a-token").status == 401
         claims(extra...) = Dict{String,Any}("iss" => "authkit", "sub" => "1", "jti" => "x", extra...)
         @test me(Auth.encode_jwt(claims(), secret; expires_in = 600)).status == 200   # the shape below
@@ -84,11 +84,11 @@ cheap_hash(password) = Auth.make_password(password; iterations = 1_000)
     @testset "logout revokes that token and no other" begin
         token = token_for("alice", "wonderland")
         other = token_for("alice", "wonderland")
-        res = internalrequest(app, HTTP.Request("POST", "/auth/logout", ["Authorization" => "Bearer $token"]))
+        res = internalrequest(app, Request("POST", "/auth/logout", ["Authorization" => "Bearer $token"]))
         @test res.status == 204
         @test me(token).status == 401
         @test me(other).status == 200
-        @test internalrequest(app, HTTP.Request("POST", "/auth/logout")).status == 401
+        @test internalrequest(app, Request("POST", "/auth/logout")).status == 401
     end
 
     @testset "a token outlives no deleted account" begin

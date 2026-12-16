@@ -146,7 +146,7 @@ end
 # stops unrolling `map` and falls back to a generic (still correct) path, so a
 # pathological handler loses the optimization instead of blowing up compile time.
 function _make_param_parser(strats::S) where {S<:Tuple}
-    return function(req::HTTP.Request)
+    return function(req::Request)
         # Positional, not `LazyRequest(request = req)`: a keyword call on the hot path is static
         # only where the compiler resolves it (#856). `lr` is a `LazyRequest{typeof(req)}`.
         lr = LazyRequest(req)

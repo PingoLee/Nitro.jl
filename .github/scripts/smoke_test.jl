@@ -43,10 +43,10 @@ end
 @testset "Nitro smoke test on Julia $(VERSION)" begin
 
     # ── 1. The package loads ──────────────────────────────────────────────────
-    # Not a formality on a new Julia. Nitro pirates `HTTP.queryparams` (src/core/request.jl) and
-    # treats type inference as an API property -- exactly the kind of thing a compiler or
-    # Base change breaks. Reaching this line at all means load-time wiring survived.
-    # (It used to also `@eval` a `Base.getproperty(::HTTP.Request, ::Symbol)` from
+    # Not a formality on a new Julia. Nitro extends `URIs.queryparams` for its request
+    # (src/core/request.jl) and treats type inference as an API property -- exactly the kind of
+    # thing a compiler or Base change breaks. Reaching this line at all means load-time wiring
+    # survived. (It used to also `@eval` a `Base.getproperty(::HTTP.Request, ::Symbol)` from
     # `__init__`; #151 deleted that, and `Core.__init__` with it.)
     @testset "loads and exposes its public surface" begin
         @test isdefined(Nitro, :serve)
@@ -56,24 +56,21 @@ end
     end
 
     # ── 2. The request accessors still work ───────────────────────────────────
-    # These reach into HTTP's request internals (`getfield(req, :context)` for the cache,
-    # the body hierarchy for parsing), which is the version-fragile part of src/.
+    # On Nitro's own request type (#1049 step 5b): its state, and the body parsers over its bytes.
     @testset "request accessors" begin
-        req = HTTP.Request("GET", "/x?a=1&b=2", ["X-Trace" => "abc"])
+        req = Request("GET", "/x?a=1&b=2", ["X-Trace" => "abc"])
         @test getquery(req) == Dict("a" => "1", "b" => "2")
         # `getjson` reads only a body that declares itself JSON (#327).
-        req2 = HTTP.Request("POST", "/x", ["Content-Type" => "application/json"], "{\"n\":7}")
+        req2 = Request("POST", "/x", ["Content-Type" => "application/json"], "{\"n\":7}")
         @test getjson(req2)["n"] == 7
-        # #151: the property shorthands are gone, and HTTP owns `getproperty` again.
+        # #151: the property shorthands are gone; a request's property is its field.
         @test_throws FieldError getproperty(req2, :json)
-        @test only(methods(Base.getproperty, (HTTP.Request, Symbol))).module !== Nitro.Core
+        @test only(methods(Base.getproperty, (Request, Symbol))).module === Base
     end
 
     # ── 3. Routing + the response write path, over a real socket ──────────────
-    # The non-consuming response write path reads `HTTP.BytesBody.data`, a field
-    # documented since HTTP 2.8 but on a type HTTP does not declare `public`, so "a request
-    # came back with the right body" is a real assertion about version compatibility, not a
-    # tautology.
+    # Nitro's own HTTP/1.1 loop and its non-consuming write, over Reseau's sockets: "a request came
+    # back with the right body" is a real assertion about version compatibility, not a tautology.
     @testset "serves over a real socket" begin
         ctx = Nitro.Core.App()
         Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[

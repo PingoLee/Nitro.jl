@@ -1,11 +1,10 @@
 # The request's typed state (`src/requeststate.jl`, #1049 step 5a): everything Nitro keeps per
 # request in one `RequestState`, with a concrete field per slot, where it used to keep ~30 keys of
-# HTTP.jl's `req.context`. These items pin the state's shape, where it is created, the accessors
-# an application reads and writes it through, `Nitro.extensions`, and that no Nitro code reads or
-# writes a key of `req.context` other than the state's own.
+# HTTP.jl's `req.context`. Since step 5b the state is a field of `Nitro.Request`. These items pin
+# the state's shape, where it is created, the accessors an application reads and writes it through,
+# `Nitro.extensions`, and that no Nitro code reads or writes a request context.
 
 @testitem "RequestState -- every field concrete but the application's own values (#1049)" tags=[:core] setup=[NitroCommon] begin
-    using HTTP
     T = Nitro.Core.Types
     RS = T.RequestState
     # The four `Any` fields hold values whose type is the application's or the client's, each read
@@ -29,34 +28,32 @@
     @test !occursin("s3cret", repr(MIME"text/plain"(), st))
 end
 
-@testitem "RequestState -- one per request, eager where Nitro builds it (#1049)" tags=[:core] setup=[NitroCommon] begin
-    using HTTP
+@testitem "RequestState -- one per request, a field of the request (#1049)" tags=[:core] setup=[NitroCommon] begin
     T = Nitro.Core.Types
-    # A request Nitro builds carries its state from the start.
+    # Since #1049 step 5b the state is the request's `state` field, made with it: a request Nitro
+    # builds carries it from the start, and so does one built with the constructor.
+    @test fieldtype(Request, :state) === T.RequestState
     served = Nitro.precompile_request("GET", "/x")
-    ctx = getfield(served, :context)
-    @test get(ctx, T.STATE_KEY, nothing) isa T.RequestState
-    # One key, and nothing else, in HTTP.jl's context.
-    @test collect(keys(ctx.metadata)) == [T.STATE_KEY]
-    # Any other request gets one on first use, and the same one after.
-    req = HTTP.Request("GET", "/")
-    @test getfield(req, :context).metadata === nothing
+    @test served.state isa T.RequestState
+    # No request context: HTTP.jl's `RequestContext` is gone with its type.
+    @test !hasfield(Request, :context)
+    req = Request("GET", "/")
     s = T._state(req)
+    @test s === req.state
     @test T._state(req) === s
-    # `internalrequest` gives the caller's request one too, and leaves no other key behind.
+    # `internalrequest` uses the caller's request's own state.
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", [path("/hi", r -> (Nitro.extensions(r)[:seen] = getip(r); "hi"))])
-    own = HTTP.Request("GET", "/hi")
+    own = Request("GET", "/hi")
     @test internalrequest(app, own).status == 200
-    @test collect(keys(getfield(own, :context).metadata)) == [T.STATE_KEY]
-    @test T._state(own).route == "/hi"
+    @test T._state(own).route == "/hi" && own.state.ext !== nothing
 end
 
 @testitem "RequestState -- the accessors read and write their fields (#1049)" tags=[:core] setup=[NitroCommon] begin
     using HTTP
     using Sockets: IPv4
     T = Nitro.Core.Types
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     st = T._state(req)
 
     @test getuser(req) === nothing
@@ -93,20 +90,21 @@ end
 @testitem "RequestState -- setuser! is what the guards and handlers see (#1049)" tags=[:core] setup=[NitroCommon] begin
     using HTTP
     # The custom-authentication path the docs show: a middleware that verifies the caller and
-    # attaches its identity. A write to `req.context[:user]` is no longer read, so the guard
-    # denies; `setuser!` is the way.
+    # attaches its identity. A value an application keeps under `extensions(req)[:user]` is its own,
+    # not the user (`req.context[:user]`, which 5a stopped reading, is gone with HTTP.jl's request in
+    # 5b), so the guard denies; `setuser!` is the way.
     app = App(mod = @__MODULE__)
     attach(handler) = req -> (setuser!(req, Dict{String,Any}("user_id" => 7, "role" => "admin")); handler(req))
-    legacy(handler) = req -> (req.context[:user] = Dict{String,Any}("user_id" => 7); handler(req))
+    legacy(handler) = req -> (Nitro.extensions(req)[:user] = Dict{String,Any}("user_id" => 7); handler(req))
     urlpatterns(app, "", [
         path("/me", req -> string(getuser(req)["user_id"]); middleware = [GuardMiddleware(login_required())]),
         path("/admin", req -> "ok"; middleware = [GuardMiddleware(role_required("admin"))]),
     ])
-    r = internalrequest(app, HTTP.Request("GET", "/me"); middleware = [attach])
+    r = internalrequest(app, Request("GET", "/me"); middleware = [attach])
     @test r.status == 200 && String(r.body) == "7"
-    @test internalrequest(app, HTTP.Request("GET", "/admin"); middleware = [attach]).status == 200
+    @test internalrequest(app, Request("GET", "/admin"); middleware = [attach]).status == 200
     # `login_required`'s default denial: a redirect to `/login`, as for no user at all.
-    denied = internalrequest(app, HTTP.Request("GET", "/me"); middleware = [legacy])
+    denied = internalrequest(app, Request("GET", "/me"); middleware = [legacy])
     @test denied.status == 302 && Nitro.header(denied, "Location") == "/login"
 end
 
@@ -114,7 +112,7 @@ end
     using HTTP
     T = Nitro.Core.Types
     @test Base.ispublic(Nitro, :extensions) && !Base.isexported(Nitro, :extensions)
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     @test T._state(req).ext === nothing
     d = Nitro.extensions(req)
     @test d isa Dict{Symbol,Any} && isempty(d)
@@ -125,16 +123,17 @@ end
     app = App(mod = @__MODULE__)
     tag(handler) = r -> (Nitro.extensions(r)[:tenant] = "acme"; handler(r))
     urlpatterns(app, "", [path("/t", r -> Nitro.extensions(r)[:tenant]::String)])
-    res = internalrequest(app, HTTP.Request("GET", "/t"); middleware = [tag])
+    res = internalrequest(app, Request("GET", "/t"); middleware = [tag])
     @test String(res.body) == "acme"
 end
 
 @testitem "RequestState -- no Nitro code touches another key of req.context (#1049)" tags=[:core] setup=[NitroCommon] begin
     using HTTP
-    # Every Nitro read and write of a per-request value goes through the state's fields; only
-    # `src/requeststate.jl` reaches HTTP.jl's context, for the one key that holds the state. A
-    # new `req.context[:k]`, `get(req.context, …)` or `getfield(req, :context)` anywhere else in
-    # `src/` or `ext/` fails here. Comments and docstrings are skipped: they may name the old keys.
+    # Every Nitro read and write of a per-request value goes through the state's fields. A
+    # `req.context[:k]`, `get(req.context, …)` or `getfield(req, :context)` anywhere in `src/` or
+    # `ext/` fails here (until #1049 step 5b `src/requeststate.jl` was exempt: it stored the state
+    # under one key of HTTP.jl's context). Comments and docstrings are skipped: they may name the old
+    # keys.
     root = pkgdir(Nitro)
     code_lines(path) = begin
         out = Tuple{Int,String}[]
@@ -162,11 +161,27 @@ end
         endswith(f, ".jl") || continue
         path = joinpath(dirpath, f)
         rel = relpath(path, root)
-        rel == joinpath("src", "requeststate.jl") && continue
         for (i, code) in code_lines(path), p in patterns
             occursin(p, code) && push!(offenders, "$rel:$i: $(strip(code))")
         end
     end
     @test isempty(offenders)
     isempty(offenders) || foreach(o -> println(Main.NitroTestRunner.report_io(), o), offenders)
+end
+
+@testitem "Nitro.Request has no property sugar: fields only (#151, #1049)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    # Nitro once `@eval`ed a same-signature `Base.getproperty(::HTTP.Request, ::Symbol)`, which
+    # replaced HTTP.jl's method process-wide; #151 deleted it, and the contract test pinned that
+    # HTTP.jl's method was the one left. Since #1049 step 5b the request is Nitro's own type, with no
+    # `getproperty` method of its own: a property is a field, and the shorthands stay gone.
+    @test only(methods(Base.getproperty, (Request, Symbol))).module === Base
+    req = Request("GET", "/")
+    @test req.method == "GET"
+    @test (req.proto_major, req.proto_minor) == (0x01, 0x01)
+    # HTTP.jl's derived `version` and its `context` are not properties of Nitro's request.
+    for sym in (:version, :context, :params, :query, :json, :form, :input, :data, :files, :post,
+                :session, :user, :ip)
+        @test_throws FieldError getproperty(req, sym)
+    end
 end

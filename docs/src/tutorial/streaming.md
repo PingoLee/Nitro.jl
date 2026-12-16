@@ -4,7 +4,7 @@ Most endpoints compute a body and return it. Some cannot: a long import wants to
 while it runs, an LLM proxy wants to forward tokens as they arrive, a dashboard wants to be told
 when something changed instead of asking every two seconds.
 
-Nitro has two builders for that, and both return an ordinary `HTTP.Response`, so the middleware
+Nitro has two builders for that, and both return an ordinary `Response`, so the middleware
 chain applies to them exactly as it does to JSON.
 
 | | [`Res.sse`](@ref) | [`Res.stream`](@ref) |

@@ -92,7 +92,7 @@ objects(entries) = [e.mw for e in entries]
 function counting_lifecycle()
     started, stopped, ran = Ref(0), Ref(0), Ref(0)
     lf = LifecycleMiddleware(
-        middleware  = handler -> (req::HTTP.Request -> (ran[] += 1; handler(req))),
+        middleware  = handler -> (req::Request -> (ran[] += 1; handler(req))),
         on_startup  = () -> (started[] += 1),
         on_shutdown = () -> (stopped[] += 1))
     return lf, started, stopped, ran
@@ -102,10 +102,10 @@ end
     lf, started, stopped, ran = counting_lifecycle()
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/x", (req::HTTP.Request) -> Res.send("ok"))
+        path("/x", (req::Request) -> Res.send("ok"))
     ])
     for _ in 1:3
-        Nitro.Core.internalrequest(ctx, HTTP.Request("GET", "/x");
+        Nitro.Core.internalrequest(ctx, Request("GET", "/x");
                                    middleware = [lf], catch_errors = false)
     end
     @test isempty(ctx.service.route_lifecycle)
@@ -132,7 +132,7 @@ end
     lf, _, _, _ = counting_lifecycle()
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/y", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf])
+        path("/y", (req::Request) -> Res.send("ok"), middleware = [lf])
     ])
     @test lf in objects(ctx.service.route_lifecycle)
 
@@ -148,8 +148,8 @@ end
     lf, _, _, _ = counting_lifecycle()
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/p", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
-        path("/q", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
+        path("/p", (req::Request) -> Res.send("ok"), middleware = [lf]),
+        path("/q", (req::Request) -> Res.send("ok"), middleware = [lf]),
     ])
     @test length(ctx.service.route_lifecycle) == 1
 end
@@ -161,7 +161,7 @@ end
     lf, _, _, _ = counting_lifecycle()
     inner_lf, _, _, _ = counting_lifecycle()
     ctx = App()
-    ok = (req::HTTP.Request) -> Res.send("ok")
+    ok = (req::Request) -> Res.send("ok")
     inner = Nitro.include_routes("/in", [path("/a", ok), path("/b", ok)]; middleware = [inner_lf, lf])
     outer = Nitro.include_routes("/g", vcat([path("/c", ok), path("/d", ok; middleware = [lf])], inner);
                                  middleware = [lf])
@@ -178,7 +178,7 @@ end
     lf, _, _, _ = counting_lifecycle()
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/shared", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
+        path("/shared", (req::Request) -> Res.send("ok"), middleware = [lf]),
     ])
     Nitro.Core.RouterHOF.register_serve_lifecycle!(ctx, Any[lf])
     @test lf in objects(ctx.service.route_lifecycle)
@@ -196,7 +196,7 @@ end
     @test lf in objects(ctx.service.serve_lifecycle)
 
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/late", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
+        path("/late", (req::Request) -> Res.send("ok"), middleware = [lf]),
     ])
 
     @test lf in objects(ctx.service.route_lifecycle)
@@ -223,13 +223,13 @@ objects(entries) = [e.mw for e in entries]
 
 started, stopped = Ref(0), Ref(0)
 lf = LifecycleMiddleware(
-    middleware  = handler -> (req::HTTP.Request -> handler(req)),
+    middleware  = handler -> (req::Request -> handler(req)),
     on_startup  = () -> (started[] += 1),
     on_shutdown = () -> (stopped[] += 1))
 
 ctx = App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/health", (req::HTTP.Request) -> Res.send("ok"))
+    path("/health", (req::Request) -> Res.send("ok"))
 ])
 
 port = get_free_port()
@@ -270,7 +270,7 @@ objects(entries) = [e.mw for e in entries]
 function counting_lifecycle()
     started, stopped = Ref(0), Ref(0)
     lf = LifecycleMiddleware(
-        middleware  = handler -> (req::HTTP.Request -> handler(req)),
+        middleware  = handler -> (req::Request -> handler(req)),
         on_startup  = () -> (started[] += 1),
         on_shutdown = () -> (stopped[] += 1))
     return lf, started, stopped
@@ -284,7 +284,7 @@ _serve(ctx, port) = Nitro.Core.serve(ctx; host = HOST, port = port, async = true
     lf, started, stopped = counting_lifecycle()
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/limited", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf])
+        path("/limited", (req::Request) -> Res.send("ok"), middleware = [lf])
     ])
     @test lf in objects(ctx.service.route_lifecycle)
 
@@ -312,7 +312,7 @@ end
     lfb, started_b, _ = counting_lifecycle()
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/health", (req::HTTP.Request) -> Res.send("ok"))
+        path("/health", (req::Request) -> Res.send("ok"))
     ])
 
     Nitro.Core.serve(ctx; middleware = [lfa], host = HOST, port = get_free_port(),
@@ -336,14 +336,14 @@ end
     # startserver runs route-owned then serve-owned; terminate must unwind serve-owned first.
     order = String[]
     mk(name) = LifecycleMiddleware(
-        middleware  = handler -> (req::HTTP.Request -> handler(req)),
+        middleware  = handler -> (req::Request -> handler(req)),
         on_startup  = () -> push!(order, "up:$name"),
         on_shutdown = () -> push!(order, "down:$name"))
 
     route_lf, serve_lf = mk("route"), mk("serve")
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/o", (req::HTTP.Request) -> Res.send("ok"), middleware = [route_lf])
+        path("/o", (req::Request) -> Res.send("ok"), middleware = [route_lf])
     ])
     Nitro.Core.serve(ctx; middleware = [serve_lf], host = HOST, port = get_free_port(),
                      async = true, show_banner = false, show_errors = false,
@@ -530,7 +530,7 @@ objects(entries) = [e.mw for e in entries]
 function recorder()
     order = String[]
     mk(name) = LifecycleMiddleware(
-        middleware  = handler -> (req::HTTP.Request -> handler(req)),
+        middleware  = handler -> (req::Request -> handler(req)),
         on_startup  = () -> push!(order, "up:$name"),
         on_shutdown = () -> push!(order, "down:$name"))
     return order, mk
@@ -658,9 +658,9 @@ end
     lf = mk("shared")
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/p", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
-        path("/q", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
-        path("/r", (req::HTTP.Request) -> Res.send("ok"), middleware = [lf]),
+        path("/p", (req::Request) -> Res.send("ok"), middleware = [lf]),
+        path("/q", (req::Request) -> Res.send("ok"), middleware = [lf]),
+        path("/r", (req::Request) -> Res.send("ok"), middleware = [lf]),
     ])
     route_lf, _ = lifecycle_snapshot(ctx)
     @test length(route_lf) == 1
@@ -779,7 +779,7 @@ using Nitro
 using Nitro.Core: LifecycleMiddleware, startup, shutdown
 using Nitro.Core.Middleware.JanitorMiddleware: _janitor
 
-_pass(handler) = (req::HTTP.Request -> handler(req))
+_pass(handler) = (req::Request -> handler(req))
 # The deferral logs a `@warn` at the moment it happens. Silence it where it is expected.
 _quiet(f) = Base.CoreLogging.with_logger(f, Base.CoreLogging.NullLogger())
 
@@ -847,7 +847,7 @@ using Nitro
 using Nitro.Core: LifecycleMiddleware
 import Nitro: App, path
 
-_pass(handler) = (req::HTTP.Request -> handler(req))
+_pass(handler) = (req::Request -> handler(req))
 
 # Route-owned hooks run FIRST, so this interrupt lands before the serve-owned half has started.
 # `armed` disarms it for the re-serve at the bottom: route-owned entries survive `terminate` by
@@ -865,7 +865,7 @@ later = LifecycleMiddleware(middleware = _pass,
 
 ctx = App()
 Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-    path("/health", (req::HTTP.Request) -> Res.send("ok"), middleware = [boom])
+    path("/health", (req::Request) -> Res.send("ok"), middleware = [boom])
 ])
 
 # The fixture is what it claims to be: two DISTINCT entries, so `later` really does land in the
@@ -916,7 +916,7 @@ using Nitro
 using Nitro.Core: LifecycleMiddleware
 import Nitro: App, path
 
-_pass(handler) = (req::HTTP.Request -> handler(req))
+_pass(handler) = (req::Request -> handler(req))
 
 @testset "a serve-owned interrupt does not abandon the route-owned half" begin
     # `terminate` unwinds serve-owned first, so B interrupts BEFORE A's hook runs — which is
@@ -929,7 +929,7 @@ _pass(handler) = (req::HTTP.Request -> handler(req))
 
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/health", (req::HTTP.Request) -> Res.send("ok"), middleware = [a])
+        path("/health", (req::Request) -> Res.send("ok"), middleware = [a])
     ])
     Nitro.Core.serve(ctx; middleware = [b], host = HOST, port = get_free_port(), async = true,
                      show_banner = false, show_errors = false, access_log = nothing)
@@ -967,7 +967,7 @@ end
 
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/both", (req::HTTP.Request) -> Res.send("ok"), middleware = [a])
+        path("/both", (req::Request) -> Res.send("ok"), middleware = [a])
     ])
     Nitro.Core.serve(ctx; middleware = [b], host = HOST, port = get_free_port(), async = true,
                      show_banner = false, show_errors = false, access_log = nothing)
@@ -1039,7 +1039,7 @@ using HTTP
 using Nitro
 using Nitro.Core: LifecycleMiddleware, startup, shutdown, stopped
 
-_pass(handler) = (req::HTTP.Request -> handler(req))
+_pass(handler) = (req::Request -> handler(req))
 _quiet(f) = Base.CoreLogging.with_logger(f, Base.CoreLogging.NullLogger())
 
 @testset "it is optional, and a three-hook middleware is unchanged" begin
@@ -1100,7 +1100,7 @@ using Nitro
 using Nitro.Core: LifecycleMiddleware
 import Nitro: App, path
 
-_pass(handler) = (req::HTTP.Request -> handler(req))
+_pass(handler) = (req::Request -> handler(req))
 # A failed `@test` does not stop a testset, but a throw does: never let one leave a listener up for
 # the items after this one.
 _ensure_down(ctx) = Base.isopen(ctx.service) &&
@@ -1124,7 +1124,7 @@ _serve(ctx, mw; port = get_free_port()) =
         on_stopped  = () -> (push!(order, "stopped:$name"); open_at["stopped:$name"] = Base.isopen(ctx.service)))
     route_lf, serve_lf = mk("route"), mk("serve")
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/o", (req::HTTP.Request) -> Res.send("ok"), middleware = [route_lf])
+        path("/o", (req::Request) -> Res.send("ok"), middleware = [route_lf])
     ])
     try
         _serve(ctx, [serve_lf])
@@ -1152,7 +1152,7 @@ end
                              on_stopped  = () -> note("stopped"))
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/slow", (req::HTTP.Request) -> (notify(entered); wait(release); note("handler-done");
+        path("/slow", (req::Request) -> (notify(entered); wait(release); note("handler-done");
                                               Res.send("ok")))
     ])
     port = get_free_port()
@@ -1196,7 +1196,7 @@ end
     @test a != b
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/health", (req::HTTP.Request) -> Res.send("ok"), middleware = [a])
+        path("/health", (req::Request) -> Res.send("ok"), middleware = [a])
     ])
     try
         # `b` is serve-owned, so it is stopped BEFORE route-owned `a`, which must still run.
@@ -1263,7 +1263,7 @@ const T = Nitro.Core.Types
 struct RunnerSentinel <: Exception
     id::Int
 end
-_pass(handler) = (req::HTTP.Request -> handler(req))
+_pass(handler) = (req::Request -> handler(req))
 
 struct BoomStopped <: Function end
 (::BoomStopped)() = nothing
@@ -1417,7 +1417,7 @@ end
     log = String[]
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/boom", (req::HTTP.Request) -> Res.send("ok"), middleware = [BOOM_START])
+        path("/boom", (req::Request) -> Res.send("ok"), middleware = [BOOM_START])
     ])
     ARMED[] = true
     logs = try

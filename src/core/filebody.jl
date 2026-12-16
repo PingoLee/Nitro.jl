@@ -13,10 +13,9 @@
 # holds `Res._servecontent` to `HTTP.servecontent` on status, headers, length and body bytes, for
 # every precondition and range.
 #
-# The file body itself, `Res.SeekableFileBody`, lives in src/response.jl. `_servecontent` is
-# declared there, since `Res` loads before `Util`, whose `sniff` it needs.
-
-using .Res: SeekableFileBody
+# The file body itself, `SeekableFileBody`, is defined in src/messages.jl (#1049 step 5b, so that
+# `ResponseBody` can name it) and read in src/response.jl. `_servecontent` is declared there, since `Res`
+# loads before `Util`, whose `sniff` it needs.
 
 "One byte range of a file: `length` bytes from offset `start`."
 struct _FileRange
@@ -153,7 +152,7 @@ end
     !isempty(a) && !isempty(b) && _etag_opaque(a) == _etag_opaque(b)
 
 # The response's own `ETag`, if it is one well-formed tag; `""` otherwise.
-function _response_etag(headers::HTTP.Headers)::String
+function _response_etag(headers::Headers)::String
     raw = Messages.header(headers, "ETag", "")
     isempty(raw) && return ""
     etag, remain = _scan_etag(raw)
@@ -275,7 +274,7 @@ const _HTTP_DATE_FORMAT = Dates.DateFormat("e, dd u yyyy HH:MM:SS \\G\\M\\T")
 
 _format_http_date(t::DateTime)::String = Dates.format(_whole_seconds(t), _HTTP_DATE_FORMAT)
 
-function _if_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing, Bool}
+function _if_match(req::Request, headers::Headers)::Union{Nothing, Bool}
     raw = Messages.header(req.headers, "If-Match", "")
     isempty(raw) && return nothing
     etag = _response_etag(headers)
@@ -296,7 +295,7 @@ function _if_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing, Boo
     return false
 end
 
-function _if_unmodified_since(req::HTTP.Request, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
+function _if_unmodified_since(req::Request, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
     raw = Messages.header(req.headers, "If-Unmodified-Since", "")
     (isempty(raw) || modtime === nothing) && return nothing
     parsed = _parse_http_date(raw)
@@ -304,7 +303,7 @@ function _if_unmodified_since(req::HTTP.Request, modtime::Union{Nothing, DateTim
     return _whole_seconds(modtime) <= parsed
 end
 
-function _if_none_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing, Bool}
+function _if_none_match(req::Request, headers::Headers)::Union{Nothing, Bool}
     raw = Messages.header(req.headers, "If-None-Match", "")
     isempty(raw) && return nothing
     etag = _response_etag(headers)
@@ -325,9 +324,9 @@ function _if_none_match(req::HTTP.Request, headers::HTTP.Headers)::Union{Nothing
     return true
 end
 
-@inline _get_or_head(req::HTTP.Request)::Bool = req.method == "GET" || req.method == "HEAD"
+@inline _get_or_head(req::Request)::Bool = req.method == "GET" || req.method == "HEAD"
 
-function _if_modified_since(req::HTTP.Request, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
+function _if_modified_since(req::Request, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
     _get_or_head(req) || return nothing
     raw = Messages.header(req.headers, "If-Modified-Since", "")
     (isempty(raw) || modtime === nothing) && return nothing
@@ -336,7 +335,7 @@ function _if_modified_since(req::HTTP.Request, modtime::Union{Nothing, DateTime}
     return _whole_seconds(modtime) > parsed
 end
 
-function _if_range(req::HTTP.Request, headers::HTTP.Headers, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
+function _if_range(req::Request, headers::Headers, modtime::Union{Nothing, DateTime})::Union{Nothing, Bool}
     _get_or_head(req) || return nothing
     raw = Messages.header(req.headers, "If-Range", "")
     isempty(raw) && return nothing
@@ -359,7 +358,7 @@ HEAD, `412` for any other method); then `If-Range`, which, when false, drops the
 whole content is sent. Only GET and HEAD have range semantics (§14.2): another method's `Range` is
 ignored.
 """
-function _preconditions(req::HTTP.Request, headers::HTTP.Headers,
+function _preconditions(req::Request, headers::Headers,
                         modtime::Union{Nothing, DateTime})::Tuple{Symbol, String}
     if_match = _if_match(req, headers)
     if if_match === nothing
@@ -382,12 +381,12 @@ end
 
 # A `304` keeps the validators and the caching headers, not those that describe a body it does not
 # carry; with an `ETag`, `Last-Modified` goes too (RFC 9110 §15.4.5).
-function _not_modified_headers(headers::HTTP.Headers)::HTTP.Headers
+function _not_modified_headers(headers::Headers)::Headers
     result = copy(headers)
-    HTTP.removeheader(result, "Content-Type")
-    HTTP.removeheader(result, "Content-Length")
-    HTTP.removeheader(result, "Content-Encoding")
-    Messages.hasheader(result, "ETag") && HTTP.removeheader(result, "Last-Modified")
+    Messages.removeheader!(result, "Content-Type")
+    Messages.removeheader!(result, "Content-Length")
+    Messages.removeheader!(result, "Content-Encoding")
+    Messages.hasheader(result, "ETag") && Messages.removeheader!(result, "Last-Modified")
     return result
 end
 
@@ -440,19 +439,28 @@ _content_size(source::Vector{UInt8})::Int64 = Int64(length(source))
 _content_size(source::IO)::Int64 = _source_size(source)
 
 # A finished response as HTTP.jl's keyword constructor builds one: no reason phrase, no trailers,
-# the request's version, and the request itself.
-@inline _file_response(status::Int, body::B, headers::HTTP.Headers, n_bytes::Int64,
-                       req::HTTP.Request) where {B} =
-    HTTP.Response{B}(status, "", headers, HTTP.Headers(), body, n_bytes, req.proto_major,
-                     req.proto_minor, false, req, nothing, nothing, 0)
+# the request's version.
+@inline _file_response(status::Int, body::ResponseBody, headers::Headers, n_bytes::Int64, req::Request) =
+    Response(status, "", headers, nothing, body, n_bytes, req.proto_major, req.proto_minor, false)
 
-# The body for the whole content or the selected range: a `BytesBody` over the vector or a view of
+# The body for the whole content or the selected range: the vector itself or a `RangeBody` view of
 # it, or a `SeekableFileBody` that owns `io`.
-_content_body(source::Vector{UInt8}, total::Int64, range::Nothing) = HTTP.BytesBody(source)
+_content_body(source::Vector{UInt8}, total::Int64, range::Nothing) = source
 _content_body(source::Vector{UInt8}, total::Int64, range::_FileRange) =
-    HTTP.BytesBody(view(source, Int(range.start + 1):Int(range.start + range.length)))
-_content_body(source::IO, total::Int64, range::Union{Nothing, _FileRange}) =
+    RangeBody(view(source, Int(range.start + 1):Int(range.start + range.length)))
+_content_body(source::IOStream, total::Int64, range::Union{Nothing, _FileRange}) =
     _file_range_body(source, range, total; owns_io = true)
+
+# An `IO` other than a file's (`IOStream`) is read into bytes, whole, and closed (#1049 step 5b):
+# `Messages.Body` holds `SeekableFileBody{IOStream}` and no other, so that a trimmed image can
+# dispatch on it. Nitro's own callers (`Res.file`, the static mounts) only ever pass an `IOStream`.
+_content_source(source::Union{Vector{UInt8}, IOStream}) = source
+function _content_source(source::IO)::Vector{UInt8}
+    seekstart(source)
+    bytes = read(source)
+    close(source)
+    return bytes
+end
 
 _release_source(::Vector{UInt8}) = nothing
 _release_source(io::IO) = close(io)
@@ -470,12 +478,13 @@ at once.
 `modtime` is sent as `Last-Modified` (whole seconds), `etag` as `ETag`. Without `content_type`, the
 type comes from `name`'s extension, then from the content (`Util.sniff`).
 """
-function Res._servecontent(req::HTTP.Request, source::Union{Vector{UInt8}, IO};
+function Res._servecontent(req::Request, source::Union{Vector{UInt8}, IO};
                            modtime::Union{Nothing, DateTime} = nothing,
                            content_type::Union{Nothing, String} = nothing,
                            etag::Union{Nothing, String} = nothing,
-                           headers::HTTP.Headers = HTTP.Headers(),
+                           headers::Headers = Headers(),
                            allow_ranges::Bool = true, name::String = "")
+    source = _content_source(source)
     modtime = modtime === nothing ? nothing : _whole_seconds(modtime)
     etag === nothing || Messages.setheader!(headers, "ETag" => etag)
     modtime === nothing || Messages.setheader!(headers, "Last-Modified" => _format_http_date(modtime))
@@ -483,10 +492,10 @@ function Res._servecontent(req::HTTP.Request, source::Union{Vector{UInt8}, IO};
     outcome, range_header = _preconditions(req, headers, modtime)
     if outcome === :precondition_failed
         _release_source(source)
-        return _file_response(412, HTTP.EmptyBody(), headers, Int64(0), req)
+        return _file_response(412, EmptyBody(), headers, Int64(0), req)
     elseif outcome === :not_modified
         _release_source(source)
-        return _file_response(304, HTTP.EmptyBody(), _not_modified_headers(headers), Int64(0), req)
+        return _file_response(304, EmptyBody(), _not_modified_headers(headers), Int64(0), req)
     end
 
     total = _content_size(source)
@@ -498,7 +507,7 @@ function Res._servecontent(req::HTTP.Request, source::Union{Vector{UInt8}, IO};
         if selected === :unsatisfiable
             Messages.setheader!(headers, "Content-Range" => string("bytes */", total))
             _release_source(source)
-            return _file_response(416, HTTP.EmptyBody(), headers, Int64(0), req)
+            return _file_response(416, EmptyBody(), headers, Int64(0), req)
         elseif selected isa _FileRange
             range = selected
             Messages.setheader!(headers, "Content-Range" => string("bytes ", selected.start, "-",

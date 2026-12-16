@@ -175,7 +175,7 @@ using Test
 #
 # From #720 on, the `multipart` and `files_ext` probes read ~0.10–0.12 s instead of ~0.02 s, but
 # the multipart parse was never cold. Both probe closures referred to non-const globals, so
-# compiling the closure inferred `internalrequest` over the ABSTRACT `HTTP.Request`. The typed
+# compiling the closure inferred `internalrequest` over the ABSTRACT `Request`. The typed
 # pipeline (#572) made that inference walk every layer, 1.7 ms before and 75–140 ms after. The two
 # shapes were measuring their caller. The probe now captures through `let`, which the other
 # shapes' literals already amounted to. That caller cost is no longer measured here, and since
@@ -266,7 +266,7 @@ using Test
 #
 # ── Every request in the served type, and what that did to the baseline (#921) ────────────
 #
-# The probe built its requests with `HTTP.Request(m, p, hs, b)`, so every shape, GETs included
+# The probe built its requests with `Request(m, p, hs, b)`, so every shape, GETs included
 # (`b = ""`), sent a `Request{BytesBody{CodeUnits{…}}}`. No socket delivers that type, and
 # `internalrequest` runs it through the inference barrier in `_run_pipeline`; the workload kept it
 # warm only by sending the same type. Both now build requests with `Nitro.precompile_request`,

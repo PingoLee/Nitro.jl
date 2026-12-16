@@ -23,7 +23,7 @@ const FILES = get(ENV, "FILES", "")
 MODE in ("serve", "h1") || error("MODE must be serve or h1, got $(MODE)")
 isdir(FILES) || error("FILES must name a directory of files to serve, got $(repr(FILES))")
 
-function sse(req::HTTP.Request)
+function sse(req::Request)
     q = HTTP.queryparams(HTTP.URI(req.target))
     rate = parse(Float64, get(q, "rate", "10"))
     n = parse(Int, get(q, "n", "300"))

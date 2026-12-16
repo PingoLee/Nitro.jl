@@ -37,20 +37,20 @@ session_count(store) = length(store.data)
 function request(method, cookies::Dict{String,String} = Dict{String,String}(); headers = Pair{String,String}[], body = nothing)
     hs = Pair{String,String}[h for h in headers]
     isempty(cookies) || push!(hs, "Cookie" => join(("$k=$v" for (k, v) in cookies), "; "))
-    return body === nothing ? HTTP.Request(method, "/form", hs) : HTTP.Request(method, "/form", hs, body)
+    return body === nothing ? Request(method, "/form", hs) : Request(method, "/form", hs, body)
 end
 
-ok_handler(req) = HTTP.Response(200, "ok")
+ok_handler(req) = Response(200, "ok")
 
 # Asks for the token, the way a form page or an SPA bootstrap endpoint does. Since #431 a new
 # visitor gets a token only when something asks, so every testset that needs a first-visit token
 # goes through this handler.
-token_handler(req) = (csrf_token!(req); HTTP.Response(200, "ok"))
+token_handler(req) = (csrf_token!(req); Response(200, "ok"))
 
 """A CSRF layer whose binding is fixed to `session_id`, with no SessionMiddleware involved."""
 function bound_layer(session_id::String; kwargs...)
     csrf = CSRFMiddleware(SECRET; kwargs...)(ok_handler)
-    return function (req::HTTP.Request)
+    return function (req::Request)
         Nitro.Core._state(req).session_id = session_id
         return csrf(req)
     end
@@ -139,7 +139,7 @@ end
 end
 
 @testset "_binding reads the session id, and only a string one" begin
-    req = HTTP.Request("GET", "/form")
+    req = Request("GET", "/form")
     @test CSRF._binding(req) === nothing               # no SessionMiddleware ran
     Nitro.Core._state(req).session_id = SESSION_A
     @test CSRF._binding(req) == SESSION_A
@@ -153,7 +153,7 @@ end
     Nitro.Core._state(req).session_id = Test.GenericString(SESSION_A)
     @test CSRF._binding(req) == SESSION_A
     @test CSRF._binding(req) isa String
-    res = HTTP.Response(200, "ok")
+    res = Response(200, "ok")
     masked = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     cookies = Dict("__Host-csrf_token" => cookie_value(res, "__Host-csrf_token"))
     post = request("POST", cookies, headers = ["X-CSRF-Token" => masked])
@@ -167,36 +167,36 @@ end
     header_req = request("POST", headers = ["X-CSRF-Token" => "  tok-header  "])
     @test CSRF._presented_token(header_req, "X-CSRF-Token", "_csrf") == "tok-header"   # trimmed
 
-    form_req = HTTP.Request("POST", "/form",
+    form_req = Request("POST", "/form",
         ["Content-Type" => "application/x-www-form-urlencoded"], "_csrf=tok-form&other=1")
     @test CSRF._presented_token(form_req, "X-CSRF-Token", "_csrf") == "tok-form"
 
     # Only a body that is a form, or says nothing, is read as one (#345): the same `_csrf=` pair
     # under another declared type is not a presented token.
-    untyped_req = HTTP.Request("POST", "/form", [], "_csrf=tok-form")
+    untyped_req = Request("POST", "/form", [], "_csrf=tok-form")
     @test CSRF._presented_token(untyped_req, "X-CSRF-Token", "_csrf") == "tok-form"
     for ct in ("text/plain", "application/xml", "text/html")
-        other_req = HTTP.Request("POST", "/form", ["Content-Type" => ct], "_csrf=tok-form&other=1")
+        other_req = Request("POST", "/form", ["Content-Type" => ct], "_csrf=tok-form&other=1")
         @test CSRF._presented_token(other_req, "X-CSRF-Token", "_csrf") === nothing
     end
 
-    json_req = HTTP.Request("POST", "/form",
+    json_req = Request("POST", "/form",
         ["Content-Type" => "application/json"], JSON.json(Dict("_csrf" => "tok-json")))
     @test CSRF._presented_token(json_req, "X-CSRF-Token", "_csrf") == "tok-json"
 
     # Header wins over a body field when both are present.
-    both_req = HTTP.Request("POST", "/form",
+    both_req = Request("POST", "/form",
         ["Content-Type" => "application/json", "X-CSRF-Token" => "tok-header"],
         JSON.json(Dict("_csrf" => "tok-json")))
     @test CSRF._presented_token(both_req, "X-CSRF-Token", "_csrf") == "tok-header"
 
     # Nothing presented, and a body that is not a dict, both yield `nothing` rather than throwing.
     @test CSRF._presented_token(request("POST"), "X-CSRF-Token", "_csrf") === nothing
-    array_req = HTTP.Request("POST", "/form", ["Content-Type" => "application/json"], "[1,2,3]")
+    array_req = Request("POST", "/form", ["Content-Type" => "application/json"], "[1,2,3]")
     @test CSRF._presented_token(array_req, "X-CSRF-Token", "_csrf") === nothing
 
     # A custom field name is honoured on both body paths.
-    custom = HTTP.Request("POST", "/form",
+    custom = Request("POST", "/form",
         ["Content-Type" => "application/json"], JSON.json(Dict("csrfmiddlewaretoken" => "tok-x")))
     @test CSRF._presented_token(custom, "X-CSRF-Token", "csrfmiddlewaretoken") == "tok-x"
 end
@@ -204,7 +204,7 @@ end
 # ── issue_csrf_token! ─────────────────────────────────────────────────────────
 
 @testset "issue_csrf_token! cookie flags and TTL" begin
-    res = HTTP.Response(200, "ok")
+    res = Response(200, "ok")
     masked = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     raw = unmasked(masked)
     @test raw isa String                              # it returns the token masked (#436)
@@ -230,7 +230,7 @@ end
     @test !occursin(SESSION_A, line)
 
     # A custom TTL reaches Max-Age.
-    short = HTTP.Response(200, "ok")
+    short = Response(200, "ok")
     issue_csrf_token!(short, SECRET; binding = SESSION_A, ttl = 60)
     @test occursin("Max-Age=60", cookie_line(short, "__Host-csrf_token"))
 end
@@ -242,14 +242,14 @@ end
 
     # The middleware's own default reaches the cookie it issues, not just `issue_csrf_token!`'s.
     layer, _ = session_layer(handler = token_handler)
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     @test occursin("Max-Age=$(CSRF.DEFAULT_TTL)", cookie_line(res, "__Host-csrf_token"))
 end
 
 @testset "issue_csrf_token! requires a binding" begin
     # No default: minting an unbound token is the defect #23 removed, so omission must not compile
     # into a silently unbound cookie.
-    @test_throws UndefKeywordError issue_csrf_token!(HTTP.Response(200, "ok"), SECRET)
+    @test_throws UndefKeywordError issue_csrf_token!(Response(200, "ok"), SECRET)
 end
 
 # ── the __Host- prefix guard ──────────────────────────────────────────────────
@@ -264,7 +264,7 @@ end
     @test_throws ArgumentError CSRFMiddleware(SECRET; config = scoped)
     @test_throws ArgumentError CSRFMiddleware(SECRET; config = domained)
     @test_throws ArgumentError CSRFMiddleware(SECRET; cookie_name = "__Secure-csrf", config = insecure)
-    @test_throws ArgumentError issue_csrf_token!(HTTP.Response(200, "ok"), SECRET;
+    @test_throws ArgumentError issue_csrf_token!(Response(200, "ok"), SECRET;
                                                  binding = SESSION_A, config = insecure)
 
     # The prefix rules are matched case-insensitively, exactly as browsers match them.
@@ -289,7 +289,7 @@ end
     for secret in ("", "\0", "\0"^64)
         @test_throws refused CSRFMiddleware(secret)
         # The two primitives are reachable from a handler, so each refuses on its own ...
-        @test_throws refused issue_csrf_token!(HTTP.Response(200, "ok"), secret; binding = SESSION_A)
+        @test_throws refused issue_csrf_token!(Response(200, "ok"), secret; binding = SESSION_A)
         @test_throws refused validate_csrf_token(request("POST"), secret; binding = SESSION_A)
         # ... including on the early-`false` paths (no binding, no cookie), so a misconfiguration
         # does not hide until the first request that happens to carry a cookie.
@@ -334,12 +334,12 @@ end
                         headers = ["X-CSRF-Token" => issued])).status == 200
 
     # And through the form field / JSON body rather than the header.
-    form = HTTP.Request("POST", "/form",
+    form = Request("POST", "/form",
         ["Content-Type" => "application/x-www-form-urlencoded",
          "Cookie" => "__Host-csrf_token=$issued"], "_csrf=$raw")
     @test layer(form).status == 200
 
-    json = HTTP.Request("POST", "/form",
+    json = Request("POST", "/form",
         ["Content-Type" => "application/json", "Cookie" => "__Host-csrf_token=$issued"],
         JSON.json(Dict("_csrf" => raw)))
     @test layer(json).status == 200
@@ -411,7 +411,7 @@ end
 end
 
 @testset "validate_csrf_token honours an explicit binding" begin
-    res = HTTP.Response(200, "ok")
+    res = Response(200, "ok")
     token = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     value = cookie_value(res, "__Host-csrf_token")
     req = request("POST", Dict("__Host-csrf_token" => value); headers = ["X-CSRF-Token" => token])
@@ -428,11 +428,11 @@ end
     # that must be loud at the first mutation rather than a silent fallback to unbound tokens.
     layer = CSRFMiddleware(SECRET)(ok_handler)
 
-    get_res = layer(HTTP.Request("GET", "/form"))
+    get_res = layer(Request("GET", "/form"))
     @test get_res.status == 200
     @test isempty(set_cookie_headers(get_res))            # nothing to bind to => nothing issued
 
-    post_res = layer(HTTP.Request("POST", "/form", ["X-CSRF-Token" => CSRF._generate_raw_token()]))
+    post_res = layer(Request("POST", "/form", ["X-CSRF-Token" => CSRF._generate_raw_token()]))
     @test post_res.status == 403
 end
 
@@ -442,7 +442,7 @@ end
     asking, store = session_layer(handler = token_handler)
     layer, _ = session_layer(store = store)
 
-    first = asking(HTTP.Request("GET", "/form"))
+    first = asking(Request("GET", "/form"))
     session_id = cookie_value(first, "unit_session")
     token_cookie = cookie_value(first, "__Host-csrf_token")
     jar = Dict("unit_session" => session_id, "__Host-csrf_token" => token_cookie)
@@ -462,7 +462,7 @@ end
 @testset "an anonymous visitor's first GET keeps the session its token is bound to (#317)" begin
     layer, store = session_layer(handler = token_handler)
 
-    first = layer(HTTP.Request("GET", "/form"))
+    first = layer(Request("GET", "/form"))
     session_id = cookie_value(first, "unit_session")
     token_cookie = cookie_value(first, "__Host-csrf_token")
     @test Base.get(store, session_id, nothing) !== nothing        # saved, though still empty
@@ -477,13 +477,13 @@ end
 
 @testset "a handler-minted token keeps its session too (#317)" begin
     minting(req) = begin
-        res = HTTP.Response(200, "ok")
+        res = Response(200, "ok")
         issue_csrf_token!(res, SECRET; binding = Nitro.Core._state(req).session_id)
         res
     end
     layer, store = session_layer(handler = minting)
 
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     session_id = cookie_value(res, "unit_session")
     @test Base.get(store, session_id, nothing) !== nothing
     @test CSRF._verify_signed_token(SECRET, cookie_value(res, "__Host-csrf_token"), session_id) !== nothing
@@ -496,7 +496,7 @@ end
     # fresh session is saved and handed to the client in the same response.
     layer, store = session_layer()
     lost = "33333333-3333-4333-8333-333333333333"
-    stale = HTTP.Response(200, "ok")
+    stale = Response(200, "ok")
     issue_csrf_token!(stale, SECRET; binding = lost)
     token_cookie = cookie_value(stale, "__Host-csrf_token")
     raw = String(split(token_cookie, '.', limit = 2)[1])
@@ -522,11 +522,11 @@ end
     # ABSENT would leave the client holding a permanently invalid token -- a login that locks out
     # every later mutation. The re-issue below is what prevents that.
     store = MemoryStore{String, Dict{String,Any}}()
-    rotating(req) = (regenerate_session!(req, store); HTTP.Response(200, "ok"))
+    rotating(req) = (regenerate_session!(req, store); Response(200, "ok"))
     layer = SessionMiddleware(cookie_name = "unit_session", store = store).middleware(
         CSRFMiddleware(SECRET)(rotating))
 
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     new_session = cookie_value(res, "unit_session")
     new_token = cookie_value(res, "__Host-csrf_token")
 
@@ -554,12 +554,12 @@ end
     login(req) = begin
         req.method == "GET" && csrf_token!(req)
         req.method == "POST" && (getsession(req)["user_id"] = "u1")
-        HTTP.Response(200, "ok")
+        Response(200, "ok")
     end
     layer = SessionMiddleware(cookie_name = "unit_session", store = store).middleware(
         CSRFMiddleware(SECRET)(login))
 
-    first = layer(HTTP.Request("GET", "/form"))
+    first = layer(Request("GET", "/form"))
     session_id = cookie_value(first, "unit_session")
     token_cookie = cookie_value(first, "__Host-csrf_token")
     raw = String(split(token_cookie, '.', limit = 2)[1])
@@ -633,13 +633,13 @@ end
     # top of a handler-minted token would hand the client a cookie that does not match the raw
     # token the handler returned in its body -- every later mutation would 403.
     minting(req) = begin
-        res = HTTP.Response(200, "ok")
+        res = Response(200, "ok")
         issue_csrf_token!(res, SECRET; binding = Nitro.Core._state(req).session_id)
         res
     end
     layer, _ = session_layer(handler = minting)
 
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     @test count(startswith("__Host-csrf_token="), set_cookie_headers(res)) == 1
 end
 
@@ -649,12 +649,12 @@ end
     store = MemoryStore{String, Dict{String,Any}}()
     asking, _ = session_layer(handler = token_handler, store = store)
     layer, _ = session_layer(store = store)
-    first = asking(HTTP.Request("GET", "/form"))
+    first = asking(Request("GET", "/form"))
     session_id = cookie_value(first, "unit_session")
 
     # Simulate a token minted under a different session (or an expired secret): still well-formed,
     # just not valid here.
-    stale = HTTP.Response(200, "ok")
+    stale = Response(200, "ok")
     issue_csrf_token!(stale, SECRET; binding = SESSION_B)
     stale_value = cookie_value(stale, "__Host-csrf_token")
 
@@ -667,18 +667,18 @@ end
 
 @testset "getcsrftoken(req) carries the token to the handler, masked (#436)" begin
     seen = Ref{Any}(:unset)
-    capture(req) = (seen[] = getcsrftoken(req); HTTP.Response(200, "ok"))
+    capture(req) = (seen[] = getcsrftoken(req); Response(200, "ok"))
     store = MemoryStore{String, Dict{String,Any}}()
     layer, _ = session_layer(handler = capture, store = store)
     asking, _ = session_layer(handler = token_handler, store = store)
 
     # First visit: no cookie yet, so the handler sees `nothing` -- and since it did not ask,
     # nothing is minted after it either (#431).
-    unasked = layer(HTTP.Request("GET", "/form"))
+    unasked = layer(Request("GET", "/form"))
     @test seen[] === nothing
     @test isempty(set_cookie_headers(unasked))
 
-    first = asking(HTTP.Request("GET", "/form"))
+    first = asking(Request("GET", "/form"))
     session_id = cookie_value(first, "unit_session")
     token_cookie = cookie_value(first, "__Host-csrf_token")
 
@@ -704,9 +704,9 @@ end
 @testset "csrf_token! masks the token per call, and every mask verifies (#436)" begin
     tokens = String[]
     twice(req) = (push!(tokens, csrf_token!(req)); push!(tokens, csrf_token!(req));
-                  HTTP.Response(200, "ok"))
+                  Response(200, "ok"))
     layer, _ = session_layer(handler = twice)
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     session_id = cookie_value(res, "unit_session")
     token_cookie = cookie_value(res, "__Host-csrf_token")
     jar = Dict("unit_session" => session_id, "__Host-csrf_token" => token_cookie)
@@ -724,11 +724,11 @@ end
 
     # The form field and the JSON key take the masked form too.
     cookie_header = "unit_session=$session_id; __Host-csrf_token=$token_cookie"
-    form = HTTP.Request("POST", "/form",
+    form = Request("POST", "/form",
         ["Content-Type" => "application/x-www-form-urlencoded", "Cookie" => cookie_header],
         "_csrf=$(handed[1])")
     @test layer(form).status == 200
-    json = HTTP.Request("POST", "/form",
+    json = Request("POST", "/form",
         ["Content-Type" => "application/json", "Cookie" => cookie_header],
         JSON.json(Dict("_csrf" => handed[2])))
     @test layer(json).status == 200
@@ -742,11 +742,11 @@ end
     # An outer layer reading the context sees what the handler put in its body, not a re-mask:
     # the middleware re-masks only a token it minted itself after the handler.
     returned = Ref{String}("")
-    asking(req) = (returned[] = csrf_token!(req); HTTP.Response(200, "ok"))
+    asking(req) = (returned[] = csrf_token!(req); Response(200, "ok"))
     store = MemoryStore{String, Dict{String,Any}}()
     layer, _ = session_layer(handler = asking, store = store)
 
-    first_visit = HTTP.Request("GET", "/form")          # minted by `csrf_token!` here
+    first_visit = Request("GET", "/form")          # minted by `csrf_token!` here
     res = layer(first_visit)
     @test Nitro.Core._state(first_visit).csrf_token == returned[]
     jar = Dict("unit_session" => cookie_value(res, "unit_session"),
@@ -758,9 +758,9 @@ end
 
     # Minted by the middleware itself (a written session, nobody asked): masked, and it is the
     # token in the cookie.
-    writes(req) = (getsession(req)["seen"] = true; HTTP.Response(200, "ok"))
+    writes(req) = (getsession(req)["seen"] = true; Response(200, "ok"))
     wlayer, _ = session_layer(handler = writes)
-    unasked = HTTP.Request("GET", "/form")
+    unasked = Request("GET", "/form")
     wres = wlayer(unasked)
     @test Nitro.Core._state(unasked).csrf_token != raw_half(cookie_value(wres, "__Host-csrf_token"))
     @test unmasked(Nitro.Core._state(unasked).csrf_token) == raw_half(cookie_value(wres, "__Host-csrf_token"))
@@ -777,7 +777,7 @@ end
 end
 
 @testset "a masked token is bound to its session like a raw one (#436)" begin
-    res = HTTP.Response(200, "ok")
+    res = Response(200, "ok")
     masked = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     cookie = Dict("__Host-csrf_token" => cookie_value(res, "__Host-csrf_token"))
 
@@ -790,7 +790,7 @@ end
 end
 
 @testset "a tampered or malformed masked token is refused, never an error (#436)" begin
-    res = HTTP.Response(200, "ok")
+    res = Response(200, "ok")
     masked = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     cookie = Dict("__Host-csrf_token" => cookie_value(res, "__Host-csrf_token"))
     layer = bound_layer(SESSION_A)
@@ -820,7 +820,7 @@ end
 @testset "a stale MASKED token on a refused request still gets a fresh cookie (#436)" begin
     # The recovery path (`_client_echoed_own_cookie`) must recognise the client's own token in
     # the form `csrf_token!` handed out, not only the raw one -- or every SPA would be stuck.
-    res = HTTP.Response(200, "ok")
+    res = Response(200, "ok")
     masked = issue_csrf_token!(res, SECRET; binding = SESSION_A)
     cookie = Dict("__Host-csrf_token" => cookie_value(res, "__Host-csrf_token"))
 
@@ -842,10 +842,10 @@ end
 # only when a handler asks (`csrf_token!`) or when the session is saved anyway.
 
 @testset "a cookieless GET that nobody asked a token for creates nothing (#431)" begin
-    reads_session(req) = (Base.get(getsession(req), "x", nothing); HTTP.Response(200, "ok"))
+    reads_session(req) = (Base.get(getsession(req), "x", nothing); Response(200, "ok"))
     layer, store = session_layer(handler = reads_session)
 
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     @test res.status == 200
     @test isempty(set_cookie_headers(res))           # neither a CSRF nor a session cookie
     @test session_count(store) == 0
@@ -856,7 +856,7 @@ end
                               method = "GET"))
     app_store = MemoryStore{String, Dict{String,Any}}()
     insecure = CookieConfig(httponly = false, secure = false, samesite = "Lax", path = "/", maxage = 3600)
-    r = internalrequest(app, HTTP.Request("GET", "/x"); middleware = [
+    r = internalrequest(app, Request("GET", "/x"); middleware = [
         SessionMiddleware(store = app_store, secure = false),
         CSRFMiddleware(SECRET; cookie_name = "csrf_token", config = insecure)])
     @test r.status == 200
@@ -866,10 +866,10 @@ end
 
 @testset "csrf_token! on a first visit mints the token it returns (#431)" begin
     returned = Ref{String}("")
-    asking(req) = (returned[] = csrf_token!(req); HTTP.Response(200, returned[]))
+    asking(req) = (returned[] = csrf_token!(req); Response(200, returned[]))
     layer, store = session_layer(handler = asking)
 
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     session_id = cookie_value(res, "unit_session")
     token_cookie = cookie_value(res, "__Host-csrf_token")
     # The value the handler embedded is the cookie's raw half under a mask (#436): the body never
@@ -896,10 +896,10 @@ end
 end
 
 @testset "a new session the handler writes to gets a token unasked (#431)" begin
-    writes(req) = (getsession(req)["seen"] = true; HTTP.Response(200, "ok"))
+    writes(req) = (getsession(req)["seen"] = true; Response(200, "ok"))
     layer, store = session_layer(handler = writes)
 
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     session_id = cookie_value(res, "unit_session")
     @test CSRF._verify_signed_token(SECRET, cookie_value(res, "__Host-csrf_token"), session_id) !== nothing
     @test session_count(store) == 1
@@ -907,13 +907,13 @@ end
 
 @testset "csrf_token! returns a valid token the client already holds (#431)" begin
     store = MemoryStore{String, Dict{String,Any}}()
-    first = session_layer(handler = token_handler, store = store)[1](HTTP.Request("GET", "/form"))
+    first = session_layer(handler = token_handler, store = store)[1](Request("GET", "/form"))
     session_id = cookie_value(first, "unit_session")
     token_cookie = cookie_value(first, "__Host-csrf_token")
     jar = Dict("unit_session" => session_id, "__Host-csrf_token" => token_cookie)
 
     returned = Ref{String}("")
-    asking(req) = (returned[] = csrf_token!(req); HTTP.Response(200, "ok"))
+    asking(req) = (returned[] = csrf_token!(req); Response(200, "ok"))
     layer, _ = session_layer(handler = asking, store = store)
 
     again = layer(request("GET", jar))
@@ -925,7 +925,7 @@ end
     @test session_count(store) == 1
     # The refresh carries one visitor's token with no session write, so CSRF marks it private
     # itself: a shared cache must never hand A's token to B.
-    @test occursin("private", HTTP.header(again, "Cache-Control"))
+    @test occursin("private", Nitro.header(again, "Cache-Control"))
     @test any(h -> lowercase(h.first) == "vary" && occursin("Cookie", h.second), again.headers)
     # ... and it forces no session write: the stored expiry is untouched.
     expires_before = Base.get(store, session_id, nothing).expires
@@ -951,7 +951,7 @@ end
     # whoever knew it before -- another user of a shared browser -- would keep a working token for
     # the victim's account. Django's `rotate_token` on login; the pre-#431 code minted fresh too.
     store = MemoryStore{String, Dict{String,Any}}()
-    first = session_layer(handler = token_handler, store = store)[1](HTTP.Request("GET", "/form"))
+    first = session_layer(handler = token_handler, store = store)[1](Request("GET", "/form"))
     old_session = cookie_value(first, "unit_session")
     old_cookie = cookie_value(first, "__Host-csrf_token")
     jar = Dict("unit_session" => old_session, "__Host-csrf_token" => old_cookie)
@@ -959,7 +959,7 @@ end
     # Asked AFTER rotating, as a login should: a new token, returned and in the cookie.
     returned = Ref{String}("")
     login_then_ask(req) = (regenerate_session!(req, store); returned[] = csrf_token!(req);
-                           HTTP.Response(200, "ok"))
+                           Response(200, "ok"))
     res = session_layer(handler = login_then_ask, store = store)[1](request("GET", jar))
     new_session = cookie_value(res, "unit_session")
     token_cookie = cookie_value(res, "__Host-csrf_token")
@@ -971,11 +971,11 @@ end
     # Asked BEFORE rotating: the handler got the old token, and the rotation still retires it --
     # the cookie carries a fresh one. (Documented: call `csrf_token!` after `regenerate_session!`.)
     store2 = MemoryStore{String, Dict{String,Any}}()
-    first2 = session_layer(handler = token_handler, store = store2)[1](HTTP.Request("GET", "/form"))
+    first2 = session_layer(handler = token_handler, store = store2)[1](Request("GET", "/form"))
     jar2 = Dict("unit_session" => cookie_value(first2, "unit_session"),
                 "__Host-csrf_token" => cookie_value(first2, "__Host-csrf_token"))
     ask_then_login(req) = (returned[] = csrf_token!(req); regenerate_session!(req, store2);
-                           HTTP.Response(200, "ok"))
+                           Response(200, "ok"))
     res2 = session_layer(handler = ask_then_login, store = store2)[1](request("GET", jar2))
     @test unmasked(returned[]) == raw_half(jar2["__Host-csrf_token"])
     @test raw_half(cookie_value(res2, "__Host-csrf_token")) != unmasked(returned[])
@@ -985,17 +985,17 @@ end
 
 @testset "a new session marked modified, or rotated, gets a token unasked (#431)" begin
     # The two remaining ways a new session is saved without CSRF's help.
-    flagging(req) = (keep_session!(req); HTTP.Response(200, "ok"))
+    flagging(req) = (keep_session!(req); Response(200, "ok"))
     layer, store = session_layer(handler = flagging)
-    res = layer(HTTP.Request("GET", "/form"))
+    res = layer(Request("GET", "/form"))
     @test CSRF._verify_signed_token(SECRET, cookie_value(res, "__Host-csrf_token"),
                                     cookie_value(res, "unit_session")) !== nothing
     @test session_count(store) == 1
 
     rstore = MemoryStore{String, Dict{String,Any}}()
-    rotating(req) = (regenerate_session!(req, rstore); HTTP.Response(200, "ok"))
+    rotating(req) = (regenerate_session!(req, rstore); Response(200, "ok"))
     rlayer, _ = session_layer(handler = rotating, store = rstore)
-    rres = rlayer(HTTP.Request("GET", "/form"))
+    rres = rlayer(Request("GET", "/form"))
     @test CSRF._verify_signed_token(SECRET, cookie_value(rres, "__Host-csrf_token"),
                                     cookie_value(rres, "unit_session")) !== nothing
     @test session_count(rstore) == 1
@@ -1010,7 +1010,7 @@ end
     rotating(req) = begin
         returned[] = csrf_token!(req)
         regenerate_session!(req, store)
-        HTTP.Response(200, "ok")
+        Response(200, "ok")
     end
     layer, _ = session_layer(handler = rotating, store = store)
 
@@ -1026,7 +1026,7 @@ end
 @testset "csrf_token! refuses to hand out an unbound token (#431)" begin
     # No CSRFMiddleware at all: there is no cookie to back the token, so it would never verify.
     # A session id IS present, so only the "middleware did not run" check can refuse it.
-    bare = HTTP.Request("GET", "/form")
+    bare = Request("GET", "/form")
     Nitro.Core._state(bare).session_id = SESSION_A
     err = try csrf_token!(bare); nothing catch e; e end
     @test err isa ArgumentError
@@ -1034,8 +1034,8 @@ end
 
     # CSRFMiddleware without a session: fail closed, never an unbound token.
     thrown = Ref{Any}(nothing)
-    catching(req) = (try csrf_token!(req) catch e; thrown[] = e end; HTTP.Response(200, "ok"))
-    res = CSRFMiddleware(SECRET)(catching)(HTTP.Request("GET", "/form"))
+    catching(req) = (try csrf_token!(req) catch e; thrown[] = e end; Response(200, "ok"))
+    res = CSRFMiddleware(SECRET)(catching)(Request("GET", "/form"))
     @test thrown[] isa ArgumentError
     @test isempty(set_cookie_headers(res))
 end
@@ -1047,7 +1047,7 @@ end
 bearer(token = "api-token") = "Authorization" => "Bearer $token"
 
 @testset "_bearer_only: a bearer header and no cookie, nothing else (#438)" begin
-    only_hdrs(hs...) = CSRF._bearer_only(HTTP.Request("POST", "/form", Pair{String,String}[hs...]))
+    only_hdrs(hs...) = CSRF._bearer_only(Request("POST", "/form", Pair{String,String}[hs...]))
 
     @test only_hdrs(bearer())
     @test only_hdrs("Authorization" => "bearer api-token")          # the scheme is case-insensitive
@@ -1101,7 +1101,7 @@ end
     @test layer(request("POST", Dict("lb_affinity" => "node-3"); headers = [bearer()])).status == 403
 
     # With a cookie, the check runs exactly as before: a valid token still passes.
-    minted = HTTP.Response(200, "ok")
+    minted = Response(200, "ok")
     masked = issue_csrf_token!(minted, SECRET; binding = SESSION_A)
     cookies = Dict("unit_session" => SESSION_A,
                    "__Host-csrf_token" => cookie_value(minted, "__Host-csrf_token"))
@@ -1133,10 +1133,10 @@ end
     # replacement and the client would hold an orphaned token.
     store = MemoryStore{String, Dict{String,Any}}()
     Nitro.Types.set_session!(store, SESSION_A, Dict{String,Any}("user_id" => 7); ttl = 3600)
-    rotating(req) = (regenerate_session!(req, store); HTTP.Response(200, "ok"))
+    rotating(req) = (regenerate_session!(req, store); Response(200, "ok"))
     layer = SessionMiddleware(cookie_name = "unit_session", store = store).middleware(
         CSRFMiddleware(SECRET)(rotating))
-    minted = HTTP.Response(200, "ok")
+    minted = Response(200, "ok")
     issue_csrf_token!(minted, SECRET; binding = SESSION_A)
     old_token = cookie_value(minted, "__Host-csrf_token")
 
@@ -1151,7 +1151,7 @@ end
     # Without a rotation the same cookie is still valid: nothing is re-issued.
     plain = SessionMiddleware(cookie_name = "unit_session", store = store).middleware(
         CSRFMiddleware(SECRET)(ok_handler))
-    minted_b = HTTP.Response(200, "ok")
+    minted_b = Response(200, "ok")
     issue_csrf_token!(minted_b, SECRET; binding = new_session)
     res_b = plain(request("GET", Dict("unit_session" => new_session,
                                       "__Host-csrf_token" => cookie_value(minted_b, "__Host-csrf_token"))))
@@ -1161,16 +1161,18 @@ end
 @testset "the cookie's signature is verified once per request (#544)" begin
     # It was verified before the handler and again after it, under the same binding: an HMAC and
     # ~15 allocations that re-derived what the first one proved; a POST paid two extra. The GET
-    # bound sits below "one more verification", which the positive control prices. Measured 36
-    # (GET) and 57 (POST) once the method check stopped allocating (#562); 60 and 97 before both.
-    minted = HTTP.Response(200, "ok")
+    # bound sits below "one more verification", which the positive control prices. Measured 27
+    # (GET) and 35 (POST) at `-O0`, 25 and 32 at `-O2`, with one verification 16 and 15, once the
+    # request's state became a field of the request (#1049 step 5b); 36 and 57 once the method check
+    # stopped allocating (#562); 60 and 97 before both.
+    minted = Response(200, "ok")
     masked = issue_csrf_token!(minted, SECRET; binding = SESSION_A)
     cookie = cookie_value(minted, "__Host-csrf_token")
     layer = bound_layer(SESSION_A)
     get_req() = request("GET", Dict("__Host-csrf_token" => cookie))
     # `Cookie` first: `_bearer_only` walks the header names until it meets `Cookie`. That walk
     # stopped allocating in #542, but these bounds price the HMAC, not the header order.
-    post_req() = HTTP.Request("POST", "/form", ["Cookie" => "__Host-csrf_token=$cookie",
+    post_req() = Request("POST", "/form", ["Cookie" => "__Host-csrf_token=$cookie",
                                                 "X-CSRF-Token" => masked])
     @test layer(get_req()).status == 200
     @test layer(post_req()).status == 200
@@ -1180,10 +1182,10 @@ end
     @testset let get = allocs(() -> layer(gets[next_get[] += 1])),
                  post = allocs(() -> layer(posts[next_post[] += 1])),
                  verify = allocs(() -> CSRF._verify_signed_token(SECRET, cookie, SESSION_A))
-        @test get.count <= 45
-        @test post.count <= 65
+        @test get.count <= 32
+        @test post.count <= 42
         # A second verification would break the GET bound on its own.
-        @test get.count + verify.count > 45
+        @test get.count + verify.count > 32
     end
 end
 

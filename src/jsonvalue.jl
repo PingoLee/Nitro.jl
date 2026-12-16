@@ -4,7 +4,7 @@
 # the token's author or the application put there, so every use of one -- a compare, a copy, a
 # `string` -- dispatches on its type at run time. That is a dynamic call under the JIT and a call
 # `juliac --trim` rejects. `with_json_value` is the closed dispatch over the types JSON.jl parses
-# into, in the style of `with_response` (src/routeendpoint.jl) and `with_session`
+# into, in the style of `with_body` (src/routeendpoint.jl) and `with_session`
 # (src/core/request.jl): a static branch per type, the JIT's dynamic call kept for anything else,
 # and a refusal in a trimmed image, where that call is exactly what the image cannot make.
 #

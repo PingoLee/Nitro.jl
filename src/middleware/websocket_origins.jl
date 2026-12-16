@@ -1,4 +1,5 @@
 module WebSocketOriginsMiddleware
+using ...Types: Request
 
 using HTTP
 using ...Types: WebSocketOriginPolicy, _state
@@ -52,7 +53,7 @@ Behind a proxy that terminates TLS, same-origin additionally needs
 function WebSocketOrigins(origins::AbstractVector{<:AbstractString})
     policy = WebSocketOriginPolicy(origins)
     return function (handle::Function)
-        return function (req::HTTP.Request)
+        return function (req::Request)
             _state(req).ws_origins = policy
             return handle(req)
         end

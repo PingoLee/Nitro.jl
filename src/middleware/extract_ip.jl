@@ -1,5 +1,6 @@
 
 module ExtractIPMiddleware
+using ...Types: Request
 using HTTP
 using Sockets
 # `getpeerip` is not called here — this middleware writes `:peer_ip` and `getpeerip` reads it —
@@ -174,7 +175,7 @@ function ExtractIP(;
 
     policy = _trust_policy(forwarded_header, trusted_proxies, trust_forwarded, forwarded_proto)
     function(handle::Function)
-        function(req::HTTP.Request)
+        function(req::Request)
             # The nearest hop the chain has established: the socket peer for the first
             # extractor, the client an earlier one resolved for a later one. Trust is judged
             # against it, so extractors chain -- see "More than one extractor" above.
@@ -185,7 +186,7 @@ function ExtractIP(;
     end
 end
 
-function _extract!(handle::H, req::HTTP.Request, policy::_TrustPolicy,
+function _extract!(handle::H, req::Request, policy::_TrustPolicy,
                   peer::Union{IPv4, IPv6, Nothing}) where {H}
     # Recorded once, by the first extractor, while `ip` still is the socket peer. A
     # later one used to re-record whatever `ip` held by then (#330), which made a
@@ -207,7 +208,7 @@ end
 
 
 """
-    extract_ip(req::HTTP.Request; forwarded_header::Symbol = :none, trusted_proxies = nothing) -> Union{IPAddr, Nothing}
+    extract_ip(req::Request; forwarded_header::Symbol = :none, trusted_proxies = nothing) -> Union{IPAddr, Nothing}
 
 Resolve the client IP address for `req`. Returns `nothing` only when the request carries no peer
 address at all (a hand-constructed request that never went through the server).
@@ -275,7 +276,7 @@ header was read.
 
 See [`ExtractIP`](@ref) for configuration and [`getpeerip`](@ref) for the preserved socket peer.
 """
-function extract_ip(req::HTTP.Request;
+function extract_ip(req::Request;
     forwarded_header :: Symbol                   = :none,
     trusted_proxies  :: Nullable{AbstractVector} = nothing,
     trust_forwarded                              = nothing) :: Nullable{IPAddr}
@@ -286,7 +287,7 @@ end
 
 # ── Resolution (request hot path) ──────────────────────────────────────────────────────────
 
-function _resolve(req::HTTP.Request, policy::_TrustPolicy, peer)::Nullable{IPAddr}
+function _resolve(req::Request, policy::_TrustPolicy, peer)::Nullable{IPAddr}
     peer isa IPAddr || return nothing
     isempty(policy.proxies) && return peer          # no trust configured — never read a header
     policy.header === nothing && return peer        # trust for the scheme only (#374)
@@ -329,7 +330,7 @@ end
 # Record the scheme a trusted proxy reports (#374), for the WebSocket upgrade's Origin check.
 # Only ever WRITES the key: an extractor that does not trust its hop leaves an earlier one's
 # answer alone, exactly as `_resolve` leaves `getip` alone.
-function _record_forwarded_proto!(req::HTTP.Request, policy::_TrustPolicy, peer)::Nothing
+function _record_forwarded_proto!(req::Request, policy::_TrustPolicy, peer)::Nothing
     peer isa IPAddr || return nothing
     pv6, ph = _norm(peer)
     _is_trusted(policy, pv6, ph) || return nothing
@@ -385,7 +386,7 @@ const _FWD_UNREADABLE = _FwdElement(false, nothing, nothing)
 # The stop rules are `_walk_chain`'s: anything unreadable yields the peer rather than letting the
 # walk step past it. An element with no usable `for=` still yields its `proto=` -- a trusted hop
 # wrote it -- so `Forwarded: proto=https` alone works for a scheme-only configuration.
-function _walk_forwarded(req::HTTP.Request, policy::_TrustPolicy,
+function _walk_forwarded(req::Request, policy::_TrustPolicy,
                          peer::IPAddr)::Tuple{IPAddr, Nullable{String}}
     raw = _header_value(req, "Forwarded", true)
     raw === nothing && return (peer, nothing)
@@ -539,7 +540,7 @@ end
 #
 # `HTTP.header` is not usable here: it returns the FIRST instance only, and this needs every
 # instance joined, or the last one.
-function _header_value(req::HTTP.Request, name::String, join_all::Bool)::Nullable{String}
+function _header_value(req::Request, name::String, join_all::Bool)::Nullable{String}
     val = nothing
     for (k, v) in req.headers
         header_name_isequal(k, name) || continue

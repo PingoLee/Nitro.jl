@@ -104,17 +104,17 @@ adult992(req, body::Json{AdultPerson992} = Json{AdultPerson992}()) = Res.send(bo
 @testset "a typed default naming its extractor binds; validate(::T) checks it (#992)" begin
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/adult", adult992; method = "POST"))
-    ok = internalrequest(app, HTTP.Request("POST", "/adult", JSON_CT, """{"name":"ann","age":30}"""))
+    ok = internalrequest(app, Request("POST", "/adult", JSON_CT, """{"name":"ann","age":30}"""))
     @test ok.status == 200
     @test String(ok.body) == "ann"
-    no = internalrequest(app, HTTP.Request("POST", "/adult", JSON_CT, """{"name":"kid","age":3}"""))
+    no = internalrequest(app, Request("POST", "/adult", JSON_CT, """{"name":"kid","age":3}"""))
     @test no.status == 400
     @test String(no.body) == """{"message":"400: Bad Request"}"""
-    @test HTTP.header(no, "Content-Type") == "application/json; charset=utf-8"
+    @test Nitro.header(no, "Content-Type") == "application/json; charset=utf-8"
 end
 
 @testset "JSON extract" begin 
-    req = HTTP.Request("GET", "/", JSON_CT, """{"name": "joe", "age": 25}""")
+    req = Request("GET", "/", JSON_CT, """{"name": "joe", "age": 25}""")
     param = Param(:person, Json{Person}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
@@ -122,7 +122,7 @@ end
 end
 
 @testset "kwarg_struct_builder Nested test" begin 
-    req = HTTP.Request("GET", "/", JSON_CT, """
+    req = Request("GET", "/", JSON_CT, """
     {
         "address": "123 main street",
         "owner": {
@@ -146,7 +146,7 @@ end
 end
 
 @testset "Partial JSON extract" begin
-    req = HTTP.Request("GET", "/", JSON_CT, """{ "person": {"name": "joe", "age": 25} }""")
+    req = Request("GET", "/", JSON_CT, """{ "person": {"name": "joe", "age": 25} }""")
     param = Param(:person, JsonFragment{Person}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
@@ -155,16 +155,16 @@ end
     # The fragment lookup itself is client input: a body missing the key, and a body that
     # is not a JSON object at all, must be ValidationErrors (400) like every sibling
     # extractor -- they used to escape as a KeyError / MethodError and surface as 500s.
-    missing_key = HTTP.Request("GET", "/", JSON_CT, """{ "other": {"name": "joe", "age": 25} }""")
+    missing_key = Request("GET", "/", JSON_CT, """{ "other": {"name": "joe", "age": 25} }""")
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=missing_key))
 
-    not_an_object = HTTP.Request("GET", "/", JSON_CT, "not json at all")
+    not_an_object = Request("GET", "/", JSON_CT, "not json at all")
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=not_an_object))
 end
 
 
 @testset "Form extract" begin 
-    req = HTTP.Request("GET", "/", [], """name=joe&age=25""")
+    req = Request("GET", "/", [], """name=joe&age=25""")
     param = Param(:form, Form{Person}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
@@ -172,20 +172,20 @@ end
 
 
     # Test that negative age trips the global validator
-    req = HTTP.Request("GET", "/", [], """name=joe&age=-4""")
+    req = Request("GET", "/", [], """name=joe&age=-4""")
     param = Param(:form, Form{Person}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 
 
     # Test that age < 25 trips the wrapper type's stricter validator
-    req = HTTP.Request("GET", "/", [], """name=joe&age=10""")
+    req = Request("GET", "/", [], """name=joe&age=10""")
     param = Param(:form, Form{AdultPerson}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
 
 
 @testset "Path extract" begin 
-    req = HTTP.Request("GET", "/person/john/20", [])
+    req = Request("GET", "/person/john/20", [])
     Nitro.Core._state(req).params = Dict("name" => "john", "age" => "20") # simulate path params
 
     param = Param(:path, Path{Person}, missing, false)
@@ -196,14 +196,14 @@ end
 
 
 @testset "Query extract" begin 
-    req = HTTP.Request("GET", "/person?name=joe&age=30", [])
+    req = Request("GET", "/person?name=joe&age=30", [])
     param = Param(:query, Query{Person}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
     @test p.age == 30
 
     # test a wrapper type's stricter validator
-    req = HTTP.Request("GET", "/person?name=joe&age=30", [])
+    req = Request("GET", "/person?name=joe&age=30", [])
     param = Param(:query, Query{AdultPerson}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
@@ -211,7 +211,7 @@ end
 end
 
 @testset "Header extract" begin 
-    req = HTTP.Request("GET", "/person", ["name" => "joe", "age" => "19"])
+    req = Request("GET", "/person", ["name" => "joe", "age" => "19"])
     param = Param(:header, Header{Person}, missing, false)
     p = extract(param, LazyRequest(request=req)).payload
     @test p.name == "joe"
@@ -222,13 +222,13 @@ end
 @testset "Body extract" begin 
 
     # Parse Float64 from body
-    req = HTTP.Request("GET", "/", [], "3.14")
+    req = Request("GET", "/", [], "3.14")
     param = Param(:form, Body{Float64}, missing, false)
     value = extract(param, LazyRequest(request=req)).payload
     @test value == 3.14
 
     # Parse String from body
-    req = HTTP.Request("GET", "/", [], "Here's a regular string")
+    req = Request("GET", "/", [], "Here's a regular string")
     param = Param(:form, Body{String}, missing, false)
     value = extract(param, LazyRequest(request=req)).payload
     @test value == "Here's a regular string"
@@ -296,41 +296,41 @@ validate(s::BoundedPerson) = s.value < 10
         end, method="GET"),
     )
 
-    r = internalrequest(HTTP.Request("GET", "/"))
+    r = internalrequest(Request("GET", "/"))
     @test r.status == 200
     @test text(r) == "home"
 
-    r = internalrequest(HTTP.Request("GET", "/path/add/3/7?limit=10"))
+    r = internalrequest(Request("GET", "/path/add/3/7?limit=10"))
     @test r.status == 200
     @test text(r) == "10"
 
-    r = internalrequest(HTTP.Request("POST", "/form", [], """limit=10&skip=25"""))
+    r = internalrequest(Request("POST", "/form", [], """limit=10&skip=25"""))
     @test r.status == 200
     data = json(r)
     @test data["limit"] == 10
     @test data["skip"] == 25
 
-    r = internalrequest(HTTP.Request("GET", "/query?limit=10&skip=25"))
+    r = internalrequest(Request("GET", "/query?limit=10&skip=25"))
     @test r.status == 200
     data = json(r)
     @test data["limit"] == 10
     @test data["skip"] == 25
     
-    r = internalrequest(HTTP.Request("POST", "/body/string", [], """Hello World!"""))
+    r = internalrequest(Request("POST", "/body/string", [], """Hello World!"""))
     @test r.status == 200
     @test text(r) == "Hello World!"
 
-    r = internalrequest(HTTP.Request("POST", "/body/float", [], """3.14"""))
+    r = internalrequest(Request("POST", "/body/float", [], """3.14"""))
     @test r.status == 200
     @test parse(Float64, text(r)) == 3.14
 
     @suppress_err begin 
         # should fail since we are missing query params
-        r = internalrequest(HTTP.Request("GET", "/path/add/3/7"))
+        r = internalrequest(Request("GET", "/path/add/3/7"))
         @test r.status == 400
     end
 
-    r = internalrequest(HTTP.Request("GET", "/headers", ["limit" => "10"], ""))
+    r = internalrequest(Request("GET", "/headers", ["limit" => "10"], ""))
     @test r.status == 200
     data = json(r)
     @test data["limit"] == 10
@@ -338,13 +338,13 @@ validate(s::BoundedPerson) = s.value < 10
 
     @suppress_err begin 
         # should fail since we are missing query params
-        r = internalrequest(HTTP.Request("GET", "/headers", ["limit" => "3"], ""))
+        r = internalrequest(Request("GET", "/headers", ["limit" => "3"], ""))
         @test r.status == 400
     end
 
     @suppress_err begin 
         # value is higher than the limit set in the validator
-        r = internalrequest(HTTP.Request("POST", "/json", JSON_CT, """
+        r = internalrequest(Request("POST", "/json", JSON_CT, """
         {
             "name": "joe",
             "age": 24,
@@ -354,7 +354,7 @@ validate(s::BoundedPerson) = s.value < 10
         @test r.status == 400
     end
 
-    r = internalrequest(HTTP.Request("POST", "/json", JSON_CT, """
+    r = internalrequest(Request("POST", "/json", JSON_CT, """
     {
         "name": "joe",
         "age": 24,
@@ -366,7 +366,7 @@ validate(s::BoundedPerson) = s.value < 10
     @test data["age"] == 24
     @test data["value"] == 4.8
 
-    r = internalrequest(HTTP.Request("POST", "/json/partial", JSON_CT, """
+    r = internalrequest(Request("POST", "/json/partial", JSON_CT, """
     {
         "p1": {
             "name": "joe",
@@ -407,7 +407,7 @@ validate(s::BoundedPerson) = s.value < 10
     # tested in test/extensions/protobuf/protobuf_tests.jl.
     groups101 = vcat(fill(0x1b, 101), fill(0x04, 101))
     for body in (groups101, UInt8[0x12, 0x80, 0x80, 0x80, 0x20])
-        @test internalrequest(HTTP.Request("POST", "/protobuf", [], body)).status == 400
+        @test internalrequest(Request("POST", "/protobuf", [], body)).status == 400
     end
 
 end
@@ -461,7 +461,7 @@ validate(u::ImportUpload) = u.ibge_id > 0 && !isempty(u.user_id)
     body, ct = _build_multipart(parts=[
         Dict(:name => "document", :filename => "report.xlsx", :data => "fake xlsx content")
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:document, Files{FormFile}, missing, false)
     result = extract(param, LazyRequest(request=req))
     @test result isa Files{FormFile}
@@ -474,7 +474,7 @@ end
         Dict(:name => "file1", :filename => "data.dbf", :data => "dbf bytes"),
         Dict(:name => "file2", :filename => "sheet.xlsx", :data => "xlsx bytes")
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:files, Files{Vector{FormFile}}, missing, false)
     result = extract(param, LazyRequest(request=req))
     @test result isa Files{Vector{FormFile}}
@@ -487,13 +487,13 @@ end
     body, ct = _build_multipart(parts=[
         Dict(:name => "other", :filename => "file.txt", :data => "content")
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:document, Files{FormFile}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
 
 @testset "Files extractor - empty multipart returns empty vector" begin
-    req = HTTP.Request("POST", "/", ["Content-Type" => "application/json"], """{}""")
+    req = Request("POST", "/", ["Content-Type" => "application/json"], """{}""")
     param = Param(:files, Files{Vector{FormFile}}, missing, false)
     result = extract(param, LazyRequest(request=req))
     @test result isa Files{Vector{FormFile}}
@@ -508,7 +508,7 @@ end
         Dict(:name => "files", :filename => "a.csv", :data => "row1"),
         Dict(:name => "files", :filename => "b.csv", :data => "row2"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     result = extract(param, LazyRequest(request=req))
 
@@ -528,7 +528,7 @@ end
         Dict(:name => "ibge_id", :data => "1"),
         Dict(:name => "files", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     result = extract(param, LazyRequest(request=req))
     @test result.payload.dry_run === nothing
@@ -539,7 +539,7 @@ end
         Dict(:name => "category", :data => "reports"),
         Dict(:name => "file", :filename => "doc.pdf", :data => "pdf bytes"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{SingleFileUpload}, missing, false)
     result = extract(param, LazyRequest(request=req))
     @test result.payload.category == "reports"
@@ -553,7 +553,7 @@ end
         Dict(:name => "user_id", :data => "erin"),
         Dict(:name => "file", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{DefaultsUpload}, missing, false)
     result = extract(param, LazyRequest(request=req)).payload
     @test result.user_id == "erin"
@@ -567,7 +567,7 @@ end
         Dict(:name => "retries", :data => "7"),
         Dict(:name => "file", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     result = extract(param, LazyRequest(request=req)).payload
     @test result.label == "q3"
     @test result.retries == 7
@@ -578,7 +578,7 @@ end
     body, ct = _build_multipart(parts=[
         Dict(:name => "file", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{DefaultsUpload}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
@@ -588,7 +588,7 @@ end
         Dict(:name => "ibge_id", :data => "1"),
         Dict(:name => "files", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
@@ -599,7 +599,7 @@ end
         Dict(:name => "ibge_id", :data => "not-a-number"),
         Dict(:name => "files", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
@@ -610,7 +610,7 @@ end
         Dict(:name => "ibge_id", :data => "0"),   # fails validate: ibge_id > 0
         Dict(:name => "files", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
@@ -624,7 +624,7 @@ end
         Dict(:name => "ibge_id", :data => "0"),          # fails validate: ibge_id > 0
         Dict(:name => "files", :filename => "big.csv", :data => big),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     err = try
         extract(param, LazyRequest(request=req)); nothing
@@ -643,7 +643,7 @@ end
 # `try_validate` branches had the same interpolation, so both are covered here.
 @testset "validation errors never echo the submitted payload (#72)" begin
     extract_err(param, body) = try
-        extract(param, LazyRequest(request = HTTP.Request("POST", "/", JSON_CT, body)))
+        extract(param, LazyRequest(request = Request("POST", "/", JSON_CT, body)))
         nothing
     catch e
         e
@@ -758,7 +758,7 @@ end
 
 @testset "MultipartForm - non-multipart body throws" begin
     # A 415 since #327, like a JSON extractor given the wrong type; it was a 400.
-    req = HTTP.Request("POST", "/", ["Content-Type" => "application/json"], """{}""")
+    req = Request("POST", "/", ["Content-Type" => "application/json"], """{}""")
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     @test_throws Nitro.Core.Errors.UnsupportedMediaTypeError extract(param, LazyRequest(request=req))
 end
@@ -767,7 +767,7 @@ end
     # A well-formed multipart/form-data body with no parts must NOT be reported
     # as a Content-Type error — the message should name the missing field.
     boundary = "----TestBoundaryEmpty"
-    req = HTTP.Request("POST", "/",
+    req = Request("POST", "/",
         ["Content-Type" => "multipart/form-data; boundary=$boundary"],
         "--$boundary--\r\n")
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
@@ -788,7 +788,7 @@ end
         Dict(:name => "ibge_id", :data => "1"),
         Dict(:name => "files", :filename => "x.csv", :data => "data"),
     ])
-    req = HTTP.Request("POST", "/", ["Content-Type" => ct], body)
+    req = Request("POST", "/", ["Content-Type" => ct], body)
     param = Param(:payload, MultipartForm{ImportUpload}, missing, false)
     @test_throws Nitro.Core.Errors.ValidationError extract(param, LazyRequest(request=req))
 end
@@ -840,7 +840,7 @@ function _multipart_request(target)
         write(io, "\r\n$(part.data)\r\n")
     end
     write(io, "--$boundary--\r\n")
-    return HTTP.Request("POST", target, ["Content-Type" => "multipart/form-data; boundary=$boundary"], take!(io))
+    return Request("POST", target, ["Content-Type" => "multipart/form-data; boundary=$boundary"], take!(io))
 end
 
 ctx = Nitro.Core.App()
@@ -857,7 +857,7 @@ body = Nitro.json(r)
 @test body["first"] == "a.csv"
 
 # Bad payload (count not a number) → 400 ValidationError
-bad = HTTP.Request("POST", "/api/upload",
+bad = Request("POST", "/api/upload",
     ["Content-Type" => "multipart/form-data; boundary=b"],
     "--b\r\nContent-Disposition: form-data; name=\"user_id\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"count\"\r\n\r\nNaN\r\n--b--\r\n")
 r = Nitro.Core.internalrequest(ctx, bad)
@@ -887,7 +887,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
              Res.send("$(p.payload.v)|$(q.payload.q)"), method="GET"),
     path("/scalar/{v}", (req, v::String, q::String) -> Res.send("$v|$q"), method="GET"),
 ])
-get_(t) = Nitro.Core.internalrequest(ctx, HTTP.Request("GET", t))
+get_(t) = Nitro.Core.internalrequest(ctx, Request("GET", t))
 
 @testset "Path{T} decodes -- the half that never did" begin
     @test Nitro.text(get_("/ext/a%2Fb?q=x"))   == "a/b|x"
@@ -943,7 +943,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/typed", count_; cookie_names = (n = "count",)),
 ])
 get_(t, cookie=nothing) = Nitro.Core.internalrequest(ctx,
-    HTTP.Request("GET", t, isnothing(cookie) ? Pair{String,String}[] : ["Cookie" => cookie]))
+    Request("GET", t, isnothing(cookie) ? Pair{String,String}[] : ["Cookie" => cookie]))
 
 @testset "reads the named cookie, present or absent" begin
     r = get_("/renamed", "ui-theme=blue")
@@ -1037,7 +1037,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/plain", (req, p::Json{Plain}) -> Res.json(p.payload); method = "POST"),
 ])
 post(t, body) = Nitro.Core.internalrequest(ctx,
-    HTTP.Request("POST", t, ["Content-Type" => "application/json"], body))
+    Request("POST", t, ["Content-Type" => "application/json"], body))
 bound(r) = JSON.parse(Nitro.text(r))
 
 @testset "a partial body binds, absent fields take their defaults" begin
@@ -1353,7 +1353,7 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/kw", (req, k::Json{Kw508}) -> Res.json(k.payload); method = "POST"),
     path("/plain", (req, p::Json{Plain508}) -> Res.json(p.payload); method = "POST"),
 ])
-post(t) = Nitro.Core.internalrequest(ctx, HTTP.Request("POST", t, ["Content-Type" => "application/json"],
+post(t) = Nitro.Core.internalrequest(ctx, Request("POST", t, ["Content-Type" => "application/json"],
     """{"id":1,"name":"a","inner":{"x":2},"tags":["t"]}"""))
 @test post("/kw").status == 200
 @test post("/plain").status == 200
@@ -1473,7 +1473,7 @@ urlpatterns(app, "",
     path("/getjson", req -> getjson(req) === nothing ? "refused" : "parsed"; method = "POST"),
 )
 send(target, body) = internalrequest(app,
-    HTTP.Request("POST", target, ["Content-Type" => "application/json"], body))
+    Request("POST", target, ["Content-Type" => "application/json"], body))
 undeclared(value) = """{"name":"item","qty":3,"note":$value}"""
 
 # The last one is a bad escape in a member NAME nested inside the skipped value.
@@ -1563,8 +1563,8 @@ function session_param()
 end
 
 function request_with_session_cookie()
-    req = HTTP.Request("GET", "/")
-    HTTP.setheader(req, "Cookie" => "session=abc123")
+    req = Request("GET", "/")
+    Nitro.setheader!(req, "Cookie" => "session=abc123")
     return LazyRequest(request=req)
 end
 
@@ -1611,19 +1611,19 @@ urlpatterns(app, "",
 )
 send(r) = internalrequest(app, r; context = store)
 
-r = send(HTTP.Request("POST", "/body", ["Content-Type" => "text/plain"], "hello"))
+r = send(Request("POST", "/body", ["Content-Type" => "text/plain"], "hello"))
 @test r.status == 200
 @test Nitro.text(r) == "String"
 
-r = send(HTTP.Request("POST", "/json", ["Content-Type" => "application/json"], """{"a":1}"""))
+r = send(Request("POST", "/json", ["Content-Type" => "application/json"], """{"a":1}"""))
 @test r.status == 200
 @test Nitro.text(r) == "1"
 
-r = send(HTTP.Request("GET", "/cookie", ["Cookie" => "c=v"]))
+r = send(Request("GET", "/cookie", ["Cookie" => "c=v"]))
 @test r.status == 200
 @test Nitro.text(r) == "v"
 
-r = send(HTTP.Request("GET", "/session", ["Cookie" => "session=sid"]))
+r = send(Request("GET", "/session", ["Cookie" => "session=sid"]))
 @test r.status == 200
 @test Nitro.text(r) == "Ann"
 end
@@ -1654,7 +1654,7 @@ urlpatterns(app, "",
     path("/upload", (req, u::MultipartForm{Upload}) -> "ok"; method = "POST"),
 )
 body = """{"to":"mallory","amount":1000}"""
-send(t, headers, b = body) = internalrequest(app, HTTP.Request("POST", t, headers, b))
+send(t, headers, b = body) = internalrequest(app, Request("POST", t, headers, b))
 
 @testset "the wrong or no Content-Type is a 415 with a fixed body" begin
     for headers in ([], ["Content-Type" => "text/plain"],
@@ -1697,7 +1697,7 @@ end
     )
     logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
     results = Base.CoreLogging.with_logger(logger) do
-        [internalrequest(probe, HTTP.Request("POST", t, ["Content-Type" => bad], body))
+        [internalrequest(probe, Request("POST", t, ["Content-Type" => bad], body))
          for t in ("/json", "/fragment", "/upload", "/payload")]
     end
     @test [r.status for r in results[1:3]] == [415, 415, 415]
@@ -1726,7 +1726,7 @@ using Nitro
 using Nitro: App, Form, MultipartForm, FormFile
 using Nitro.Core.Util.BodyParsers: is_form_media_type, _multipart_boundary
 
-req(ct, body) = HTTP.Request("POST", "/f", isnothing(ct) ? [] : ["Content-Type" => ct], body)
+req(ct, body) = Request("POST", "/f", isnothing(ct) ? [] : ["Content-Type" => ct], body)
 
 @testset "is_form_media_type: urlencoded or absent" begin
     for ct in ("", "application/x-www-form-urlencoded", "APPLICATION/X-WWW-FORM-URLENCODED",
@@ -1759,7 +1759,7 @@ end
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/p", r -> string(length(payload(r))); method = "POST"))
     body = "x=" * repeat("a&amp;", 2_000)
-    r = internalrequest(app, HTTP.Request("POST", "/p", ["Content-Type" => "text/plain"], body))
+    r = internalrequest(app, Request("POST", "/p", ["Content-Type" => "text/plain"], body))
     @test r.status == 200
     @test Nitro.text(r) == "0"
 end
@@ -1779,7 +1779,7 @@ end
         # Every field defaulted: an empty form used to bind silently as a 200.
         path("/prefs", (req, f::Form{Prefs345}) -> f.payload.theme; method = "POST"),
     )
-    send(route, ct, body) = internalrequest(app, HTTP.Request("POST", route,
+    send(route, ct, body) = internalrequest(app, Request("POST", route,
         isnothing(ct) ? [] : ["Content-Type" => ct], body))
     for ct in ("text/plain", "application/json", "application/xml", "multipart/form-data; boundary=x")
         r = send("/login", ct, "user=ann")
@@ -1829,10 +1829,10 @@ end
                "Multipart/Form-Data; charset=utf-8; boundary=XyZ",
                "multipart/form-data; boundary=\"XyZ\"", "multipart/form-data; BOUNDARY=XyZ",
                "multipart/form-data; boundary=XyZ; charset=utf-8")
-        r = internalrequest(app, HTTP.Request("POST", "/up", ["Content-Type" => ct], mp("XyZ")))
+        r = internalrequest(app, Request("POST", "/up", ["Content-Type" => ct], mp("XyZ")))
         @test r.status == 200
         @test Nitro.text(r) == "hello:file contents"
-        r = internalrequest(app, HTTP.Request("POST", "/post", ["Content-Type" => ct], mp("XyZ")))
+        r = internalrequest(app, Request("POST", "/post", ["Content-Type" => ct], mp("XyZ")))
         @test Nitro.text(r) == "hello:1"
     end
     # No usable boundary, or a malformed body, is a client error -- never a 500.
@@ -1840,16 +1840,16 @@ end
                        ("multipart/form-data; boundary=" * "b"^71, mp("b"^71)),
                        ("multipart/form-data; boundary=XyZ", "not multipart at all"),
                        ("multipart/form-data; boundary=XyZ", ""))
-        @test internalrequest(app, HTTP.Request("POST", "/up", ["Content-Type" => ct], body)).status == 400
+        @test internalrequest(app, Request("POST", "/up", ["Content-Type" => ct], body)).status == 400
     end
     # No usable boundary, or no body, reads as no form at all...
     for (ct, body) in (("multipart/form-data", mp("XyZ")),
                        ("multipart/form-data; boundary=" * "b"^71, mp("b"^71)),
                        ("multipart/form-data; boundary=XyZ", ""))
-        @test isempty(multipart(HTTP.Request("POST", "/m", ["Content-Type" => ct], body)))
+        @test isempty(multipart(Request("POST", "/m", ["Content-Type" => ct], body)))
     end
     # ...but a body that is not multipart is a ValidationError (#965), no longer an empty form.
-    @test_throws ValidationError multipart(HTTP.Request("POST", "/m",
+    @test_throws ValidationError multipart(Request("POST", "/m",
         ["Content-Type" => "multipart/form-data; boundary=XyZ"], "not multipart at all"))
 end
 end
@@ -1891,20 +1891,20 @@ urlpatterns(app, "",
 )
 
 for route in ("/anonymous", "/annotated", "/checked", "/named-default")
-    r = internalrequest(app, HTTP.Request("GET", "$route?q=x&limit=5"))
+    r = internalrequest(app, Request("GET", "$route?q=x&limit=5"))
     @test r.status == 200
     @test Nitro.json(r)["q"] == "x"
 end
 
 # The type's validator runs -- the extractor binds AND validates.
-@test internalrequest(app, HTTP.Request("GET", "/checked?q=x&limit=0")).status == 400
-@test internalrequest(app, HTTP.Request("GET", "/anonymous?q=x&limit=0")).status == 400
+@test internalrequest(app, Request("GET", "/checked?q=x&limit=0")).status == 400
+@test internalrequest(app, Request("GET", "/anonymous?q=x&limit=0")).status == 400
 
 json_ct = ["Content-Type" => "application/json"]
-r = internalrequest(app, HTTP.Request("POST", "/body", json_ct, """{"q":"y","limit":5}"""))
+r = internalrequest(app, Request("POST", "/body", json_ct, """{"q":"y","limit":5}"""))
 @test r.status == 200
 @test Nitro.json(r)["q"] == "y"
-@test internalrequest(app, HTTP.Request("POST", "/body", json_ct, """{"q":"y","limit":0}""")).status == 400
+@test internalrequest(app, Request("POST", "/body", json_ct, """{"q":"y","limit":0}""")).status == 400
 
 # Every default that builds or configures an extractor, on a named handler or an anonymous one, is
 # refused at registration with the parameter named: none of them can bind as a query parameter.
@@ -1962,7 +1962,7 @@ Nitro.validate(c::GatedClaims) = c.role != "banned" && c.org_id !== nothing
 secret = jwtkey("claims-secret")
 validator = Nitro.Auth.jwt_validator(secret)
 token(claims) = Nitro.Auth.encode_jwt(claims, secret; expires_in = 60)
-bearer(target, t) = HTTP.Request("GET", target, ["Authorization" => "Bearer $t"])
+bearer(target, t) = Request("GET", target, ["Authorization" => "Bearer $t"])
 
 full(req, c::Claims{ApiClaims}) = Res.json(Dict("sub" => c.payload.sub, "role" => c.payload.role, "org" => c.payload.org_id))
 optional(req, c::Claims{OptionalClaims}) =
@@ -1974,7 +1974,7 @@ urlpatterns(app, "",
     path("/optional", optional; middleware = [BearerAuth(validator)]),
     path("/open", full),
 )
-call(target, t = nothing) = internalrequest(app, t === nothing ? HTTP.Request("GET", target) : bearer(target, t))
+call(target, t = nothing) = internalrequest(app, t === nothing ? Request("GET", target) : bearer(target, t))
 
 @testset "a plain T binds every field; an unknown claim is ignored" begin
     r = call("/full", token(Dict("sub" => "u1", "role" => "admin", "org_id" => 7, "plan" => "pro")))
@@ -2042,7 +2042,7 @@ end
         path("/broken", custom; claims_denied = (req, reason) -> nothing,
              middleware = [BearerAuth(validator)]),
     )
-    r = internalrequest(app3, HTTP.Request("GET", "/open"))
+    r = internalrequest(app3, Request("GET", "/open"))
     @test r.status == 401 && Nitro.json(r) == Dict("error" => "no")
     r = internalrequest(app3, bearer("/auth", token(Dict("sub" => "u1"))))
     @test r.status == 401 && Nitro.json(r) == Dict("error" => "no")
@@ -2098,13 +2098,13 @@ end
     @test occursin("#306", err.msg)
     # A one-argument factory is refused where it is built, as on the middlewares and guards: on
     # the `App` and on the route, where the factories live since #984/#988.
-    @test_throws ArgumentError App(claims_denied = req -> HTTP.Response(403))
+    @test_throws ArgumentError App(claims_denied = req -> Response(403))
     @test_throws ArgumentError path("/s", (req, c::Claims{ApiClaims}) -> "x";
-                                    claims_unauthorized = req -> HTTP.Response(401))
+                                    claims_unauthorized = req -> Response(401))
 end
 
 @testset "the bound argument is type-stable" begin
-    req = HTTP.Request("GET", "/")
+    req = Request("GET", "/")
     Nitro.Core._state(req).auth_claims = Principal(Dict{String,Any}("sub" => "u1", "role" => "admin", "org_id" => 7))
     lr = LazyRequest(request = req)
     bound = @inferred extract(Param(:c, Claims{ApiClaims}, nothing, false), lr)
@@ -2136,7 +2136,7 @@ end
 secret = jwtkey("nested-claims-secret")
 validator = Nitro.Auth.jwt_validator(secret)
 token(claims) = Nitro.Auth.encode_jwt(claims, secret; expires_in = 60)
-bearer(target, t) = HTTP.Request("GET", target, ["Authorization" => "Bearer $t"])
+bearer(target, t) = Request("GET", target, ["Authorization" => "Bearer $t"])
 
 nested(req, c::Claims{Outer765}) = Res.json(Dict("x" => c.payload.inner.x, "y" => c.payload.inner.leaf.y))
 app = App(mod = @__MODULE__)
@@ -2227,9 +2227,9 @@ Nitro.validate(l::AmbLogin{A, String}) where {A} = true
 sentinel = "S3NT1NEL-secret"
 secret = jwtkey("fault-secret")
 validator = Nitro.Auth.jwt_validator(secret)
-bearer(target) = HTTP.Request("GET", target,
+bearer(target) = Request("GET", target,
     ["Authorization" => "Bearer $(Nitro.Auth.encode_jwt(Dict("sub" => "u1", "role" => sentinel), secret; expires_in = 60))"])
-post(target) = HTTP.Request("POST", target, ["Content-Type" => "application/json"], """{"password":"$sentinel","note":"x"}""")
+post(target) = Request("POST", target, ["Content-Type" => "application/json"], """{"password":"$sentinel","note":"x"}""")
 
 app = App(mod = @__MODULE__)
 urlpatterns(app, "",
@@ -2325,7 +2325,7 @@ end
 
 secret = jwtkey("gate-secret")
 validator = Nitro.Auth.jwt_validator(secret)
-bearer(target, claims) = HTTP.Request("GET", target,
+bearer(target, claims) = Request("GET", target,
     ["Authorization" => "Bearer $(Nitro.Auth.encode_jwt(claims, secret; expires_in = 60))"])
 deny(status) = (req, reason) -> Res.json(Dict("error" => String(reason)); status)
 
@@ -2349,8 +2349,8 @@ modes = (("catch_errors=true", (;)), ("catch_errors=false", (; catch_errors = fa
 @testset "$label" for (label, kw) in modes
     call(req) = internalrequest(app, req; kw...)
     # No token principal: the default factory's 401, and the app's own when it brings one.
-    @test call(HTTP.Request("GET", "/open")).status == 401
-    r = call(HTTP.Request("GET", "/custom-open"))
+    @test call(Request("GET", "/open")).status == 401
+    r = call(Request("GET", "/custom-open"))
     @test r.status == 418
     @test Nitro.json(r) == Dict("error" => "missing_credentials")
     # Claims that do not bind: the default 403, and the app's own.
@@ -2364,7 +2364,7 @@ end
 
 @testset "a refusal writes no error log" begin
     logs, r = Test.collect_test_logs(; min_level = Base.CoreLogging.Debug) do
-        internalrequest(app, HTTP.Request("GET", "/open"); catch_errors = false)
+        internalrequest(app, Request("GET", "/open"); catch_errors = false)
     end
     @test r.status == 401
     @test !any(l -> l.level >= Base.CoreLogging.Warn, logs)
@@ -2372,7 +2372,7 @@ end
 
 @testset "on a Claims route, a sibling extractor's error is not a refusal" begin
     t = Nitro.Auth.encode_jwt(Dict("sub" => "u1", "org_id" => 7), secret; expires_in = 60)
-    bad() = HTTP.Request("POST", "/both",
+    bad() = Request("POST", "/both",
         ["Authorization" => "Bearer $t", "Content-Type" => "application/json"], "{not json")
     @test internalrequest(app, bad()).status == 400
     @test_throws Nitro.ValidationError internalrequest(app, bad(); catch_errors = false)
@@ -2380,7 +2380,7 @@ end
 
 @testset "a refusal is logged once, with its reason" begin
     logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Debug) do
-        internalrequest(app, HTTP.Request("GET", "/open"))
+        internalrequest(app, Request("GET", "/open"))
     end
     refusals = [l for l in logs if occursin("refused", string(l.message))]
     @test length(refusals) == 1
@@ -2388,8 +2388,8 @@ end
 end
 
 @testset "any other exception still propagates under catch_errors=false" begin
-    @test_throws ErrorException internalrequest(app, HTTP.Request("GET", "/boom"); catch_errors = false)
-    logs, r = Test.collect_test_logs(() -> internalrequest(app, HTTP.Request("GET", "/boom")))
+    @test_throws ErrorException internalrequest(app, Request("GET", "/boom"); catch_errors = false)
+    logs, r = Test.collect_test_logs(() -> internalrequest(app, Request("GET", "/boom")))
     @test r.status == 500
 end
 end
@@ -2411,7 +2411,7 @@ function upload(target; filebytes = 16)
         write(io, "\r\n")
     end
     write(io, "--$B539--\r\n")
-    return HTTP.Request("POST", target, ["Content-Type" => "multipart/form-data; boundary=$B539"], take!(io))
+    return Request("POST", target, ["Content-Type" => "multipart/form-data; boundary=$B539"], take!(io))
 end
 
 struct Up539
@@ -2463,7 +2463,7 @@ end
         path("/tags", (req, t::MultipartForm{Tags539}) -> join(t.payload.tags, ","); method = "POST"))
     body = "--$B539\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nt1\r\n" *
            "--$B539\r\nContent-Disposition: form-data; name=\"tags\"\r\n\r\nt2\r\n--$B539--\r\n"
-    tagged() = HTTP.Request("POST", "/tags", ["Content-Type" => "multipart/form-data; boundary=$B539"], body)
+    tagged() = Request("POST", "/tags", ["Content-Type" => "multipart/form-data; boundary=$B539"], body)
     via_post = handler -> (req -> (push!(getpost(req)["tags"], "x"); handler(req)))
     via_payload = handler -> (req -> (push!(payload(req)["tags"], "y"); handler(req)))
     for mw in (via_post, via_payload)
@@ -2509,7 +2509,7 @@ urlpatterns(app, "",
     include_routes("/group", [path("/renamed", prefs; cookie_names = (theme = "ui-theme",))])...,
 )
 get_(a, t, cookie = nothing) = internalrequest(a,
-    HTTP.Request("GET", t, isnothing(cookie) ? Pair{String,String}[] : ["Cookie" => cookie]))
+    Request("GET", t, isnothing(cookie) ? Pair{String,String}[] : ["Cookie" => cookie]))
 
 @testset "a Cookie{T} parameter reads the cookie named after it" begin
     @test Nitro.text(get_(app, "/plain", "theme=blue")) == "blue"
@@ -2535,9 +2535,9 @@ end
     configcookies(sealed; secret_key = "k"^32)
     urlpatterns(sealed, "", path("/renamed", prefs; cookie_names = (theme = "ui-theme",)))
     seal(name) = begin
-        res = HTTP.Response(200)
+        res = Response(200)
         set_cookie!(sealed, res, name, "dark")
-        first(split(HTTP.header(res, "Set-Cookie"), ';'))
+        first(split(Nitro.header(res, "Set-Cookie"), ';'))
     end
     @test Nitro.text(get_(sealed, "/renamed", seal("ui-theme"))) == "dark"
     # Sealed for the parameter's own name, then sent under the mapped one: it does not open.
@@ -2592,11 +2592,11 @@ struct HomeClaims
 end
 # A callable struct with the factory signature, which the options refuse: they hold a `Function`.
 struct Callable end
-(::Callable)(req::HTTP.Request, reason::Symbol) = HTTP.Response(401)
+(::Callable)(req::Request, reason::Symbol) = Response(401)
 
 secret = jwtkey("home-secret")
 validator = Nitro.Auth.jwt_validator(secret)
-bearer(target, claims) = HTTP.Request("GET", target,
+bearer(target, claims) = Request("GET", target,
     ["Authorization" => "Bearer $(Nitro.Auth.encode_jwt(claims, secret; expires_in = 60))"])
 deny(status) = (req, reason) -> Res.json(Dict("error" => String(reason)); status)
 h(req, c::Claims{HomeClaims}) = Res.send("org $(c.payload.org_id)")
@@ -2604,7 +2604,7 @@ auth = [BearerAuth(validator)]
 good = Dict("sub" => "u1", "org_id" => 7)
 unbound = Dict("sub" => "u1")   # no `org_id`: the claims do not bind
 
-open_(a, t) = internalrequest(a, HTTP.Request("GET", t))
+open_(a, t) = internalrequest(a, Request("GET", t))
 call(a, t, claims) = internalrequest(a, bearer(t, claims))
 
 @testset "built-in: 401, and a 403 naming the claim" begin

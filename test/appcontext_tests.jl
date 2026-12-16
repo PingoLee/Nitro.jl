@@ -40,18 +40,18 @@ serve(port=port, host=HOST, async=true, show_errors=false, show_banner=false, ac
     # than left in a `try`/`catch` that runs no assertion on the non-throwing path (#31).
     response = HTTP.get("$localhost/method-only")
     @test response.status == 200
-    @test text(response) == "null"
+    @test text(from_http(response)) == "null"
 
     response = HTTP.get("$localhost/kwarg-only")
     @test response.status == 200
-    @test text(response) == "null"
+    @test text(from_http(response)) == "null"
 end
 
 @testset "getcontext null context" begin
     # No context configured: getcontext(req) is nothing ...
     response = HTTP.get("$localhost/getcontext")
     @test response.status == 200
-    @test text(response) == "null"
+    @test text(from_http(response)) == "null"
 
     # ... and the typed accessor raises (→ 500)
     try
@@ -72,41 +72,41 @@ serve(port=port, host=HOST, async=true, show_errors=true, show_banner=false, acc
 @testset "standard get requests" begin 
     response = HTTP.get("$localhost/test")
     @test response.status == 200
-    @test text(response) == "Hello World"
+    @test text(from_http(response)) == "Hello World"
 end
 
 @testset "accessing injected context from a function handler" begin
     response = HTTP.get("$localhost/injected")
     @test response.status == 200
-    @test json(response, Person) == person
+    @test json(from_http(response), Person) == person
 end
 
 @testset "getcontext(req) reaches the typed config without a Context param" begin
     response = HTTP.get("$localhost/getcontext")
     @test response.status == 200
-    @test json(response, Person) == person
+    @test json(from_http(response), Person) == person
 
     response = HTTP.get("$localhost/getcontext-typed")
     @test response.status == 200
-    @test json(response, Person) == person
+    @test json(from_http(response), Person) == person
 end
 
 @testset "accessing injected context from kwargs" begin 
     response = HTTP.get("$localhost/kwarg-only")
     @test response.status == 200
-    @test json(response, Person) == person
+    @test json(from_http(response), Person) == person
 end
 
 @testset "accessing injected context from kwargs (both request and context)" begin 
     response = HTTP.get("$localhost/both-kwargs")
     @test response.status == 200
-    @test json(response, Person) == person
+    @test json(from_http(response), Person) == person
 end
 
 @testset "context kwarg on a no-argument handler" begin
     response = HTTP.get("$localhost/method-only")
     @test response.status == 200
-    @test json(response, Person) == person
+    @test json(from_http(response), Person) == person
 end
 
 terminate()
@@ -114,10 +114,10 @@ terminate()
 # The app context is seeded before the middleware pipeline, so getcontext(req)
 # is available inside global/custom middleware — not only at handler dispatch.
 function _ctx_probe(handler)
-    return function(req::HTTP.Request)
+    return function(req::Request)
         resp = handler(req)
         cfg = getcontext(req)
-        HTTP.setheader(resp, "X-Ctx-Name" => cfg === nothing ? "none" : cfg.name)
+        Nitro.setheader!(resp, "X-Ctx-Name" => cfg === nothing ? "none" : cfg.name)
         return resp
     end
 end
@@ -154,7 +154,7 @@ urlpatterns(app, "",
 )
 
 @testset "inside a request: the serving app and ITS cap" begin
-    @test internalrequest(app, HTTP.Request("GET", "/scope")).status == 200
+    @test internalrequest(app, Request("GET", "/scope")).status == 200
     @test seen[][1] === app
     @test seen[][2] == 7
 end
@@ -166,9 +166,9 @@ end
 
 @testset "a cap set after the pipeline is built is still seen" begin
     # `serve` writes `max_fields` once at startup; the scope shares the app's cell, not a copy.
-    pipeline = _app_context_seed(app)((req::HTTP.Request) -> request_max_fields())
+    pipeline = _app_context_seed(app)((req::Request) -> request_max_fields())
     app.service.max_fields[] = 11
-    @test pipeline(HTTP.Request("GET", "/")) == 11
+    @test pipeline(Request("GET", "/")) == 11
 end
 
 # The seed layer binds ONE prebuilt heap object per request (#444). Measured against the cheapest
@@ -182,19 +182,19 @@ end
 # its own read 6 while `REQUEST_SCOPE` collided and read 9 or 13 (#633); the same key gives both
 # sides the same placement.
 const REF_VALUE = RequestScope(nothing, Ref{Int64}(0))
-reference(req::HTTP.Request) = @with REQUEST_SCOPE => REF_VALUE nothing
+reference(req::Request) = @with REQUEST_SCOPE => REF_VALUE nothing
 
 # One fresh request per call. The request state and its app context are pre-seeded so the layer's
 # one-off creation of the state is not measured. The minimum of 5 runs of 1000 calls (`allocs`, #511).
 function allocs_per_request(f; calls = 1000, runs = 5)
-    reqs = [HTTP.Request("GET", "/") for _ in 1:(2 * runs * calls + 1)]   # as many as `allocs` calls
+    reqs = [Request("GET", "/") for _ in 1:(2 * runs * calls + 1)]   # as many as `allocs` calls
     foreach(r -> Nitro.Core._state(r).app_context = nothing, reqs)
     next = Ref(0)
     return allocs(() -> f(reqs[next[] += 1]); calls, runs)
 end
 
 @testset "one scope insert per request, nothing boxed" begin
-    seed_layer = _app_context_seed(app)((req::HTTP.Request) -> nothing)
+    seed_layer = _app_context_seed(app)((req::Request) -> nothing)
     @testset let seed = allocs_per_request(seed_layer), ref = allocs_per_request(reference)
         @test seed.count <= ref.count + 0.5
     end
@@ -217,9 +217,9 @@ end
     served = App()
     urlpatterns(served, "", path("/ctx", req -> Res.send(string(getcontext(req)))))
     pipeline = Nitro.Core.setupmiddleware(served)
-    @test Nitro.text(pipeline(Nitro.Core.HTTP.Request("GET", "/ctx"))) == "nothing"
+    @test Nitro.text(pipeline(Nitro.Core.Request("GET", "/ctx"))) == "nothing"
     served.app_context[] = Nitro.Context(42)
-    @test Nitro.text(pipeline(Nitro.Core.HTTP.Request("GET", "/ctx"))) == "42"
+    @test Nitro.text(pipeline(Nitro.Core.Request("GET", "/ctx"))) == "42"
 end
 
 @testitem "The app-context seed reads the context cell without a dynamic call" tags=[:core] setup=[NitroCommon] begin

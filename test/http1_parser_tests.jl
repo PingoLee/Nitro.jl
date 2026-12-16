@@ -23,10 +23,10 @@ req_bytes(lines::Vector{String}, body::String = "") = Vector{UInt8}(codeunits(jo
 "Nitro's head, body and trailers for a whole buffer holding one request."
 function parse_whole(bytes::Vector{UInt8}; limits = U.HTTP1Limits())
     head = U.parse_request_head!(U.HTTP1HeadScanner(), bytes, 1, length(bytes), limits)
-    head isa U.HTTP1Head || return head, UInt8[], U.HTTP.Headers()
+    head isa U.HTTP1Head || return head, UInt8[], U.Headers()
     start = head.consumed + 1
     body = UInt8[]
-    trailers = U.HTTP.Headers()
+    trailers = U.Headers()
     if head.framing == U.HTTP1_FRAMING_LENGTH
         append!(body, view(bytes, start:start+Int(head.content_length)-1))
     elseif head.framing == U.HTTP1_FRAMING_CHUNKED
@@ -61,9 +61,9 @@ end
 @testitem "HTTP/1.1 parser -- the head builds the request HTTP.jl's reader builds (#1021)" tags=[:core] setup=[NitroCommon, HTTP1ParserFixtures] begin
 using Test
 using HTTP
-# The parsed head feeds `_transport_request` (#967 keeps `HTTP.Request` in stage 2): for these
-# requests the request it builds has every field HTTP.jl's `read_request` gives, the joined
-# headers in received order included.
+# The parsed head feeds `_transport_request`: for these requests the request it builds has every
+# field HTTP.jl's `read_request` gives, the joined headers in received order included. HTTP.jl's
+# request is compared through the test converter (`from_http`, #1049 step 5b).
 cases = [
     req_bytes(["GET /a?b=c HTTP/1.1", "Host: example.com", "accept: */*", "User-Agent: t", "Accept: x"]),
     req_bytes(["POST /p HTTP/1.1", "Host: example.com", "Content-Type: text/plain", "Content-Length: 5",
@@ -78,13 +78,10 @@ for bytes in cases
     head, body, trailers = parse_whole(bytes)
     @test head isa U.HTTP1Head
     ours = Nitro.Core._transport_request(head.method, head.target, head.headers, trailers, body, head.host, head.major,
-                                         head.minor, head.close, HTTP.RequestContext())
-    theirs = HTTP.read_request(IOBuffer(bytes))
-    their_body = UInt8[]
-    chunk = Vector{UInt8}(undef, 64)
-    while (k = HTTP.body_read!(theirs.body, chunk)) > 0
-        append!(their_body, view(chunk, 1:k))
-    end
+                                         head.minor, head.close)
+    theirs = from_http(HTTP.read_request(IOBuffer(bytes)))
+    their_body = theirs.body
+    trailers_of(r) = collect(something(r.trailers, Nitro.Headers()))
     @testset "$(String(bytes[1:findfirst(==(0x0d), bytes)-1]))" begin
         @test ours.method == theirs.method
         @test ours.target == theirs.target
@@ -93,7 +90,8 @@ for bytes in cases
         @test (ours.proto_major, ours.proto_minor) == (theirs.proto_major, theirs.proto_minor)
         @test ours.close == theirs.close
         @test body == their_body
-        @test collect(ours.trailers) == collect(theirs.trailers)
+        @test trailers_of(ours) == trailers_of(theirs)
+        @test same_request(ours, theirs)
     end
 end
 end

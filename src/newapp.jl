@@ -386,7 +386,7 @@ const _NEWAPP_HEALTH = """
     using HTTP
     using Nitro
 
-    health(req::HTTP.Request) = Res.json(Dict("status" => "ok"))
+    health(req::Request) = Res.json(Dict("status" => "ok"))
 
     end # module
     """
@@ -399,7 +399,7 @@ function _newapp_test(name::String)
             # A fresh App, so the test never touches `$name.app`, the one `main()` serves.
             app = App(mod = $name)
             urlpatterns(app, "", $name.Routes.urlpatterns())
-            res = internalrequest(app, HTTP.Request("GET", "/health"))
+            res = internalrequest(app, Request("GET", "/health"))
             @test res.status == 200
         end
         """

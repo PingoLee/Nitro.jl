@@ -11,7 +11,7 @@
 #     a byte at a time costs no more than feeding the whole head.
 #   - `decode_chunked!` is the chunked body's state machine: fed bytes, it appends the data to an
 #     output vector and resumes on the next call; `chunked_done` says when the trailers have ended.
-# The head feeds `_transport_request` (src/core/transport.jl): method, target, `HTTP.Headers`,
+# The head feeds `_transport_request` (src/core/transport.jl): method, target, `Headers`,
 # host, version, keep-alive, and the framing, which the caller applies (`max_body_bytes` is the
 # server's, not the parser's).
 #
@@ -131,7 +131,7 @@ struct HTTP1Head
     target::String
     major::UInt8
     minor::UInt8
-    headers::HTTP.Headers
+    headers::Headers
     host::Union{Nothing,String}   # `Nullable{String}`: `Types`, which defines it, comes after `Util`
     framing::UInt8
     content_length::Int64
@@ -555,12 +555,12 @@ end
     key == "Set-Cookie" || key == "Content-Length" || key == "Transfer-Encoding" || key == "Host"
 
 """
-Build the `HTTP.Headers` of the recorded `lines` (offsets from `lo` into `buf`), joining repeated
+Build the `Headers` of the recorded `lines` (offsets from `lo` into `buf`), joining repeated
 lines as HTTP.jl's `_fold_received_fields!` does: a line named as the entry kept before it is
 joined onto it with `,`, every `Cookie` line onto the first `Cookie` entry with `"; "`.
 """
-function _h1_headers(buf::Vector{UInt8}, lo::Int, lines::Vector{NTuple{4,Int}})::HTTP.Headers
-    headers = HTTP.Headers(length(lines))
+function _h1_headers(buf::Vector{UInt8}, lo::Int, lines::Vector{NTuple{4,Int}})::Headers
+    headers = Headers(length(lines))
     cookie_at = 0
     for (nl, nh, vl, vh) in lines
         key = _h1_canonical_key(buf, lo + nl, lo + nh)
@@ -827,9 +827,9 @@ mutable struct HTTP1ChunkedDecoder
     trailer_bytes::Int
     tbuf::Vector{UInt8}                 # the trailer lines read so far, CRLF excluded
     tlines::Vector{NTuple{4,Int}}
-    trailers::HTTP.Headers
+    trailers::Headers
 end
-HTTP1ChunkedDecoder() = HTTP1ChunkedDecoder(_H1_CH_SIZE, Int64(0), UInt8[], 0, UInt8[], NTuple{4,Int}[], HTTP.Headers())
+HTTP1ChunkedDecoder() = HTTP1ChunkedDecoder(_H1_CH_SIZE, Int64(0), UInt8[], 0, UInt8[], NTuple{4,Int}[], Headers())
 
 chunked_done(d::HTTP1ChunkedDecoder)::Bool = d.state == _H1_CH_DONE
 

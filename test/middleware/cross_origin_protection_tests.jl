@@ -13,9 +13,9 @@ import Nitro: App, path, text
 # layer directly, except the last, which goes through a real app pipeline.
 
 reached = Ref(0)
-ok_handler(req) = (reached[] += 1; HTTP.Response(200, "ok"))
+ok_handler(req) = (reached[] += 1; Response(200, "ok"))
 layer(; kwargs...) = CrossOriginProtection(; kwargs...)(ok_handler)
-req(method, headers...; target = "/form") = HTTP.Request(method, target, Pair{String,String}[headers...])
+req(method, headers...; target = "/form") = Request(method, target, Pair{String,String}[headers...])
 status(l, r) = l(r).status
 
 const H = "Host" => "api.example.com"
@@ -170,8 +170,8 @@ end
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/items", r -> "made"; method = "POST"))
     mw = [CrossOriginProtection()]
-    same = HTTP.Request("POST", "/items", ["Host" => "shop.example", "Sec-Fetch-Site" => "same-origin"])
-    cross = HTTP.Request("POST", "/items", ["Host" => "shop.example", "Sec-Fetch-Site" => "cross-site"])
+    same = Request("POST", "/items", ["Host" => "shop.example", "Sec-Fetch-Site" => "same-origin"])
+    cross = Request("POST", "/items", ["Host" => "shop.example", "Sec-Fetch-Site" => "cross-site"])
     r = internalrequest(app, same; middleware = mw)
     @test r.status == 200
     @test text(r) == "made"

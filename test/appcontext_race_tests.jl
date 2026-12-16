@@ -86,14 +86,14 @@ try
 
         # Park an `internalrequest(context = tenant_b)` inside its handler. On the unpatched
         # code the process-wide cell reads tenant_b from here until the handler returns.
-        call = Threads.@spawn internalrequest(HTTP.Request("GET", "/park"); context = tenant_b)
+        call = Threads.@spawn internalrequest(Request("GET", "/park"); context = tenant_b)
         @test reached_handler(parked[])
 
         # A real HTTP request, served by the live server off the same context, entering the
         # pipeline squarely inside that window.
         resp = HTTP.get("$localhost/probe")
         @test resp.status == 200
-        @test json(resp)["tenant"] == "A"
+        @test json(from_http(resp))["tenant"] == "A"
 
         notify(release[])
         parked_resp = fetch(call)
@@ -111,7 +111,7 @@ try
         @test cell isa Nitro.Context
         @test cell.payload == tenant_a
 
-        call = Threads.@spawn internalrequest(HTTP.Request("GET", "/park"); context = tenant_b)
+        call = Threads.@spawn internalrequest(Request("GET", "/park"); context = tenant_b)
         @test reached_handler(parked[])
 
         # Observed from a concurrent task, mid-call. Two overlapping `internalrequest`s used
@@ -130,7 +130,7 @@ try
         # stamped only when given an override, re-running a request object that had picked one
         # up would keep the STALE context — the same defect as the race, reached by reuse.
         # `internalrequest` therefore stamps unconditionally.
-        req = HTTP.Request("GET", "/probe")
+        req = Request("GET", "/probe")
 
         overridden = internalrequest(req; context = tenant_b)
         @test json(overridden)["tenant"] == "B"

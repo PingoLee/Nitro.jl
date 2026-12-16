@@ -43,7 +43,10 @@ using .Auth
 include("Workers.jl")
 using .Workers
 
-import HTTP: Request, Response
+# Nitro's own message types since #1049 step 5b, no longer HTTP.jl's: `Request` (src/requeststate.jl),
+# `Response` and `Headers` (src/messages.jl). HTTP.jl does not export its types of the same names, so
+# `using Nitro, HTTP` does not clash on them.
+using .Core: Request, Response, Headers
 # `queryparams` is URIs.jl's function (HTTP.jl re-exports the same binding), so `Nitro.queryparams`
 # and `HTTP.queryparams` stay one object and `using Nitro, HTTP` does not clash (#1049 step 1).
 import URIs: queryparams
@@ -109,7 +112,7 @@ export  # The application handle
         # Auth module
         Auth,
         # Common HTTP Types
-        Request, Response, WebSocket, WebSocketError, queryparams,
+        Request, Response, Headers, WebSocket, WebSocketError, queryparams,
         # `SSEEvent` is what a `Res.sse` producer writes; the builder itself is `Res.sse`.
         SSEEvent,
         # Context Types and methods
@@ -128,6 +131,10 @@ export  # The application handle
 using .Core.Messages: header, headers, hasheader, setheader!, appendheader!, headercontains
 using .Core: extensions
 public header, headers, hasheader, setheader!, appendheader!, headercontains, extensions
+# A streamed response body's reader and release (#1049 step 5b, in place of HTTP.jl's): what a test
+# drains an `internalrequest` response's open body with. Public, not exported, for the same reason.
+using .Core.Messages: body_read!, body_close!
+public body_read!, body_close!
 
 # Public, not exported (#417): a maximally generic verb for a one-off lifecycle helper does not
 # belong in every `using Nitro` namespace. Called qualified, `Nitro.newapp(...)`.
