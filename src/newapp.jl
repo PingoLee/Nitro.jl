@@ -10,7 +10,6 @@
 # the `_newapp_pormg` stub in `src/exts.jl`. It hands back a `_NewappDB`, and this file renders
 # it; the template itself stays in one place.
 
-import HTTP
 import TOML
 import UUIDs
 
@@ -34,8 +33,8 @@ end
 const _NEWAPP_MEMORY =
     _NewappDB(usings = "using Nitro", store = "Nitro.Workers.InMemoryWorkerStore()")
 
-# Kept equal to Nitro's own `julia` compat by `test/newapp_tests.jl`. HTTP's is derived from the
-# loaded version instead, because Nitro pins it to one minor series (`~`) on purpose.
+# Kept equal to Nitro's own `julia` compat by `test/newapp_tests.jl`. The generated app does not
+# depend on HTTP.jl since #1049 step 6: its handlers take Nitro's own `Request`.
 const _NEWAPP_JULIA_COMPAT = "^1.13"
 const _NEWAPP_NITRO_URL = "https://github.com/PingoLee/Nitro.jl.git"
 const _TEST_UUID = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
@@ -58,7 +57,7 @@ not exported: call it qualified, `Nitro.newapp("MyApp")`.
 
 ```
 path/
-├── Project.toml                 # Nitro and HTTP (and PormG) — installed by URL
+├── Project.toml                 # Nitro (and PormG) — installed by URL
 ├── .gitignore                   # pormg = true: excludes db/connection.yml (it holds the password)
 ├── main.jl                      # the entry point: `julia --project main.jl`, or a JuliaC build
 ├── db/                          # pormg = true only — written by PormG.setup
@@ -193,12 +192,9 @@ end
 
 function _newapp_project(name::String, db::_NewappDB, nitro_rev::String)
     nitro = string(pkgversion(@__MODULE__))
-    http = pkgversion(HTTP)
-    deps = sort!(vcat(["HTTP" => string(Base.PkgId(HTTP).uuid),
-                       "Nitro" => string(Base.PkgId(@__MODULE__).uuid)], db.deps); by = first)
+    deps = sort!(vcat(["Nitro" => string(Base.PkgId(@__MODULE__).uuid)], db.deps); by = first)
     sources = vcat(["Nitro" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\"}"], db.sources)
-    compat = sort!(vcat(["HTTP" => "~$(http.major).$(http.minor)", "Nitro" => nitro], db.compat);
-                   by = first)
+    compat = sort!(vcat(["Nitro" => nitro], db.compat); by = first)
     push!(compat, "julia" => _NEWAPP_JULIA_COMPAT)
     entries(ps) = join(("$k = $v" for (k, v) in ps), "\n")
     quoted(ps) = entries(k => "\"$v\"" for (k, v) in ps)
@@ -383,7 +379,6 @@ const _NEWAPP_ROUTES = """
 const _NEWAPP_HEALTH = """
     module HealthHandlers
 
-    using HTTP
     using Nitro
 
     health(req::Request) = Res.json(Dict("status" => "ok"))
@@ -393,7 +388,7 @@ const _NEWAPP_HEALTH = """
 
 function _newapp_test(name::String)
     return """
-        using Test, HTTP, Nitro, $name
+        using Test, Nitro, $name
 
         @testset "$name" begin
             # A fresh App, so the test never touches `$name.app`, the one `main()` serves.

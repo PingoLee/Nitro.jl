@@ -1,7 +1,6 @@
 module Handlers
 using ..Messages: Response
 using ..Types: Request
-using HTTP
 using ..Types: Nullable, BoundKeywords
 using ..Constants: SPECIAL_METHODS, TYPE_ALIASES
 using ..WebSockets: WebSocket

@@ -2,7 +2,6 @@ module CSRFMiddleware_
 using ...Messages: Headers, Response
 using ...Types: Request
 
-using HTTP
 import ...Messages
 import JSON
 

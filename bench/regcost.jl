@@ -15,7 +15,6 @@
 # so `register_s - compile_s` is what registration costs once everything it calls is compiled.
 # In process, no socket; the first and warm passes go through `setupmiddleware(app)`.
 using Nitro
-const HTTP = Nitro.Core.HTTP
 
 const N = parse(Int, ARGS[1])
 const MODE = length(ARGS) >= 2 ? ARGS[2] : "distinct"

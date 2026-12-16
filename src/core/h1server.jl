@@ -182,7 +182,7 @@ function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reusea
     catch err
         # A port already in use is `Nitro.AddressInUseError` (#1049 step 2; HTTP.jl's own type
         # until then), so an app catches it by type. Reseau reports it as an `OpError` around the
-        # bind's `SystemError` (pinned in test/http_internals_contract_tests.jl). Anything else
+        # bind's `SystemError` (pinned in test/reseau_internals_contract_tests.jl). Anything else
         # propagates as Reseau raised it.
         _h1_address_in_use(err) && throw(Errors.AddressInUseError(address))
         rethrow()

@@ -252,7 +252,7 @@ end
 @testitem "A cancellation token made after the response reads :completed, on both servers (#1021 step 3)" tags=[:core, :network] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 
 # A handler that keeps its request and asks nothing: the token is made only after the response, by
 # the test, as a task the handler spawned could. Under `serve` it reads the stream's `write_closed`;
@@ -284,7 +284,7 @@ end
 @testitem "Nitro's HTTP/1.1 loop: the WebSocket budget exists, and a request's slot comes back (#1021 step 3)" tags=[:core, :network] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 using Sockets
 const NC = Nitro.Core
 
@@ -344,7 +344,7 @@ end
 @testitem "The drain with an open WebSocket: force-closed at shutdown_timeout, on both servers (#1021 step 5)" tags=[:core, :network] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 
 # A handler that reads until the socket goes away and never asks `cancel_reason`: the drain cannot
 # end it gracefully, so `shutdown_timeout` force-closes its connection, and the handler returns.

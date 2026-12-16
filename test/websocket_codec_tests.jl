@@ -3,7 +3,7 @@ using Test
 using Random
 using Sockets
 using Nitro
-using Nitro: HTTP
+import HTTP
 
 # The oracle (#967 point 4, the pattern of #965 and #966): HTTP.jl 2.16's own WebSocket server,
 # whose codec `Nitro.WebSockets` is ported from. Each case is a byte stream a client writes after the

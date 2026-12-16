@@ -29,7 +29,6 @@
 # MIT-licensed: Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors. The
 # notice is reproduced in LICENSE.md.
 
-using HTTP
 using ..Constants: HTTP1_MAX_LINE_BYTES, HTTP1_MAX_HEADER_BYTES, HTTP1_MAX_HEADER_COUNT,
     HTTP1_MAX_CHUNK_LINE_BYTES, HTTP1_MAX_TRAILER_BYTES
 

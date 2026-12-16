@@ -1,4 +1,3 @@
-using HTTP
 import URIs
 using ..Errors: loggable    # a log record never carries the live exception (#658)
 

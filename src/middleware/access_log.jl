@@ -26,7 +26,6 @@ using ...Types: Request
 # Put `ExtractIP` before `AccessLog` in the chain to get a trustworthy IP; without it,
 # `ip` is `nothing`.
 
-using HTTP
 import ...Messages
 using Dates
 using Sockets: IPv4, IPv6

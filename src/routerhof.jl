@@ -2,7 +2,6 @@
 using ..Messages: Response
 using ..Types: Request
 
-using HTTP
 import ..Res
 
 using ..Util: join_url_path, _canonical_route

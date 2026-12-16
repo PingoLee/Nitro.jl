@@ -2,7 +2,6 @@ module Cookies
 using ..Messages: Headers, Response
 using ..Types: Request
 
-using HTTP
 using Dates
 using UUIDs
 using ..Types

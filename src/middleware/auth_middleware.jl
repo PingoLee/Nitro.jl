@@ -2,7 +2,6 @@ module AuthMiddleware
 using ...Messages: Response
 using ...Types: Request
 
-using HTTP
 import ...Messages
 using ...Types
 using ...Types: _is_identity, _trimmed, _state

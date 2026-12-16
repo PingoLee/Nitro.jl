@@ -21,7 +21,6 @@
 include(joinpath(@__DIR__, "trimmed_sites.jl"))
 
 import Nitro, Test, JSON, Sockets
-const HTTP = Nitro.Core.HTTP
 # Nitro's own message types (#1049 step 5b); the child `import`s Nitro, so it names them.
 const Request = Nitro.Request
 const Response = Nitro.Response

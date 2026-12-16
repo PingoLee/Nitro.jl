@@ -380,7 +380,7 @@ end
     # When `serve` cannot read the socket peer it seeds `0.0.0.0` (src/core/transport.jl). It
     # used to seed loopback, so with the recommended `trusted_proxies = [ip"127.0.0.1"]` every
     # such client had its forwarding header believed. The fallback itself is pinned in
-    # test/http_internals_contract_tests.jl; this pins that ExtractIP can never trust it, even
+    # test/reseau_internals_contract_tests.jl; this pins that ExtractIP can never trust it, even
     # under a `trusted_proxies` that names or covers the unspecified address.
     UNSPEC = Nitro.Core._UNKNOWN_PEER
     @test UNSPEC === IPv4("0.0.0.0")

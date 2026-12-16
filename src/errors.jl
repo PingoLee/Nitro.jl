@@ -2,7 +2,6 @@ module Errors
 ## In this module, we export commonly used exceptions across the package
 
 import JSON
-import HTTP
 using ..Messages: Response
 
 export ValidationError, CookieError, AuthorizationError, StoreInterfaceError, UnsupportedMediaTypeError,

@@ -1,6 +1,5 @@
 module Constants
 using ..Messages: Response
-using HTTP
 using ..WebSockets: WebSocket
 using Base.ScopedValues: ScopedValue
 

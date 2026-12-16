@@ -398,7 +398,7 @@ const _STREAM_REMOVED = "`method = \"STREAM\"` routes were removed (#1021 step 6
 
 function _refuse_stream_route(httpmethod::String, arg_type::Type)::Nothing
     uppercase(httpmethod) == "STREAM" && throw(ArgumentError(_STREAM_REMOVED))
-    arg_type !== Union{} && arg_type <: HTTP.Stream && throw(ArgumentError(_STREAM_REMOVED))
+    _is_http_jl_type(arg_type, :Stream) && throw(ArgumentError(_STREAM_REMOVED))
     return nothing
 end
 
@@ -410,15 +410,17 @@ const _HTTP_REQUEST_REFUSED = "this handler's first argument is typed `HTTP.Requ
     "longer passes (#1049 step 5b): type it `Request` (`Nitro.Request`), or leave it untyped. See " *
     "`Nitro.upgrade_guide()`, entry \"Nitro's own `Request`, `Response` and `Headers` replace HTTP.jl's\"."
 
-function _is_http_jl_request(@nospecialize(T))::Bool
+# Whether `T` is HTTP.jl's type of that name, matched by the type's name and its package's: Nitro
+# does not depend on HTTP.jl at run time since #1049 step 6, so it cannot name the type itself.
+function _is_http_jl_type(@nospecialize(T), name::Symbol)::Bool
     T === Union{} && return false
     U = Base.unwrap_unionall(T)
     U isa DataType || return false
-    return nameof(U) === :Request && nameof(Base.moduleroot(parentmodule(U))) === :HTTP
+    return nameof(U) === name && nameof(Base.moduleroot(parentmodule(U))) === :HTTP
 end
 
 function _refuse_http_request_handler(arg_type::Type)::Nothing
-    _is_http_jl_request(arg_type) && throw(ArgumentError(_HTTP_REQUEST_REFUSED))
+    _is_http_jl_type(arg_type, :Request) && throw(ArgumentError(_HTTP_REQUEST_REFUSED))
     return nothing
 end
 

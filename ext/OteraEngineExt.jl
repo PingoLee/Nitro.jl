@@ -1,7 +1,6 @@
 ﻿module OteraEngineExt
 using Nitro.Core.Messages: Response
 
-using HTTP
 using MIMEs
 using OteraEngine
 

@@ -2,7 +2,6 @@ module CORSMiddleware
 using ...Messages: Headers, Response
 using ...Types: Request
 
-using HTTP
 import ...Messages
 using ...Types
 using ...Core: add_response_headers

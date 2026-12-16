@@ -2,7 +2,6 @@ module GuardsMiddleware
 using ...Messages: Response
 using ...Types: Request
 
-using HTTP
 using ...Core: getsession, getprincipal, with_session   # `getsession`: the docstrings link it
 using JSON
 using ...Types: Nullable, Principal, _is_identity, _trimmed, with_json_value, _state

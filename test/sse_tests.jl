@@ -163,7 +163,7 @@ head_auto_probe(req::Request) = paced_probe("/events/head-auto")
 # and `Res.sse(; status)` takes any status, so nothing stops a handler
 # asking for one. 1xx is not exercised over the wire: a client reads it as an interim response and
 # waits for the final one. The predicate's agreement with HTTP's rule for every status, 1xx
-# included, is pinned in test/http_internals_contract_tests.jl.
+# included, is pinned in the HTTP.jl contract test (deleted in #1049 step 6).
 status_204(req::Request) = paced_probe("/events/status/204"; status = 204)
 status_304(req::Request) = paced_probe("/events/status/304"; status = 304)
 

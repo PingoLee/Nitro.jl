@@ -2,7 +2,6 @@
 using Nitro.Core.Messages: Response, EmptyBody, RangeBody
 using Nitro.Core.Types: Request
 
-import HTTP
 import Nitro.Core.Messages
 import Nitro: ProtoBuffer, protobuf, Res
 import Nitro.Types: Param, LazyRequest

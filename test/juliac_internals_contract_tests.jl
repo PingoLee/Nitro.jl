@@ -288,6 +288,7 @@ end
 using Test
 import Nitro
 import Sockets
+import HTTP      # a test dependency: only to check the error is not HTTP.jl's
 
 # ── `_rethrow_value_free` (src/methods.jl) and `_value_free` (src/errors.jl) ────────────────────
 #
@@ -362,7 +363,7 @@ fail_on_fold(handler) = throw(StartupFailed(handler))
         end
         @test busy isa Nitro.AddressInUseError
         @test busy isa Nitro.AddressInUseError && busy.address == "127.0.0.1:$port"
-        @test !(busy isa Nitro.Core.HTTP.AddressInUseError)
+        @test !(busy isa HTTP.AddressInUseError)
     finally
         # Should the bind ever succeed, the server must not outlive this item.
         isopen(busy_app.service) && Nitro.Core.terminate(busy_app)

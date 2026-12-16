@@ -37,7 +37,7 @@ file a JuliaC build compiles (see *The entry point `newapp` writes* below).
 
 ```
 myapp/
-├── Project.toml            # Nitro and PormG by URL, plus HTTP and the database driver
+├── Project.toml            # Nitro and PormG by URL, plus the database driver
 ├── Manifest.toml           # written by the first Pkg.instantiate()
 ├── .gitignore              # excludes db/connection.yml: it holds the database password
 ├── main.jl                 # the entry point: `julia --project main.jl`, or a JuliaC build

@@ -24,7 +24,6 @@
 # `getpost`/`getfiles` themselves, which a trimmed image could not call statically.)
 using Nitro
 const Second = Nitro.Core.Dates.Second   # Dates is not a dependency of bench/juliac either
-const HTTP = Nitro.Core.HTTP     # not a dependency of bench/juliac in its own right
 
 const PLAINTEXT = "Hello, World!"
 const app = App()

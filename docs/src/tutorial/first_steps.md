@@ -25,14 +25,15 @@ Activate your current environment
 pkg> activate .
 ```
 
-Install Nitro and HTTP.
+Install Nitro.
 
 Nitro is **not in Julia's General registry yet**, so `add Nitro` will not find it — install it by
-URL. HTTP is registered and installs by name.
+URL. It brings everything a server needs: an app that also calls an HTTP *client* (`HTTP.get`, a
+WebSocket client) adds HTTP.jl itself, `pkg> add HTTP`, and writes `import HTTP` beside
+`using Nitro`.
 
 ```
 pkg> add https://github.com/PingoLee/Nitro.jl
-pkg> add HTTP
 ```
 
 That tracks Nitro's default branch. To pin, append a tag or commit to the URL:

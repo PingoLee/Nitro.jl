@@ -2,7 +2,6 @@ module SessionMiddleware_
 using ...Messages: Response
 using ...Types: Request
 
-using HTTP
 using Dates
 using JSON
 using UUIDs

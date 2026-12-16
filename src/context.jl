@@ -2,7 +2,6 @@ module AppContext
 using ..Messages: Response
 import Base: @kwdef, wait, close, isopen
 import Base.Threads: ReentrantLock
-using HTTP
 using ..Types
 using ..Types: AbstractH1Server
 # Unexported from `Types` on purpose: `CopyOnWriteDict` is internal plumbing for `compose`,

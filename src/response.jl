@@ -34,7 +34,6 @@ defaults, `Content-Type` included.
 """
 module Res
 
-using HTTP
 import ..Messages
 using ..Messages: Headers, Response, AbstractRequest, AbstractBody, EmptyBody, RangeBody,
                   SeekableFileBody, ResponseBody
