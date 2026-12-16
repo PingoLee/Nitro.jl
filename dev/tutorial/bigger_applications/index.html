@@ -59,19 +59,18 @@ end
 end # module</code></pre><p>Handlers import the alias and use <code>appM.Product.objects</code> for queries:</p><pre><code class="language-julia hljs"># src/Handlers/ProductHandlers.jl
 module ProductHandlers
 
-using HTTP
 using Nitro
 using PormG
 import ..appM   # the alias defined in MyApp.jl
 
 export list_products, get_product
 
-function list_products(req::HTTP.Request)
+function list_products(req::Request)
     query = appM.Product.objects
     return Res.json(list(query))
 end
 
-function get_product(req::HTTP.Request, id::Int)
+function get_product(req::Request, id::Int)
     query = appM.Product.objects
     query.filter(&quot;id&quot; =&gt; id)
     result = list(query)
@@ -82,16 +81,15 @@ end
 end # module</code></pre><hr/><h2 id="Defining-handlers"><a class="docs-heading-anchor" href="#Defining-handlers">Defining handlers</a><a id="Defining-handlers-1"></a><a class="docs-heading-anchor-permalink" href="#Defining-handlers" title="Permalink"></a></h2><p>Handler functions live in plain Julia modules — one file per domain area.</p><pre><code class="language-julia hljs"># src/Handlers/MathHandlers.jl
 module MathHandlers
 
-using HTTP
 using Nitro
 
 export multiply, divide
 
-function multiply(req::HTTP.Request, a::Float64, b::Float64)
+function multiply(req::Request, a::Float64, b::Float64)
     return Res.json(a * b)
 end
 
-function divide(req::HTTP.Request, a::Float64, b::Float64)
+function divide(req::Request, a::Float64, b::Float64)
     a == 0 &amp;&amp; return Res.json(Dict(&quot;error&quot; =&gt; &quot;divisor cannot be zero&quot;); status=400)
     return Res.json(a / b)
 end
@@ -222,15 +220,14 @@ urlpatterns(app, &quot;&quot;, vcat(browser, api))</code></pre><p>A <code>POST /
 api   = include_routes(&quot;/api&quot;, vcat(public_routes, admin); middleware=[BearerAuth(validator)])
 # GET /api/admin/users: BearerAuth → the admin guard → the route&#39;s own list → handler</code></pre><p>Every route in a group shares the same middleware <strong>instances</strong>. One <code>SessionMiddleware</code> keeps one store, and its prune janitor starts once when <code>serve()</code> starts. Do not list the same layer at two levels, such as globally and in a group: the lifecycle is registered once, but the layer itself runs once per list it appears in, on every request.</p><p>Group middleware runs only on a request that matched one of the group&#39;s routes. A request that matches nothing (404), or matches a path but not its method (405), never reaches it. Keep layers that must see every request, such as rate limiting, access logging or <code>ExtractIP</code>, in the global list.</p><h3 id="Per-route-middleware-and-global-middleware"><a class="docs-heading-anchor" href="#Per-route-middleware-and-global-middleware">Per-route middleware and global middleware</a><a id="Per-route-middleware-and-global-middleware-1"></a><a class="docs-heading-anchor-permalink" href="#Per-route-middleware-and-global-middleware" title="Permalink"></a></h3><p>Global middleware — the <code>middleware=(...)</code> you pass to <a href="../../api/app/#Nitro.serve"><code>serve</code></a> — runs on <strong>every</strong> request, including requests that match no route (404) and requests whose path matches but whose method does not (405).  A route cannot opt out of it.</p><p>Passing <code>middleware=[]</code> on a <code>path()</code> call means &quot;this route adds no middleware of its own&quot;. It does <strong>not</strong> bypass the global chain:</p><pre><code class="language-julia hljs"># Global middleware still runs here — `middleware=[]` only means &quot;no *extra* middleware&quot;,
 # which is the same as omitting the kwarg. Prefer omitting it.
-path(&quot;/health&quot;, HealthHandlers.ping, method=&quot;GET&quot;)</code></pre><p>If a health-check endpoint must respond even when a dependency the global middleware needs is unavailable, make that middleware tolerate the failure — for example by skipping its work for specific paths — rather than expecting the route to escape it.</p><hr/><h2 id="Internal-requests"><a class="docs-heading-anchor" href="#Internal-requests">Internal requests</a><a id="Internal-requests-1"></a><a class="docs-heading-anchor-permalink" href="#Internal-requests" title="Permalink"></a></h2><p>Use <code>internalrequest</code> to call one of your own endpoints from within another handler — for example, to reuse validation logic or chain computations:</p><pre><code class="language-julia hljs">using HTTP
-import ..app   # the handle src/MyApp.jl defines before it includes the handlers
+path(&quot;/health&quot;, HealthHandlers.ping, method=&quot;GET&quot;)</code></pre><p>If a health-check endpoint must respond even when a dependency the global middleware needs is unavailable, make that middleware tolerate the failure — for example by skipping its work for specific paths — rather than expecting the route to escape it.</p><hr/><h2 id="Internal-requests"><a class="docs-heading-anchor" href="#Internal-requests">Internal requests</a><a id="Internal-requests-1"></a><a class="docs-heading-anchor-permalink" href="#Internal-requests" title="Permalink"></a></h2><p>Use <code>internalrequest</code> to call one of your own endpoints from within another handler — for example, to reuse validation logic or chain computations:</p><pre><code class="language-julia hljs">import ..app   # the handle src/MyApp.jl defines before it includes the handlers
 
-function process_and_fetch(req::HTTP.Request, id::Int)
+function process_and_fetch(req::Request, id::Int)
     # call another endpoint inside the same server. `/api/products` sits behind the `api`
     # group&#39;s BearerAuth above, which still runs, so pass the caller&#39;s credentials along.
-    inner = internalrequest(app, HTTP.Request(&quot;GET&quot;, &quot;/api/products/$id&quot;,
-                                              [&quot;Authorization&quot; =&gt; HTTP.header(req, &quot;Authorization&quot;, &quot;&quot;)]))
+    inner = internalrequest(app, Request(&quot;GET&quot;, &quot;/api/products/$id&quot;,
+                                              [&quot;Authorization&quot; =&gt; Nitro.header(req, &quot;Authorization&quot;, &quot;&quot;)]))
     data  = JSON3.read(inner.body)
     # ... further processing
     return Res.json(data)
-end</code></pre><div class="admonition is-warning" id="An-internal-request-skips-your-global-middleware-4861928018648e51"><header class="admonition-header">An internal request skips your global middleware<a class="admonition-anchor" href="#An-internal-request-skips-your-global-middleware-4861928018648e51" title="Permalink"></a></header><div class="admonition-body"><p><code>internalrequest</code> runs only the middleware you pass to that call, not the global list given to <code>serve(app; middleware = …)</code>. Authentication, sessions, CSRF and rate limiting installed globally do not apply to it. Group and route middleware still run. Unless the request already carries a client IP, it is <code>127.0.0.1</code>.</p><p>Build the target yourself, as above, from values you have already validated (<code>id</code> is an <code>Int</code> here). A handler that passes a client-supplied path to <code>internalrequest</code> lets that client reach every route guarded only by global middleware, as loopback.</p></div></div></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../cookies/sessions/">« -</a><a class="docs-footer-nextpage" href="../extension_points/">Extension Points »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 16 December 2026 12:08">Wednesday 16 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+end</code></pre><div class="admonition is-warning" id="An-internal-request-skips-your-global-middleware-4861928018648e51"><header class="admonition-header">An internal request skips your global middleware<a class="admonition-anchor" href="#An-internal-request-skips-your-global-middleware-4861928018648e51" title="Permalink"></a></header><div class="admonition-body"><p><code>internalrequest</code> runs only the middleware you pass to that call, not the global list given to <code>serve(app; middleware = …)</code>. Authentication, sessions, CSRF and rate limiting installed globally do not apply to it. Group and route middleware still run. Unless the request already carries a client IP, it is <code>127.0.0.1</code>.</p><p>Build the target yourself, as above, from values you have already validated (<code>id</code> is an <code>Int</code> here). A handler that passes a client-supplied path to <code>internalrequest</code> lets that client reach every route guarded only by global middleware, as loopback.</p></div></div></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../cookies/sessions/">« -</a><a class="docs-footer-nextpage" href="../extension_points/">Extension Points »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 16 December 2026 20:24">Wednesday 16 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
