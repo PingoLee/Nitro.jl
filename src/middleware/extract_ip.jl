@@ -5,7 +5,7 @@ using Sockets
 # `getpeerip` is not called here — this middleware writes `:peer_ip` and `getpeerip` reads it —
 # but importing it lets the `@ref` cross-references in the docstrings below resolve.
 using ...Core: getip, setip!, getpeerip, header_name_isequal
-using ...Types: Nullable, REQUEST_FORWARDED_PROTO_KEY
+using ...Types: Nullable, _state
 using ...Errors: is_unrecoverable
 # Byte-safe header-value helpers: malformed UTF-8 must not turn into a 500 (see their comment).
 using ...Util: _ows_strip, _ascii_casefold_eq, _is_tchar
@@ -187,12 +187,13 @@ end
 
 function _extract!(handle::H, req::HTTP.Request, policy::_TrustPolicy,
                   peer::Union{IPv4, IPv6, Nothing}) where {H}
-    # Recorded once, by the first extractor, while `:ip` still is the socket peer. A
-    # later one used to re-record whatever `:ip` held by then (#330), which made a
+    # Recorded once, by the first extractor, while `ip` still is the socket peer. A
+    # later one used to re-record whatever `ip` held by then (#330), which made a
     # forwarded address the "socket peer" an audit trail relies on to spot a forged
     # header. A global `ExtractIP` plus a `RateLimiter` at its default
     # `auto_extract_ip = true` is exactly that chain.
-    peer === nothing || haskey(req.context, :peer_ip) || (req.context[:peer_ip] = peer)
+    st = _state(req)
+    peer === nothing || st.peer_ip !== nothing || (st.peer_ip = peer)
     # Judged against the same hop as the address header, and BEFORE `_resolve` moves
     # `getip` on: the proxy that wrote the scheme is the one this extractor trusts.
     policy.proto === nothing || _record_forwarded_proto!(req, policy, peer)
@@ -338,7 +339,7 @@ function _record_forwarded_proto!(req::HTTP.Request, policy::_TrustPolicy, peer)
         raw = _header_value(req, policy.proto::String, true)
         raw === nothing ? nothing : _forwarded_scheme(raw)
     end
-    scheme === nothing || (req.context[REQUEST_FORWARDED_PROTO_KEY] = scheme)
+    scheme === nothing || (_state(req).forwarded_proto = scheme)
     return nothing
 end
 

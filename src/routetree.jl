@@ -42,7 +42,7 @@ const PathParams = Dict{String,String}
 
 The path parameters of every route with no variables: one shared, empty `Dict`. **Never mutate
 it.** It is safe to share only because nothing does: the router's terminal writes `:params` onto
-the request only when it is non-empty, so this object never reaches `req.context` or a handler.
+the request only when it is non-empty, so this object never reaches the request's state or a handler.
 """
 const EMPTY_PARAMS = PathParams()
 

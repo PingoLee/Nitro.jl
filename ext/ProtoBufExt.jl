@@ -1,6 +1,7 @@
 ﻿module ProtoBufExt
 
 import HTTP
+import Nitro.Core.Messages
 import Nitro: ProtoBuffer, protobuf, Res
 import Nitro.Types: Param, LazyRequest
 import Nitro.Extractors: Extractor, extract, try_validate, safe_extract
@@ -404,8 +405,8 @@ function protobuf(content::T, target::String; method = "POST", headers = []) :: 
     body = take!(io)
     # Format the request
     request = HTTP.Request(method, target, headers, body)
-    HTTP.setheader(request, "Content-Type" => "application/octet-stream")
-    HTTP.setheader(request, "Content-Length" => string(sizeof(body)))
+    Messages.setheader!(request, "Content-Type" => "application/octet-stream")
+    Messages.setheader!(request, "Content-Length" => string(sizeof(body)))
     return request
 end
 
@@ -431,8 +432,8 @@ function protobuf(content::T; status = 200, headers = Res.NO_HEADERS) :: HTTP.Re
     # body)` (#541). The caller's headers are read as that constructor read them, and the two
     # below still replace a caller's `Content-Type`/`Content-Length`.
     h = Res._owned_headers(headers)
-    HTTP.setheader(h, "Content-Type" => "application/octet-stream")
-    HTTP.setheader(h, "Content-Length" => string(sizeof(body)))
+    Messages.setheader!(h, "Content-Type" => "application/octet-stream")
+    Messages.setheader!(h, "Content-Length" => string(sizeof(body)))
     return Res._new_response(status, h, body)
 end
 

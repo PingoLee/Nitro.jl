@@ -1,8 +1,9 @@
 module AuthMiddleware
 
 using HTTP
+import ...Messages
 using ...Types
-using ...Types: _is_identity, _trimmed
+using ...Types: _is_identity, _trimmed, _state
 using ...Cookies: get_cookie
 using ...Errors: CookieError, is_unrecoverable
 using ...Crypto: SecretString, CookieKey, _cookie_secret
@@ -28,7 +29,7 @@ _cookie_unauthorized(::HTTP.Request, reason::Symbol) =
 # validated identity is attached to the request. A value that is not an identity →
 # 401: `nothing`/`missing` (including a validator that threw, mapped by the callers), any
 # `Bool`, `""`, an empty dict — see `_is_identity` (src/types.jl). A `(user, claims)` 2-tuple →
-# `req.context[:user]` + `req.context[:auth_claims]`; anything else → `req.context[:user]`.
+# the request's user + its verified claims; anything else → the user, with the claims cleared.
 # A 2-tuple whose user half is not an identity is ALSO a 401: a nil user is no user, which is
 # what `jwt_validator` already means when its `user_validator` returns nothing (#24).
 #
@@ -64,18 +65,13 @@ _cookie_unauthorized(::HTTP.Request, reason::Symbol) =
 # these guard an arbitrary user callback whose error surface is unknowable, so there is no set
 # to allow-list. `is_unrecoverable`'s docstring carries the full argument.
 #
-# Keeps `:user` and `:auth_claims` describing the SAME principal. Whatever was on the
+# Keeps the request's `user` and `auth_claims` describing the SAME principal. Whatever was on the
 # request belongs to an outer auth layer (or to application middleware) and describes a
 # different identity, so this validator's claims always replace it — and when it produced
-# none, the key is removed rather than set to `nothing`, so `haskey` stays a truthful
-# signal. Without this, the claim guards and `kid_required` would authorize the identity in
-# `:user` against someone else's verified token (#24).
+# none, the field is cleared to `nothing`. Without this, the claim guards and `kid_required`
+# would authorize the request's user against someone else's verified token (#24).
 function _set_auth_claims!(req::HTTP.Request, claims)
-    if claims === nothing
-        delete!(req.context, :auth_claims)
-    else
-        req.context[:auth_claims] = claims
-    end
+    _state(req).auth_claims = claims
     return nothing
 end
 
@@ -89,11 +85,11 @@ function _handle_validated(handle::Function, req::HTTP.Request, user_info, unaut
     elseif user_info isa Tuple && length(user_info) == 2
         user, claims = user_info
         _is_identity(user) || return _deny(unauthorized, req, :invalid_credentials)
-        req.context[:user] = user
+        _state(req).user = user
         _set_auth_claims!(req, claims)
         return handle(req)
     else
-        req.context[:user] = user_info
+        _state(req).user = user_info
         _set_auth_claims!(req, nothing)
         return handle(req)
     end
@@ -126,7 +122,7 @@ state may be corrupted"*, which is not an authentication outcome and must not be
 They reach the server's error path as a `500`. If your validator wraps anything in its own
 `try`, do the same there — catch the failures you expect, not everything.
 
-On success the validator's claims replace anything already at `req.context[:auth_claims]`,
+On success the validator's claims replace any verified claims already on the request,
 and a validator returning a plain user object clears that slot — the two slots always
 describe the same principal, so a second auth layer cannot authorize against the first's.
 """
@@ -226,7 +222,7 @@ They arrive at the server's error path as a `500`. A crafted token no longer pro
 `decode_jwt` and `jwt_validator` bound the JSON they parse and decode the claims only after
 the signature verifies, so a bearer token of base64url `[[[[…` is an ordinary `401` (#314).
 
-On success the validator's claims replace anything already at `req.context[:auth_claims]`,
+On success the validator's claims replace any verified claims already on the request,
 and a validator returning a plain user object clears that slot — the two slots always
 describe the same principal, so a second auth layer cannot authorize against the first's.
 
@@ -263,7 +259,7 @@ function BearerAuth(validate_token::Function; header::String = "Authorization", 
 end
 
 function _extract_token(req::HTTP.Request, header::String, scheme::String, cookie_name::Nullable{String})
-    auth_header = HTTP.header(req, header, missing)
+    auth_header = Messages.header(req, header, missing)
     if !ismissing(auth_header)
         # The scheme is case-insensitive (#470), and the header is bytes: `_auth_credential`
         # slices at a found SP/HTAB rather than by a counted length, so a non-ASCII or malformed

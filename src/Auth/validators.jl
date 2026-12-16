@@ -223,8 +223,8 @@ put that claim in `warn_claims`.
 Without `user_validator`, the validator returns a [`Principal`](@ref). With
 `user_validator`, it is called as `user_validator(principal[, req])` — the `Principal` is
 dict-like, so validators written against claims dictionaries keep working — and the
-validator returns `(user, principal)`, so auth middleware attaches the app user at
-`req.context[:user]` and the normalized principal at `req.context[:auth_claims]`.
+validator returns `(user, principal)`, so auth middleware attaches the app user as the request's
+user (`getuser(req)`) and keeps the normalized principal beside it (`getprincipal(req)`).
 
 A `user_validator` returning `nothing` — "the token verified, but there is no such user" —
 makes the whole validator return `nothing`, which auth middleware renders as a `401`. So does

@@ -404,7 +404,7 @@ end
              Res.json(c.payload)),
     ])
     let claims_req = Request("GET", "/precompile/extract/claims")
-        claims_req.context[:auth_claims] = Principal(Dict{String, Any}("id" => 1, "name" => "p"))
+        Core._state(claims_req).auth_claims = Principal(Dict{String, Any}("id" => 1, "name" => "p"))
         Core.internalrequest(ctx, claims_req; catch_errors=false)
     end
 

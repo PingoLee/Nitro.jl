@@ -131,8 +131,8 @@ end
 end
 ```
 
-Read the request through these exported **functions** — prefer them over digging into
-`req.context`:
+Read the request through these exported **functions** — Nitro keeps no per-request value under a `req.context` key
+(#1049 step 5a):
 
 | Accessor | Gives you |
 |----------|-----------|
@@ -144,19 +144,23 @@ Read the request through these exported **functions** — prefer them over diggi
 | `getfiles(req)` | File parts of a multipart body (Django `request.FILES`, cached) |
 | `payload(req)` | Merged input — `params > post > form > json > query` |
 | `getsession(req)` | Session dict, when `SessionMiddleware` is in the pipeline |
-| `getuser(req)` | The authenticated user, when an auth middleware ran |
+| `getuser(req)` | The authenticated user, when an auth middleware ran (`setuser!(req, user)` in your own) |
+| `getsessionid(req)` / `getcsrftoken(req)` | The session id; the masked CSRF token for the page |
 | `getip(req)` | Client IP, when `ExtractIP` is in the pipeline (`getpeerip(req)` for the socket peer) |
 | `cancel_requested(req)` / `cancel_reason(req)` | Whether a long handler should stop: `:client_disconnected`, `:shutdown`, or `:none` (§9) |
 
 The body and param accessors — `getparams`, `getquery`, `getjson`, `getform`, `getpost`,
 `getfiles`, `payload` — are **cached per request**, so reading one twice is free; don't hand-roll
 your own caching. (`getparams` deliberately refuses to cache the pre-router `nothing`.)
-`getsession`, `getuser` and `getip` are plain context lookups, cheap for the same reason. Treat
-what they return as read-only; pass values down a request through `req.context`.
+`getsession`, `getuser` and `getip` read a typed field of the request's state, cheap for the same
+reason. Treat what they return as read-only; pass your own values down a request through
+`Nitro.extensions(req)[:key]` (a `Dict{Symbol,Any}`; assert the type where you read it). Read a
+header with `Nitro.header(req, "Accept")` — the header verbs are public, not exported.
 
 **There is no `req.params` / `req.json` / `req.session` property sugar** — those shorthands were
-removed in #151 and `req.<prop>` now raises `FieldError`. `req.context`, `req.method`, `req.body`,
-`req.headers` and `req.target` are HTTP.jl's own and still work.
+removed in #151 and `req.<prop>` now raises `FieldError`. `req.method`, `req.body`,
+`req.headers` and `req.target` are HTTP.jl's own and still work; `req.context` is too, but Nitro
+no longer reads it, so a value written there reaches no guard or accessor.
 
 `getjson`/`getform` are the *cached accessors*; the bare `json(req)` / `formdata(req)` body parsers
 re-parse on every call, take keyword arguments, and also accept an `HTTP.Response`. `getfiles` and
@@ -352,7 +356,7 @@ mutations; its cookie is deliberately **not** `httponly` so the SPA can read and
 the `X-CSRF-Token` header (or a `_csrf` form field / JSON key).
 
 **`SessionMiddleware` must be outside `CSRFMiddleware`** — global, and listed first. The token's
-HMAC covers the session id from `req.context[:session_id]`, so a token minted for one visitor
+HMAC covers the session id (`getsessionid(req)`), so a token minted for one visitor
 cannot be replayed for another. With no session id present the gate **fails closed**: no token is
 issued and every unsafe request gets `403`, with a warning naming the ordering rule — there is no
 unbound fallback.
@@ -518,7 +522,7 @@ end
   never checks pays nothing.
 - **A check is not a yield.** It gives up no thread, so a computing loop still needs the queue or
   `yield()` above. Check where you would yield.
-- **Call it from the handler's own task.** Each check reads `req.context`, which is not safe to
+- **Call it from the handler's own task.** Each check reads the request's state, which is not safe to
   read while another task writes to it. Do not poll `req` from a task you spawn.
 - **It cannot see** a pipelined next request's later disconnect, or a peer that vanished without
   a FIN or reset. A client that half-closes after sending reads as gone, as in Go. An
@@ -636,7 +640,7 @@ query parameter with no default is **required**: omitting it is a 400, not `noth
 | `serveparallel()` | `serve()` — already multithreaded via `Threads.@spawn` |
 | `html(...)` / `js(...)` / `css(...)` / `xml(...)` / `text(...)` / `binary(...)` | `Res.html(...)` / `Res.send(...; content_type=...)` — the bare names are request parsers |
 | Unescaped interpolation into `Res.html()` or `Res.send(...; content_type=...)` | Escape first; or return JSON and render client-side |
-| `req.context[:session]` | `getsession(req)` (likewise `getuser`, `getip`, `getparams`) |
+| `req.context[:session]`, `req.context[:user] = u`, `req.context[:k] = v` | `getsession(req)` (likewise `getuser`, `getip`, `getparams`), `setuser!(req, u)`, `Nitro.extensions(req)[:k] = v` |
 | Reaching into `getjson(req)["field"]` for a typed body | `Json{T}` extractor + `validate` |
 | Reading `getprincipal(req)["claim"]` (an `Any`) for typed token claims | `Claims{T}` extractor — verified claims only, `401` without a token, `403` when they do not bind |
 | Binding a request body to a struct with `is_admin` / `user_id` | A separate input struct; assign privileged fields server-side |

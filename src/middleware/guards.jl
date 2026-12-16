@@ -3,7 +3,7 @@ module GuardsMiddleware
 using HTTP
 using ...Core: getsession, getprincipal, with_session   # `getsession`: the docstrings link it
 using JSON
-using ...Types: Nullable, Principal, _is_identity, _trimmed, with_json_value
+using ...Types: Nullable, Principal, _is_identity, _trimmed, with_json_value, _state
 using ...Util: _check_denial_factory, _deny
 
 export GuardMiddleware, login_required, role_required, permission_required,
@@ -100,10 +100,11 @@ end
 # verified claims. An app that wants token claims honored merges them into the object its
 # `user_validator` returns.
 function _request_claims(req::HTTP.Request, session_key::String)::Nullable{AbstractDict}
-	user = Base.get(req.context, :user, nothing)
+	st = _state(req)
+	user = st.user
 	user isa AbstractDict && return user          # incl. `Principal`
 
-	claims = Base.get(req.context, :auth_claims, nothing)
+	claims = st.auth_claims
 	claims isa AbstractDict && return claims
 
 	# `:user` is the vouching slot: if an auth middleware put a non-claims identity there,
@@ -214,8 +215,8 @@ both `denied` and `redirect_url` is an `ArgumentError`.
 
 A request counts as authenticated in one of two ways, and they are trusted differently:
 
-1. **An auth middleware set `req.context[:user]`** (`BearerAuth`, `CookieAuthMiddleware`, or your
-   own). The identity is trusted as-is, whatever its shape, so a JWT principal without a
+1. **An auth middleware set the request's user** (`BearerAuth`, `CookieAuthMiddleware`, or your
+   own, through `setuser!`). The identity is trusted as-is, whatever its shape, so a JWT principal without a
    `user_id` passes. What is refused is a value that is no identity at all: a `Bool`, `""`,
    `missing`, or an empty dict — the same set the auth middleware answers with a `401`.
 2. **Otherwise, the raw [`getsession`](@ref) dict**, which must carry `session_key` with an
@@ -232,7 +233,7 @@ function login_required(; redirect_url::Nullable{String}=nothing, session_key::S
 	return function(req::HTTP.Request)
 		# Two distinct sources of "user", which must be trusted differently:
 		#
-		#   1. `req.context[:user]` set by an auth middleware (BearerAuth /
+		#   1. the request's user, set by an auth middleware (BearerAuth /
 		#      CookieAuthMiddleware / a SessionAuthMiddleware) — the request has
 		#      ALREADY been authenticated, so trust the identity as-is. It need not
 		#      contain `session_key` (a JWT-claims identity is keyed by `sub`, not
@@ -251,7 +252,7 @@ function login_required(; redirect_url::Nullable{String}=nothing, session_key::S
 		# middleware rejects with (#313). A `:user` that is set but is no identity — `false`
 		# from a predicate validator, `""`, an empty dict — is a denial, NOT a fall-through to
 		# the session: something vouched, and what it vouched for is nobody.
-		ctx_user = Base.get(req.context, :user, nothing)
+		ctx_user = _state(req).user
 		if ctx_user !== nothing
 			_is_identity(ctx_user) && return nothing
 			return _deny(deny, req, :login_required)
@@ -278,10 +279,10 @@ with `:forbidden`, replaces that `403` (see [`GuardMiddleware`](@ref)).
 - `kind = :equals` — the claim's value must `==` `value` (e.g. a role or action claim).
 - `kind = :contains` — the claim must be a list containing `value` (e.g. permissions/scopes).
 
-The claims are resolved in three steps: `req.context[:user]` when an auth middleware set
-something dict-like there (a `Principal`, or your own claims dict); otherwise the verified
-`Principal` at `req.context[:auth_claims]`, which is where a `user_validator`'s token claims
-ride; otherwise the raw `getsession(req)` dict, for session-based apps — but only while it
+The claims are resolved in three steps: the request's user (`getuser(req)`) when an auth
+middleware set something dict-like there (a `Principal`, or your own claims dict); otherwise the
+verified `Principal` the auth middleware kept beside it (`getprincipal(req)`), which is where a
+`user_validator`'s token claims ride; otherwise the raw `getsession(req)` dict, for session-based apps — but only while it
 carries the login marker `session_key` with an identity as its value, the same test
 [`login_required`](@ref) applies. A logged-out session that kept its `role` authorizes
 nothing. A non-dict `:user` (a plain user struct with no accompanying claims) denies rather
@@ -374,7 +375,7 @@ The guard reads the kid from [`getprincipal`](@ref Nitro.Core.getprincipal)`(req
 place a handler reads it, so the two always agree.
 
 Use with a keyset-backed `jwt_validator` — the resulting `Principal` carries the verified
-`kid` (as does the `(user, principal)` tuple flow via `req.context[:auth_claims]`).
+`kid` (as does the `(user, principal)` tuple flow, through the verified claims `getprincipal` reads).
 Custom validators opt in by returning a `Principal`. Requests authenticated with a single
 string secret never carry a trusted kid and are denied. That holds even when a
 `user_validator` returns a `Principal` it built with a `kid` of its own: the token's `Principal`

@@ -63,7 +63,7 @@ h(req, id::Int, name::String, page::Int = 1) = "x"
 parser = create_param_parser(ctx, parse_func_params("/x/{id}", h))
 
 req = HTTP.Request("GET", "/x/7?name=bob&page=3")
-req.context[:params] = Dict("id" => "7")
+Nitro.Core._state(req).params = Dict("id" => "7")
 
 @testset "parsed params land in a concrete Tuple, not a Vector{Any}" begin
     params = parser(req)
@@ -106,7 +106,7 @@ using Test
 using HTTP
 using Nitro
 using Nitro.Core: App, create_param_parser, parse_func_params, parseparam_checked
-using Nitro.Types: LazyRequest, pathparams, queryvars, headers
+using Nitro.Types: LazyRequest, pathparams, queryvars
 
 # The #37 item above pins what the parser infers. These pin the two shapes that answer depends
 # on, which Julia 1.13 masks: it folds `param.type` to a constant and inlines the strategies into
@@ -116,7 +116,7 @@ h(req, id::Int, name::String, page::Int = 1) = "x"
 parser = create_param_parser(App(), parse_func_params("/x/{id}", h))
 strats = only(filter(f -> f isa Tuple, [getfield(parser, i) for i in 1:nfields(parser)]))
 req = HTTP.Request("GET", "/x/7?name=bob&page=3")
-req.context[:params] = Dict("id" => "7")
+Nitro.Core._state(req).params = Dict("id" => "7")
 L = typeof(LazyRequest(req))
 
 # The argument each strategy's source passes as `parseparam_checked`'s type, read from its
@@ -155,8 +155,11 @@ end
     @test isconcretetype(fieldtype(L, :req))
     @test LazyRequest(request = req) isa L          # the keyword form is unchanged
     # `HTTP.Request` alone is a `UnionAll`: the accessors on it then dispatched at run time.
-    for f in (pathparams, queryvars, headers)
-        @test invokes(f, (L,), f)
+    # Static: a resolved `:invoke` of the request method, or that method inlined, which the
+    # field-backed caches of #1049 step 5a are small enough to be.
+    for f in (pathparams, queryvars, Nitro.Core.Types._header_map)
+        @test invokes(f, (L,), f) || isempty(dynamic_calls(f, (L,)))
+        @test isempty(dynamic_calls(f, (L,)))
     end
     # The parser builds it positionally: a keyword call is static only where the compiler
     # resolves it (#856).

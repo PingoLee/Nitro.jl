@@ -60,7 +60,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
         seen_id = Ref{Any}(nothing)
         handler = mw(function (req::HTTP.Request)
-            seen_id[] = req.context[:session_id]      # an id exists for the whole request...
+            seen_id[] = Nitro.Core._state(req).session_id      # an id exists for the whole request...
             _ = get(getsession(req), "user_id", nothing)
             return HTTP.Response(200, "OK")
         end)
@@ -78,7 +78,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         store = MemoryStore()
         mw = SessionMiddleware(cookie_name="pinned", max_age=3600, store=store, secure=false).middleware
         pin = mw(function (req::HTTP.Request)
-            req.context[:session_modified] = true
+            Nitro.Core._state(req).session_modified = true
             return HTTP.Response(200, "OK")
         end)
 
@@ -1804,7 +1804,7 @@ end
 
         # No session yet: `regenerate_session!` creates one with `set_session!`.
         req = HTTP.Request("GET", "/")
-        req.context[:session] = Dict{String,Any}("who" => sentinel)
+        Nitro.Core._state(req).session = Dict{String,Any}("who" => sentinel)
         err = try regenerate_session!(req, FaultyStore(set_session!, how)); nothing catch e; e end
         @test err isa Nitro.Errors.SessionStoreFault
         @test occursin("`set_session!`", sprint(showerror, err))

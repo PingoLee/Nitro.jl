@@ -35,6 +35,7 @@ defaults, `Content-Type` included.
 module Res
 
 using HTTP
+import ..Messages
 using Dates: DateTime, unix2datetime
 using MIMEs: MIME, mime_from_path, contenttype_from_mime
 using SHA: sha256
@@ -47,7 +48,7 @@ using ..Constants: REQUEST_SCOPE, NEVER_SHUTTING_DOWN, shutdown_started, _add_wa
 
 function apply_headers!(target::Union{HTTP.Response,HTTP.Headers}, headers)
     for header in headers
-        HTTP.setheader(target, header)
+        Messages.setheader!(target, header)
     end
     return target
 end
@@ -606,7 +607,7 @@ end
 
 The producer then ends with the server run that served it, not up to fifteen seconds later. Do not
 poll `cancel_requested(req)` from the producer instead: it runs on a task of its own, and that
-accessor reads `req.context`, which only the handler's task may do.
+accessor reads the request's state, which only the handler's task may do.
 
 A producer still parked in `sleep` when the process **exits** is woken by the exit itself: Julia
 finalizes every `Timer`, and the `sleep` then throws `EOFError`. Nitro treats that as the end of the stream, not
@@ -1030,9 +1031,9 @@ producing task itself; closing the body is then **your** responsibility.
 """
 function stream(; status::Int = 200, headers::Vector = NO_HEADERS, max_len::Integer = STREAM_MAX_WRITE_BYTES)
     h = HTTP.Headers()
-    HTTP.setheader(h, "Content-Type" => "application/octet-stream")
-    HTTP.setheader(h, "Cache-Control" => "no-cache")
-    HTTP.setheader(h, "X-Accel-Buffering" => "no")
+    Messages.setheader!(h, "Content-Type" => "application/octet-stream")
+    Messages.setheader!(h, "Cache-Control" => "no-cache")
+    Messages.setheader!(h, "X-Accel-Buffering" => "no")
     apply_headers!(h, headers)
     response = HTTP.Response(status, ByteStream(; max_len = max_len); headers = h, content_length = Int64(-1))
     return response

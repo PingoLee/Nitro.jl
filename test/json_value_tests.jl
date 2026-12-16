@@ -168,14 +168,14 @@ end
     ]
     for (i, user) in enumerate(sources)
         req = HTTP.Request("GET", "/")
-        req.context[:user] = user
+        Nitro.Core._state(req).user = user
         @test (i, guard(req)) == (i, nothing)
         @test (i, scopes(req) === nothing) == (i, i != 4)
     end
     for user in (Dict{String, Any}("role" => "user"), Dict{String, Any}("role" => Any["admin"]),
                  Dict{String, Any}("scope" => "write"), Dict{String, Any}("scope" => Any["read"]))
         req = HTTP.Request("GET", "/")
-        req.context[:user] = user
+        Nitro.Core._state(req).user = user
         @test guard(req) isa HTTP.Response
         @test scopes(req) isa HTTP.Response
     end
@@ -207,7 +207,7 @@ for claims in (Dict{String, Any}("role" => missing), Dict{String, Any}("scope" =
                Dict{String, Any}("scope" => Any[missing, "read"]), Dict{String, Any}("scope" => Any["write", missing]),
                Dict{String, Any}("scope" => Union{Missing, String}[missing, "write"]))
     req = HTTP.Request("GET", "/")
-    req.context[:user] = claims
+    Nitro.Core._state(req).user = claims
     @test isequal((claims, outcome(() -> equals(req))), (claims, outcome(() -> old_equals(claims))))
     @test isequal((claims, outcome(() -> contains(req))), (claims, outcome(() -> old_contains(claims))))
 end
@@ -218,12 +218,12 @@ old_nested(c) = (container = get(c, "x", nothing);
 for claims in (Dict{String, Any}("x" => Any[Any[missing], Any[missing]]), Dict{String, Any}("x" => Any[Any[missing], Any[1]]),
                Dict{String, Any}("x" => Any[Any[1], Any[2]]))
     req = HTTP.Request("GET", "/")
-    req.context[:user] = claims
+    Nitro.Core._state(req).user = claims
     @test isequal((claims, outcome(() -> nested(req))), (claims, outcome(() -> old_nested(claims))))
 end
 # A `missing` before the match admits, as `in` did.
 req = HTTP.Request("GET", "/")
-req.context[:user] = Dict{String, Any}("scope" => Any[missing, "write"])
+Nitro.Core._state(req).user = Dict{String, Any}("scope" => Any[missing, "write"])
 @test contains(req) === nothing
 end
 

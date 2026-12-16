@@ -571,7 +571,7 @@ end
     # declared handler parameter for every brace, and that parameter's own decode throws first.
     # Assert at the accessor instead, with the router's slot populated by hand.
     bad = HTTP.Request("GET", "/raw/%ZZ")
-    bad.context[:params] = Dict("v" => "%ZZ")
+    Nitro.Core._state(bad).params = Dict("v" => "%ZZ")
     @test_throws Nitro.ValidationError Nitro.Types.pathparams(bad)
 
     # #130: these two accessors are the third and fourth sites that attach a `.cause`, and the
@@ -650,12 +650,12 @@ end
     @test_throws "Malformed percent-encoding in path parameter 'v'" getparams(bad)
 
     bad8 = HTTP.Request("GET", "/raw/%80")
-    bad8.context[:params] = Dict("v" => "%80")
+    Nitro.Core._state(bad8).params = Dict("v" => "%80")
     @test_throws Nitro.ValidationError Nitro.Types.pathparams(bad8)
     @test_throws "Invalid UTF-8 in path parameter 'v'" getparams(bad8)
 
     ok = HTTP.Request("GET", "/raw/a%20b")
-    ok.context[:params] = Dict("v" => "a%20b")
+    Nitro.Core._state(ok).params = Dict("v" => "a%20b")
     @test getparams(ok)["v"] == "a b"
 
     # `unescapeuri` does NOT throw on "%80" -- it returns an invalid-UTF-8 String, which would
@@ -718,7 +718,7 @@ using Nitro
 using Nitro.Core: App, internalrequest
 using Nitro.Core.Routing: urlpatterns
 
-# Regression for the per-request caches. `HTTP.getparams` reads a context slot the ROUTER
+# Regression for the per-request caches. `getparams` reads a state slot the ROUTER
 # fills, but middleware -- global, per-route and guards alike -- runs before the router. Two
 # distinct caches had to be taught that:
 #
@@ -1328,7 +1328,7 @@ end
             path("/u/me", req -> "me"; method = "GET", kw...),
             path("/u/<str:name>/posts", (req, name::String) -> "posts:$name"; method = "GET", kw...),
             path("/u/<str:name>", (req, name::String) -> "user:$name"; method = "GET", kw...),
-            path("/static", req -> string(haskey(req.context, :params)); method = "GET", kw...),
+            path("/static", req -> string((Nitro.Core._state(req).params !== nothing)); method = "GET", kw...),
         )
         send(method, target) = internalrequest(ctx, HTTP.Request(method, target))
         @test Nitro.text(send("GET", "/u/me")) == "me"
@@ -1457,22 +1457,22 @@ escaped = routed("/a/1/h%20i")
 # A value with no `%` decodes to itself, so the decoded map is the router's own, not a second
 # `Dict` filled pair by pair. The escaped request is the positive control: it still copies.
 @test getparams(plain) == Dict("x" => "1", "y" => "hello")
-@test getparams(plain) === HTTP.getparams(plain)
+@test getparams(plain) === Nitro.Core._state(plain).params
 @test getparams(escaped) == Dict("x" => "1", "y" => "h i")
-@test getparams(escaped) !== HTTP.getparams(escaped)
+@test getparams(escaped) !== Nitro.Core._state(escaped).params
 @test allocs(() -> Nitro.Types._pathparams_uncached(escaped)).count >= 3
 @test allocs(() -> Nitro.Types._pathparams_uncached(plain)).count == 0
 
 # Reusing the map must not admit what the copy refused: a raw byte >= 0x80 is not an escape,
 # so it never reached `unescapeuri`, and it is still invalid UTF-8.
 raw8 = HTTP.Request("GET", "/raw/x")
-raw8.context[:params] = Dict("v" => "caf\xe9")
+Nitro.Core._state(raw8).params = Dict("v" => "caf\xe9")
 @test_throws "Invalid UTF-8 in path parameter 'v'" getparams(raw8)
 
 # An empty map is never handed out as the live handle: an exact route's params are the shared
 # `EMPTY_PARAMS`, and an app writing into it would write into every later request.
 exact = HTTP.Request("GET", "/raw/x")
-exact.context[:params] = Nitro.Core.RouterHOF.EMPTY_PARAMS
+Nitro.Core._state(exact).params = Nitro.Core.RouterHOF.EMPTY_PARAMS
 @test isempty(getparams(exact))
 @test getparams(exact) !== Nitro.Core.RouterHOF.EMPTY_PARAMS
 end
@@ -1482,7 +1482,7 @@ using Test
 using HTTP
 using Nitro
 
-# `HTTP.getparams` reads a `Dict{Symbol,Any}`, so before its result was narrowed to the router's
+# `HTTP.getparams` read a `Dict{Symbol,Any}`, so before its result was narrowed to the router's
 # `Params`, every use of the map in `_pathparams_uncached` was a dynamic call: the
 # loop, the decode, the UTF-8 check, the store (docs/design/juliac-trim.md §3.5). The return
 # type was already concrete then (the accessor annotates it), so the pin is on the calls: in the
@@ -1499,9 +1499,9 @@ end
 # A map an application put at `:params` itself, of another type, is still decoded as before, through
 # the out-of-line fallback, with the same refusals.
 foreign = HTTP.Request("GET", "/x")
-foreign.context[:params] = Dict{String,Any}("v" => "a%20b")
+Nitro.Core._state(foreign).params = Dict{String,Any}("v" => "a%20b")
 @test getparams(foreign) == Dict("v" => "a b")
 bad = HTTP.Request("GET", "/x")
-bad.context[:params] = Dict{String,Any}("v" => "%ZZ")
+Nitro.Core._state(bad).params = Dict{String,Any}("v" => "%ZZ")
 @test_throws "Malformed percent-encoding in path parameter 'v'" getparams(bad)
 end

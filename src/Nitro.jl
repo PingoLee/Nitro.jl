@@ -78,6 +78,7 @@ export  # The application handle
         # Util
         getparams, getquery, getjson, getform, getfiles, getpost,
         getsession, setsession!, getuser, getprincipal, getip, setip!, getpeerip, getcontext, payload, getexternalurl,
+        setuser!, getsessionid, keep_session!, getcsrftoken,
         route_missed,
         # Cooperative cancellation (#466): one function, with methods for a request and a worker run;
         # `cancel_token` hands the request's token to another task (#662)
@@ -119,6 +120,14 @@ export  # The application handle
         Res,
         # Version-scoped `upgrading/` change-log emitter (release-train rollout)
         upgrade_guide
+
+# Nitro's header verbs (#1049 step 5a): public, not exported, as HTTP.jl's functions of the same
+# names are: `header` and `headers` are too generic for every `using Nitro` namespace, where they
+# would collide with an application's own names. Call them qualified, `Nitro.header(req, "Accept")`. `Nitro.extensions(req)`, the application's own per-request values,
+# is public and not exported for the reason `newapp` is: too generic a name for every namespace.
+using .Core.Messages: header, headers, hasheader, setheader!, appendheader!, headercontains
+using .Core: extensions
+public header, headers, hasheader, setheader!, appendheader!, headercontains, extensions
 
 # Public, not exported (#417): a maximally generic verb for a one-off lifecycle helper does not
 # belong in every `using Nitro` namespace. Called qualified, `Nitro.newapp(...)`.

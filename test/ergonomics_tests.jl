@@ -19,45 +19,45 @@ const JSON_CT = ["Content-Type" => "application/json"]
 
         @test first_json === second_json
         @test first_input === second_input
-        @test haskey(req.context, Nitro.Core.REQUEST_JSON_CACHE_KEY)
-        @test haskey(req.context, Nitro.Core.REQUEST_INPUT_CACHE_KEY)
+        @test Nitro.Core._state(req).json_cached
+        @test Nitro.Core._state(req).input !== nothing
     end
 
     @testset "query, params and headers are cached per request (#38)" begin
         req = HTTP.Request("GET", "/items/7?a=1&b=2", ["X-Trace" => "abc"])
-        req.context[:params] = Dict("id" => "7")
+        Nitro.Core._state(req).params = Dict("id" => "7")
 
         # Identity, not equality: these three used to rebuild their Dict on every call,
         # so the param binder re-decoded the same unchanged target once per bound
         # parameter. `getjson(req)`/`getform(req)` were already memoized; this closed the gap.
         @test getquery(req) === getquery(req)
         @test getparams(req) === getparams(req)
-        @test Nitro.Core.Types.headers(req) === Nitro.Core.Types.headers(req)
+        @test Nitro.Core.Types._header_map(req) === Nitro.Core.Types._header_map(req)
 
-        @test haskey(req.context, Nitro.Core.Types.REQUEST_QUERY_CACHE_KEY)
-        @test haskey(req.context, Nitro.Core.Types.REQUEST_PATHPARAMS_CACHE_KEY)
-        @test haskey(req.context, Nitro.Core.Types.REQUEST_HEADERS_CACHE_KEY)
+        @test Nitro.Core._state(req).query !== nothing
+        @test Nitro.Core._state(req).pathparams !== nothing
+        @test Nitro.Core._state(req).header_map !== nothing
 
         # Values still correct after caching.
         @test getquery(req) == Dict("a" => "1", "b" => "2")
         @test getparams(req) == Dict("id" => "7")
-        @test Nitro.Core.Types.headers(req)["x-trace"] == "abc"
+        @test Nitro.Core.Types._header_map(req)["x-trace"] == "abc"
     end
 
     @testset "a pre-router read of path params is never cached (#38)" begin
-        # `HTTP.getparams` reads `req.context[:params]`, which the ROUTER fills — and
+        # `getparams` reads the state's `params`, which the ROUTER fills — and
         # middleware runs before the router. Caching the `nothing` a pre-router read sees
         # would poison the request: the path binder would later index into `nothing` and
         # 500 every parameterized route. So `nothing` is returned uncached, and the value
         # starts being cached only once the router has actually populated the slot.
         req = HTTP.Request("GET", "/never-routed")
         @test getparams(req) === nothing
-        @test !haskey(req.context, Nitro.Core.Types.REQUEST_PATHPARAMS_CACHE_KEY)
+        @test Nitro.Core._state(req).pathparams === nothing
 
         # Now the router runs. The next read must see the real params, not a cached miss.
-        req.context[:params] = Dict("id" => "7")
+        Nitro.Core._state(req).params = Dict("id" => "7")
         @test getparams(req) == Dict("id" => "7")
-        @test haskey(req.context, Nitro.Core.Types.REQUEST_PATHPARAMS_CACHE_KEY)
+        @test Nitro.Core._state(req).pathparams !== nothing
         @test getparams(req) === getparams(req)
     end
 
@@ -67,13 +67,13 @@ const JSON_CT = ["Content-Type" => "application/json"]
         # builder must cache nothing and rethrow on the next touch.
         req = HTTP.Request("GET", "/x?v=%ZZ")
         @test_throws Nitro.ValidationError getquery(req)
-        @test !haskey(req.context, Nitro.Core.Types.REQUEST_QUERY_CACHE_KEY)
+        @test Nitro.Core._state(req).query === nothing
         @test_throws Nitro.ValidationError getquery(req)
     end
 
     @testset "query and merged input" begin
         req = HTTP.Request("POST", "/users/42?shared=query&only_query=1", JSON_CT, "{\"shared\":\"json\",\"only_json\":2}")
-        req.context[:params] = Dict("shared" => "path", "id" => "42")
+        Nitro.Core._state(req).params = Dict("shared" => "path", "id" => "42")
 
         @test getquery(req) == Dict("shared" => "query", "only_query" => "1")
         @test getparams(req) == Dict("shared" => "path", "id" => "42")
@@ -133,7 +133,7 @@ const JSON_CT = ["Content-Type" => "application/json"]
     @testset "concurrent requests keep isolated caches" begin
         tasks = [Threads.@spawn begin
             req = HTTP.Request("POST", "/items?request=$(index)", JSON_CT, "{\"request\":$(index),\"payload\":\"$(repeat('x', 128))\"}")
-            req.context[:params] = Dict("request" => string(index))
+            Nitro.Core._state(req).params = Dict("request" => string(index))
             return payload(req)["request"] => getjson(req)["payload"]
         end for index in 1:8]
 
@@ -391,16 +391,25 @@ end
     @test getip(req) === IPv4("203.0.113.7") && getpeerip(req) === IPv4("203.0.113.7")
     setip!(req, parse(IPAddr, "2001:db8::1"))
     @test getip(req) === IPv6("2001:db8::1")
-    req.context[:peer_ip] = IPv4("10.0.0.1")
+    Nitro.Core._state(req).peer_ip = IPv4("10.0.0.1")
     @test getpeerip(req) === IPv4("10.0.0.1")
 
-    # A direct write of another type is refused on read, by the type's name, never the value.
-    for (key, value, read) in ((:session, Dict("token" => "s3cret-424242"), getsession),
-                               (:ip, "s3cret-424242", getip), (:peer_ip, "s3cret-424242", getpeerip))
-        bad = HTTP.Request("GET", "/")
-        bad.context[key] = value
-        err = try read(bad); nothing catch e; e end
-        @test err isa ArgumentError && occursin("req.context[:$key]", err.msg)
-        @test !occursin("424242", sprint(showerror, err))
+    # Since #1049 step 5a the three are typed fields of the request's state, so a value of another
+    # type cannot be stored at all: the refusal on read (#1001's) has nothing left to refuse. A
+    # value written to HTTP.jl's `req.context` under the old key is not read by Nitro any more.
+    RS = T.RequestState
+    @test fieldtype(RS, :session) === Union{Nothing, Dict{String,Any}}
+    @test fieldtype(RS, :ip) === Union{Nothing, IPv4, IPv6}
+    @test fieldtype(RS, :peer_ip) === Union{Nothing, IPv4, IPv6}
+    bad = HTTP.Request("GET", "/")
+    # Refused at the write, by `convert`, and the error names the types, never the value (#1001).
+    for write! in (() -> (T._state(bad).ip = "s3cret-424242"),
+                   () -> (T._state(bad).session = Dict(:token => "s3cret-424242")))
+        err = try write!(); nothing catch e; e end
+        @test err isa MethodError && err.f === convert
+        @test !occursin("s3cret", sprint(showerror, err))
     end
+    @test T._state(bad).ip === nothing && T._state(bad).session === nothing
+    bad.context[:ip] = IPv4("203.0.113.9")
+    @test getip(bad) === nothing
 end

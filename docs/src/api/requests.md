@@ -5,7 +5,7 @@
 Handlers read the request through exported accessor functions — there is no `req.<property>`
 sugar. Each accessor parses once per request and caches, so calling one twice is free and both
 calls return the same object; treat what they return as read-only and pass values down a request
-through `req.context`.
+through `Nitro.extensions(req)` (below).
 
 | Accessor | Gives you |
 |----------|-----------|
@@ -18,13 +18,21 @@ through `req.context`.
 | `payload(req)` | Merged input — `params > post > form > json > query` |
 | `getsession(req)` | Session dict (a `Dict{String,Any}`), with `SessionMiddleware` in the pipeline |
 | `getuser(req)` | The authenticated user, once an auth middleware has run |
+| `getsessionid(req)` | The session's id, with `SessionMiddleware` in the pipeline — a credential: never log it |
+| `getcsrftoken(req)` | The masked CSRF token `CSRFMiddleware` hands the handler, or `nothing` |
 | `getprincipal(req)` | The verified token `Principal` — its `id`, `kid` and claims — whichever validator flow put it there |
 | `getip(req)` | Client IP (an `IPv4` or `IPv6`) — the socket peer, or the forwarded client with `ExtractIP` |
 
-The two writers take only those types: `setsession!(req, ::Dict{String,Any})` and
+The writers take only those types: `setsession!(req, ::Dict{String,Any})` and
 `setip!(req, ::Union{IPv4,IPv6})`. Anything else, a `Dict("user_id" => 1)` or a `String` address
 included, is a `MethodError` at the call (#1001), so `getsession`, `getip` and `getpeerip` return
-what they document and a handler's use of them is a static call.
+what they document and a handler's use of them is a static call. A custom authentication
+middleware attaches the identity it verified with `setuser!(req, user)`, which the guards read;
+`keep_session!(req)` asks `SessionMiddleware` to save a session nothing changed.
+
+Each accessor reads a field of the request's state, one typed value per request (#1049). Nitro
+does not read `req.context`, HTTP.jl's metadata `Dict`, any more: a value written to
+`req.context[:user]` reaches neither `getuser` nor a guard.
 
 `queryparams`, also exported, is URIs.jl's `queryparams` (the same function HTTP.jl re-exports):
 on a query string it parses with no caching. Nitro adds a method for a request, which returns the
@@ -41,11 +49,69 @@ payload
 getsession
 setsession!
 getuser
+setuser!
 getprincipal
+getsessionid
+keep_session!
+getcsrftoken
 getip
 setip!
 getcontext
 Nitro.Principal
+```
+
+## Your Own Per-Request Values
+
+A middleware that resolves something for the handler — a tenant, a request id, a loaded record —
+hands it down the same request in `Nitro.extensions(req)`, a `Dict{Symbol,Any}` created on first
+use. It is public but not exported: `extensions` is too generic a name for every `using Nitro`
+namespace.
+
+```julia
+function tenant_middleware(handler)
+    return function (req)
+        Nitro.extensions(req)[:tenant] = resolve_tenant(req)
+        return handler(req)
+    end
+end
+
+current_tenant(req) = Nitro.extensions(req)[:tenant]::Tenant
+```
+
+The values come back as `Any`, so assert the type where you read one, as `current_tenant` does:
+the assertion is a function barrier, and the code after it is typed.
+
+```@docs
+Nitro.extensions
+```
+
+## Header Verbs
+
+Nitro has its own header functions, which answer exactly as HTTP.jl's of the same names do (a
+name matches in any ASCII case, and the first value wins):
+
+| Function | Answers |
+|----------|---------|
+| `Nitro.header(m, key, default = "")` | The first value of `key`, or `default` |
+| `Nitro.headers(m, key)` | Every value of `key`, in order |
+| `Nitro.hasheader(m, key)` | Whether `key` is present with a non-empty first value |
+| `Nitro.headercontains(m, key, token)` | Whether a comma-separated value of `key` holds `token` |
+| `Nitro.setheader!(m, key => value)` | Replaces every value of `key` |
+| `Nitro.appendheader!(m, key => value)` | Adds a value, joined onto a last header of the same name |
+
+`m` is a request, a response or its `headers`. They are **public but not exported** — call them
+qualified, `Nitro.header(req, "Accept")` — because `header` and `headers` are too generic for
+every `using Nitro` namespace; HTTP.jl makes its own public without exporting them for the same
+reason. Never call `setheader!` or `appendheader!` on a response an inner middleware returned:
+build a new one with `add_response_headers` (see [Middleware API](@ref)).
+
+```@docs
+Nitro.header
+Nitro.headers
+Nitro.hasheader
+Nitro.headercontains
+Nitro.setheader!
+Nitro.appendheader!
 ```
 
 ## Cancellation

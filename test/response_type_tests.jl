@@ -306,26 +306,17 @@ end
     @test !occursin("secret", err.msg)
 end
 
-@testset "a session of another type fails without its values in the error (#612)" begin
-    session = SessionMiddleware(store = MemoryStore()).middleware
-    swapped = req -> (req.context[:session] = Dict("user_id" => 424242); Res.send("x"))
-    err = try
-        session(swapped)(HTTP.Request("GET", "/")); nothing
-    catch e
-        e
-    end
-    @test err isa Nitro.Core.Errors.SessionStoreFault
-    @test !occursin("424242", sprint(showerror, err))
+@testset "a session of another type cannot reach the store (#612, #1049)" begin
+    # The request state's `session` is a typed field since #1049 step 5a: a handler cannot swap in
+    # a session the store would refuse. What converts is stored as a `Dict{String,Any}`; what does
+    # not is refused at the write, so neither `SessionMiddleware` nor `regenerate_session!` (which
+    # still check the type, `_stored_session`) ever meets one.
+    @test fieldtype(Nitro.Core.Types.RequestState, :session) === Union{Nothing, Dict{String,Any}}
     req = HTTP.Request("GET", "/")
-    req.context[:session] = Dict("user_id" => 424242)
-    req.context[:session_id] = "the-id"
-    err = try
-        regenerate_session!(req, MemoryStore()); nothing
-    catch e
-        e
-    end
-    @test err isa Nitro.Core.Errors.SessionStoreFault
-    @test !occursin("424242", sprint(showerror, err))
+    Nitro.Core._state(req).session = Dict("user_id" => 424242)
+    @test Nitro.Core._state(req).session isa Dict{String,Any}
+    @test_throws MethodError (Nitro.Core._state(req).session = Dict(:user_id => 424242))
+    @test_throws Nitro.Core.Errors.SessionStoreFault Nitro.Core.Types._stored_session(Dict(:k => 1))
 end
 
 @testset "a JSON CSRF token that is not a string is no token" begin
@@ -334,22 +325,21 @@ end
     @test M.CSRFMiddleware_._presented_token(json("{\"_csrf\": 123}"), "X-CSRF-Token", "_csrf") === nothing
 end
 
-@testset "the session reads: Nitro's shape only, another shape refused by its type's name (#1001)" begin
+@testset "the session reads: Nitro's shape only (#1001, #1049)" begin
     req = HTTP.Request("GET", "/")
     @test Nitro.Core.with_session(s -> s, req) === nothing
     d = Dict{String,Any}("user_id" => 1)
-    req.context[:session] = d
+    Nitro.Core._state(req).session = d
     @test Nitro.Core.with_session(s -> s, req) === d
-    # A `Symbol`-keyed session used to keep the JIT's dynamic call; `setsession!` now refuses it,
-    # and a direct write is refused on read, naming the type and never a value.
-    req.context[:session] = Dict{Symbol,Any}(:user_id => 424242)
-    err = try Nitro.Core.with_session(s -> s, req); nothing catch e; e end
-    @test err isa ArgumentError && occursin("Dict", err.msg) && !occursin("424242", err.msg)
+    # A `Symbol`-keyed session used to keep the JIT's dynamic call; `setsession!` refuses it, and
+    # since #1049 step 5a so does the request state's typed field, at the write.
+    @test_throws MethodError (Nitro.Core._state(req).session = Dict{Symbol,Any}(:user_id => 424242))
+    @test Nitro.Core.with_session(s -> s, req) === d
     # Past `_session_persists`'s early answers (a new session, unrotated), so the answer is
     # whether the session holds data, read through `with_session`.
-    req.context[:session_new] = true
+    Nitro.Core._state(req).session_new = true
     for (session, holds) in ((Dict{String,Any}(), false), (Dict{String,Any}("a" => 1), true))
-        req.context[:session] = session
+        Nitro.Core._state(req).session = session
         @test M.CSRFMiddleware_._session_persists(req, "id", "id") === holds
     end
 end

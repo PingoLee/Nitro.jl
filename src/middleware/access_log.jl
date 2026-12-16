@@ -19,14 +19,13 @@ module StructuredAccessLogMiddleware
 # persisted and HOW `context` (identity, tenant, session…) is populated. That keeps
 # Nitro free of any storage dependency.
 #
-# Client IP is the address `getip(req)` reports, read through the total `_peek_ip` (#1009), so a
-# value of another type that some middleware wrote to `req.context` is a record with no address
-# rather than a dropped record. It is set by the `ExtractIP` middleware, which derives
+# Client IP is the address `getip(req)` reports, read through the total `_peek_ip` (#1009). It is set by the `ExtractIP` middleware, which derives
 # it from the socket peer and only trusts forwarding headers from configured proxies.
 # Put `ExtractIP` before `AccessLog` in the chain to get a trustworthy IP; without it,
 # `ip` is `nothing`.
 
 using HTTP
+import ...Messages
 using Dates
 using Sockets: IPv4, IPv6
 using ...Core: _peek_ip, route_missed, LifecycleMiddleware
@@ -262,7 +261,7 @@ function _capture!(r::_Run, req::HTTP.Request, @nospecialize(resp), t0::UInt64, 
         query = log_query ? _truncate_field(_raw_query(target), max_field_bytes) : nothing
         status = resp isa HTTP.Response ? Int(resp.status) : (resp === nothing ? 500 : 200)
         ip = _client_ip_string(_peek_ip(req))
-        ua = HTTP.header(req, "User-Agent", "")
+        ua = Messages.header(req, "User-Agent", "")
         user_agent = isempty(ua) ? nothing : _truncate_field(ua, max_field_bytes)
         method = _truncate_field(req.method, max_field_bytes)
         # UTC, not `now()`: local time is glibc's `localtime_r`, which takes a process-wide

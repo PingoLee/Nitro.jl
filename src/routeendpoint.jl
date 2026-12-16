@@ -207,11 +207,11 @@ end
 # failed in global middleware before `compose`.
 function _failure_route(req::Union{Nothing,HTTP.Request})::Union{Nothing,String}
     req === nothing && return nothing
-    route = get(req.context, :route, nothing)
-    route isa String && return route
-    res = get(req.context, ROUTE_RESOLUTION_KEY, nothing)
-    res isa RouteResolution && return res.route
-    return nothing
+    st = _state(req)
+    route = st.route
+    route === nothing || return route
+    res = st.route_resolution
+    return res === nothing ? nothing : res.route
 end
 
 # The two concrete requests the server builds (`_transport_request`, src/core/transport.jl).
@@ -410,8 +410,8 @@ struct RouteNext <: Function
 end
 
 function (n::RouteNext)(req::HTTP.Request)
-    res = get(req.context, ROUTE_RESOLUTION_KEY, nothing)
-    res isa RouteResolution && res.router === n.router && res.pipeline.has_next &&
+    res = _state(req).route_resolution
+    res !== nothing && res.router === n.router && res.pipeline.has_next &&
         return res.pipeline.next(req)
     throw(ArgumentError("Nitro: a route middleware chain was continued outside its own app's pipeline"))
 end

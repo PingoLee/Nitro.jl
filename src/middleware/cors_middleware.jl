@@ -1,6 +1,7 @@
 module CORSMiddleware
 
 using HTTP
+import ...Messages
 using ...Types
 using ...Core: add_response_headers
 
@@ -169,7 +170,7 @@ function Cors(;
     return function(handle::Function)
         return function(req::HTTP.Request)
             applies(_request_path(req)) || return handle(req)
-            request_origin = HTTP.header(req, "Origin", "")
+            request_origin = Messages.header(req, "Origin", "")
             headers = copy(static_headers)
 
             if request_origin in origin_set

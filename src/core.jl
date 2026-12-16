@@ -25,6 +25,11 @@ include("errors.jl");       @reexport using .Errors
 # Nitro's WebSocket (#1021 step 5): before `Constants`, whose method map names its type.
 include("websockets.jl");   @reexport using .WebSockets
 include("constants.jl");    @reexport using .Constants
+# Nitro's header verbs (#1049 step 5a), before `Res`, the first module that calls them. Not
+# re-exported: the verbs are public but not exported (`Nitro.header`), as HTTP.jl's are. Each module
+# imports `Messages` and calls them qualified (`Messages.header`), so a local variable named
+# `header` or `headers` cannot shadow them.
+include("messages.jl")
 # `Res` loads BEFORE `util.jl`: `Util`'s error formatter builds responses with `Res.json`,
 # and `Res` itself depends on nothing in Nitro (HTTP, MIMEs, JSON only).
 include("response.jl");     @reexport using .Res
@@ -34,6 +39,8 @@ include("util.jl");         @reexport using .Util
 include("crypto.jl");       @reexport using .Crypto
 include("types.jl");        @reexport using .Types
 using .Types: snapshot, DeclaredMethodHandler
+# The request's state and the types it holds (#1049 step 5a; src/requeststate.jl).
+using .Types: RequestState, _state, _new_state!, extensions, CancelToken, _H1Peer, _Admission
 include("cookies.jl");      @reexport using .Cookies
 include("environment.jl");  @reexport using .Environment
 include("context.jl");      @reexport using .AppContext
@@ -47,6 +54,10 @@ function getpost end
 function getsession end
 function setsession! end
 function getuser end
+function setuser! end
+function getsessionid end
+function keep_session! end
+function getcsrftoken end
 function getprincipal end
 function getip end
 function setip! end
@@ -56,7 +67,7 @@ function route_missed end
 # Not exported: CSRF and the guards read the session through it (docs/design/juliac-trim.md §3),
 # and `core/request.jl` holds the body.
 function with_session end
-# Not exported: the total, typed reads of `:ip` / `:peer_ip` (#1009). `AccessLog`'s capture reads
+# Not exported: the total, typed reads of the request's `ip` / `peer_ip` (#1009). `AccessLog`'s capture reads
 # the address through `_peek_ip`, and `core/request.jl` holds both bodies.
 function _peek_ip end
 function _peek_peer_ip end
@@ -84,6 +95,7 @@ export serve, terminate,
     internalrequest, staticfiles, dynamicfiles, spafiles,
     getparams, getquery, getjson, getform, getfiles, getpost,
     getsession, setsession!, getuser, getprincipal, getip, setip!, getpeerip, getcontext, payload, route_missed,
+    setuser!, getsessionid, keep_session!, getcsrftoken,
     cancel_requested, cancel_reason, cancel_token
 
 # ── Implementation ──────────────────────────────────────────────────────────────

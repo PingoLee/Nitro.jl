@@ -7,14 +7,13 @@ import Sockets
 # ── Canary for Nitro's coupling to HTTP.jl v2 private/undocumented surface ──────
 #
 # Nitro reaches into the HTTP internals asserted below from:
-#   • src/core/ — `getfield(req, :context)` on the raw `HTTP.RequestContext`
-#       (`request_input`, `Types.request_cache!`), and `_request_nocopy`, the typed positional
+#   • src/requeststate.jl — `getfield(req, :context)` on the raw `HTTP.RequestContext`, whose
+#       `get` and `setindex!` store and find the request's `RequestState` under one key
+#       (`Types._state`, #1049 step 5a); and src/core/ — `_request_nocopy`, the typed positional
 #       constructor `_transport_request` builds every served request through (#856, #921).
 #   • `_request_context_metadata!` — reached TRANSITIVELY, which is why it is still canaried
-#       below. Nitro no longer calls it directly (the wrapper that did died with #151), but
-#       every `req.context[…]` read and write in `src/` now goes through HTTP's own
-#       `getproperty`, which calls it. Rename it upstream and the session, CSRF, auth and
-#       app-context paths all break at once.
+#       below: `RequestContext`'s `setindex!` calls it when the state is stored. Rename it
+#       upstream and every request's state is lost at once.
 #   • src/utilities/bodyparsers.jl — the `EmptyBody` / `BytesBody` body hierarchy. (It also
 #       called `parse_multipart_body` and read its `max_parts` refusal by message, until #965 gave
 #       Nitro its own multipart parser.)
@@ -425,7 +424,7 @@ end
     # `:version` is HTTP's own derivation from the proto fields …
     @test req.version == VersionNumber(Int(getfield(req, :proto_major)), Int(getfield(req, :proto_minor)))
     @test req.version isa VersionNumber
-    # … `:context` is dict-like (core/request.jl does `Base.get(req.context, :session, nothing)`) …
+    # … `:context` is dict-like (src/requeststate.jl's `_state` does `get(ctx, STATE_KEY, nothing)`) …
     @test Base.get(req.context, :__contract_probe__, :sentinel) === :sentinel
     # … and an unknown symbol falls through to the real field.
     @test req.method == "GET"

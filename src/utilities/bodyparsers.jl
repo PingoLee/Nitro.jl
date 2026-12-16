@@ -6,6 +6,7 @@ using JSON
 using Dates: Dates
 using UUIDs: UUID
 using ..Util
+import ...Messages
 using ..Util: TypeMemo, memoized, reset!
 using ..Util: multipart_parts, MultipartTooManyParts, MultipartMalformed, MultipartHeaderTooLarge
 using ...Errors: is_unrecoverable, ValidationError
@@ -769,7 +770,7 @@ function formdata(req::HTTP.Request) :: Dict{String,String}
     # `&`-separated pieces into it as junk "form" keys, and with the field cap would answer 400
     # for a body full of HTML entities. Multipart has its own parser: `getfiles(req)` /
     # `getpost(req)` (or `multipart(req)`).
-    is_form_media_type(HTTP.header(req, "Content-Type", "")) || return copy(EMPTY_FORM_DATA)
+    is_form_media_type(Messages.header(req, "Content-Type", "")) || return copy(EMPTY_FORM_DATA)
     body = text(req)
     if isnothing(body) || !occursin('=', body)
         return copy(EMPTY_FORM_DATA)
@@ -980,7 +981,7 @@ function multipart(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{For
 
     # The boundary is read here rather than by `HTTP.parse_multipart_form`, whose pattern accepts
     # only one spelling of the header (#345) -- see `_multipart_boundary`.
-    boundary = _multipart_boundary(HTTP.header(req, "Content-Type", ""))
+    boundary = _multipart_boundary(Messages.header(req, "Content-Type", ""))
     isnothing(boundary) && return result
     bytes = _body_view(req.body)
     isempty(bytes) && return result

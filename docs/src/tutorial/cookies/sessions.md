@@ -73,8 +73,8 @@ The `secure=false` example is only for local HTTP development. Keep `secure=true
 1. Reads the session ID cookie.
 2. Loads the server-side payload into `getsession(req)`, or gives a new visitor an empty one.
 3. Persists any changes at the end of the request. A **new** session is saved only once it is
-   used: the handler stored something in it, rotated it, or set
-   `req.context[:session_modified] = true` (as `CSRFMiddleware` does when it issues a token). A
+   used: the handler stored something in it, rotated it, or called
+   `keep_session!(req)` (as `CSRFMiddleware` does when it issues a token). A
    request that never touches the session stores nothing and gets no cookie, even behind a global
    `CSRFMiddleware`: it issues a new visitor a token only when a handler asks with `csrf_token!`
    (see [When a token is issued](../sessions_and_auth.md#When-a-token-is-issued)). A new session
@@ -158,7 +158,7 @@ The expiry slides on **writes, not reads**. A request that only reads the sessio
 to the store, which is what keeps a page view under a login from costing an `UPDATE`. So a
 signed-in user who only reads is signed out `max_age` after the last request that changed their
 session. That is Django's default as well. If your app has long read-only stretches, raise
-`max_age`, or set `req.context[:session_modified] = true` in a handler that should keep the
+`max_age`, or call `keep_session!(req)` in a handler that should keep the
 session alive: that writes it back and moves the expiry.
 
 `SessionMiddleware` writes a session back only when the request changed its data, rotated it,

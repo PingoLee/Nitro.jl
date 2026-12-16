@@ -17,10 +17,13 @@ using ..Util: BoundedLRU, _count_one, _locked, _trimmed_request_failure
 using ..Errors: ValidationError, StoreInterfaceError, ValidatorFault, SessionStoreFault,
     implements_contract_method, store_contract_error, is_unrecoverable, loggable, LoggedException
 using ..Crypto: SecretString, CookieKey, _cookie_secret
+# The state types `requeststate.jl` holds name a Reseau socket and the shutdown signal (#1049 step 5a).
+import Reseau
+import ..Constants
 
 export Nullable, Context,
     LifecycleMiddleware, startup, shutdown, stopped, require_fixed_period,
-    Param, isrequired, LazyRequest, headers, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
+    Param, isrequired, LazyRequest, pathparams, queryvars, jsonbody, formbody, textbody, multipartbody,
     CookieConfig, Cookie, Session, SessionPayload,
     AbstractSessionStore, get_session, set_session!, update_session!, rotate_session!,
     delete_session!, cleanup_expired_sessions!, session_store_full, is_expired,
@@ -167,8 +170,8 @@ abstract type AbstractSessionStore{K, V} end
 """
     Principal(claims; id=nothing, kid=nothing, source=:claim)
 
-The normalized authenticated principal that Nitro auth middleware attaches at
-`req.context[:user]` (readable as `getuser(req)`).
+The normalized authenticated principal that Nitro auth middleware attaches as the request's user
+(readable as `getuser(req)`).
 
 Behaves as a **read-only** claims dictionary — `principal["sub"]`, `get`, `haskey`,
 iteration, and JSON serialization all read through to the verified claims — with
@@ -453,7 +456,7 @@ end
 
 # The contract's `Bool`, checked rather than asserted: the `TypeError` of a `::Bool` assert holds
 # the returned value, which can be the session (#612). Typed `::Bool`, so inference does not carry
-# `Any` out of a call whose arguments come from `req.context`.
+# `Any` out of a call on a store whose type the caller does not know.
 function _store_bool(f::F, result)::Bool where {F}
     result isa Bool && return result
     throw(SessionStoreFault("the session store's `$(nameof(f))` returned a value of type " *
@@ -1617,18 +1620,12 @@ end
 # params re-parsed the same unchanged target three times. `getjson`/`getform` have
 # been memoized all along; this closes the gap.
 #
-# Deliberately reaches `getfield(req, :context)` — the raw `HTTP.RequestContext` —
-# rather than `req.context`. The property accessor calls `_request_context_metadata!`,
-# which *creates* the backing `Dict{Symbol,Any}` on first touch, so a plain cache
-# probe would allocate the very thing it is trying to save. `RequestContext`'s own
-# `haskey`/`getindex`/`setindex!` short-circuit on `metadata === nothing`, so a miss
-# on an untouched request costs nothing.
+# Each cache is a field of the request's `RequestState` (#1049 step 5a; `requeststate.jl`), where it
+# used to be a key of HTTP.jl's request context: `nothing` means "not built yet", and every cached
+# value has a concrete type, so a hit needs no assertion.
 #
-# `haskey` + `getindex` rather than `get(ctx, key, nothing)` so a legitimately-cached value
-# is never confused with a miss.
-#
-# `pathparams` is the one accessor that must NOT cache a `nothing`. It reads
-# `req.context[:params]`, a slot the ROUTER fills -- and middleware runs *before* the router.
+# `pathparams` is the one accessor that must NOT cache a `nothing`. It reads the router's
+# `params`, a slot the ROUTER fills -- and middleware runs *before* the router.
 # A pre-router read -- a guard doing `getparams(req)["user_id"]`, or anything touching `payload(req)`,
 # which merges path params in -- would otherwise memoize `nothing` for the rest of the request,
 # and the path binder would then index into `nothing` and turn every parameterized route into
@@ -1640,25 +1637,13 @@ end
 # merged map correct. `Core.request_input` carries that rule.
 #
 # Note also that the FIRST non-`nothing` value wins for the rest of the request. Nothing
-# rewrites `req.context[:params]` after the router has set it -- there is one `NitroRouter`
+# rewrites the router's `params` after the router has set it -- there is one `NitroRouter`
 # per `App` and routers do not nest -- but a future layer that did would not be
 # picked up here.
 #
 # A throwing builder caches nothing and rethrows on the next touch. That is correct and
 # load-bearing: `queryvars` raises `ValidationError` on malformed percent-encoding, and
 # a memoized *value* would be the wrong shape for an error the caller turns into a 400.
-const REQUEST_PATHPARAMS_CACHE_KEY = :__nitro_request_pathparams
-const REQUEST_QUERY_CACHE_KEY      = :__nitro_request_query
-const REQUEST_HEADERS_CACHE_KEY    = :__nitro_request_headers
-const REQUEST_MULTIPART_CACHE_KEY  = :__nitro_request_multipart
-
-@inline function request_cache!(builder::Function, req::HTTP.Request, key::Symbol)
-    ctx = getfield(req, :context)
-    haskey(ctx, key) && return ctx[key]
-    value = builder()
-    ctx[key] = value
-    return value
-end
 
 # Percent-decoding happens exactly ONCE, here at the boundary where the raw request becomes a
 # map. Everything downstream — `parseparam`, `parsetype`, `struct_builder` — is pure type
@@ -1683,7 +1668,7 @@ end
 # for the values that do not) — but the map is built ONCE per request and cached by the
 # `pathparams` wrapper below (#38), which makes `getparams(req)` a live handle rather than a
 # snapshot: mutating it is visible to every later read. Treat it as read-only and
-# use `req.context` to pass values down a request. `getjson`/`getform` have always behaved
+# use `Nitro.extensions(req)` to pass values down a request. `getjson`/`getform` have always behaved
 # this way; this accessor and `queryvars` were the outliers.
 #
 # `URIs.unescapeuri` THROWS on a malformed escape (`EOFError` for a trailing "%", `ArgumentError`
@@ -1701,36 +1686,24 @@ end
 # them the decoded map has exactly the router's contents. That map is returned AS the decoded one
 # instead of copied pair by pair -- a second `Dict` per parametrized request, 576 bytes for one
 # parameter (#558). It is the router's own per-request `PathParams` (`Types.route_lookup` builds a
-# fresh one per call), so `getparams(req)` and `req.context[:params]` are then the same object; the
+# fresh one per call), so `getparams(req)` and the state's `params` are then the same object; the
 # read-only rule above covers both. Never an empty one: an exact route's params are the shared
 # `Types.EMPTY_PARAMS`, which the router does not store but which must not reach an app as a
 # mutable handle if it ever were.
 #
-# The `isa PathParams` test is the boundary where the router's map becomes typed. It is read out
-# of the `Dict{Symbol,Any}` metadata table, so before it every use of the map
-# below was a dynamic call: iterating it, the decode, the UTF-8 check, the store and both error
-# messages, 36 `juliac --trim` errors on every route with a path parameter
-# (docs/design/juliac-trim.md §3.5). Every writer of `:params` Nitro knows stores a `PathParams`:
-# the router's terminal (`_dispatch_resolved`, `_route_call`), from `_gethandler`. Anything else was put there by
-# application code, and `_pathparams_foreign` decodes it as before.
+# The router's map is typed where it is stored: the state's `params` field holds a `PathParams` or
+# `nothing` (#1049 step 5a). It used to be read out of the context's `Dict{Symbol,Any}` and checked
+# with `isa PathParams`, and a map an application had written there was decoded through a dynamic
+# call (`_pathparams_foreign`, 36 `juliac --trim` errors before the check, docs/design/juliac-trim.md
+# §3.5); only the router writes the field now.
 function _pathparams_uncached(req::HTTP.Request)
-    raw = Base.get(req.context, :params, nothing)
+    raw = _state(req).params
     raw === nothing && return nothing
-    raw isa PathParams || return _pathparams_foreign(raw)
     !isempty(raw) && _pathparams_verbatim(raw) && return raw
     return _decode_pathparams(raw)
 end
 
-# A `:params` that is not the router's `PathParams`: a middleware that wrote its own map. It is decoded
-# the way it always was, through the same loop, but with a dynamic call that only this request
-# pays. A trimmed image refuses it instead (`_trimmed()` folds this branch away there): that call
-# is the one the boundary above exists to remove.
-@noinline function _pathparams_foreign(@nospecialize(raw))
-    _trimmed() && throw(ArgumentError("Nitro: req.context[:params] holds a value that is not a Dict{String,String}"))
-    return _decode_pathparams(raw)
-end
-
-function _decode_pathparams(raw)
+function _decode_pathparams(raw::PathParams)
     decoded = Dict{String,String}()
     for (k, v) in raw
         value = try
@@ -1822,30 +1795,38 @@ end
 # keys, so normalize to lowercase here for stable, case-insensitive access.
 _headers_uncached(req::HTTP.Request) = Dict(lowercase(String(k)) => String(v) for (k, v) in req.headers)
 
-# The cached public accessors. The return annotations are not decoration: the cache
-# round-trips through a `Dict{Symbol,Any}`, so without them every cached read would come
-# back as `Any` and hand back the type instability #37 just removed from this path.
+# The cached accessors, each over its field of the request's state.
 function pathparams(req::HTTP.Request) :: Nullable{Dict{String,String}}
-    ctx = getfield(req, :context)
-    haskey(ctx, REQUEST_PATHPARAMS_CACHE_KEY) &&
-        return ctx[REQUEST_PATHPARAMS_CACHE_KEY] :: Dict{String,String}
+    s = _state(req)
+    cached = s.pathparams
+    cached === nothing || return cached
     decoded = _pathparams_uncached(req)
     # See the note above: `nothing` here means the router has not run yet, so caching it
     # would poison every later read on this request.
     decoded === nothing && return nothing
-    ctx[REQUEST_PATHPARAMS_CACHE_KEY] = decoded
+    s.pathparams = decoded
     return decoded
 end
 
-queryvars(req::HTTP.Request) =
-    request_cache!(req, REQUEST_QUERY_CACHE_KEY) do
-        _queryvars_uncached(req)
-    end :: Dict{String,String}
+function queryvars(req::HTTP.Request) :: Dict{String,String}
+    s = _state(req)
+    cached = s.query
+    cached === nothing || return cached
+    vars = _queryvars_uncached(req)
+    s.query = vars
+    return vars
+end
 
-headers(req::HTTP.Request) =
-    request_cache!(req, REQUEST_HEADERS_CACHE_KEY) do
-        _headers_uncached(req)
-    end :: Dict{String,String}
+# The request's headers as a `Dict` of lowercased names, the `Header` extractor's input. Named
+# `_header_map` since #1049 step 5a: `Nitro.headers(m, key)` is the public header verb (`Messages`).
+function _header_map(req::HTTP.Request) :: Dict{String,String}
+    s = _state(req)
+    cached = s.header_map
+    cached === nothing || return cached
+    map = _headers_uncached(req)
+    s.header_map = map
+    return map
+end
 
 jsonbody(req::HTTP.Request; kwargs...) = json(req; kwargs...)
 formbody(req::HTTP.Request)           = formdata(req)
@@ -1855,14 +1836,18 @@ textbody(req::HTTP.Request)           = text(req)
 # and copies the upload once, not once per parameter. The parts' bytes are therefore shared
 # too; a binder, `getfiles` or `getpost` hands out its own containers, never the cached ones. `multipart(req)` stays
 # the uncached parser.
-multipartbody(req::HTTP.Request) =
-    request_cache!(req, REQUEST_MULTIPART_CACHE_KEY) do
-        multipart(req)
-    end :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
+function multipartbody(req::HTTP.Request) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
+    s = _state(req)
+    cached = s.multipart
+    cached === nothing || return cached
+    parsed = multipart(req)
+    s.multipart = parsed
+    return parsed
+end
 
 pathparams(request::LazyRequest) = pathparams(request.req)
 queryvars(request::LazyRequest) = queryvars(request.req)
-headers(request::LazyRequest) = headers(request.req)
+_header_map(request::LazyRequest) = _header_map(request.req)
 
 jsonbody(request::LazyRequest; kwargs...) = jsonbody(request.req; kwargs...)
 formbody(request::LazyRequest) = formbody(request.req)
@@ -2153,57 +2138,6 @@ function cache_chain!(c::ChainCache, table::CopyOnWriteDict{RouteMiddleware},
         return true
     end
 end
-
-"""
-    ROUTE_RESOLUTION_KEY
-
-`req.context` key carrying the [`RouteResolution`](@ref) `compose` produced for this request
-(#80). Internal — never part of the handler-facing context surface, which is `:route`,
-`:params` and HTTP.jl's own keys.
-"""
-const ROUTE_RESOLUTION_KEY = :__nitro_route_resolution
-
-"""
-    ROUTE_MISS_KEY
-
-`req.context` key set to the `(method, target)` that missed where Nitro answers "no route here":
-the router's 404/405, a static mount's miss, the `serve(prefix = …)` strip's 404, and
-OriginForm's 400 (#401). Internal; read it through
-`route_missed(req)`. It is a positive marker on purpose: `:route` is only written when the
-terminal handler runs, so its absence also covers a request a guard or middleware refused on a
-real route, and an access log must not mistake those for probes.
-"""
-const ROUTE_MISS_KEY = :__nitro_route_miss
-
-"""
-    REQUEST_FORWARDED_PROTO_KEY
-
-`req.context` key carrying the request scheme (`"http"` or `"https"`) a **trusted** proxy reported
-in `X-Forwarded-Proto` (#374) or `Forwarded: proto=` (#383). Written only by `ExtractIP(forwarded_proto = …)` for a hop that
-matches its `trusted_proxies`, and read by the WebSocket upgrade's Origin check. Internal — absent
-means "no trusted proxy said", and the transport's own scheme applies.
-"""
-const REQUEST_FORWARDED_PROTO_KEY = :__nitro_forwarded_proto
-
-"""
-    REQUEST_WS_ORIGINS_KEY
-
-`req.context` key carrying the `WebSocketOriginPolicy` a `WebSocketOrigins` middleware
-installed (#382). Every such layer REPLACES it as the request passes inward, so the one closest to
-the route wins. Read once by the WebSocket upgrade's Origin check, and consulted only after the
-same-origin rule has said no. Internal — absent means same-origin only.
-"""
-const REQUEST_WS_ORIGINS_KEY = :__nitro_ws_origins
-
-"""
-    REQUEST_WS_TAKEN_KEY
-
-`req.context` key set to `true` once a WebSocket upgrade has taken the request's connection (its
-handshake answer, `101` or a refusal, is on the wire). The handler's return value then reaches no
-client, so the serializer's check that a middleware returned a response (`_not_a_response`) lets it
-pass without logging, as `serve` did when it read the started stream (#1021 step 9). Internal.
-"""
-const REQUEST_WS_TAKEN_KEY = :__nitro_ws_taken
 
 """
     WebSocketOriginPolicy(origins)
@@ -2578,6 +2512,9 @@ end
 
 (h::DeclaredMethodHandler)(req::HTTP.Request) = h.handler(req)
 
+# The request's state (#1049 step 5a): after `RouteResolution` and `WebSocketOriginPolicy`, which
+# its fields name, and before `routeendpoint.jl`, which reads it.
+include("requeststate.jl")
 include("routeendpoint.jl")
 include("jsonvalue.jl")
 

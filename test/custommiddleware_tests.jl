@@ -378,7 +378,7 @@ end
     for _ in 1:3, p in ("/a", "/b")
         req = HTTP.Request("GET", p)
         @test text(pipeline(req)) == p[2:end]
-        @test !haskey(req.context, Nitro.Core.Types.ROUTE_RESOLUTION_KEY)
+        @test !(Nitro.Core._state(req).route_resolution !== nothing)
     end
     @test folds[] == 1
 end
@@ -503,7 +503,7 @@ end
     for _ in 1:3
         req = HTTP.Request("GET", "/nope")
         @test p(req).status == 404
-        @test get(req.context, Nitro.Core.Types.ROUTE_RESOLUTION_KEY, nothing) === nothing
+        @test Nitro.Core._state(req).route_resolution === nothing
     end
     @test route_folds[] == 1
     @test route_runs[] == 0
@@ -677,7 +677,7 @@ end
 using Test
 using HTTP
 using Nitro
-using Nitro.Core.Types: RouteResolution, ROUTE_RESOLUTION_KEY, RouteMiddleware, CopyOnWriteDict
+using Nitro.Core.Types: RouteResolution, RouteMiddleware, CopyOnWriteDict
 import Nitro: App, path, text, getparams
 
 # #80: `compose` (src/routerhof.jl) has to call `gethandler` before it can key the middleware
@@ -716,7 +716,7 @@ stash_handler(body::String) = leaf((::HTTP.Request) -> HTTP.Response(200, body))
 # The middleware table is EMPTY, so no route here has middleware of its own and a rerouted
 # request may run any leaf (#291). The guard-bearing reroute cases are in the #291 item below.
 stash!(req, router; handler, route = "/stashroute", params = Dict{String,String}()) =
-    req.context[ROUTE_RESOLUTION_KEY] =
+    Nitro.Core._state(req).route_resolution =
         RouteResolution(router, req.method, req.target, handler, route, params,
                         req.method, Dict{String,RouteMiddleware}(),
                         CopyOnWriteDict{RouteMiddleware}())
@@ -729,10 +729,10 @@ stash!(req, router; handler, route = "/stashroute", params = Dict{String,String}
     @test text(DISPATCH(router, req)) == "STASH"
     # `:route` comes from the stash too — this is `(r::Router)(req)`'s matched branch,
     # relocated, not merely a shortcut around the lookup.
-    @test req.context[:route] == "/stashroute"
+    @test Nitro.Core._state(req).route == "/stashroute"
     # Empty params must leave `:params` ABSENT, exactly as HTTP.jl does. `pathparams`
     # (src/types.jl) distinguishes "no path variables" from "not routed yet" on this.
-    @test !haskey(req.context, :params)
+    @test !(Nitro.Core._state(req).params !== nothing)
 end
 
 @testset "non-empty params land on the request" begin
@@ -742,8 +742,8 @@ end
            params = Dict("id" => "7"))
 
     @test text(DISPATCH(router, req)) == "STASH"
-    @test req.context[:params] == Dict("id" => "7")
-    @test HTTP.getparams(req) == Dict("id" => "7")
+    @test Nitro.Core._state(req).params == Dict("id" => "7")
+    @test getparams(req) == Dict("id" => "7")
 end
 
 @testset "a rewritten target declines the stash and re-resolves" begin
@@ -756,7 +756,7 @@ end
     # which is what makes this a decline rather than an accident of allocation.
     req.target = "/x"
     @test text(DISPATCH(router, req)) == "ROUTER"
-    @test req.context[:route] == "/x"
+    @test Nitro.Core._state(req).route == "/x"
 end
 
 @testset "a rewrite to a byte-identical target keeps the hand-off" begin
@@ -851,8 +851,8 @@ end
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
         path("/p/<int:id>", function (req::HTTP.Request, id::Int)
             seen["id"] = id
-            seen["route"] = HTTP.getroute(req)
-            seen["raw"] = HTTP.getparams(req)
+            seen["route"] = Nitro.Core._state(req).route
+            seen["raw"] = Nitro.Core._state(req).params
             seen["decoded"] = getparams(req)
             return Res.send("ok")
         end, method = "GET", middleware = [passthrough]),
@@ -874,7 +874,7 @@ end
     ctx = App()
     params_in_mw = Ref{Any}(:unset)
     probe = handler -> (req::HTTP.Request -> begin
-        params_in_mw[] = HTTP.getparams(req)
+        params_in_mw[] = Nitro.Core._state(req).params
         handler(req)
     end)
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
@@ -930,7 +930,7 @@ end
 
     req = HTTP.Request("GET", "/shared")
     @test text(Nitro.Core.internalrequest(a, req; catch_errors = false)) == "A-HANDLER"
-    @test haskey(req.context, ROUTE_RESOLUTION_KEY)          # A really did stash
+    @test (Nitro.Core._state(req).route_resolution !== nothing)          # A really did stash
 
     @test text(Nitro.Core.internalrequest(b, req; catch_errors = false)) == "B-HANDLER"
     # 404, not 200 with A's body. This is the assertion that was red before the review fix.
@@ -954,14 +954,14 @@ end
 
     req = HTTP.Request("GET", "/r")
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "r"
-    @test !haskey(req.context, ROUTE_RESOLUTION_KEY)
+    @test !(Nitro.Core._state(req).route_resolution !== nothing)
 
     # Publishing on a DIFFERENT route is enough to make the table non-empty app-wide.
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
         path("/other", (req::HTTP.Request) -> Res.send("o"), middleware = [passthrough]),
     ])
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "r"
-    @test haskey(req.context, ROUTE_RESOLUTION_KEY)
+    @test (Nitro.Core._state(req).route_resolution !== nothing)
 end
 
 @testset "a route that stops matching does not leave a stash behind" begin
@@ -980,7 +980,7 @@ end
 
     req = HTTP.Request("POST", "/w")
     @test text(Nitro.Core.internalrequest(ctx, req; catch_errors = false)) == "WILDCARD"
-    @test haskey(req.context, ROUTE_RESOLUTION_KEY)
+    @test (Nitro.Core._state(req).route_resolution !== nothing)
 
     # Replaces the "*" leaf, so POST is no longer routed. (HTTP.jl warns on the replacement.)
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
@@ -1007,13 +1007,13 @@ end
 
     miss = HTTP.Request("GET", "/absent")
     @test Nitro.Core.internalrequest(ctx, miss; catch_errors = false).status == 404
-    @test !haskey(miss.context, ROUTE_RESOLUTION_KEY)
+    @test !(Nitro.Core._state(miss).route_resolution !== nothing)
 
     # `missing` is the method-mismatch sentinel and carries an EMPTY path — stashing it would
     # hand the terminal a resolution for the route registered at "".
     mismatch = HTTP.Request("POST", "/only")
     @test Nitro.Core.internalrequest(ctx, mismatch; catch_errors = false).status == 405
-    @test !haskey(mismatch.context, ROUTE_RESOLUTION_KEY)
+    @test !(Nitro.Core._state(mismatch).route_resolution !== nothing)
 end
 end
 
@@ -1498,7 +1498,7 @@ end
         internalrequest(app, req)
     end
     @test r.status == 500 && text(r) != "raw"
-    @test req.context[Nitro.Core.Types.ROUTE_RESOLUTION_KEY] isa Nitro.Core.Types.RouteResolution
+    @test Nitro.Core._state(req).route_resolution isa Nitro.Core.Types.RouteResolution
 end
 
 @testset "a route registered after selection is judged against the live table" begin
