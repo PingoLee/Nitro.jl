@@ -29,7 +29,6 @@ urlpatterns(CONTEXT[], "/api/v1",
 ```
 """
 
-using HTTP
 import URIs
 using UUIDs: UUID
 

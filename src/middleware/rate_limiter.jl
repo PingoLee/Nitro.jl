@@ -1,7 +1,6 @@
 module RateLimiterMiddleware
 using ...Messages: Response
 using ...Types: Request
-using HTTP
 import ...Messages
 using Dates
 using Sockets

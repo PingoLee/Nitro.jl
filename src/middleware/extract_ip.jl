@@ -1,7 +1,6 @@
 
 module ExtractIPMiddleware
 using ...Types: Request
-using HTTP
 using Sockets
 # `getpeerip` is not called here — this middleware writes `:peer_ip` and `getpeerip` reads it —
 # but importing it lets the `@ref` cross-references in the docstrings below resolve.

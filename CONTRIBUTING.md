@@ -125,13 +125,16 @@ under *Area rule files* and are canonical **there**.
   bump. Keep the file comment-free *on purpose*, and never "fix" a stripped comment by restoring it.
   The standing case: **`julia = "^1.13"` is intentional — do not lower it to 1.12**
   ([#526](https://github.com/PingoLee/Nitro.jl/issues/526): CI tests only the 1.13 series), and
-  `HTTP` is pinned with `~` (one minor series), never `^`, because core depends on
-  `HTTP.BytesBody` and other internals no SemVer covers (see nitro-core §4); moving it is a
-  deliberate bump that re-runs `test/http_internals_contract_tests.jl` and writes an `upgrading/`
-  entry, never a CompatHelper merge. **`Reseau` is pinned with `~` for the same reason**: it is
-  HTTP.jl's transport, a direct dependency only because the disconnect probe behind
-  `cancel_reason(req)` reaches its fd-reference and `recv` internals (#466), and HTTP's own
-  `^1.4.3` compat would let a minor release move them.
+  **`Reseau` is pinned with `~`** (one minor series), never `^`: it is the transport of Nitro's own
+  HTTP/1.1 server (`src/core/h1*.jl`), which reaches into internals no SemVer covers — the
+  WebSocket Origin rule's `HostResolvers` helpers, the rooted write of a large body, a bind's
+  `OpError`, and the fd-reference and `recv` internals of the disconnect probe behind
+  `cancel_reason(req)` (#466). Moving it is a deliberate bump that re-runs
+  `test/reseau_internals_contract_tests.jl` and writes an `upgrading/` entry, never a CompatHelper
+  merge. `HTTP` is a test dependency only since #1049 step 6 (`[extras]`, the oracle of the
+  differential tests and the tests' client). It keeps its `~2.16` pin because a differential test
+  calls a private HTTP.jl function (`WebSockets._origin_allowed_default`); moving it re-runs the
+  differential tests, which is a test-only bump.
 
 - **Never log or serialize secrets.** No session payloads, CSRF tokens, JWTs, cookie values,
   connection strings, or `SecretString` contents in logs, error bodies, or issue text. Use
@@ -247,7 +250,7 @@ they **shadow** the same-named functions `using .Core` brings in. An `(app, …)
 | `src/middleware/janitor.jl` | `_janitor` — the **single** periodic-background-janitor discipline: spawn, per-activation stop token, per-tick `try`, `InterruptException` rethrow, and the activation reset that keeps a dead janitor restartable (#190). Internal, not re-exported. Its callers are `SessionMiddleware`/`SessionPruner`, `FixedRateLimiter`, `AccessLog`'s retention pruner and `Auth.RefreshTokenPruner` (#231); `AccessLog`'s writer is event-driven and deliberately stays out |
 | `src/Auth.jl`, `src/Auth/` | JWT, claims, password hashing, cookie auth, guard re-exports. `src/Auth/refresh.jl` is the opt-in refresh-token lifecycle (#231): `MemoryRefreshTokenStore` and `RefreshTokenPruner`, and the rotation policy, which is issuance, rotation, and family revocation on a reused token. The store contract it implements, `AbstractRefreshTokenStore`, is data access only and lives in `src/types.jl` |
 | `src/Workers.jl`, `src/Workers/` | Background task queue: API, execution, registry. **`AbstractWorkerStore` is data access only**; `src/Workers/runtime.jl`'s `WorkerRuntime` owns the queues, cleanup scheduler and run handles, and is what `shutdown!` takes (#167). `src/Workers/consumer.jl` is `consume!`, the entry point of a separate consumer process for `External(…)` queues: claim loop, lease heartbeat, hand-back and drain (#514) |
-| `src/cookies.jl`, `src/crypto.jl` | Signed/encrypted cookies, `SecretString`, AES-GCM, secure randomness. Every libcrypto call goes through **`OpenSSL_jll`** directly (#867): the stdlib JLL HTTP's transport, Reseau, already loads, a direct dependency with `[compat] "^3"`, which covers what Reseau (`"3"`) and OpenSSL.jl (`["1.1.0 - 1", "3"]`) resolve. **OpenSSL.jl is deliberately not a dependency** — do not re-add it for a wrapper: its `__init__` was a `juliac --trim` row on every Julia version, its `EvpCipherContext` is freed by a finalizer (here, the context holds the key schedule of the cookie key), and its call semantics have moved under us. The sealed-token cipher is Nitro's own AES-256-GCM seal/open (`_seal_token`/`_open_token`), whose `EVP_CIPHER_CTX` is freed in a `finally` by `_with_cipher_ctx`; the golden vectors in `test/cookies_tests.jl` hold its token format byte for byte |
+| `src/cookies.jl`, `src/crypto.jl` | Signed/encrypted cookies, `SecretString`, AES-GCM, secure randomness. Every libcrypto call goes through **`OpenSSL_jll`** directly (#867): the stdlib JLL that Reseau, Nitro's transport, already loads, a direct dependency with `[compat] "^3"`, which covers what Reseau (`"3"`) and OpenSSL.jl (`["1.1.0 - 1", "3"]`) resolve. **OpenSSL.jl is deliberately not a dependency** — do not re-add it for a wrapper: its `__init__` was a `juliac --trim` row on every Julia version, its `EvpCipherContext` is freed by a finalizer (here, the context holds the key schedule of the cookie key), and its call semantics have moved under us. The sealed-token cipher is Nitro's own AES-256-GCM seal/open (`_seal_token`/`_open_token`), whose `EVP_CIPHER_CTX` is freed in a `finally` by `_with_cipher_ctx`; the golden vectors in `test/cookies_tests.jl` hold its token format byte for byte |
 | `src/exts.jl` | Partial definitions every package extension fills in (`pormg_nitro_worker`, `protobuf`, `mustache`, …) |
 | `src/newapp.jl` | `Nitro.newapp` (#417) — the public, unexported project scaffold: refusals, the template and the generated boot. Its `pormg = true` half is the `_newapp_pormg` stub in `src/exts.jl`, filled by `ext/NitroPormGExt.jl`; `test/extensions/newapp_pormg_tests.jl` pins the boot pasted into `docs/src/tutorial/bigger_applications.md` |
 | `src/precompile.jl` | `PrecompileTools` workload — keep in sync when the hot path changes |

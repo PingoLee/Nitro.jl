@@ -77,7 +77,8 @@ end
     project = TOML.parsefile(joinpath(root, "Project.toml"))
     nitro_project = TOML.parsefile(joinpath(pkgdir(Nitro), "Project.toml"))
     pormg_project = TOML.parsefile(joinpath(pkgdir(PormG), "Project.toml"))
-    @test sort!(collect(keys(project["deps"]))) == ["HTTP", "Nitro", "PormG", "SQLite"]
+    # No HTTP.jl: not a dependency of Nitro's runtime since #1049 step 6, nor of the generated app.
+    @test sort!(collect(keys(project["deps"]))) == ["Nitro", "PormG", "SQLite"]
     @test project["deps"]["PormG"] == nitro_project["weakdeps"]["PormG"]
     # Nitro's own pins, both of them, so the generated app and Nitro cannot drift apart.
     @test project["sources"]["PormG"] == nitro_project["sources"]["PormG"]
@@ -308,7 +309,7 @@ cp(joinpath(root, "db"), joinpath(alt, "db"))
 mv(joinpath(root, "db", "connection.yml"), joinpath(root, "db", "connection.yml.moved"))
 
 @test run_child("""
-    using ShopApp, HTTP, Nitro, Sockets
+    using ShopApp, Nitro, Sockets
 
     server = Sockets.listen(Sockets.localhost, 0)
     port = Int(Sockets.getsockname(server)[2])
@@ -323,8 +324,11 @@ mv(joinpath(root, "db", "connection.yml"), joinpath(root, "db", "connection.yml.
     try
         ShopApp.appM.Item.connect_key == "db" ||
             error("the models are bound to \$(repr(ShopApp.appM.Item.connect_key)), not \\"db\\"")
-        r = HTTP.get("http://127.0.0.1:\$port/health"; retry = false, status_exception = false)
-        r.status == 200 || error("GET /health answered \$(r.status)")
+        # Over a raw socket: the generated app has no HTTP client (#1049 step 6).
+        sock = Sockets.connect("127.0.0.1", port)
+        write(sock, "GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n")
+        head = String(read(sock)); close(sock)
+        startswith(head, "HTTP/1.1 200") || error("GET /health answered \$(first(split(head, "\\r\\n")))")
         # Open one, as a query does, so the close below has something to close.
         conn = ShopApp.PormG.ConnectionPool.acquire_connection(pool)
         ShopApp.PormG.ConnectionPool.release_connection(pool, conn)

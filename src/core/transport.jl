@@ -56,7 +56,7 @@ end
 # HTTP.jl's function cell for cell by test/ws_origin_differential_tests.jl, which stays the oracle.
 # The host-and-port splitting and the IPv6 literal check are Reseau's, as they are for HTTP.jl
 # (`HostResolvers.split_host_port`, `join_host_port`, `_parse_ipv6_literal`: private, pinned by
-# `Reseau = "~1.7"` and canaried in test/http_internals_contract_tests.jl).
+# `Reseau = "~1.7"` and canaried in test/reseau_internals_contract_tests.jl).
 
 @inline _origin_lower(b::UInt8)::UInt8 = 0x41 <= b <= 0x5a ? b + 0x20 : b
 
@@ -325,7 +325,7 @@ end
 # that never asks: the scarcest thread in the process is untouched (concurrency §2).
 #
 # Reseau internals, pinned by `Reseau = "~1.7"` and canaried in
-# test/http_internals_contract_tests.jl: `IOPoll._with_fd_ref`, `IOPoll.NetClosingError`,
+# test/reseau_internals_contract_tests.jl: `IOPoll._with_fd_ref`, `IOPoll.NetClosingError`,
 # `SocketOps.recv_from!`, `SocketOps.last_error`, `SocketOps.MSG_PEEK` and `TCP.Conn.fd.pfd`.
 #
 # Nitro serves plaintext HTTP/1.1 only (#375), so the socket is the request's: no TLS record and no
@@ -377,7 +377,7 @@ end
 # src/middleware/extract_ip.jl, applied one layer earlier and to raw bytes rather than a
 # parsed address; that copy still owns the header-derived half, and the two are deliberately
 # not shared (Core must not depend upward on a middleware module for a one-line predicate).
-# `test/http_internals_contract_tests.jl` asserts the two agree, which is what makes keeping
+# `test/reseau_internals_contract_tests.jl` asserts the two agree, which is what makes keeping
 # them separate safe.
 #
 # The deprecated IPv4-COMPATIBLE form (`::a.b.c.d`, no `ffff`) is deliberately NOT demoted,
@@ -474,7 +474,7 @@ const _MAX_SWALLOW_BYTES = 2 * 1024 * 1024
 # ...and the declared length past which reading it buys too little to hold the refusal open
 # (#894). Nitro reads at most `_MAX_SWALLOW_BYTES` before answering; HTTP.jl then drains at most
 # 1 MiB more after it (a literal in its `_drain_before_close!`, JuliaWeb/HTTP.jl#1494;
-# test/http_internals_contract_tests.jl watches that literal). A client that writes a body
+# test/reseau_internals_contract_tests.jl watches that literal). A client that writes a body
 # declaring more than the two together before it reads has bytes unread at the close, so the close
 # is usually a reset whatever the swallow did. #780 measured 4 MiB on Linux loopback, where `main`
 # read for up to 4.2 s per refusal when the body was sent over 8 s. At full speed, the raw

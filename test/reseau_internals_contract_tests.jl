@@ -1,13 +1,12 @@
-@testitem "HTTP internals contract" tags=[:core] setup=[NitroCommon] begin
+@testitem "Reseau internals contract" tags=[:core] setup=[NitroCommon] begin
 using Test
 import Nitro
 import Sockets
 
-# ── Canary for Nitro's coupling to private, undocumented surface ──────────────────
+# ── Canary for Nitro's coupling to Reseau's private, undocumented surface ──────
 #
-# Since #1049 step 5b Nitro reaches into no HTTP.jl internal: its request, response, headers and
-# bodies are its own types, and HTTP.jl is the oracle of the differential tests only. What is left
-# here is Reseau's surface, which Nitro's own HTTP/1.1 server reaches into from:
+# Reseau is the transport of Nitro's own HTTP/1.1 server (src/core/h1*.jl), and a direct dependency
+# pinned with `~` (`Reseau = "~1.7"`) because Nitro reaches into internals no SemVer covers, from:
 #   • src/core/transport.jl — the WebSocket Origin rule (#374), Nitro's own since #1049 step 2,
 #       splits `host:port` and checks an IPv6 literal through Reseau's private `HostResolvers`
 #       helpers; and the disconnect probe (`_peer_gone`, #466) reads Reseau internals on the
@@ -20,14 +19,10 @@ import Sockets
 #       socket through Reseau's `TCP.Listener` fields and `SocketOps.get_sockopt_int` (#1040), and
 #       the TCP keepalive options back from an accepted connection's socket the same way.
 #
-# #1049 step 5b deleted the HTTP.jl type rows with the code that reached them: `_request_nocopy`,
-# the `Request` fields, `RequestContext` and `_request_context_metadata!`, the `EmptyBody` /
-# `BytesBody` hierarchy and `BytesBody.data`'s non-consuming read, and `HTTP.Response`'s field order
-# behind `Res._new_response`. Three became tests of Nitro's own code: the field-for-field build of
-# `_new_response` (test/response_type_tests.jl), a header name stored as spelled
-# (test/header_verbs_tests.jl), and `getproperty` on a request (#151, test/request_state_tests.jl).
-# The bodyless-status rule is a differential test against HTTP.jl's (test/h1server_tests.jl). #1021
-# step 9 had deleted the server rows the same way, and #1049 step 4 `SSEStream`'s.
+# These rows were the Reseau half of test/http_internals_contract_tests.jl until #1049 step 6,
+# which deleted that file with HTTP.jl's place in the runtime: HTTP.jl's rows went with the code
+# that reached HTTP.jl (#1021 step 9 the server's, #1049 steps 2-5b the rest). The rows below moved
+# unchanged.
 
 # None of these are part of Reseau's public, SemVer-guaranteed API, so a 1.x bump can rename or
 # remove them WITHOUT a breaking-version signal. The compat pin (`Reseau = "~1.7"`) caps that

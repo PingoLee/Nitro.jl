@@ -1,6 +1,6 @@
 # Nitro.jl
 
-Nitro is a Julia web framework built on top of HTTP.jl.
+Nitro is a Julia web framework with its own HTTP/1.1 server, on Reseau's sockets. It does not depend on HTTP.jl (#1049); an application that calls an HTTP client adds one itself.
 
 The current public routing contract is centered on `path()`, `urlpatterns()`, and `include_routes()`. `serve()` is the primary server entry point and always runs each request on its own thread-pool task, so start Julia with `--threads=auto` and a `--heap-size-hint` in production (see [Running in Production](docs/src/tutorial/deployment.md)).
 

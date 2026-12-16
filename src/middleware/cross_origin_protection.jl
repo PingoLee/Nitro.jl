@@ -1,7 +1,6 @@
 module CrossOriginProtectionMiddleware
 using ...Types: Request
 
-using HTTP
 
 using ...Types: _parse_origin
 using ...Res: json

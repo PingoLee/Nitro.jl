@@ -4,7 +4,6 @@ using ..Types: Request
 
 using JSON
 using Base: @kwdef
-using HTTP
 using Dates
 
 import ..Messages

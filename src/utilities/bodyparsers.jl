@@ -1,6 +1,5 @@
 module BodyParsers
 
-using HTTP
 import URIs
 using JSON
 using Dates: Dates

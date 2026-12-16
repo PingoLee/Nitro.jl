@@ -778,7 +778,7 @@ try
         @test !leaks(s)
     end
     # The client can hold the whole response before the server loop's `closewrite` marks the
-    # request ended (the ordering http_internals_contract_tests.jl pins), so wait for the end.
+    # request ended (the ordering the HTTP.jl contract test pinned until #1049 step 6), so wait for the end.
     @test timedwait(() -> cancel_reason(token) === :completed, 10.0) === :ok
     @test sprint(show, token) == "CancelToken(reason = :none, deadline = :none, ended = true)"
     for s in renders(info)

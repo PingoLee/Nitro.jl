@@ -415,7 +415,7 @@ end
         #
         # The router's byte-exactness is UNCHANGED and is still load-bearing -- `Types.pathparams`
         # would double-decode if it ever went away. It is pinned where it belongs, on the router
-        # itself, in `test/http_internals_contract_tests.jl` ("router hands over STILL-ENCODED path
+        # itself, in the HTTP.jl contract test (deleted in #1049 step 6) ("router hands over STILL-ENCODED path
         # segments"), rather than indirectly through a mount that no longer depends on it.
         if haskey(made_encoding, "café.txt")
             encoded = internalrequest(Request("GET", "/enc/caf%C3%A9.txt"))

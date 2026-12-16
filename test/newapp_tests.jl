@@ -88,17 +88,19 @@ end
     project = TOML.parsefile(joinpath(root, "Project.toml"))
     nitro_project = TOML.parsefile(joinpath(pkgdir(Nitro), "Project.toml"))
     @test project["name"] == "DemoApp"
-    @test sort!(collect(keys(project["deps"]))) == ["HTTP", "Nitro"]
+    # Nitro alone: the generated app's handlers take Nitro's own `Request`, and HTTP.jl is not a
+    # dependency of Nitro's runtime since #1049 step 6.
+    @test sort!(collect(keys(project["deps"]))) == ["Nitro"]
     @test project["deps"]["Nitro"] == nitro_project["uuid"]
-    @test project["deps"]["HTTP"] == nitro_project["deps"]["HTTP"]
+    @test !haskey(project["deps"], "HTTP") && !haskey(nitro_project["deps"], "HTTP")
     # Installed by URL, pinned to the commit of the Nitro doing the generating: this suite runs
     # from a git checkout, so that is its HEAD.
     @test project["sources"]["Nitro"]["url"] == nitro_project["repo"]
     @test project["sources"]["Nitro"]["rev"] ==
           readchomp(Cmd(`git rev-parse HEAD`; dir = pkgdir(Nitro)))
     @test project["compat"]["Nitro"] == string(pkgversion(Nitro))
-    # Derived (HTTP) or hard-coded (julia), these must say what Nitro's own compat says.
-    @test project["compat"]["HTTP"] == nitro_project["compat"]["HTTP"]
+    # Hard-coded (julia), it must say what Nitro's own compat says; there is no HTTP.jl to pin.
+    @test !haskey(project["compat"], "HTTP")
     @test project["compat"]["julia"] == nitro_project["compat"]["julia"]
     @test project["targets"]["test"] == ["Test"]
 end
@@ -169,7 +171,7 @@ end
     """)
 
 @test run_child("""
-    using DemoApp, HTTP, Nitro, Sockets, Test
+    using DemoApp, Nitro, Sockets, Test
 
     # The generated test suite passes.
     include(joinpath(pkgdir(DemoApp), "test", "runtests.jl"))
@@ -191,9 +193,13 @@ end
     ENV["API_SECRET_KEY"] = "x"^32    # a placeholder: the boot requires 32 bytes
     DemoApp.main(; host = "127.0.0.1", async = true, show_banner = false, access_log = nothing)
     try
-        r = HTTP.get("http://127.0.0.1:\$port/health"; retry = false, status_exception = false)
-        r.status == 200 || error("GET /health answered \$(r.status)")
-        String(r.body) == "{\\"status\\":\\"ok\\"}" || error("unexpected body: \$(String(r.body))")
+        # Over a raw socket: the generated app has no HTTP client (#1049 step 6).
+        sock = Sockets.connect("127.0.0.1", port)
+        write(sock, "GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n")
+        text = String(read(sock)); close(sock)
+        head, body = split(text, "\\r\\n\\r\\n"; limit = 2)
+        startswith(head, "HTTP/1.1 200") || error("GET /health answered \$(first(split(head, "\\r\\n")))")
+        body == "{\\"status\\":\\"ok\\"}" || error("unexpected body: \$body")
     finally
         terminate(DemoApp.app)
     end

@@ -560,7 +560,7 @@ end
 # result types for `isa`, `TestSetException`, and `get_test_counts`/`TestCounts`.
 # ReTestItems broke on 1.13 exactly where it reached past that surface (#112), so anything
 # internal the runner needs must be named here, as a contract a Julia bump fails by name, the
-# way `test/http_internals_contract_tests.jl` pins HTTP.jl. Nothing internal is needed today.
+# way the HTTP.jl contract test (deleted in #1049 step 6) pins HTTP.jl. Nothing internal is needed today.
 
 const RUNNER = joinpath(pkgdir(Nitro), "test", "runner")
 

@@ -485,7 +485,7 @@ end
     # green run.
     #
     # `Task.sticky` is a Base INTERNAL field -- the same exposure the canaries in
-    # test/http_internals_contract_tests.jl exist for. If a future Julia renames it this fails
+    # the HTTP.jl contract test (deleted in #1049 step 6) exist for. If a future Julia renames it this fails
     # with an unhelpful `FieldError` — the fix is to find the new spelling, not to drop the
     # assertion.
     #

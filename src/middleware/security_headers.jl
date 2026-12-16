@@ -3,7 +3,6 @@ using ...Messages: Response
 using ...Types: Request
 
 using Dates
-using HTTP
 import ...Messages
 using ...Types
 using ...Core: add_response_headers

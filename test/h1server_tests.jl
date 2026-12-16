@@ -15,7 +15,7 @@
 
 @testsetup module H1Fixtures
 using Nitro
-using Nitro: HTTP
+import HTTP
 using Test
 using Sockets
 using Random
@@ -515,7 +515,7 @@ end
 @testitem "WEBSOCKET routes answer 501 to an internalrequest, which has no raw connection (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 app = Nitro.App()
 Nitro.urlpatterns(app, "", Nitro.path("/ws", ws -> nothing; method = "WEBSOCKET"))
 upgrade = ["Upgrade" => "websocket", "Connection" => "Upgrade", "Sec-WebSocket-Version" => "13",
@@ -919,7 +919,7 @@ end
 @testitem "HTTP/1.1 server: serve's reuseaddr reaches the listening socket (#1040)" tags=[:core, :network] setup=[NitroCommon] begin
 # `serve(reuseaddr = …)` is handed to Reseau's `TCP.listen` (`_h1_start`, src/core/h1server.jl).
 # Read back from the socket the loop listens on, so a keyword dropped on the way fails here: the
-# contract test pins the Reseau internals this reads (test/http_internals_contract_tests.jl).
+# contract test pins the Reseau internals this reads (test/reseau_internals_contract_tests.jl).
 #
 # Reseau never sets `SO_REUSEADDR` on a Windows TCP listener, whatever `reuseaddr` says: there it
 # would mean "bind over a live listener", not "rebind a port in TIME_WAIT", which Windows allows
@@ -952,7 +952,7 @@ end
 # (`_h1_keepalive!` in src/core/h1server.jl, `Constants.H1_KEEPALIVE_*`), in place of the kernel's
 # (Linux: 7200 s / 75 s / 9), so a peer that vanishes without a FIN is dropped after about 150 s,
 # not 2 h. Read back from the accepted socket the way the `reuseaddr` item reads the listener's
-# (`SocketOps.get_sockopt_int`, the Reseau internals pinned in test/http_internals_contract_tests.jl).
+# (`SocketOps.get_sockopt_int`, the Reseau internals pinned in test/reseau_internals_contract_tests.jl).
 # The option names are Reseau's per platform: Darwin spells the idle knob `TCP_KEEPALIVE`, and
 # Windows has the `TCP_KEEP*` names since Windows 10 1709 / Server 2016, readable with `getsockopt`.
 #

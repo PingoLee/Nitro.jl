@@ -1,7 +1,6 @@
 module WebSocketOriginsMiddleware
 using ...Types: Request
 
-using HTTP
 using ...Types: WebSocketOriginPolicy, _state
 
 export WebSocketOrigins

@@ -15,7 +15,7 @@
 # parks after it starts; the script stops it.
 
 using Nitro
-using Nitro: HTTP
+import HTTP
 
 const MODE = get(ENV, "MODE", "serve")
 const PORT = parse(Int, get(ENV, "PORT", "18750"))

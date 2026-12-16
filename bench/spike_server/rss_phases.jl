@@ -13,7 +13,7 @@
 #   MODE=serve|h1 PORT=18760 julia --project=bench --threads=8,1 bench/spike_server/rss_phases.jl < fifo
 
 using Nitro
-using Nitro: HTTP
+import HTTP
 
 const MODE = get(ENV, "MODE", "serve")
 const PORT = parse(Int, get(ENV, "PORT", "18760"))

@@ -22,7 +22,6 @@
 # requests and their answers are unchanged, so counts before and after the extension compare.
 using Nitro
 const Second = Nitro.Core.Dates.Second   # Dates is not a dependency of bench/juliac either
-const HTTP = Nitro.Core.HTTP     # not a dependency of bench/juliac in its own right
 
 const PLAINTEXT = "Hello, World!"
 const app = App()

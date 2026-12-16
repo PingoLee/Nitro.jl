@@ -13,9 +13,10 @@
 # Julia 1.13 until v1.35.3, nor on 1.14-DEV (#112). The runner is Nitro's own now, but any
 # test-only dependency can lag a release the same way.
 #
-# So this script deliberately depends on NOTHING test-only. It is Nitro plus HTTP
-# plus stdlib, which is exactly the surface a consuming application has. It answers
-# the question the suite cannot: *does Nitro actually work on this Julia?*
+# So this script deliberately depends on NOTHING test-only. It is Nitro plus the stdlib,
+# which is exactly the surface a consuming application has: since #1049 step 6 HTTP.jl is not a
+# dependency of Nitro's runtime, so the requests below go over a raw socket. It answers the
+# question the suite cannot: *does Nitro actually work on this Julia?*
 #
 # It is a smoke test, not a substitute for the suite. It should stay small and stay
 # green; when the test environment loads on the version again, the real suite takes over
@@ -25,11 +26,29 @@
 
 using Test
 using Sockets
-using HTTP
 using Nitro
 using Nitro: path
 
 const HOST = "127.0.0.1"
+
+"""
+    http_get(port, target) -> (status, body)
+
+One `GET` over a raw socket, `Connection: close`, read to the end: the status code and the body.
+No client library, so the script needs nothing but Nitro and the stdlib.
+"""
+function http_get(port::Int, target::String)
+    sock = Sockets.connect(HOST, port)
+    try
+        write(sock, "GET $target HTTP/1.1\r\nHost: $HOST:$port\r\nConnection: close\r\n\r\n")
+        text = String(read(sock))
+        head, body = split(text, "\r\n\r\n"; limit = 2)
+        status = parse(Int, split(first(split(head, "\r\n")), ' ')[2])
+        return status, String(body)
+    finally
+        close(sock)
+    end
+end
 
 """Bind port 0, read what the OS assigned, release it. Racy in principle, fine here:
 this script runs one server, alone, in a CI job."""
@@ -86,25 +105,21 @@ end
         Nitro.Core.serve(ctx; port, host = HOST, async = true,
                          show_banner = false, show_errors = false, access_log = nothing)
         try
-            base = "http://$(HOST):$(port)"
-
-            r = HTTP.get("$base/ping"; retry = false, status_exception = false)
-            @test r.status == 200
-            @test String(r.body) == "pong"
+            status, body = http_get(port, "/ping")
+            @test status == 200
+            @test body == "pong"
 
             # Typed path converter -> handler -> JSON response builder.
-            r2 = HTTP.get("$base/echo/42"; retry = false, status_exception = false)
-            @test r2.status == 200
-            @test occursin("42", String(r2.body))
+            status2, body2 = http_get(port, "/echo/42")
+            @test status2 == 200
+            @test occursin("42", body2)
 
             # A value the converter cannot bind is a 400, not a 404 — the converter is a
             # binder, not a routing filter. Cheap to assert and it pins that distinction.
-            r3 = HTTP.get("$base/echo/abc"; retry = false, status_exception = false)
-            @test r3.status == 400
+            @test first(http_get(port, "/echo/abc")) == 400
 
             # An unrouted path must 404 rather than hang or 500.
-            r4 = HTTP.get("$base/nope"; retry = false, status_exception = false)
-            @test r4.status == 404
+            @test first(http_get(port, "/nope")) == 404
         finally
             Nitro.Core.terminate(ctx)
         end

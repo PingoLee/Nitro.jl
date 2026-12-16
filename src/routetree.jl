@@ -1,7 +1,7 @@
 # Included into `Types`: Nitro's route tree (#966, stage 1 of #964). Every app's routes live here,
 # registered by `src/core/registration.jl` and resolved by `RouterHOF._gethandler`. It replaced
 # HTTP.jl's `Router`, which Nitro reached field by field (its `Node`/`Leaf` fields, `match`, the
-# sort order of `Node.exact`) and canaried in `test/http_internals_contract_tests.jl`.
+# sort order of `Node.exact`) and canaried in the HTTP.jl contract test (deleted in #1049 step 6).
 #
 # The matching rules are HTTP.jl's (`src/http_handlers.jl`, HTTP 2.16.0), which is MIT-licensed:
 # Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors. The notice is

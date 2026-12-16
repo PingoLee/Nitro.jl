@@ -37,7 +37,6 @@
 # (0 if none did; the lease is not fatal).
 # Run as a script it is the JIT check that the same steps pass.
 using Nitro, PormG, SQLite
-const HTTP = Nitro.Core.HTTP
 
 const POOLS = get(ENV, "POOLS", "1") == "1"
 

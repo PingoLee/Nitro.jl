@@ -39,7 +39,7 @@ end
 @testitem "HTTP/1.1 server: the read and write paths make no dynamic call (#1021 steps 2 and 3)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 const NC = Nitro.Core
 const T = NC.Types
 const U = NC.Util

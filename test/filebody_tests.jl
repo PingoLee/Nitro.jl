@@ -6,7 +6,7 @@
 @testitem "SeekableFileBody: the bytes and status servecontent gives, for every range (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 const NC = Nitro.Core
 
 # Drain a body through its reader, 7 bytes at a time: Nitro's (`Messages.body_read!`) and HTTP.jl's.
@@ -37,7 +37,7 @@ end
 @testitem "SeekableFileBody: reading to the end closes it; owns_io decides the handle (#1021 step 2)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 const NC = Nitro.Core
 path = tempname()
 write(path, "0123456789")
@@ -59,7 +59,7 @@ end
 @testitem "Res._servecontent: the response owns the file handle (#1021 step 4, #1049 step 3)" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro
-using Nitro: HTTP
+import HTTP
 using Dates
 const T = Nitro.Core.Types
 const NC = Nitro.Core

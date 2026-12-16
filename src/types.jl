@@ -3,7 +3,6 @@ module Types
 This module holds Structs that are used throughout the application
 """
 
-using HTTP
 import ..Messages
 using ..Messages: Headers, Response, AbstractRequest, AbstractBody, EmptyBody, RangeBody, ResponseBody,
                   SeekableFileBody
