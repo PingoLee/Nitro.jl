@@ -103,6 +103,7 @@ const TEST_FILES = [
     "no_http_in_runtime_tests.jl",
     "http1_conformance_tests.jl",
     "http1_parser_tests.jl",
+    "h1_coarse_sweep_tests.jl",   # bench/h1-conn-budget only
     "h1server_tests.jl",
     "h1server_types_tests.jl",
     "filebody_tests.jl",

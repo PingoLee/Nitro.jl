@@ -48,6 +48,13 @@ const HOLD_S = parse(Float64, get(ENV, "HOLD_S", "0"))      # W=0: keep the idle
 const STRACE_S = parse(Float64, get(ENV, "STRACE_S", "0"))  # >0: no window; print TICK lines for strace
 const CHURN_EVERY = parse(Int, get(ENV, "CHURN_EVERY", "0"))
 const CHURN_C2 = get(ENV, "CHURN_C2", "0") == "1"
+# bench/h1-conn-budget: which sequence a churned round trip makes. `http` (A5): HTTP.jl's three calls
+# above. `nitro` (A5m): Nitro main's four, the three plus the post-handler `set_deadline!(0)`, which
+# Reseau returns early from (both sides already 0). `dl` (A5d): V-dl's one, the idle deadline. `coarse`
+# (A5c): V-coarse's, three atomic swaps of a per-worker field, with one sweeper task reading them
+# every second, and no Reseau call.
+const CHURN_SEQ = get(ENV, "CHURN_SEQ", "http")
+const COARSE_DL = [Threads.Atomic{Int64}(0) for _ in 1:1024]
 const C2_DEADLINE_S = parse(Float64, get(ENV, "C2_DEADLINE_S", "0"))
 const NEED_C2 = CHURN_C2 || C2_DEADLINE_S > 0
 const SILENT = Int64(0x544e454c4953)   # "SILENT": the hello's 4th word, so the peer never writes back
@@ -195,13 +202,25 @@ function worker(conn, w::Int, target)
         while PHASE_RUN[]
             seq += 1
             churn = CHURN_EVERY > 0 && seq % CHURN_EVERY == 0
-            churn && TCP.set_read_deadline!(target, Int64(time_ns()) + Int64(120_000_000_000))
+            if churn
+                if CHURN_SEQ == "coarse"
+                    Threads.atomic_xchg!(COARSE_DL[w], Int64(time_ns()) + Int64(120_000_000_000))
+                else
+                    TCP.set_read_deadline!(target, Int64(time_ns()) + Int64(120_000_000_000))
+                end
+            end
             GC.@preserve out unsafe_store!(Ptr{Int64}(pointer(out)), Int64(seq), 3)
             write(conn, out)
             n = readbytes!(conn, inb, MSG; all = true)
             if churn
-                TCP.set_read_deadline!(target, Int64(time_ns()) + Int64(15_000_000_000))
-                TCP.set_read_deadline!(target, Int64(0))
+                if CHURN_SEQ == "http" || CHURN_SEQ == "nitro"
+                    TCP.set_read_deadline!(target, Int64(time_ns()) + Int64(15_000_000_000))
+                    TCP.set_read_deadline!(target, Int64(0))
+                    CHURN_SEQ == "nitro" && TCP.set_deadline!(target, Int64(0))
+                elseif CHURN_SEQ == "coarse"
+                    Threads.atomic_xchg!(COARSE_DL[w], Int64(time_ns()) + Int64(15_000_000_000))
+                    Threads.atomic_xchg!(COARSE_DL[w], Int64(0))
+                end
             end
             if n != MSG || inb != out
                 Threads.atomic_add!(FAULT, 1)
@@ -264,6 +283,18 @@ function main()
             CHURN_C2 && (target = c2)
         end
         push!(tasks, Threads.@spawn worker(conn, w, target))
+    end
+    # A5c's sweeper: every second, every worker's field read, none ever past (120 s, 15 s, 0). On
+    # the interactive pool when there is one, as V-coarse runs it.
+    if CHURN_SEQ == "coarse"
+        Threads.@spawn (Threads.nthreads(:interactive) > 0 ? :interactive : :default) while PHASE_RUN[]
+            Base.sleep(1.0)
+            now = Int64(time_ns())
+            for w in 1:W
+                d = COARSE_DL[w][]
+                d > 0 && d <= now && Threads.atomic_cas!(COARSE_DL[w], d, Int64(-1))
+            end
+        end
     end
     sleep(WARM_S)
     if STRACE_S > 0

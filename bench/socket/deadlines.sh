@@ -85,8 +85,8 @@ wait_port_free() {
   for i in $(seq 1 300); do ss -Hltn "sport = :$IDLE_PORT" | grep -q . || return 0; sleep 0.2; done
   die "port $IDLE_PORT still taken after 60 s"
 }
-cell_env() {   # sets N D R C X (X=1: the churn goes to the worker's second connection)
-  C=0; X=0
+cell_env() {   # sets N D R C X S (X=1: the churn goes to the worker's second connection; S the churn sequence)
+  C=0; X=0; S=http
   case "$1" in
     A0) N=0;   D=0;   R=0 ;;
     A1) N=50;  D=0;   R=0 ;;
@@ -97,7 +97,10 @@ cell_env() {   # sets N D R C X (X=1: the churn goes to the worker's second conn
     A6) N=0;   D=0;   R=0; C=20 ;;
     A7) N=0;   D=0;   R=0; C=20; X=1 ;;
     A7e) N=0;  D=0;   R=0; C=1;  X=1 ;;
-    *) die "cell $1: expected A0..A7, A7e" ;;
+    A5m) N=0;  D=0;   R=0; C=1;  S=nitro ;;   # bench/h1-conn-budget: Nitro main's four calls
+    A5d) N=0;  D=0;   R=0; C=1;  S=dl ;;      # V-dl's one call
+    A5c) N=0;  D=0;   R=0; C=1;  S=coarse ;;  # V-coarse: atomic swaps and a sweeper, no Reseau call
+    *) die "cell $1: expected A0..A7, A7e, A5m, A5d, A5c" ;;
   esac
 }
 start_peer() {
@@ -127,7 +130,7 @@ run_one() {
   local tag="p$pass-r$round-${spec//[:\/]/_}-t${threads/,/_}"
   local log="$OUT/$tag.log" ilog="$OUT/$tag.idle.log"
   wait_port_free
-  env ARMING="$arming" N="$N" DEADLINE_S="$D" CHURN_EVERY="$C" CHURN_C2="$X" W="$w" LABEL="$tag" "$@" \
+  env ARMING="$arming" N="$N" DEADLINE_S="$D" CHURN_EVERY="$C" CHURN_C2="$X" CHURN_SEQ="$S" W="$w" LABEL="$tag" "$@" \
     taskset -c "$SERVER_CPUS" "$JULIA" --startup-file=no --project="$proj" --threads="$threads" "$HERE/deadlines.jl" > "$log" 2>&1 &
   local pid=$! ipid=""
   wait_for "$log" '^READY' 120 || { kill "$pid"; die "$tag: no READY"; }
@@ -280,7 +283,7 @@ case "$CMD" in
       IFS=: read -r arming cell wspec <<<"$spec"; cell_env "$cell"
       tag="strace-${spec//:/_}"; log="$OUT/$tag.log"
       wait_port_free
-      env ARMING="$arming" N="$N" DEADLINE_S="$D" CHURN_EVERY="$C" CHURN_C2="$X" W=50 STRACE_S=18 LABEL="$tag" \
+      env ARMING="$arming" N="$N" DEADLINE_S="$D" CHURN_EVERY="$C" CHURN_C2="$X" CHURN_SEQ="$S" W=50 STRACE_S=18 LABEL="$tag" \
         taskset -c "$SERVER_CPUS" "${JP[@]}" --threads=8,1 "$HERE/deadlines.jl" > "$log" 2>&1 &
       pid=$!
       wait_for "$log" '^READY' 120 || die "$tag: no READY"
