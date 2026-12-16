@@ -41,6 +41,7 @@ Nitro.Auth.RefreshRotation
 Nitro.Errors.RefreshTokenError
 Nitro.Auth.MemoryRefreshTokenStore
 Nitro.Auth.RefreshTokenPruner
+Nitro.pormg_nitro_refresh
 Nitro.Auth.AbstractRefreshTokenStore
 Nitro.Auth.RefreshTokenRecord
 Nitro.Auth.RefreshTokenMiss

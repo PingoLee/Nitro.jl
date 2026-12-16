@@ -5,7 +5,7 @@ This module holds all the partial function & struct definitions for all package 
 export ProtoBuffer, protobuf
 export mustache, otera
 export png, svg, pdf
-export pormg_nitro_session, pormg_nitro_worker, pormg_nitro_pools, sync_pormg_env!
+export pormg_nitro_session, pormg_nitro_refresh, pormg_nitro_worker, pormg_nitro_pools, sync_pormg_env!
 
 # Serialization extension definitions
 function protobuf end
@@ -93,6 +93,55 @@ serve(middleware=[SessionMiddleware(store=store)])
 ```
 """
 function pormg_nitro_session end
+
+"""
+    pormg_nitro_refresh(; db_key="db") -> PormGRefreshTokenStore
+
+One-call setup for a PormG-backed refresh-token store (#231): creates the `nitro_refresh_family`
+table and its indexes if they do not already exist, and returns a ready-to-use
+`AbstractRefreshTokenStore` to pass to `issue_refresh_token`, `rotate_refresh_token`,
+`revoke_refresh_token`, `revoke_refresh_subject` and `RefreshTokenPruner`. It is the store for an
+application behind more than one process: every process sees the same families, and a restart
+signs nobody out, unlike `MemoryRefreshTokenStore`.
+
+The table holds one row per family (one per sign-in): its current token's `jti`, its subject, and
+two instants in Unix seconds, the current token's expiry and the latest expiry of any token the
+family was given. A rotation rewrites its family's row and never adds one; a sign-out, a detected
+reuse and `revoke_refresh_subject` delete rows; `RefreshTokenPruner(store)` deletes the expired
+ones. Run the pruner: unlike `MemoryRefreshTokenStore`, the table has no bound of its own.
+
+`consume_refresh_token!`, the step rotation stands on, is one guarded `UPDATE` whose `WHERE`
+carries the family, the presented `jti` and the expiry, so of any number of concurrent rotations of
+one token, on any number of processes, exactly one gets past it. The record that follows is one
+guarded `UPDATE` too, and neither is ever retried: a retry after a lost reply would read its own
+write as a reuse.
+
+The table is created as `pormg_nitro_session` creates its own: through
+`PormG.Migrations.ensure_table!(…; force = true)`, in one transaction, on PostgreSQL under PormG's
+migration advisory lock, and whatever the connection's `change_db` says. Call this outside any
+transaction on that connection.
+
+A subject is stored in a `VARCHAR(255)` column: issuing a token for a longer subject fails on
+PostgreSQL. A failed query logs a warning built from PormG's value-free rendering of the error
+(#646), never a token, `jti`, family id or subject, and the store's `show` prints only its
+connection key. LibPQ logs a failed statement itself, `DETAIL` included, through its own Memento
+logger; see `pormg_nitro_session`.
+
+`db_key` names the PormG connection, defaulting to `"db"`, for both the table and every query.
+
+Requires `using PormG` and a configured PormG connection; without the extension loaded this is a
+`MethodError`. This docstring is the only one for this function.
+
+## Example
+```julia
+using Nitro, Nitro.Auth, PormG
+PormG.Configuration.load("db"; env = something(sync_pormg_env!(), current_env()))
+
+const refresh_store = pormg_nitro_refresh()
+serve(app; middleware = [RefreshTokenPruner(refresh_store)])
+```
+"""
+function pormg_nitro_refresh end
 
 """
     sync_pormg_env!(; force::Bool = false) -> Union{String, Nothing}

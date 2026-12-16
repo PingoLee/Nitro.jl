@@ -79,7 +79,8 @@ An in-process [`AbstractRefreshTokenStore`](@ref): the store to pass to `issue_r
 
 **For development or a single process.** Tokens live in this process only, so a restart signs
 every client out, and a second process cannot see the first's tokens. Behind more than one
-process, use a persistent store.
+process, use a persistent store: `pormg_nitro_refresh()` with PormG, or your own
+`AbstractRefreshTokenStore`.
 
 **One row per family, at most `max_tokens` families**: roughly your concurrent sign-ins. A
 rotation rewrites its family's row and never adds one, and a revocation (a logout, a detected

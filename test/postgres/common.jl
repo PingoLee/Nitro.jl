@@ -34,6 +34,9 @@ end
 
 pg_store() = (pg_register!(); Nitro.pormg_nitro_worker(db_key = PG_DB_KEY))
 
+# The refresh-token store (#231), on the same connection: its own table, `nitro_refresh_family`.
+pg_refresh_store() = (pg_register!(); Nitro.pormg_nitro_refresh(db_key = PG_DB_KEY))
+
 # The drain job: it records which consumer ran which task, one marker file per (tag, consumer),
 # so a row run twice -- by two consumers, or twice by one -- shows up as a second file.
 Base.@kwdef struct DrainWork

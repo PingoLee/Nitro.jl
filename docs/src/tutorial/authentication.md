@@ -778,10 +778,26 @@ counts concurrent sign-ins, never refreshes, and reuse detection lasts as long a
 Eviction **fails closed**: every token of an evicted family is refused, never accepted, and the
 store logs one warning the first time it evicts. Put a `RateLimiter` on the **login** route: it is
 the only route that adds a row, so a client that loops it can fill the table and sign everyone
-else out. Put one on the refresh route as well. Behind more than one process, implement
-`AbstractRefreshTokenStore` on your database. Its docstring is the contract, and the rule that
-matters most is that `consume_refresh_token!` checks and clears the current token in **one**
-atomic step.
+else out. Put one on the refresh route as well.
+
+**Behind more than one process, use the PormG store.** With `using PormG` and a configured
+connection, `pormg_nitro_refresh()` creates a `nitro_refresh_family` table (one row per family)
+and returns a store every process shares, so a refresh can land on any of them and a restart signs
+nobody out. Run `RefreshTokenPruner` beside it: the table has no bound of its own, and the pruner
+is what deletes expired families.
+
+```julia
+using Nitro, Nitro.Auth, PormG
+
+const refresh_store = pormg_nitro_refresh(db_key = "db")
+serve(app; middleware = [RefreshTokenPruner(refresh_store)])
+```
+
+Its compare-and-swap is one guarded `UPDATE`, so of any number of concurrent rotations of one
+token, on any number of processes, exactly one wins. Subjects are stored in a `VARCHAR(255)`
+column. To use another database, implement `AbstractRefreshTokenStore` yourself: its docstring is
+the contract, and the rule that matters most is that `consume_refresh_token!` checks and clears the
+current token in **one** atomic step.
 
 #### Without a store: two tokens that differ by a claim
 

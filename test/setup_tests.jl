@@ -885,3 +885,127 @@ end
     wrap(x::Int) = Wrapped(x)
     @test constructs(wrap, (Int,), Wrapped)
 end
+
+# The `AbstractRefreshTokenStore` contract (#231, #902), run against every store that ships:
+# `MemoryRefreshTokenStore` in `test/auth_refresh_tests.jl`, `PormGRefreshTokenStore` in
+# `test/extensions/pormg_refresh_tests.jl`. `make_store()` returns a fresh, empty store. Every
+# instant is passed explicitly (`at`), so nothing here sleeps or reads the clock, except the
+# rotation round trip at the end, which runs through the public functions.
+@testsetup module RefreshStoreContract
+
+using Test
+using Nitro
+using Nitro.Auth
+
+export run_refresh_store_contract
+
+function run_refresh_store_contract(make_store)
+    rec(jti, fam, exp; sub = "7") = RefreshTokenRecord(jti, fam, sub, exp)
+
+    @testset "the store conforms" begin
+        store = make_store()
+        @test isempty(missing_refresh_store_methods(typeof(store)))
+    end
+
+    @testset "record: new_family decides absent or present-and-consumed" begin
+        store = make_store()
+        @test record_refresh_token!(store, rec("a1", "A", 1_000); new_family = true)
+        @test !record_refresh_token!(store, rec("a2", "A", 1_000); new_family = true)    # exists
+        @test !record_refresh_token!(store, rec("x1", "X", 1_000); new_family = false)   # absent
+        @test !record_refresh_token!(store, rec("a2", "A", 2_000); new_family = false)   # current set
+        # The refused calls wrote nothing: `a1` is still the current token.
+        @test consume_refresh_token!(store, "A", "a1"; at = 0) isa RefreshTokenRecord
+    end
+
+    @testset "consume: once, then reused; unknown; expired at the boundary" begin
+        store = make_store()
+        @test record_refresh_token!(store, rec("a1", "A", 1_000); new_family = true)
+        first = consume_refresh_token!(store, "A", "a1"; at = 500)
+        @test first isa RefreshTokenRecord
+        @test first.jti == "a1" && first.family == "A" && first.subject == "7" && first.expires_at == 1_000
+        @test consume_refresh_token!(store, "A", "a1"; at = 500).reason === :reused       # consumed
+        @test consume_refresh_token!(store, "A", "nope"; at = 500).reason === :reused     # never current
+        @test consume_refresh_token!(store, "Z", "a1"; at = 500).reason === :unknown
+        # A family never changes hands: a successor for another subject is refused, with no write.
+        @test !record_refresh_token!(store, rec("a2", "A", 2_000; sub = "8"); new_family = false)
+        @test record_refresh_token!(store, rec("a2", "A", 2_000); new_family = false)
+        @test consume_refresh_token!(store, "A", "a1"; at = 500).reason === :reused       # still caught
+        @test consume_refresh_token!(store, "A", "a2"; at = 2_000).reason === :expired    # boundary
+        @test consume_refresh_token!(store, "A", "a2"; at = 1_999) isa RefreshTokenRecord
+    end
+
+    @testset "lives_until: an old token stays a reuse past a shorter successor" begin
+        store = make_store()
+        @test record_refresh_token!(store, rec("b1", "B", 5_000); new_family = true)
+        @test consume_refresh_token!(store, "B", "b1"; at = 0) isa RefreshTokenRecord
+        @test record_refresh_token!(store, rec("b2", "B", 1_500); new_family = false)
+        prune_refresh_tokens!(store; at = 2_500)                  # b2 expired, b1 has not
+        @test consume_refresh_token!(store, "B", "b1"; at = 2_500).reason === :reused
+        prune_refresh_tokens!(store; at = 5_000)                  # now every token has
+        @test consume_refresh_token!(store, "B", "b1"; at = 0).reason === :unknown
+    end
+
+    @testset "revoke a family: idempotent, and nothing records into it" begin
+        store = make_store()
+        @test record_refresh_token!(store, rec("a1", "A", 1_000); new_family = true)
+        @test revoke_refresh_family!(store, "A") === nothing
+        @test revoke_refresh_family!(store, "A") === nothing
+        @test revoke_refresh_family!(store, "never-seen") === nothing
+        @test consume_refresh_token!(store, "A", "a1"; at = 0).reason === :unknown
+        @test !record_refresh_token!(store, rec("a2", "A", 1_000); new_family = false)
+    end
+
+    @testset "revoke a subject: counts its families, leaves others, then 0" begin
+        store = make_store()
+        for (i, fam) in enumerate(("S1", "S2", "S3"))
+            @test record_refresh_token!(store, rec("s$i", fam, 1_000); new_family = true)
+        end
+        @test record_refresh_token!(store, rec("o1", "O", 1_000; sub = "8"); new_family = true)
+        # One of them mid-rotation (consumed, not yet recorded): it goes too, and its record is refused.
+        @test consume_refresh_token!(store, "S2", "s2"; at = 0) isa RefreshTokenRecord
+        @test revoke_refresh_subject!(store, "7") == 3
+        @test revoke_refresh_subject!(store, "7") == 0
+        @test revoke_refresh_subject!(store, "never-signed-in") == 0
+        for (i, fam) in enumerate(("S1", "S2", "S3"))
+            @test consume_refresh_token!(store, fam, "s$i"; at = 0).reason === :unknown
+        end
+        @test !record_refresh_token!(store, rec("s2b", "S2", 1_000); new_family = false)
+        @test consume_refresh_token!(store, "O", "o1"; at = 0) isa RefreshTokenRecord
+    end
+
+    @testset "prune: drops a family at its lives_until, keeps a later one" begin
+        store = make_store()
+        @test record_refresh_token!(store, rec("p1", "P1", 1_000); new_family = true)
+        @test record_refresh_token!(store, rec("p2", "P2", 3_000); new_family = true)
+        @test prune_refresh_tokens!(store; at = 999) === nothing
+        @test consume_refresh_token!(store, "P1", "nope"; at = 0).reason === :reused      # still there
+        prune_refresh_tokens!(store; at = 1_000)                                           # inclusive
+        @test consume_refresh_token!(store, "P1", "p1"; at = 0).reason === :unknown
+        @test consume_refresh_token!(store, "P2", "p2"; at = 0) isa RefreshTokenRecord
+    end
+
+    @testset "the rotation round trip through the public functions" begin
+        store = make_store()
+        reason(f) = try; f(); nothing; catch e; e isa RefreshTokenError ? e.reason : rethrow(); end
+        secret = rpad("contract", Nitro.Auth.MIN_JWT_SECRET_BYTES, '.')
+        token = issue_refresh_token(store, "7"; secret, ttl = 600, max_age = 3_600)
+        first = decode_jwt(token, secret)
+        rotation = rotate_refresh_token(store, token; secret, ttl = 600)
+        next = decode_jwt(rotation.refresh_token, secret)
+        @test next["fam"] == first["fam"] && next["fam_exp"] == first["fam_exp"]
+        @test rotation.access_claims["sub"] == "7"
+        # The spent token is a reuse, which revokes the family, and the successor dies with it.
+        @test reason(() -> rotate_refresh_token(store, token; secret)) === :reused
+        @test reason(() -> rotate_refresh_token(store, rotation.refresh_token; secret)) === :unknown
+        # Sign-out, and sign-out everywhere.
+        again = issue_refresh_token(store, "7"; secret)
+        revoke_refresh_token(store, again; secret)
+        @test reason(() -> rotate_refresh_token(store, again; secret)) === :unknown
+        devices = [issue_refresh_token(store, "7"; secret) for _ in 1:2]
+        @test revoke_refresh_subject(store, "7") == 2
+        @test all(t -> reason(() -> rotate_refresh_token(store, t; secret)) === :unknown, devices)
+    end
+    return nothing
+end
+
+end

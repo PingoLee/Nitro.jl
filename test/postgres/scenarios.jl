@@ -17,6 +17,7 @@ include(joinpath(@__DIR__, "common.jl"))
 
 using Test
 using UUIDs
+using Nitro.Auth
 using Nitro.Workers: get_task_info, replace_task!, try_delete_task!, cleanup_tasks!,
     claim_next!, renew_leases!, requeue_expired!, LeaseRenewal, LeasePolicy
 
@@ -50,7 +51,7 @@ holder = pgconn()   # the concurrent transaction
 # forever. Polling here yields to the submitting task and proves the tail is on the server.
 const HOLDER_PID = scalar(holder, "SELECT pg_backend_pid()")
 
-function hold!(label::String, stmt::String, params = Any[])
+function hold!(label::String, stmt::String, params = Any[]; table::String = "nitro_task")
     sql(holder, "BEGIN")
     sql(holder, stmt, params)
     pending = LibPQ.async_execute(holder, """
@@ -58,7 +59,7 @@ function hold!(label::String, stmt::String, params = Any[])
         INSERT INTO nitro_race_probe (label, waiting)
             SELECT '$label', count(*) FROM pg_stat_activity
              WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
-               AND datname = current_database() AND query ILIKE '%nitro_task%';
+               AND datname = current_database() AND query ILIKE '%$table%';
         COMMIT""")
     sleeping() = scalar(admin, "SELECT wait_event FROM pg_stat_activity WHERE pid = \$1",
                         [HOLDER_PID]) == "PgSleep"
@@ -88,6 +89,7 @@ ago(p) = Dates.now(Dates.UTC) - p
 
 sql(admin, "DROP TABLE IF EXISTS nitro_task")
 sql(admin, "DROP TABLE IF EXISTS nitro_race_probe")
+sql(admin, "DROP TABLE IF EXISTS nitro_refresh_family")
 sql(admin, "CREATE TABLE nitro_race_probe (label text PRIMARY KEY, waiting integer NOT NULL)")
 
 store = nothing
@@ -524,6 +526,74 @@ end
         end
         foreach(close, log_ios)
         shutdown!(worker_runtime(app))
+    end
+end
+
+# ---------------------------------------------------------------------------------------------
+# The refresh-token store (#231). Its compare-and-swap is one guarded UPDATE whose WHERE carries
+# the family, the presented jti and the expiry; on PostgreSQL that WHERE must be re-checked after a
+# row-lock wait, or two rotations of one token could both pass it. The holder here plays the
+# rotation that got there first.
+@testset "refresh store: the compare-and-swap re-checks after a row-lock wait (#231)" begin
+    rstore = pg_refresh_store()
+    rows!() = sql(admin, "DELETE FROM nitro_refresh_family")
+    far = 10^10
+
+    @testset "a consume that waited on a concurrent consume reads :reused" begin
+        rows!()
+        @test record_refresh_token!(rstore, RefreshTokenRecord("j1", "F1", "7", far); new_family = true)
+        # The holder clears the current token exactly as a consume does, and keeps the row lock.
+        pending = hold!("refresh-consume-vs-consume",
+                        """UPDATE nitro_refresh_family SET current_jti = NULL
+                            WHERE family = \$1 AND current_jti = \$2""", ["F1", "j1"];
+                        table = "nitro_refresh_family")
+        t = @elapsed outcome = consume_refresh_token!(rstore, "F1", "j1"; at = 0)
+        fetch(pending)
+        @test waited("refresh-consume-vs-consume") >= 1
+        @test t >= HOLD_S / 2
+        @test outcome isa RefreshTokenMiss && outcome.reason === :reused
+    end
+
+    @testset "a record that waited on a revocation is refused" begin
+        rows!()
+        @test record_refresh_token!(rstore, RefreshTokenRecord("j1", "F2", "7", far); new_family = true)
+        @test consume_refresh_token!(rstore, "F2", "j1"; at = 0) isa RefreshTokenRecord
+        pending = hold!("refresh-record-vs-revoke",
+                        "DELETE FROM nitro_refresh_family WHERE family = \$1", ["F2"];
+                        table = "nitro_refresh_family")
+        recorded = record_refresh_token!(rstore, RefreshTokenRecord("j2", "F2", "7", far); new_family = false)
+        fetch(pending)
+        @test waited("refresh-record-vs-revoke") >= 1
+        @test recorded == false
+        @test consume_refresh_token!(rstore, "F2", "j2"; at = 0).reason === :unknown
+    end
+
+    @testset "parallel consumes of one token: exactly one record" begin
+        rows!()
+        @test record_refresh_token!(rstore, RefreshTokenRecord("j1", "F3", "7", far); new_family = true)
+        outcomes = fetch.([Threads.@spawn consume_refresh_token!(rstore, "F3", "j1"; at = 0) for _ in 1:8])
+        @test count(o -> o isa RefreshTokenRecord, outcomes) == 1
+        @test all(o -> o isa RefreshTokenRecord || o.reason === :reused, outcomes)
+    end
+
+    @testset "the rest of the contract on PostgreSQL" begin
+        rows!()
+        @test record_refresh_token!(rstore, RefreshTokenRecord("j1", "F4", "7", 1_000); new_family = true)
+        @test !record_refresh_token!(rstore, RefreshTokenRecord("j1", "F4", "7", 1_000); new_family = true)
+        @test consume_refresh_token!(rstore, "F4", "j1"; at = 0) isa RefreshTokenRecord
+        @test !record_refresh_token!(rstore, RefreshTokenRecord("j2", "F4", "8", 500); new_family = false)
+        @test record_refresh_token!(rstore, RefreshTokenRecord("j2", "F4", "7", 500); new_family = false)
+        # `lives_until` kept the later expiry through `GREATEST`.
+        @test scalar(admin, "SELECT lives_until FROM nitro_refresh_family WHERE family = 'F4'") == 1_000
+        @test consume_refresh_token!(rstore, "F4", "j2"; at = 500).reason === :expired
+        for i in 1:3
+            @test record_refresh_token!(rstore, RefreshTokenRecord("s$i", "S$i", "7", far); new_family = true)
+        end
+        @test revoke_refresh_subject!(rstore, "7") == 4
+        @test revoke_refresh_subject!(rstore, "7") == 0
+        @test record_refresh_token!(rstore, RefreshTokenRecord("p1", "P1", "8", 1_000); new_family = true)
+        prune_refresh_tokens!(rstore; at = 1_000)
+        @test consume_refresh_token!(rstore, "P1", "p1"; at = 0).reason === :unknown
     end
 end
 

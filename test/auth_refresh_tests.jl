@@ -731,3 +731,9 @@ end
     @test reason(() -> rotate_refresh_token(store, edge; secret)) === :expired
     @test consume_refresh_token!(store, fam2, jti2; at = ts()) isa RefreshTokenRecord
 end
+
+@testitem "refresh tokens: MemoryRefreshTokenStore passes the shared store contract (#231)" tags=[:auth, :core] setup=[NitroCommon, RefreshStoreContract] begin
+    using Test
+    using Nitro.Auth
+    run_refresh_store_contract(() -> MemoryRefreshTokenStore())
+end

@@ -44,6 +44,7 @@ const TEST_FILES = [
     "extensions/protobuf/protobuf_tests.jl",
     "extensions/crypto_tests.jl",
     "extensions/pormg_session_tests.jl",
+    "extensions/pormg_refresh_tests.jl",
     "extensions/pormg_worker_tests.jl",
     "extensions/pormg_worker_log_exposure_tests.jl",
     "extensions/pormg_env_tests.jl",
