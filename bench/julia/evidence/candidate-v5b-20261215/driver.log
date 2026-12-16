@@ -616,3 +616,40 @@ spawn_order: julia 1.15.0-DEV.1301 (d3955e7bfa* 2026-12-15 20:36 UTC), threads 8
 [2026-12-16 07:58:49] step report: exit 0 after 0 min
 [2026-12-16 07:58:49] cache check report: no cache file created or replaced
 [2026-12-16 07:58:49] driver done: every step finished
+[2026-12-16 08:42:55] driver start: steps [env tests repro repro_gh report], OUT /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215, SMOKE=0
+[2026-12-16 08:42:56] build control: /home/pingo03/app/julia-618-master/bin/julia-pin1215-control: 1.15.0-DEV.1301 d3955e7bfa
+[2026-12-16 08:42:56] build control2: /home/pingo03/app/julia-618-master/bin/julia-pin1215-control2: 1.15.0-DEV.1301 d3955e7bfa*
+[2026-12-16 08:42:56] build candidate: /home/pingo03/app/julia-618-master/bin/julia-v5b: 1.15.0-DEV.1303 bbcaaf2651
+[2026-12-16 08:42:56] step env: start
+[2026-12-16 08:42:57] environment.md written
+[2026-12-16 08:42:57] step env: exit 0 after 0 min
+[2026-12-16 08:42:57] cache check env: no cache file created or replaced
+[2026-12-16 08:42:57] step tests: start
+[2026-12-16 08:45:50] tests control: exit 0 after 172 s; SUCCESS
+[2026-12-16 08:48:43] tests candidate: exit 0 after 173 s; SUCCESS
+[2026-12-16 08:48:43] step tests: exit 0 after 5 min
+[2026-12-16 08:48:43] cache check tests: no cache file created or replaced
+[2026-12-16 08:48:43] step repro: start
+[08:48:43] quiet gate for 618ce-repro: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[08:50:03] gate passed after 80s (load1 0.43); running: bench/julia/candidate_evidence.sh --run repro_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/repro/repro.tsv 3 8,1|starved.jl|plain 8,1|starved.jl|fair 8,1|fib_fine.jl| 2|pfib.jl|none 2|pfib.jl|root 2|pfib.jl|all
+[08:54:10] sampler summary for 618ce-repro (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-repro-20261216-084843.tsv):
+  samples 45 every 5s; load1 min 0.43 median 4.57 max 6.12
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 7  [node peak 12.9%]  [fctsched peak 6.5%]
+  block exit status 0
+[2026-12-16 08:54:10] step repro: exit 0 after 5 min
+[2026-12-16 08:54:10] cache check repro: no cache file created or replaced
+[2026-12-16 08:54:10] step repro_gh: start
+[08:54:10] quiet gate for 618ce-repro_gh: load1 < 0.5 and no julia/oha/go-server (at most 1800s)
+[08:56:30] gate passed after 140s (load1 0.45); running: bench/julia/candidate_evidence.sh --run repro_block /home/pingo03/app/julia-618-master/results/v5b-confirm-20261215/raw/repro_gh/repro.tsv 3 8,0|spawn_path.jl|plain 50 8,0|spawn_path.jl|fair 50 8,0|spawn_path.jl|plain 500 8,0|spawn_path.jl|fair 500 8,1|armed.jl|unarmed 8,1|armed.jl|armed
+[09:01:39] sampler summary for 618ce-repro_gh (/home/pingo03/app/Nitro.jl/bench/results/quiet-618ce-repro_gh-20261216-085410.tsv):
+  samples 56 every 5s; load1 min 0.45 median 5.24 max 7.04
+  samples with a foreign julia/oha/go-server: 0
+  samples with an outside process above 5% CPU: 9  [node peak 71.0%]  [claude peak 6.5%]
+  block exit status 0
+[2026-12-16 09:01:40] step repro_gh: exit 0 after 7 min
+[2026-12-16 09:01:40] cache check repro_gh: no cache file created or replaced
+[2026-12-16 09:01:40] step report: start
+[2026-12-16 09:01:42] step report: exit 0 after 0 min
+[2026-12-16 09:01:42] cache check report: no cache file created or replaced
+[2026-12-16 09:01:42] driver done: every step finished

@@ -1,0 +1,37 @@
+round	build	file	args	layout	exit	line
+1	control	spawn_path.jl	plain 50	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: threads=8,0 mode=plain clients=50 rps=3868465
+1	candidate	spawn_path.jl	plain 50	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=plain clients=50 rps=3844285
+1	control	spawn_path.jl	fair 50	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+1	candidate	spawn_path.jl	fair 50	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=fair clients=50 rps=3106703
+1	control	spawn_path.jl	plain 500	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: threads=8,0 mode=plain clients=500 rps=3845451
+1	candidate	spawn_path.jl	plain 500	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=plain clients=500 rps=3899461
+1	control	spawn_path.jl	fair 500	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+1	candidate	spawn_path.jl	fair 500	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=fair clients=500 rps=3098114
+1	control	armed.jl	unarmed	8,1	0	armed 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 mode=unarmed median_s=0.8184 min_s=0.7896
+1	candidate	armed.jl	unarmed	8,1	0	armed 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=unarmed median_s=0.7954 min_s=0.774
+1	control	armed.jl	armed	8,1	0	armed 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+1	candidate	armed.jl	armed	8,1	0	armed 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=armed median_s=0.8208 min_s=0.8107
+2	candidate	spawn_path.jl	plain 50	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=plain clients=50 rps=3876190
+2	control	spawn_path.jl	plain 50	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: threads=8,0 mode=plain clients=50 rps=3869902
+2	candidate	spawn_path.jl	fair 50	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=fair clients=50 rps=3078420
+2	control	spawn_path.jl	fair 50	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+2	candidate	spawn_path.jl	plain 500	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=plain clients=500 rps=3903999
+2	control	spawn_path.jl	plain 500	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: threads=8,0 mode=plain clients=500 rps=3859095
+2	candidate	spawn_path.jl	fair 500	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=fair clients=500 rps=3078694
+2	control	spawn_path.jl	fair 500	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+2	candidate	armed.jl	unarmed	8,1	0	armed 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=unarmed median_s=0.7961 min_s=0.7655
+2	control	armed.jl	unarmed	8,1	0	armed 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 mode=unarmed median_s=0.813 min_s=0.7985
+2	candidate	armed.jl	armed	8,1	0	armed 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=armed median_s=0.8339 min_s=0.8181
+2	control	armed.jl	armed	8,1	0	armed 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	control	spawn_path.jl	plain 50	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: threads=8,0 mode=plain clients=50 rps=3864741
+3	candidate	spawn_path.jl	plain 50	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=plain clients=50 rps=3866574
+3	control	spawn_path.jl	fair 50	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	candidate	spawn_path.jl	fair 50	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=fair clients=50 rps=3066295
+3	control	spawn_path.jl	plain 500	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: threads=8,0 mode=plain clients=500 rps=3848165
+3	candidate	spawn_path.jl	plain 500	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=plain clients=500 rps=3855561
+3	control	spawn_path.jl	fair 500	8,0	0	spawn_path 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	candidate	spawn_path.jl	fair 500	8,0	0	spawn_path 1.15.0-DEV.1303 bbcaaf2651: threads=8,0 mode=fair clients=500 rps=3109465
+3	control	armed.jl	unarmed	8,1	0	armed 1.15.0-DEV.1301 d3955e7bfa: threads=8,1 mode=unarmed median_s=0.8156 min_s=0.8021
+3	candidate	armed.jl	unarmed	8,1	0	armed 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=unarmed median_s=0.7939 min_s=0.7831
+3	control	armed.jl	armed	8,1	0	armed 1.15.0-DEV.1301 d3955e7bfa: fair= not supported by this build
+3	candidate	armed.jl	armed	8,1	0	armed 1.15.0-DEV.1303 bbcaaf2651: threads=8,1 mode=armed median_s=0.8311 min_s=0.8055

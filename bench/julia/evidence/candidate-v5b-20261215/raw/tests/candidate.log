@@ -1,0 +1,99 @@
+Precompiling project...
+   0.1 s  ✓ UUIDs
+   0.1 s  ✓ p7zip_jll
+   0.2 s  ✓ dSFMT_jll
+   0.1 s  ✓ PCRE2_jll
+   0.2 s  ✓ Statistics
+   0.2 s  ✓ Base64
+   0.1 s  ✓ Unicode
+   0.1 s  ✓ OpenSSL_jll
+   0.1 s  ✓ Zlib_jll
+   0.1 s  ✓ nghttp2_jll
+   0.2 s  ✓ Zstd_jll
+   0.1 s  ✓ MozillaCACerts_jll
+   0.2 s  ✓ NetworkOptions
+   0.2 s  ✓ Printf
+   0.1 s  ✓ LibSSH2_jll
+   0.1 s  ✓ libpicosat_jll
+   0.1 s  ✓ Logging
+   0.3 s  ✓ ArgTools
+   0.1 s  ✓ LibGit2_jll
+   0.3 s  ✓ Serialization
+   0.2 s  ✓ LibCURL_jll
+   0.2 s  ✓ SuiteSparse_jll
+   0.2 s  ✓ Tar
+   0.2 s  ✓ Mmap
+   0.2 s  ✓ LibCURL
+   0.2 s  ✓ libLLVM_jll
+   0.2 s  ✓ DelimitedFiles
+   0.2 s  ✓ LLD_jll
+   0.9 s  ✓ LibGit2
+   0.2 s  ✓ GMP_jll
+   0.1 s  ✓ CRC32c
+   0.1 s  ✓ Future
+   0.1 s  ✓ MPFR_jll
+   0.2 s  ✓ LibUnwind_jll
+   0.1 s  ✓ LLVMLibUnwind_jll
+   0.1 s  ✓ LibUV_jll
+   1.6 s  ✓ Dates
+   2.1 s  ✓ Downloads
+   1.6 s  ✓ TOML
+   3.7 s  ✓ Distributed
+   0.2 s  ✓ SharedArrays
+   5.3 s  ✓ StyledStrings
+   0.8 s  ✓ JuliaSyntaxHighlighting
+   2.3 s  ✓ Profile
+   2.6 s  ✓ Markdown
+   0.6 s  ✓ InteractiveUtils
+   2.8 s  ✓ Test
+  25.7 s  ✓ SparseArrays
+    SuiteSparse Being precompiled by another process (pid: 1836786, pidfile: /tmp/jl_0QTcXG/compiled/v1.15/SuiteSparse/X9Gex_sLqRx.ji.pidfile)
+   3.1 s  ✓ SuiteSparse
+   7.2 s  ✓ Statistics → SparseArraysExt
+  26.0 s  ✓ REPL
+  42.2 s  ✓ Pkg
+   0.4 s  ✓ LazyArtifacts
+   1.8 s  ✓ Pkg → REPLExt
+  53 dependencies successfully precompiled in 53 seconds
+Running parallel tests with:
+  gethostname() = pingo03
+  BUILDKITE_AGENT_NAME = (not set)
+  getpid() = 1835892
+  nworkers() = 6
+  nthreads(:interactive) = 1
+  nthreads(:default) = 1
+  Sys.CPU_THREADS = 6
+  Sys.total_memory() = 15.487 GiB
+  Sys.free_memory() = 12.725 GiB
+  diskstat().total = 786.880 GiB
+  diskstat().available = 372.200 GiB
+  diskstat(tempdir()).total = 786.880 GiB
+  diskstat(tempdir()).available = 372.200 GiB
+  Sys.uptime() = 486321.19 (135.1 hours)
+
+Test           (Worker) | Time (s) | GC (s) | GC % | Alloc (MB) | RSS (MB)
+threads             (2) |        started at 2026-12-16T08:46:50.906
+threadpool_use      (7) |        started at 2026-12-16T08:46:50.973
+channel_threadpool  (6) |        started at 2026-12-16T08:46:50.991
+channels            (5) |        started at 2026-12-16T08:46:50.991
+core                (3) |        started at 2026-12-16T08:46:50.992
+cancellation        (4) |        started at 2026-12-16T08:46:50.992
+channel_threadpool  (6) |     0.22 |   0.00 |  0.0 |      25.56 |   402.79
+threadpool_use      (7) |     0.35 |   0.02 |  5.5 |      19.08 |   402.79
+threadpool_latency  (6) |        started at 2026-12-16T08:46:51.551
+threadpool_latency  (6) |     1.55 |   0.00 |  0.0 |       4.44 |   404.94
+channels            (5) |    15.99 |   0.66 |  4.2 |     544.10 |   594.88
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 1,0 passed
+ cancellation    (4): ┌ Warning: BLAS cancellation tests need a second default-pool thread; skipping
+ cancellation    (4): └ @ Main.Test81Main_cancellation ~/app/julia-618-master/v5b/usr/share/julia/test/cancellation.jl:2178
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 1,1 passed
+core                (3) |    48.24 |   5.83 | 12.1 |   13440.83 |  2333.20
+cancellation        (4) |    51.31 |   0.94 |  1.8 |    1148.61 |   666.45
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 2,0 passed
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 2,1 passed
+ threads         (2): threads_exec.jl with JULIA_NUM_THREADS == 4,0 passed
+threads             (2) |   110.84 |   0.15 |  0.1 |     510.51 |   456.45
+
+Test Summary: |    Pass  Broken    Total     Time
+  Overall     | 7357283      12  7357295  1m54.9s
+    SUCCESS

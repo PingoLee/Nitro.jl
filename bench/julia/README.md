@@ -902,7 +902,7 @@ They are `git format-patch -2` of the branch, so `git am` on `d3955e7bfa` gives 
 
 ### The evidence of v5b: a confirmation round on the new base
 
-`evidence/candidate-v5b-20261215/`, from `candidate_evidence.sh` with two fresh builds of `d3955e7bfa` as master and its second build. It is a shorter round than v5's: the steps `tests`, `repro` and `repro_gh` were left out, there is no bypass build, and `floorh0` ran the next morning (2026-12-16) into the same directory. So `results.md`'s row i and its reproducer section are empty, and row e names no bypass. Every criterion that was measured passes.
+`evidence/candidate-v5b-20261215/`, from `candidate_evidence.sh` with two fresh builds of `d3955e7bfa` as master and its second build. It was run in three parts into the same directory: the main cells on the night of 2026-12-15, and on the next morning (2026-12-16) `floorh0`, then `env`, `tests`, `repro` and `repro_gh`. Every step of v5's round is there except `floorh0`'s bypass column: there is no bypass build on this base, so row e names none. Every criterion passes. Row i reads the same counts on master and on v5b (7,357,283 passed, 12 broken, SUCCESS).
 
 v5's round (2026-11-27) and this one sit on different bases, each against its own rounds of master, so the columns below are two runs, not one build measured against the other.
 
@@ -927,6 +927,6 @@ v5's round (2026-11-27) and this one sit on different bases, each against its ow
 - **The description's reproducer** (`mwe.jl`, 8,1): master p99 3156 ms with a least-served client at 1 task; v5b with `fair=true` p99 162.1 ms, least-served 59.
 - No sample of any block had a foreign julia, oha or go-server process, and no cache file was created or replaced.
 
-**`environment.md` has no `versioninfo()` block.** On this master `versioninfo` is not defined in `Main` under `-e`, so the harness's line printed an `UndefVarError` for each build; the commit, the depot and `Make.user` are there, and the version (`1.15.0-DEV.1301` for master, `.1303` for v5b) is in `driver.log`. `candidate_evidence.sh` now loads `InteractiveUtils` first.
+**`environment.md` is the morning's, not the night's.** On this master `versioninfo` is not defined in `Main` under `-e`, so the first `env` step printed an `UndefVarError` in place of each build's block. `candidate_evidence.sh` now loads `InteractiveUtils` first, and `env` was run again on 2026-12-16 at 08:42 with the other missing steps. So the file's date, load and memory lines are that morning's, about nine hours after the main cells started (2026-12-15 23:41, in `driver.log`); the machine, the kernel, the pinning and the three builds are the same.
 
 **Builds and trees** under `~/app/julia-618-master/`: `v5b` (`1.15.0-DEV.1303 bbcaaf2651`) with its wrapper `bin/julia-v5b` and depot `depot-v5b`; `pin1215-control` and `pin1215-control2` (`d3955e7bfa`, the second with an untracked marker file, so it reports `d3955e7bfa*`). The local branches are `nitro-618-fair-candidate-v5b` and `…-v5b-prerebase`, the tip before the rebase with the first two edits only. v5a's branch, tree and build are as they were.
