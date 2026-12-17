@@ -52,7 +52,8 @@ lives in the code comment it names, and that comment is canonical.
   `_h1_request!`): the head deadline and the head, the request slot, the body deadline and the
   body, and the refusals answered there before the middleware chain (`_h1_write_error!`,
   `_h1_reject_oversized!`, `_h1_reject_over_capacity!`), each followed by a lingering close
-  (#1027). After the request task returns, it clears the deadlines and, when
+  (#1027). After the request task returns, it clears any exact deadline still armed (`read_timeout`,
+  `write_timeout`; the head and idle ones are the sweeper's field, #1068) and, when
   the connection closes, lingers. Add nothing else to it. Those steps mostly wait on the socket,
   which frees the thread; parsing the head and decoding a chunked body are the only computing
   there, and both are linear in the bytes received.
@@ -135,7 +136,7 @@ lives in the code comment it names, and that comment is canonical.
   under the lock its waker takes: `_cancel_revision_wait` (`ext/NitroReviseExt.jl`).
 - **Stopping is cooperative.** The stopper sets a flag or token and the task checks it. One
   generic pair serves both kinds of task: `cancel_requested`/`cancel_reason` on a Workers
-  `TaskInfo`, and on an `HTTP.Request` (#466), where it reads `:client_disconnected` or
+  `TaskInfo`, and on a `Request` (#466), where it reads `:client_disconnected` or
   `:shutdown`.
   - **Request side:** `terminate` sets a per-run flag before its hooks; each pipeline captures
     its run's flag in `RequestScope`. A disconnect is a lazy, throttled, non-blocking
