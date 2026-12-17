@@ -399,9 +399,10 @@ end
     # value an application keeps under the old key's name (`extensions(req)[:ip]`, the place of
     # HTTP.jl's `req.context` since #1049 step 5b) is not read by Nitro.
     RS = T.RequestState
-    @test fieldtype(RS, :session) === Union{Nothing, Dict{String,Any}}
+    # `session` and `peer_ip` live in the cold half since #1069, `ip` in the state itself.
+    @test fieldtype(T.RequestStateCold, :session) === Union{Nothing, Dict{String,Any}}
     @test fieldtype(RS, :ip) === Union{Nothing, IPv4, IPv6}
-    @test fieldtype(RS, :peer_ip) === Union{Nothing, IPv4, IPv6}
+    @test fieldtype(T.RequestStateCold, :peer_ip) === Union{Nothing, IPv4, IPv6}
     bad = Request("GET", "/")
     # Refused at the write, by `convert`, and the error names the types, never the value (#1001).
     for write! in (() -> (T._state(bad).ip = "s3cret-424242"),
