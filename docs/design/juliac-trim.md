@@ -145,7 +145,7 @@ trim mistake**, and that includes a `Symbol`. Type the value, then `print` it.
 
 ## 3. Remaining
 
-**The pin, on Julia 1.13: the minimal app 6, the probe 15.** Rebuilt 2026-11-07 from `main` at
+**The pin, on Julia 1.13: the minimal app 4, the probe 11.** Rebuilt 2026-11-07 from `main` at
 `cccd14be` with Julia 1.13.2, JuliaC 0.3.12, `--trim=unsafe-warn` and `JULIA_CPU_TARGET=native`
 (§1). The probe answers every request as expected, and the app serves `/plaintext` and `/missing`.
 #867 set both numbers (§3.15). #880, #884, #886 and #889 merged after it without moving either.
@@ -168,18 +168,25 @@ unchanged and the trimmed app answering the same four requests as above. #1049 s
 own `Request`, `Response` and `Headers`, a closed body `Union`, one request type per route export)
 moved neither, rebuilt 2026-12-16 with Julia 1.13.5 and JuliaC 0.3.12: app 6, probe 15, the
 probe answering every probe as expected and the app serving `/plaintext`, `/missing` and a keep-alive
-pair.
+pair. #1073 took the request scope off its `ScopedValue` (the pipeline's `RequestScope` is a field of
+the request's state now), which removed every row of the seed's `@with` at `src/core/pipeline.jl`:
+2 in the app and 4 in the probe, which reaches the seed from two entries. It added none. Rebuilt
+2026-12-17 with Julia 1.13.5 and JuliaC 0.3.12 against `main` at `d188dd43` built the same way
+(app 6, probe 15): app **4**, the rows at `lifecycle.jl`'s `@with IN_LIFECYCLE_HOOK`, the lifecycle
+hooks' own `ScopedValue`, which `main` has too; probe **11**. The probe's 25 answers are
+byte-for-byte `main`'s, and the app serves `/plaintext`, `/missing` and a keep-alive pair.
 A change that moves either total updates this paragraph in the same PR. The weekly `Trim count`
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured
 locally and outside CI, the app reads 0 and the probe 11 (§3.15).
-<!-- pinned: app=6 probe=15 -->
+<!-- pinned: app=4 probe=11 -->
 
 How the count got here:
 - **The minimal app:** 40 on Julia 1.12.7. On 1.13: 96, then 87 after §3.6, 59 after the start-up
   walls, 27 after §3.7, 11 after §3.8, 4 on HTTP 2.13 (§3.9), 8 after #840 (§3.13), and 6 without
-  OpenSSL.jl (§3.15).
-- **The probe:** 22 after §3.11, 18 after #851, and 15 without OpenSSL.jl (§3.15).
+  OpenSSL.jl (§3.15), and 4 with the request scope on the request (#1073).
+- **The probe:** 22 after §3.11, 18 after #851, 15 without OpenSSL.jl (§3.15), and 11 with the
+  request scope on the request (#1073).
 - **Julia 1.14, app and probe:** 5 and 20 (§3.12), then 3 and 18 (§3.13). On 1.14 alpha2: 2 and
   18, then 2 and 14 with no row in `src/` (§3.14), then 0 and 11 (§3.15).
 
