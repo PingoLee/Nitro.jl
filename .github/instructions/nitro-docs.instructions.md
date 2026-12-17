@@ -119,7 +119,7 @@ Always use `Res` module functions in examples, so status and content type are ex
 
 ## 7. Handler Signatures
 
-Always type the `req` parameter as `HTTP.Request` and path parameters with their concrete type.
+Always type the `req` parameter as `Request` (Nitro's own type since #1049 step 5b; a handler typed `HTTP.Request` is refused at registration) and path parameters with their concrete type.
 
 ## 8. `serve()` and Entry-Point
 
