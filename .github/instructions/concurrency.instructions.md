@@ -33,7 +33,9 @@ lives in the code comment it names, and that comment is canonical.
   or idle deadline: it claims each by the drain's compare-and-swap and sets an already-passed
   socket deadline, so the connection's own loop answers the `408` or closes. The deadline is
   zeroed once a head is read, so it never touches a request in progress. It reads no socket,
-  holds no request, runs no user code, and parks on an `Event` between ticks (§3). `read_timeout` and `write_timeout` stay Reseau's
+  holds no request and runs no user code. Between ticks it parks on a plain repeating `Timer`,
+  never a `Timer(cb)`, whose callback task would park on the same thread. A Ctrl-C that lands in
+  it stops the server, as one landing in the accept task does. `read_timeout` and `write_timeout` stay Reseau's
   exact deadlines and are not its.
 - **With no interactive thread (`-t N,0`) the connection tasks run on `:default`**, spread over
   every thread. The spawn is still a win there: skipping it measured 4–9% slower (#492), so keep

@@ -57,10 +57,10 @@ mutable struct H1Server{P} <: Types.AbstractH1Server
     const in_flight::Threads.Atomic{Int64}
     const upgraded::Threads.Atomic{Int64}
     @atomic closing::Bool
-    # The sweeper (#1068): its task, assigned only when it runs (`_h1_swept`), and the `Event` it
-    # parks on between ticks, which its `Timer` and the stop path (`_h1_stop_sweeper!`) notify.
+    # The sweeper (#1068): its task, assigned only when it runs (`_h1_swept`), and the repeating
+    # `Timer` it parks on between ticks, which the stop path (`_h1_stop_sweeper!`) closes.
     const sweep_task::Base.RefValue{Task}
-    const sweep_wake::Base.Event
+    const sweep_timer::Union{Nothing, Timer}
 end
 
 # The port and the state only: the pipeline captures the app's secrets (the rule `App`'s `show`
@@ -131,40 +131,35 @@ end
 # `_H1_SWEEP_S` and closes each connection past its deadline (`_h1_sweep!`). It holds no request
 # and runs no user code: one pass over the open connections a second, under the server's lock.
 #
-# It parks on `H1Server.sweep_wake`, which a one-shot `Timer` per tick notifies, and which the stop
-# path notifies too (concurrency §3): `terminate` ends it at once, and a `Timer` closed at process
-# exit ends only the `Timer`'s callback task, never this one (#772). A failed tick costs that tick:
-# the first failure is logged, later ones are not, and the next tick runs.
+# It parks on one plain repeating `Timer` (`H1Server.sweep_timer`), which the stop path closes:
+# `terminate` ends it at once, and the `EOFError` a closed `Timer` raises in `wait` ends it quietly,
+# at process exit too, where nothing is under `errormonitor` to print it (#772). Not a `Timer(cb)`
+# waking an `Event`, as a janitor parks (concurrency §3): that callback's task would park on the
+# same thread once a second as well, and a Ctrl-C landing there is lost (the heartbeat parks on a
+# plain `Timer` too). A failed tick costs that tick: the first failure is logged, later ones are
+# not, and the next tick runs.
 #
-# An interrupt is rethrown out of the task, as the accept and connection tasks rethrow theirs, and
-# unlike a janitor, which ends quietly (`_janitor_loop`, #369). This task parks on thread 1 once a
-# second (the interactive thread at `N,1`, a default one at `N,0`), so it is often the task a REPL
-# Ctrl-C lands in. In a REPL, a task that ends with an interrupt hands it to the task running
-# `serve` (`task_done_hook`, #426), so one press stops the server; a task that swallowed it would
-# eat the press, and the server would run on (the #426 REPL test caught that).
+# **A Ctrl-C that lands here stops the server.** This task parks on thread 1 once a second (the
+# interactive thread at `N,1`, a default one at `N,0`), and an interrupt is thrown into the task
+# that parked there last (#369), so it is often this one. Swallowing it, as a janitor does, ate
+# the press, and the server ran on; rethrowing it reached `serve` only in a REPL, whose
+# `task_done_hook` hands it on (#426), and was lost in a headless process (#372's item caught
+# both). So it does what a failed accept loop does (`H1AcceptTask`): mark the server closing and
+# close the listener. The accept loop then ends, the blocking `serve`'s `wait` returns, and its
+# `finally` runs the shutdown, as for a press that landed in `serve` itself.
 const _H1_SWEEP_S = 1.0
 
 struct H1SweepTask{P} <: Function
     server::H1Server{P}
 end
 
-# The tick's `Timer` callback: a named callable, so a trimmed image compiles it.
-struct _H1SweepTick <: Function
-    wake::Base.Event
-end
-(t::_H1SweepTick)(::Timer) = (notify(t.wake); nothing)
-
 function (t::H1SweepTask)()
     s = t.server
+    timer = s.sweep_timer::Timer
     logged = false
     try
-        while !(@atomic s.closing)
-            timer = Timer(_H1SweepTick(s.sweep_wake), _H1_SWEEP_S)
-            try
-                wait(s.sweep_wake)
-            finally
-                close(timer)
-            end
+        while true
+            wait(timer)   # an `EOFError` once the stop path closes it
             (@atomic s.closing) && break
             try
                 _h1_sweep!(s, Int64(time_ns()))
@@ -175,9 +170,22 @@ function (t::H1SweepTask)()
             end
         end
     catch err
-        err isa InterruptException && rethrow()
-        _h1_task_failed("sweeper", err)
+        if err isa InterruptException
+            _h1_sweep_interrupted!(s)
+        elseif !(err isa EOFError)
+            _h1_task_failed("sweeper", err)
+        end
+    finally
+        close(timer)
     end
+    return nothing
+end
+
+# A Ctrl-C landed in the sweeper (above): stop accepting, as a failed accept loop does, so the task
+# blocked in `serve` sees its server end and runs the shutdown.
+@noinline function _h1_sweep_interrupted!(s::H1Server)::Nothing
+    @atomic s.closing = true
+    _h1_close_listener!(s)
     return nothing
 end
 
@@ -244,17 +252,12 @@ function _h1_sweep!(s::H1Server, now_ns::Int64)::Int
 end
 
 # Stop the sweeper and wait for it: its tick is one pass over the connections, so the wait is short.
-# The callers have set `closing` first. A no-op when it never ran, or already stopped. A sweeper
-# that ended with an interrupt has handed it on already (above): its `TaskFailedException` is
-# not this stop's to raise.
+# The callers have set `closing` first. A no-op when it never ran, or already stopped. The task
+# catches everything it raises (above), so the wait does not throw.
 function _h1_stop_sweeper!(s::H1Server)::Nothing
     isassigned(s.sweep_task) || return nothing
-    notify(s.sweep_wake)
-    try
-        wait(s.sweep_task[])
-    catch err
-        err isa TaskFailedException || rethrow()
-    end
+    close(s.sweep_timer::Timer)
+    wait(s.sweep_task[])
     return nothing
 end
 
@@ -333,11 +336,12 @@ function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reusea
     bound = _H1_TCP.addr(listener)
     actual = bound isa _H1_TCP.SocketAddrV4 ? Int(bound.port) :
              bound isa _H1_TCP.SocketAddrV6 ? Int(bound.port) : port
+    swept = _h1_swept(opts.timeouts)
     server = H1Server{P}(listener, pipeline, opts, actual, Set{H1Conn}(), ReentrantLock(), Ref{Task}(),
                          Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0), false, Ref{Task}(),
-                         Base.Event(true))
+                         swept ? Timer(_H1_SWEEP_S; interval = _H1_SWEEP_S) : nothing)
     server.accept_task[] = _h1_spawn(H1AcceptTask{P}(server), :interactive)
-    _h1_swept(opts.timeouts) && (server.sweep_task[] = _h1_spawn(H1SweepTask{P}(server), :interactive))
+    swept && (server.sweep_task[] = _h1_spawn(H1SweepTask{P}(server), :interactive))
     return server
 end
 
@@ -896,8 +900,8 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(AppContext._force_close, (H1Server{P},))
     # The sweeper (#1068): its task, a tick, and its stop.
     ok &= precompile(Tuple{H1SweepTask{P}})
-    ok &= precompile(Tuple{_H1SweepTick, Timer})
     ok &= precompile(_h1_sweep!, (H1Server{P}, Int64))
+    ok &= precompile(_h1_sweep_interrupted!, (H1Server{P},))
     ok &= precompile(_h1_stop_sweeper!, (H1Server{P},))
     return ok
 end

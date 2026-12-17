@@ -1291,4 +1291,24 @@ end
     NC.AppContext._force_close(s)
     @test istaskdone(s.sweep_task[]) && !istaskfailed(s.sweep_task[])
 end
+@testset "a Ctrl-C that lands in the sweeper stops the server, as one in the accept task does" begin
+    # Thrown the way Julia delivers an interrupt to a parked task. The sweeper parks on its `Timer`
+    # for a second between microsecond ticks: wait until it is in that `Timer`'s wait queue. Not
+    # merely `task.queue !== nothing`: a task spawned and not yet started sits in the scheduler's
+    # queue too, and an exception thrown there fails it before its body runs (seen at -O0, 1 thread).
+    wait_for(f; limit = 10.0) = timedwait(f, limit; pollint = 0.01) === :ok
+    s = NC._listen_h1(pipeline, "127.0.0.1", 0)
+    try
+        task = s.sweep_task[]
+        @test wait_for(() -> istaskstarted(task) && task.queue === s.sweep_timer.cond.waitq)
+        schedule(task, InterruptException(); error = true)
+        @test wait_for(() -> istaskdone(task))
+        @test !istaskfailed(task)
+        @test !isopen(s)
+        @test wait_for(() -> istaskdone(s.accept_task[]))
+        @test !istaskfailed(s.accept_task[])
+    finally
+        stop_h1(s)
+    end
+end
 end

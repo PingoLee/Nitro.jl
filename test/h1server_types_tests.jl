@@ -141,9 +141,10 @@ end
 @test isempty(dynamic_calls(NC._h1_accept_loop, (S,)))
 @test isempty(dynamic_calls(NC._h1_reject_oversized!, (C, U.HTTP1Head, O, Bool)))
 @test isempty(kwcalls(NC._h1_conn_loop, (S, C)))
-# The timeout sweeper (#1068): its task and its tick's `Timer` callback are `Function`s, so a trimmed
-# image compiles what they call, and its tick and its stop make no dynamic call.
-@test NC.H1SweepTask{P} <: Function && NC._H1SweepTick <: Function
+# The timeout sweeper (#1068): its task is a `Function`, so a trimmed image compiles what it calls,
+# and its tick, its stop and its answer to a Ctrl-C make no dynamic call.
+@test NC.H1SweepTask{P} <: Function
+@test isempty(dynamic_calls(NC._h1_sweep_interrupted!, (S,)))
 @test compiled(NC._h1_sweep!, (S, Int64))
 @test isempty(dynamic_calls(NC._h1_sweep!, (S, Int64)))
 @test isempty(dynamic_calls(NC._h1_stop_sweeper!, (S,)))
