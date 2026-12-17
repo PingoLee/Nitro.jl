@@ -141,6 +141,24 @@ end
 @test isempty(dynamic_calls(NC._h1_accept_loop, (S,)))
 @test isempty(dynamic_calls(NC._h1_reject_oversized!, (C, U.HTTP1Head, O, Bool)))
 @test isempty(kwcalls(NC._h1_conn_loop, (S, C)))
+# The timeout sweeper (#1068): its task is a `Function`, so a trimmed image compiles what it calls,
+# and its tick, its stop and its answer to a Ctrl-C make no dynamic call.
+@test NC.H1SweepTask{P} <: Function
+@test isempty(dynamic_calls(NC._h1_sweep_interrupted!, (S,)))
+@test compiled(NC._h1_sweep!, (S, Int64))
+@test isempty(dynamic_calls(NC._h1_sweep!, (S, Int64)))
+@test isempty(dynamic_calls(NC._h1_stop_sweeper!, (S,)))
+# The task's body, read off its call signature: no instance is needed, and no socket opened.
+sweep_body = code_typed(Tuple{NC.H1SweepTask{P}}; optimize = true)
+@test length(sweep_body) == 1
+sweep_dynamic = String[]
+for (ci, _) in sweep_body, st in ci.code
+    st isa Expr && st.head === :call || continue
+    g = st.args[1]
+    callee = g isa GlobalRef ? getglobal(g.mod, g.name) : g isa QuoteNode ? g.value : g
+    callee isa Core.Builtin || push!(sweep_dynamic, sprint(show, st))
+end
+@test sweep_dynamic == String[]
 # The entry a trimmed executable calls (bench/juliac/app_spike.jl): reading the bound port off the
 # abstract `SocketAddr` was a row of the verifier's.
 @test isempty(dynamic_calls(NC._h1_start, (P, String, Int, O, Bool, Int)))

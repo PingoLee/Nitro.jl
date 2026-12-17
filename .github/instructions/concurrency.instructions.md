@@ -27,6 +27,16 @@ lives in the code comment it names, and that comment is canonical.
   Until #1021 step 9 the server was HTTP.jl's, which placed its tasks the same way, and the
   spawn was `parallel_stream_handler`'s `Threads.@spawn`; the loop kept both. Placement is
   stated in `src/core/h1server.jl`'s header comment and at `_h1_run_request!`.
+- **The server's third task on `:interactive` is its timeout sweeper (`H1SweepTask`, #1068)**, one
+  per server, started only when `read_header_timeout` or `idle_timeout` is set (the default). Once
+  a second it walks the open connections under the server's lock, and closes those past their head
+  or idle deadline: it claims each by the drain's compare-and-swap and sets an already-passed
+  socket deadline, so the connection's own loop answers the `408` or closes. The deadline is
+  zeroed once a head is read, so it never touches a request in progress. It reads no socket,
+  holds no request and runs no user code. Between ticks it parks on a plain repeating `Timer`,
+  never a `Timer(cb)`, whose callback task would park on the same thread. A Ctrl-C that lands in
+  it stops the server, as one landing in the accept task does. `read_timeout` and `write_timeout` stay Reseau's
+  exact deadlines and are not its.
 - **With no interactive thread (`-t N,0`) the connection tasks run on `:default`**, spread over
   every thread. The spawn is still a win there: skipping it measured 4–9% slower (#492), so keep
   it in every layout. It is unconditional, and `serve` has no keyword to skip it (#525): do not

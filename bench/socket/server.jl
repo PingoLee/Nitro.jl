@@ -31,6 +31,8 @@
 #                       HTTP.jl's own). The kernel caps it at net.core.somaxconn (#618, the accept
 #                       queue at the connect burst). The Nitro modes keep `serve()`'s.
 #   ACCESS_LOG=0|1      Nitro only: `serve(access_log = …)`. Default 0.
+#   SWEEP_PROBE=0|1     Nitro only, from #1068: time one pass of the timeout sweeper's loop every
+#                       second into SWEEP_PROBE_OUT (see `sweep_probe`; `sweep_cost.sh`).
 #   PROFILE=<seconds>   After WARMUP seconds, sample every thread for this long and write three
 #                       reports under bench/results/: `-flat` (all threads), `-threads` (flat,
 #                       grouped by thread) and `-interactive-tree` (a call tree of the
@@ -1067,6 +1069,28 @@ handle = NITRO_MODE ? start_nitro() :
 @info "bench: serving" MODE PORT threads = Threads.nthreads() interactive = Threads.nthreads(:interactive) variant = get(ENV, "VARIANT", "") marked = MARK_REQ load_order = LOAD_ORDER
 PROFILE_S > 0 && Threads.@spawn profile_window()
 LAG && Threads.@spawn lag_probe()
+
+# SWEEP_PROBE=1 (#1068, Nitro modes): once a second, time one pass of the timeout sweeper's loop
+# (`_h1_sweep!`) over the server's open connections, and append `<unix s> <open connections> <ns>`
+# to SWEEP_PROBE_OUT. It runs the sweeper's own function under the same lock with an instant
+# (`now_ns = 0`) past no deadline, so it walks every connection and closes none: what a tick costs
+# when nothing has expired, which is every tick of a server with healthy idle connections. The
+# server's own sweeper keeps running beside it.
+function sweep_probe(server, out::String)
+    open(out, "a") do io
+        while isopen(server)
+            sleep(1.0)
+            t0 = time_ns()
+            Nitro.Core._h1_sweep!(server, Int64(0))
+            dt = time_ns() - t0
+            println(io, round(time(); digits = 3), ' ', Nitro.Core._h1_open_connections(server), ' ', dt)
+            flush(io)
+        end
+    end
+end
+if get(ENV, "SWEEP_PROBE", "0") == "1" && NITRO_MODE && isdefined(Nitro.Core, :_h1_sweep!)
+    Threads.@spawn sweep_probe(handle.service.server[].server, ENV["SWEEP_PROBE_OUT"])
+end
 
 # Block until killed. A `Timer` keeps an idle task parked so the process stays up and a SIGTERM
 # from `run.sh` ends it cleanly. That `Timer` is also a live libuv handle, which on Julia

@@ -118,6 +118,8 @@ const TRIMMED_FAILURE_SITES = Dict{Tuple{Symbol, String, String}, Int}(
     (:_trimmed_failure, "src/core/h1server.jl", "_h1_task_failed") => 1,
     # Two methods since #1021 step 4: the second carries `head_sent`, for a streamed body that failed.
     (:_trimmed_failure, "src/core/h1server.jl", "_h1_report_escaped") => 2,
+    # A tick of the connection-timeout sweeper failed (#1068); logged once per server.
+    (:_trimmed_failure, "src/core/h1server.jl", "_h1_sweep_failed") => 1,
 )
 
 """

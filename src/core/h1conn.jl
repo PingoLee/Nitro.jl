@@ -45,6 +45,10 @@ Each bounds what it bounds in HTTP.jl 2.16:
   (Go's `ReadHeaderTimeout` contract, #316), so with the defaults a body read is unbounded in time;
 - `idle_ns`: the wait for the next request on a kept-alive connection; falls back to `read_ns`;
 - `write_ns`: the response write.
+
+`read_header_ns` and `idle_ns` are enforced by the server's once-a-second sweep, so each fires up
+to 1 s late, never early; the other two, and the fallbacks to `read_ns`, are Reseau's exact
+deadlines (#1068, *Deadlines* below).
 """
 struct H1Timeouts
     read_header_ns::Int64
@@ -61,8 +65,6 @@ function H1Timeouts(; read_header_ns::Integer = round(Int64, DEFAULT_READ_HEADER
         throw(ArgumentError("H1Timeouts: every timeout is >= 0 nanoseconds (0 = none)"))
     return H1Timeouts(Int64(read_header_ns), Int64(read_ns), Int64(idle_ns), Int64(write_ns))
 end
-
-_h1_any_timeout(t::H1Timeouts)::Bool = t.read_header_ns > 0 || t.read_ns > 0 || t.idle_ns > 0 || t.write_ns > 0
 
 """
     H1Options(timeouts, limits, max_body_bytes, rejection_headers,
@@ -162,6 +164,10 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
   took the connection (the handshake was answered, 101 or a refusal): the loop then writes nothing
   more and closes it once the handler returns. Both are written on the request's task while the
   connection's task waits for it.
+- `deadline_ns` is the `time_ns()` instant past which the connection's head or idle wait has timed
+  out (`read_header_timeout`, `idle_timeout`), `0` for none (#1068). The connection's task writes it;
+  the server's sweeper (`H1SweepTask`) reads it once a second and closes the connection past it
+  (*Deadlines* below).
 """
 mutable struct H1Conn <: Types.AbstractH1Conn
     const tcp::Reseau.TCP.Conn
@@ -180,6 +186,12 @@ mutable struct H1Conn <: Types.AbstractH1Conn
     lingered::Int
     ws_head::Request
     upgraded::Bool
+    # Atomic because the sweeper reads it from another task while this connection's task writes it:
+    # an unsynchronized read of a field another task writes is a data race, undefined in Julia's
+    # memory model. Both sides use `:monotonic` (relaxed), a plain load and store on x86-64 and
+    # AArch64, so the request path pays nothing for it. Nothing is ordered through this field: the
+    # sweeper claims a connection by its `state` (`_h1_sweep!`).
+    @atomic deadline_ns::Int64
 end
 
 # What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
@@ -192,27 +204,60 @@ function H1Conn(tcp::Reseau.TCP.Conn)
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
                   HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0,
-                  _H1_NO_WS_HEAD, false)
+                  _H1_NO_WS_HEAD, false, Int64(0))
 end
 
-# ── Deadlines, in HTTP.jl 2.16's order ──────────────────────────────────────────────────────────
+# ── Deadlines (#1068) ───────────────────────────────────────────────────────────────────────────
 #
-# The calls and their order are HTTP.jl's (`_set_read_deadline_for_header!`, `…_for_body!`,
-# `_set_write_deadline!`, `_clear_deadlines!`, `_set_idle_deadline!`): each change of deadline has a
-# cost, and the spike measured the loop with exactly these (bench/spike_server/README.md, hard part
-# 2). With the defaults that is four calls per request: head, body (clears), clear, idle.
+# Two kinds, by how often they change:
+#
+# - **The head and idle waits, swept.** `read_header_timeout` and `idle_timeout` change every
+#   keep-alive request. Each change of a Reseau deadline costs the calling thread about 0.4 µs
+#   under Reseau's global timer lock (#947), and HTTP.jl 2.16's sequence, which this loop ported,
+#   made three per request plus a clear that changed nothing: about 12% of `/plaintext`'s
+#   throughput at `--threads=N,1`, where the one interactive thread is the ceiling (#462, #1068).
+#   So the connection's task writes the instant into `H1Conn.deadline_ns` (an atomic store, no
+#   lock), and one sweeper per server (`H1SweepTask`, h1server.jl) closes, once a second, each
+#   connection past it, with the close a passed deadline causes: a `408` for a head, a quiet close
+#   for an idle wait. So each fires up to one sweep (1 s) late, never early. ASP.NET Core's
+#   Kestrel enforces its connection timeouts the same way, from a once-a-second heartbeat.
+# - **Everything else, exact.** `read_timeout` (the body; the head and the idle wait too when their
+#   own timeout is 0), `write_timeout`, the lingering close and the 413's swallow keep Reseau's own
+#   deadlines, set as before: a user-set `read_timeout` or `write_timeout` can be small, and a
+#   1 s error on it would not be.
+#
+# With `serve`'s defaults (15 s head, 120 s idle, no read or write timeout) a keep-alive request
+# changes no Reseau deadline at all: the two field writes, and nothing else.
 
 @inline _h1_deadline_after(ns::Int64)::Int64 = ns <= 0 ? Int64(0) : Int64(time_ns()) + ns
 
+# Whether the sweeper enforces anything for these timeouts: `_h1_start` starts it only then.
+_h1_swept(t::H1Timeouts)::Bool = t.read_header_ns > 0 || t.idle_ns > 0
+
+# The swept deadline. `0` takes the connection out of the sweep: the loop writes it once a head is
+# read, and a lingering close and a swallow write it; the sweeper re-reads it after claiming
+# (`_h1_sweep!`).
+@inline _h1_set_swept!(c::H1Conn, at::Int64)::Nothing = (@atomic :monotonic c.deadline_ns = at; nothing)
+
 function _h1_header_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
-    _h1_any_timeout(t) || return nothing
-    _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_header_ns > 0 ? t.read_header_ns : t.read_ns))
+    if t.read_header_ns > 0
+        _h1_set_swept!(c, _h1_deadline_after(t.read_header_ns))
+        # The idle wait just ended under an exact `read_timeout` (no `idle_timeout`): clear it.
+        t.idle_ns == 0 && t.read_ns > 0 && _H1_TCP.set_read_deadline!(c.tcp, Int64(0))
+    else
+        # No header timeout: `read_timeout` bounds the head, exactly, as HTTP.jl's falls back to it.
+        _h1_swept(t) && _h1_set_swept!(c, Int64(0))
+        t.read_ns > 0 && _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
+    end
     return nothing
 end
 
+# The body: `read_timeout`, exact, when set. The loop took the connection out of the sweep when its
+# head was read (`_h1_conn_loop`). With `read_timeout = 0` no Reseau deadline is armed at this point
+# (the head's was swept, or there was none), so there is nothing to clear, and the body read is
+# unbounded in time, as HTTP.jl's (#316).
 function _h1_body_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
-    _h1_any_timeout(t) || return nothing
-    _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
+    t.read_ns > 0 && _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
     return nothing
 end
 
@@ -222,8 +267,11 @@ function _h1_write_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
     return nothing
 end
 
+# After the response: only an exact deadline can still be armed (the body's `read_timeout`, the
+# response's `write_timeout`), so with neither set there is nothing to clear and no call is made.
+# HTTP.jl's loop makes this call whatever the timeouts, which with the defaults changed nothing (#947).
 function _h1_clear_deadlines!(c::H1Conn, t::H1Timeouts)::Nothing
-    _h1_any_timeout(t) || return nothing
+    t.read_ns > 0 || t.write_ns > 0 || return nothing
     try
         _H1_TCP.set_deadline!(c.tcp, Int64(0))
     catch err
@@ -234,9 +282,12 @@ function _h1_clear_deadlines!(c::H1Conn, t::H1Timeouts)::Nothing
 end
 
 function _h1_idle_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
-    ns = t.idle_ns > 0 ? t.idle_ns : t.read_ns
-    ns <= 0 && return nothing
-    _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(ns))
+    if t.idle_ns > 0
+        _h1_set_swept!(c, _h1_deadline_after(t.idle_ns))
+    elseif t.read_ns > 0
+        # No idle timeout: `read_timeout` bounds the wait, exactly, as HTTP.jl's falls back to it.
+        _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
+    end
     return nothing
 end
 
@@ -481,6 +532,8 @@ function _h1_close_lingering!(c::H1Conn)::Nothing
     c.quiet_close = true
     ended = _H1_LINGER_ERROR
     drained = 0
+    # Bounded by its own exact deadline below, so out of the sweep: a sweep cannot cut it short.
+    _h1_set_swept!(c, Int64(0))
     try
         closewrite(c.tcp)
         _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(Constants.H1_LINGER_NS))
@@ -566,6 +619,8 @@ end
 # `_swallow_request_body!` over the connection: at most `budget` bytes, within
 # `_SWALLOW_TIMEOUT_NS`, and a peer that leaves while being swallowed is the expected case.
 function _h1_swallow!(c::H1Conn, budget::Int)::Nothing
+    # Bounded by its own exact deadline below, so out of the sweep.
+    _h1_set_swept!(c, Int64(0))
     try
         _H1_TCP.set_read_deadline!(c.tcp, Int64(time_ns()) + _SWALLOW_TIMEOUT_NS)
         spent = max(0, c.hi - c.lo + 1)

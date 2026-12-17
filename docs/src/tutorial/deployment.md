@@ -637,6 +637,28 @@ In front of Nitro, nginx's `max_conns` on the `upstream` block's `server` line i
 equivalent. Open-source nginx has no queue behind it, so requests over its limit get a `502`
 rather than waiting.
 
+### Sizing the database pool
+
+On a route that waits on a database, how many requests are in flight at once decides the
+database pool's queue. The faster a server reads and admits requests, the more of them it lets in
+at once. When more are in flight than the pool can open connections for, the rest wait inside the
+pool, and a database route can serve fewer requests per second than it would with fewer of them
+waiting. PormG's PostgreSQL pool opens up to ten times its `pool_size` (its
+`POOL_EXPANSION_FACTOR`), so `pool_size: 10` means up to 100 connections.
+
+[#1068](https://github.com/PingoLee/Nitro.jl/issues/1068) measured a benchmark app with 500 clients
+at `--threads=8,1`, with PormG on its Postgres.jl driver. Raising `pool_size` from 10 to 32 raised
+its database routes' throughput by 16–44%. Bounding the requests in flight with
+`serve(max_concurrent_requests = 20)`, at `pool_size: 10`, held the database to 20 connections. Two
+of the three database routes then served 8% and 29% more requests per second than unbounded, the
+third 1% fewer, and their p99 fell from about 50 ms to 5 ms.
+
+So size `pool_size` to the concurrency you expect, within your database's `max_connections`. Use
+`max_concurrent_requests` for this only when the app is database-bound, and size it to what the
+database serves well at once. Past the cap a request is answered `503` and its connection
+closed, and in the same measurement a cap of 20 cost the routes that never touch the database
+20–29% of their throughput.
+
 ### systemd
 
 A hint and a cgroup limit do different jobs. The **hint** tells the GC where to aim. The **cgroup**
