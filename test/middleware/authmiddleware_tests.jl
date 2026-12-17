@@ -133,7 +133,7 @@ end
 
     # Case D: Valid encrypted cookie
     login_res = Response(200)
-    set_cookie!(login_res, "my_auth_cookie", good_token, encrypted=true, secret_key=secret)
+    set_cookie!(App(), login_res, "my_auth_cookie", good_token, encrypted=true, secret_key=secret)
     reqD = Request("GET", "/")
     Nitro.setheader!(reqD, "Cookie" => Nitro.header(login_res, "Set-Cookie"))
     resD = encrypted_handler(reqD)
@@ -143,7 +143,7 @@ end
 
     # Case E: Invalid encrypted cookie should be rejected as unauthorized, not raise
     wrong_res = Response(200)
-    set_cookie!(wrong_res, "my_auth_cookie", good_token, encrypted=true, secret_key="wrong-secret-0123456789abcdefghijklmnop")
+    set_cookie!(App(), wrong_res, "my_auth_cookie", good_token, encrypted=true, secret_key="wrong-secret-0123456789abcdefghijklmnop")
     reqE = Request("GET", "/")
     Nitro.setheader!(reqE, "Cookie" => Nitro.header(wrong_res, "Set-Cookie"))
     resE = encrypted_handler(reqE)
@@ -579,7 +579,7 @@ end
 @testset "CookieAuthMiddleware: missing / undecryptable cookie vs a refused one" begin
     secret = "auth-secret-0123456789abcdefghijklmnop"
     other = Response(200)
-    set_cookie!(other, "auth_token", "t"; encrypted = true, secret_key = "wrong-secret-0123456789abcdefghijklmnop")
+    set_cookie!(App(), other, "auth_token", "t"; encrypted = true, secret_key = "wrong-secret-0123456789abcdefghijklmnop")
     wrong_key = Request("GET", "/", ["Cookie" => Nitro.header(other, "Set-Cookie")])
 
     for (label, req, mw_kw, validator, reason) in (

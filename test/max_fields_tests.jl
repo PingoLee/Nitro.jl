@@ -12,14 +12,21 @@ using HTTP
 using JSON
 using Nitro
 using Nitro: App, Form, Json, JsonFragment, MultipartForm
-using Base.ScopedValues: @with
-using Nitro.Core.Constants: REQUEST_SCOPE, RequestScope, request_max_fields, DEFAULT_MAX_FIELDS
+using Nitro: Query
+using Nitro.Core.Constants: RequestScope, DEFAULT_MAX_FIELDS, field_cap
 
-# A request's scope with only a field cap, as a parser sees one bound by the pipeline.
-capped(n) = REQUEST_SCOPE => RequestScope(nothing, Ref{Int64}(n))
+# A request carrying a scope with only a field cap, as a pipeline stores one on it (#1073).
+function capped(req::Request, n::Integer)
+    Nitro.Core._state(req).scope = RequestScope(nothing, Ref{Int64}(n))
+    return req
+end
 
 struct Small
     a::Int
+end
+
+@kwdef struct SmallQ
+    a::Int = 0
 end
 
 app = App(mod = @__MODULE__)
@@ -30,6 +37,23 @@ urlpatterns(app, "",
     path("/json", req -> string(length(getjson(req))); method = "POST"),
     path("/json-typed", (req, j::Json{Dict{String,Int}}) -> string(length(j.payload)); method = "POST"),
     path("/multipart", req -> string(length(getpost(req))); method = "POST"),
+    path("/query-typed", (req, q::Query{SmallQ}) -> string(q.payload.a)),
+    path("/multipart-typed", (req, m::MultipartForm{SmallQ}) -> "ok"; method = "POST"),
+    # A task the handler spawns has no scope of its own since #1073: it reads the app's cap from
+    # the request it is handed.
+    path("/spawned", function(req)
+        cap, refused = fetch(Threads.@spawn begin
+            refused = try
+                json(req)
+                false
+            catch e
+                e isa ValidationError || rethrow()
+                true
+            end
+            (field_cap(req), refused)
+        end)
+        return string(cap, ",", refused)
+    end; method = "POST"),
 )
 app.service.max_fields[] = 3
 send(r) = internalrequest(app, r)
@@ -53,6 +77,30 @@ const MP_T = ["Content-Type" => "multipart/form-data; boundary=$boundary"]
     @test send(Request("POST", "/json-typed", JSON_T, jobject(4))).status == 400
     @test send(Request("POST", "/multipart", MP_T, multipart_body(3))).status == 200
     @test send(Request("POST", "/multipart", MP_T, multipart_body(4))).status == 400
+    @test send(Request("GET", "/query-typed?a=1&" * fields(2))).status == 200
+    @test send(Request("GET", "/query-typed?a=1&" * fields(3))).status == 400
+    @test send(Request("POST", "/multipart-typed", MP_T, multipart_body(3))).status == 200
+    @test send(Request("POST", "/multipart-typed", MP_T, multipart_body(4))).status == 400
+end
+
+@testset "a task the handler spawns reads the app's cap from the request (#1073)" begin
+    @test Nitro.text(send(Request("POST", "/spawned", JSON_T, jobject(3)))) == "3,false"
+    @test Nitro.text(send(Request("POST", "/spawned", JSON_T, jobject(4)))) == "3,true"
+end
+
+@testset "every parser reads the cap of the request it is given (#1073)" begin
+    @test field_cap(capped(Request("GET", "/"), 2)) == 2
+    @test_throws ValidationError getquery(capped(Request("GET", "/?" * fields(3)), 2))
+    @test length(getquery(capped(Request("GET", "/?" * fields(3)), 3))) == 3
+    @test_throws ValidationError formdata(capped(Request("POST", "/", FORM_T, fields(3)), 2))
+    @test length(formdata(capped(Request("POST", "/", FORM_T, fields(3)), 3))) == 3
+    @test_throws ValidationError json(capped(Request("POST", "/", JSON_T, jobject(3)), 2))
+    @test_throws ValidationError json(capped(Request("POST", "/", JSON_T, jobject(3)), 2), Dict{String,Int})
+    @test length(json(capped(Request("POST", "/", JSON_T, jobject(3)), 3), Dict{String,Int})) == 3
+    # A caller's own `max_fields` keyword still wins over the request's.
+    @test length(json(capped(Request("POST", "/", JSON_T, jobject(3)), 2); max_fields = 0)) == 3
+    @test_throws ValidationError multipart(capped(Request("POST", "/", MP_T, multipart_body(3)), 2))
+    @test length(multipart(capped(Request("POST", "/", MP_T, multipart_body(3)), 3))) == 3
 end
 
 @testset "JSON keys are counted across the whole document, never inside strings" begin
@@ -88,7 +136,7 @@ end
     @test !any(l -> occursin("secretkey", string(l.message, l.kwargs)), logger.logs)
     @test !any(l -> l.level >= Base.CoreLogging.Error, logger.logs)
     err = try
-        @with capped(1) Nitro.Core.Util.BodyParsers._check_field_count("pw=1&tok=2", "The form body")
+        Nitro.Core.Util.BodyParsers._check_field_count("pw=1&tok=2", "The form body", Int64(1))
         nothing
     catch e
         e
@@ -97,11 +145,14 @@ end
     @test err.msg == "The form body has more than 1 fields"
 end
 
-@testset "outside a request the default applies; 0 lifts it; responses are not capped" begin
-    @test request_max_fields() == DEFAULT_MAX_FIELDS == 1000
+@testset "a request no pipeline ran has the default; 0 lifts it; responses are not capped" begin
+    @test field_cap(Request("GET", "/")) == DEFAULT_MAX_FIELDS == 1000
     big = Request("POST", "/", JSON_T, jobject(1001))
     @test_throws ValidationError json(big)
-    @test @with(capped(0), length(json(big))) == 1001
+    @test length(json(capped(Request("POST", "/", JSON_T, jobject(1001)), 0))) == 1001
+    # A parse with no request at all takes the default too.
+    @test_throws ValidationError Nitro.Core.Util.BodyParsers._parse_json_bounded(jobject(1001))
+    @test_throws ValidationError Nitro.Core.Extractors.json_bind(Dict{String,Int}, jobject(1001))
     @test length(json(Response(200, jobject(1001)))) == 1001
     @test length(json(Response(200, jobject(1001)), Dict{String,Int})) == 1001
     # The multipart part cap is the field cap. It was HTTP.jl's `max_parts` until #965 (refused with
@@ -118,8 +169,8 @@ end
     end
     @test err isa ValidationError
     @test err.msg == "The multipart body has more than 1000 fields"
-    @test @with(capped(0), length(multipart(mp(1500)))) == 1500
-    @test @with(capped(1200), length(multipart(mp(1200)))) == 1200
+    @test length(multipart(capped(mp(1500), 0))) == 1500
+    @test length(multipart(capped(mp(1200), 1200))) == 1200
 end
 
 @testset "max_fields = 0 on the app means unlimited" begin

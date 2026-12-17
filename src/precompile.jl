@@ -51,8 +51,8 @@ const _H1_WORKLOAD_WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 
 _h1_workload_get(req::Request) = Res.send("ok")
 _h1_workload_post(req::Request) = Res.send(string(length(req.body)))
-_h1_workload_sse(req::Request) = Res.sse(events -> write(events, SSEEvent("tick")))
-_h1_workload_stream(req::Request) = Res.stream(body -> write(body, "a,b\n1,2\n"))
+_h1_workload_sse(req::Request) = Res.sse(events -> write(events, SSEEvent("tick")), req)
+_h1_workload_stream(req::Request) = Res.stream(body -> write(body, "a,b\n1,2\n"), req)
 function _h1_workload_ws(ws)
     try
         for msg in ws

@@ -8,10 +8,10 @@
     T = Nitro.Core.Types
     RS = T.RequestState
     # Since #1069 the state is two structs, the cold half allocated on first write; both hold to
-    # the rule. The four `Any` fields hold values whose type is the application's or the client's,
-    # each read behind a function barrier: `getuser`, `getcontext(req, T)`, the `isa` checks on the
-    # verified claims, and `getjson`'s parsed body.
-    any_fields = (:json, :app_context, :user, :auth_claims)
+    # the rule. The three `Any` fields hold values whose type is the application's or the client's,
+    # each read behind a function barrier: `getuser`, the `isa` checks on the verified claims, and
+    # `getjson`'s parsed body. The app context left the state for the pipeline's scope (#1073).
+    any_fields = (:json, :user, :auth_claims)
     for S in (RS, T.RequestStateCold), (name, type) in zip(fieldnames(S), fieldtypes(S))
         if name in any_fields
             @test type === Any
@@ -272,4 +272,30 @@ end
         end
     end
     @test hits == String[]
+end
+
+@testitem "A plain GET through a built pipeline allocates 5 times, 8 with the request (#1073)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    using Nitro
+    # #1073 took the pipeline's scope off a `ScopedValue` (`@with`, 5 allocations a request) and put
+    # it on the request: at -O2, 13 allocations became 8, the request's construction (3) included.
+    # The pipeline's own share is 5 at every optimization level. At -O0, which CI runs, building
+    # the request costs more than 3, by an amount that depends on the call site (4 from
+    # `bench/request_allocs.jl`, 5 from this closure, the same on `main` before #1073), so there the
+    # total is pinned as the build plus those 5.
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/plain", req -> "ok"; method = "GET"))
+    pipeline = Nitro.Core.setupmiddleware(app)
+    n = 1 + 2 * 5 * 200
+    reqs = [Nitro.precompile_request("GET", "/plain") for _ in 1:n]
+    next = Ref(0)
+    build() = Nitro.precompile_request("GET", "/plain")
+    @testset let through = allocs(() -> pipeline(reqs[next[] += 1]); calls = 200),
+                 built = allocs(build; calls = 200),
+                 total = allocs(() -> pipeline(build()); calls = 200),
+                 opt = Base.JLOptions().opt_level
+        @test through.count == 5
+        @test total.count == built.count + 5
+        @test opt == 0 || total.count == 8
+    end
 end

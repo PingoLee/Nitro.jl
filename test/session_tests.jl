@@ -77,6 +77,10 @@ Base.get(::BoundaryStore, ::String, default) =
         # Setup encryption
         secret = "a" ^ 32
         configcookies(secret_key=secret)
+        # The app that writes the cookie, under the same key as the global app that reads it:
+        # `set_cookie!` takes its app since #1073.
+        writer = App(mod = @__MODULE__)
+        configcookies(writer; secret_key=secret)
 
         # We need to encrypt the session ID "session-abc-123"
         # Since encrypt_payload is internal, we can use it or just test the round-trip
@@ -84,7 +88,7 @@ Base.get(::BoundaryStore, ::String, default) =
         urlpatterns("",
             path("/login-success", function()
                 res = Response("Logged in")
-                set_cookie!(res, "session", "session-abc-123", encrypted=true)
+                set_cookie!(writer, res, "session", "session-abc-123", encrypted=true)
                 return res
             end, method="GET"),
         )

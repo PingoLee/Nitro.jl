@@ -25,8 +25,9 @@ import ..has_revise_hooks, ..revise_hooks, ..ReviseWaitCancelled
 include("messages.jl");     @reexport using .Messages
 using .Messages: AbstractRequest, AbstractBody, EmptyBody, RangeBody, SeekableFileBody, ResponseBody
 include("errors.jl");       @reexport using .Errors
-# `Constants` depends on nothing but HTTP, and loads this early so the body parsers (`Util`) can
-# read `REQUEST_SCOPE` (#327, #444).
+# `Constants` depends on nothing but `Messages` and `WebSockets`, and loads this early so the body
+# parsers (`Util`) and `Res` can read a request's `RequestScope` through `Constants.request_scope`
+# (#327, #1073).
 # Nitro's WebSocket (#1021 step 5): before `Constants`, whose method map names its type.
 include("websockets.jl");   @reexport using .WebSockets
 include("constants.jl");    @reexport using .Constants

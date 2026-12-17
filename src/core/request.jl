@@ -482,24 +482,13 @@ end
 # (src/context.jl). Keeping the sentinel identical is what lets the parameter-binding
 # strategies and `extract` switch over without touching their own emptiness tests.
 #
-# THIS IS THE SINGLE SOURCE OF TRUTH for which app context a request sees (#31). Nothing
-# downstream of the pipeline's outermost layer may read `ctx.app_context[]` again: that cell
-# is process-shared, `serve()` dispatches on `Threads.@spawn` (nitro-core §2), and
-# `internalrequest(context = ...)` used to swap it mid-flight — so a concurrent request got
-# stamped with another caller's tenant config. Read the request instead; it cannot race.
-function request_app_context(req::Request)
-    c = _state(req).app_context
-    return c isa Types._NoAppContext ? missing : c
-end
-
-# The two writers: the pipeline's seed (only when nothing stamped the request yet) and
-# `internalrequest`'s stamp (always; see `internalrequest`).
-function _seed_app_context!(req::Request, value)::Nothing
-    st = _state(req)
-    st.app_context isa Types._NoAppContext && (st.app_context = value)
-    return nothing
-end
-_stamp_app_context!(req::Request, value)::Nothing = (_state(req).app_context = value; nothing)
+# THIS IS THE SINGLE SOURCE OF TRUTH for which app context a request sees (#31): the context cell
+# of the pipeline running it (`RequestScope.app_context`, #1073). That is the app's own cell, which
+# only `serve`'s startup writes, before any request of the run, or a cell `internalrequest(context
+# = …)` made for that one call. `internalrequest` used to swap the APP's cell mid-flight, so a
+# concurrent request got another caller's tenant config; it never writes the app's cell now. A
+# request no pipeline has run reads `missing`.
+request_app_context(req::Request) = _state(req).scope.app_context[]
 
 """
     getcontext(req::Request, ::Type{T}) -> T
@@ -575,7 +564,9 @@ function _cancel_state(req::Request)::CancelToken
     st = _state(req)
     existing = st.cancel
     existing === nothing || return existing
-    state = CancelToken(Constants.REQUEST_SCOPE[].shutting_down, st.peer)
+    # The signal of the run whose pipeline holds the request (#1073), read off the request rather
+    # than a task-local: the handler's task and any task it hands `req` to read the same one.
+    state = CancelToken(st.scope.shutting_down, st.peer)
     st.cancel = state
     return state
 end

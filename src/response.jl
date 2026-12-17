@@ -47,7 +47,8 @@ import JSON
 # live exception (#648, the #613 rule).
 using ..Errors: loggable, process_exiting
 using ..Constants: FILE_STREAM_THRESHOLD
-using ..Constants: REQUEST_SCOPE, NEVER_SHUTTING_DOWN, shutdown_started, _add_waiter!, _drop_waiter!
+using ..Constants: request_scope, NEVER_SHUTTING_DOWN, ShutdownSignal, shutdown_started, _add_waiter!,
+    _drop_waiter!
 
 function apply_headers!(target::Union{Response,Headers}, headers)
     for header in headers
@@ -510,8 +511,8 @@ function _is_closed_stream_error(err, depth::Int = 0)::Bool
 end
 
 """
-    sse(; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> Response
-    sse(producer; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> Response
+    sse(req; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> Response
+    sse(producer, req; status=200, headers=[], max_len=SSE_MAX_EVENT_BYTES) -> Response
 
 Return a Server-Sent Events response: `Content-Type: text/event-stream`, `Cache-Control: no-cache`,
 `X-Accel-Buffering: no`, no `Content-Length`, and `Transfer-Encoding: chunked` — one chunk per
@@ -521,11 +522,18 @@ The body is an [`SSEStream`](@ref). Write [`SSEEvent`](@ref) values to it (`SSEE
 so `using Nitro` is enough) and **close it to end the response**.
 
 The `producer` form is the usual one: Nitro runs it on its own task, closes the stream when it
-returns, and treats a client disconnect as a normal ending rather than an error.
+returns, and treats a client disconnect as a normal ending rather than an error. Written with a
+`do` block, the producer is the first argument and `req` the one in the call:
+`Res.sse(req) do events … end`.
+
+**It takes the request** (#1073) so that the stream carries the shutdown signal of the server run
+serving it, which is what [`Res.pause`](@ref pause) waits on from the producer's own task. This
+is Go's `r.Context()`: the producer finds its run through what it was handed, not through state
+its task inherits.
 
 ```julia
 function ticks(req)
-    return Res.sse() do events
+    return Res.sse(req) do events
         for i in 1:10
             write(events, SSEEvent(string(i); event = "tick", id = string(i)))
             Res.pause(events, 1) || break    # the client hung up, or the server is stopping
@@ -536,8 +544,9 @@ end
 path("/events", ticks; method = "GET")
 ```
 
-The argument-less form hands the response back with the stream still open, for a caller that wants
-to own the producing task itself. Closing it is then **your** responsibility.
+The form without a producer, `Res.sse(req)`, hands the response back with the stream still open,
+for a caller that wants to own the producing task itself. Closing it is then **your**
+responsibility.
 
 A response that carries no body — a `HEAD` request, or a `status` of 1xx, 204 or 304 — sends the
 head only. Nitro closes the stream without reading it, so a producer that checks `isopen(events)`
@@ -576,7 +585,7 @@ outlives `terminate` until it next wakes. Wait with [`Res.pause`](@ref pause) in
 
 ```julia
 function pings(req)
-    return Res.sse() do events
+    return Res.sse(req) do events
         while Res.pause(events, 15)
             write(events, SSEEvent(""; event = "ping"))
         end
@@ -596,8 +605,10 @@ as a failed producer: it closes the stream and logs nothing. See
 Caller-supplied `headers` are applied last, so they override the defaults above — a
 `Cache-Control` you pass wins.
 """
-function sse(; status::Int=200, headers::Vector=NO_HEADERS, max_len::Integer=SSE_MAX_EVENT_BYTES)
-    events = SSEStream(; max_len = max_len)
+function sse(req::AbstractRequest; status::Int=200, headers::Vector=NO_HEADERS,
+             max_len::Integer=SSE_MAX_EVENT_BYTES)
+    # The run's signal, from the request's pipeline (#1073), kept in the stream for `pause`.
+    events = SSEStream(; max_len = max_len, shutting_down = request_scope(req).shutting_down)
     status < 0 && throw(ArgumentError("status must be >= 0"))
     h = Headers(3 + length(headers))
     push!(h, "Content-Type" => "text/event-stream")
@@ -612,11 +623,11 @@ function sse(; status::Int=200, headers::Vector=NO_HEADERS, max_len::Integer=SSE
     return Response(status, "", h, nothing, events, Int64(-1), 0x01, 0x01, false)
 end
 
-function sse(producer::Function; status::Int=200, headers::Vector=NO_HEADERS,
+function sse(producer::Function, req::AbstractRequest; status::Int=200, headers::Vector=NO_HEADERS,
              max_len::Integer=SSE_MAX_EVENT_BYTES)
     # Built through the method above, so caller headers apply last, as in every `Res` builder, and
     # a client disconnect is the producer's normal ending (`_run_sse_producer`).
-    response = sse(; status = status, headers = headers, max_len = max_len)
+    response = sse(req; status = status, headers = headers, max_len = max_len)
     events = response.body::SSEStream
     # Spawned, not sticky: the producer runs for the connection's whole life and must not pin the
     # thread that served the request. Same reasoning as the loop's per-request task
@@ -636,9 +647,10 @@ const STREAM_MAX_WRITE_BYTES = 16 * 1024 * 1024
 
 # `ByteStream`'s constructor and methods. The struct is in `Messages` (#1049 step 5b), so that
 # `Response`'s `ResponseBody` can name it.
-function ByteStream(; max_len::Integer = STREAM_MAX_WRITE_BYTES)
+function ByteStream(; max_len::Integer = STREAM_MAX_WRITE_BYTES,
+                    shutting_down::ShutdownSignal = NEVER_SHUTTING_DOWN)
     max_len > 0 || throw(ArgumentError("max_len must be > 0"))
-    return ByteStream(Base.BufferStream(), ReentrantLock(), Int(max_len))
+    return ByteStream(Base.BufferStream(), ReentrantLock(), Int(max_len), shutting_down)
 end
 
 Base.isopen(body::ByteStream)::Bool = isopen(body.buffer)
@@ -748,7 +760,8 @@ end
 
 # `SSEStream`'s constructor and methods. The struct is in `Messages` (#1049 step 5b), so that
 # `Response`'s `ResponseBody` can name it.
-SSEStream(; max_len::Integer = SSE_MAX_EVENT_BYTES) = SSEStream(ByteStream(; max_len = max_len))
+SSEStream(; max_len::Integer = SSE_MAX_EVENT_BYTES, shutting_down::ShutdownSignal = NEVER_SHUTTING_DOWN) =
+    SSEStream(ByteStream(; max_len = max_len, shutting_down = shutting_down))
 
 Base.isopen(events::SSEStream)::Bool = isopen(events.bytes)
 Base.close(events::SSEStream) = close(events.bytes)
@@ -930,8 +943,8 @@ function _run_stream_producer(producer::Function, body::ByteStream)
 end
 
 """
-    stream(producer; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> Response
-    stream(; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> Response
+    stream(producer, req; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> Response
+    stream(req; status = 200, headers = [], max_len = STREAM_MAX_WRITE_BYTES) -> Response
 
 A response whose body a producer writes as it goes: `Res.sse` without the event framing, for any
 byte stream (a large export written row by row, a log tail, a custom framing). The producer runs on
@@ -939,7 +952,7 @@ a task of its own with the body, a [`ByteStream`](@ref), and the response ends w
 
 ```julia
 function export_rows(req)
-    return Res.stream(; headers = ["Content-Type" => "text/csv"]) do body
+    return Res.stream(req; headers = ["Content-Type" => "text/csv"]) do body
         write(body, "id,name\n")
         for row in rows()
             isopen(body) || break                 # the client left
@@ -975,28 +988,37 @@ header the chain adds.
 - A `HEAD` request, or a `status` of 1xx, 204 or 304, sends the head only, and the body is closed
   without being read.
 
-The argument-less form returns the response with the body open, for a caller that owns the
-producing task itself; closing the body is then **your** responsibility.
+It takes the request for the reason [`sse`](@ref) does (#1073): the body carries the shutdown
+signal of the run serving it, for `Res.pause`.
+
+The form without a producer, `Res.stream(req)`, returns the response with the body open, for a
+caller that owns the producing task itself; closing the body is then **your** responsibility.
 """
-function stream(; status::Int = 200, headers::Vector = NO_HEADERS, max_len::Integer = STREAM_MAX_WRITE_BYTES)
+function stream(req::AbstractRequest; status::Int = 200, headers::Vector = NO_HEADERS,
+                max_len::Integer = STREAM_MAX_WRITE_BYTES)
     h = Headers()
     Messages.setheader!(h, "Content-Type" => "application/octet-stream")
     Messages.setheader!(h, "Cache-Control" => "no-cache")
     Messages.setheader!(h, "X-Accel-Buffering" => "no")
     apply_headers!(h, headers)
-    response = Response(status, "", h, nothing, ByteStream(; max_len = max_len), Int64(-1),
+    body = ByteStream(; max_len = max_len, shutting_down = request_scope(req).shutting_down)
+    response = Response(status, "", h, nothing, body, Int64(-1),
                         0x01, 0x01, false)
     return response
 end
 
-function stream(producer::Function; status::Int = 200, headers::Vector = NO_HEADERS,
+function stream(producer::Function, req::AbstractRequest; status::Int = 200, headers::Vector = NO_HEADERS,
                 max_len::Integer = STREAM_MAX_WRITE_BYTES)
-    response = stream(; status = status, headers = headers, max_len = max_len)
+    response = stream(req; status = status, headers = headers, max_len = max_len)
     body = response.body::ByteStream
     # Spawned, not sticky, as `Res.sse`'s producer is.
     errormonitor(Threads.@spawn _run_stream_producer(producer, body))
     return response
 end
+
+# The run's shutdown signal a stream was built with (`Res.sse(req)`, `Res.stream(req)`, #1073).
+_shutdown_signal(body::ByteStream)::ShutdownSignal = body.shutting_down
+_shutdown_signal(events::SSEStream)::ShutdownSignal = events.bytes.shutting_down
 
 """
     pause(events, seconds::Real) -> Bool
@@ -1008,7 +1030,7 @@ producer should go on, and `false` if the stream is closed or `terminate` has be
 is therefore one line:
 
 ```julia
-Res.sse() do events
+Res.sse(req) do events
     while Res.pause(events, 15)
         write(events, SSEEvent(""; event = "ping"))
     end
@@ -1024,9 +1046,10 @@ its new producers clean.
 writing to it, so a producer notices the disconnect when the pause ends, and `pause` returns
 `false` then. Keep the interval to what you would accept as the lag for that.
 
-**It finds the run through the request**, so call it from the producer `sse` runs, or from a task
-the handler spawns. Outside a request it never stops early: it is a `sleep` that also checks
-`isopen(events)`.
+**It finds the run through the stream** (#1073): `Res.sse(req)` and `Res.stream(req)` keep the
+signal of the run serving `req` in the stream they build, so any task that holds the stream may
+call it. A stream built from a request no pipeline has run (one a test or a script made) never
+stops early: `pause` is then a `sleep` that also checks `isopen(events)`.
 
 A pause parked when the process **exits** stays parked and reports nothing; the process ends
 around it.
@@ -1038,13 +1061,14 @@ function pause(events::Union{SSEStream, ByteStream}, seconds::Real)::Bool
     s = Float64(seconds)
     (isfinite(s) && s >= 0) ||
         throw(ArgumentError("Res.pause: `seconds` must be finite and non-negative, got $(seconds)"))
-    # The scope is the serving run's, inherited by the producer's task (`RequestScope`).
-    signal = REQUEST_SCOPE[].shutting_down
+    # The serving run's signal, which the stream was built with (`Res.sse(req)`, #1073).
+    signal = _shutdown_signal(events)
     (isopen(events) && !shutdown_started(signal)) || return false
     # One `Event`, woken by whichever comes first: the timer, or `signal_shutdown!`. The shape of
     # `_janitor` and `_backoff_wait`: park once, never poll (concurrency §3). Not autoreset, so a
-    # notify that lands before the `wait` is kept. Outside a request the signal is the shared
-    # `NEVER_SHUTTING_DOWN`, which never fires; registering there would only contend on its lock.
+    # notify that lands before the `wait` is kept. For a stream built outside a server run, the
+    # signal is the shared `NEVER_SHUTTING_DOWN`, which never fires; registering there would only
+    # contend on its lock.
     woken = Base.Event()
     tracked = signal !== NEVER_SHUTTING_DOWN
     timer = Timer(_ -> notify(woken), s)

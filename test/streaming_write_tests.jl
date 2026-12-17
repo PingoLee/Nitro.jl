@@ -112,8 +112,8 @@ const SMALL  = fill(UInt8('c'), 1000)
 # coalesced into the first read.
 drained(body) = timedwait(() -> bytesavailable(body.buffer) == 0 || !isopen(body), 30.0; pollint = 0.001)
 
-function gated_response(release::Base.Event, fail_second::Bool)
-    return Res.stream(; headers = ["Content-Type" => "application/octet-stream",
+function gated_response(req::Request, release::Base.Event, fail_second::Bool)
+    return Res.stream(req; headers = ["Content-Type" => "application/octet-stream",
                                    "Content-Length" => string(length(FIRST) + length(SECOND))]) do body
         write(body, FIRST)
         wait(release)
@@ -125,8 +125,8 @@ end
 # A body that lies about its length: `chunks` against a declared `declared` bytes. Short (10000
 # declared, 5000 sent) and long (7500 declared, 10000 produced) both have to end the response by
 # closing the connection, or the next response on it is read out of step.
-function lying_response(declared::Int, chunks::Vector{Vector{UInt8}})
-    return Res.stream(; headers = ["Content-Length" => string(declared)]) do body
+function lying_response(req::Request, declared::Int, chunks::Vector{Vector{UInt8}})
+    return Res.stream(req; headers = ["Content-Length" => string(declared)]) do body
         for (i, chunk) in enumerate(chunks)
             i > 1 && drained(body)
             write(body, chunk)
@@ -139,7 +139,7 @@ needs_int_chunk(::Int) = 0
 const LEAK_SENTINEL = "S3NT1NEL-streamed-body"
 
 # A body declaring 2000 bytes that produces SMALL and then throws.
-small_broken_response() = Res.stream(; headers = ["Content-Length" => "2000"]) do body
+small_broken_response(req::Request) = Res.stream(req; headers = ["Content-Length" => "2000"]) do body
     write(body, SMALL)
     drained(body)
     error("producer failed mid-body")
@@ -152,28 +152,28 @@ write(FILE_PATH, FILE_BYTES)
 function streaming_app(release::Base.Event)
     ctx = App()
     Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
-        path("/gated",  (req::Request) -> gated_response(release, false)),
-        path("/broken", (req::Request) -> gated_response(release, true)),
-        path("/short",  (req::Request) -> lying_response(10000, [FIRST])),
-        path("/long",   (req::Request) -> lying_response(7500, [FIRST, SECOND])),
+        path("/gated",  (req::Request) -> gated_response(req, release, false)),
+        path("/broken", (req::Request) -> gated_response(req, release, true)),
+        path("/short",  (req::Request) -> lying_response(req, 10000, [FIRST])),
+        path("/long",   (req::Request) -> lying_response(req, 7500, [FIRST, SECOND])),
         # Wrong only after the first chunk, but small enough that HTTP still holds the head.
-        path("/small-short",  (req::Request) -> lying_response(2000, [SMALL])),
-        path("/small-broken", (req::Request) -> small_broken_response()),
+        path("/small-short",  (req::Request) -> lying_response(req, 2000, [SMALL])),
+        path("/small-broken", (req::Request) -> small_broken_response(req)),
         # Both framings declared: HTTP frames it CHUNKED (Transfer-Encoding wins), so there is no
         # length to hold it to, and the body must go out whole rather than be refused.
-        path("/te-and-cl", (req::Request) -> Res.stream(; headers = ["Transfer-Encoding" => "chunked",
+        path("/te-and-cl", (req::Request) -> Res.stream(req; headers = ["Transfer-Encoding" => "chunked",
                                                                      "Content-Length" => "7"]) do body
              write(body, FIRST)
          end),
         # Wrong before a byte is sent: known from the first read, so refused before the head.
-        path("/overrun-first",  (req::Request) -> lying_response(500, [FIRST])),
-        path("/empty-declared", (req::Request) -> lying_response(100, Vector{UInt8}[])),
-        path("/firstfail", (req::Request) -> Res.stream(; headers = ["Content-Length" => "10"]) do body
+        path("/overrun-first",  (req::Request) -> lying_response(req, 500, [FIRST])),
+        path("/empty-declared", (req::Request) -> lying_response(req, 100, Vector{UInt8}[])),
+        path("/firstfail", (req::Request) -> Res.stream(req; headers = ["Content-Length" => "10"]) do body
              error("cannot read the source")
          end),
         # A producer that throws over a value it holds (#648): the `MethodError` carries the value,
         # and no record may. It fails after its first write, as `/small-broken` does.
-        path("/leaky", (req::Request) -> Res.stream(; headers = ["Content-Length" => "2000"]) do body
+        path("/leaky", (req::Request) -> Res.stream(req; headers = ["Content-Length" => "2000"]) do body
              write(body, SMALL)
              drained(body)
              needs_int_chunk(LEAK_SENTINEL)
@@ -182,7 +182,7 @@ function streaming_app(release::Base.Event)
         # it once, and the stream ends (`_run_stream_producer`). Until #1049 step 5b this was an
         # application body whose read threw, which escaped the write and the request task logged
         # (`_h1_report_escaped`); no body Nitro builds throws from a read it does not own.
-        path("/chunked-leaky", (req::Request) -> Res.stream() do body
+        path("/chunked-leaky", (req::Request) -> Res.stream(req) do body
              write(body, SMALL)
              drained(body)
              needs_int_chunk(LEAK_SENTINEL)
@@ -558,7 +558,7 @@ write(medium, medium_bytes)
 producer_stopped = Threads.Atomic{Int}(0)
 const BIG_EVENT = repeat("x", 60_000)
 function flood(req)
-    return Res.sse() do events
+    return Res.sse(req) do events
         try
             while isopen(events)
                 write(events, SSEEvent(BIG_EVENT))
@@ -569,7 +569,7 @@ function flood(req)
     end
 end
 function paced(req)
-    return Res.sse() do events
+    return Res.sse(req) do events
         for i in 1:15
             write(events, SSEEvent("tick-$i"))
             sleep(0.1)
@@ -671,7 +671,7 @@ end
     pausing_stopped = Threads.Atomic{Int}(0)
     sleeping_stopped = Threads.Atomic{Int}(0)
     function pausing(req)
-        return Res.sse() do events
+        return Res.sse(req) do events
             try
                 write(events, SSEEvent("hello"))
                 while Res.pause(events, 30)
@@ -683,7 +683,7 @@ end
         end
     end
     function sleeping(req)
-        return Res.sse() do events
+        return Res.sse(req) do events
             try
                 while isopen(events)
                     write(events, SSEEvent("tick"))

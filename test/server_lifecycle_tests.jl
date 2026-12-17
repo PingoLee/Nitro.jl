@@ -27,7 +27,7 @@ function _pinning_context(entered::Base.Event, release::Base.Event)
         # A `Res.stream` whose producer parks after its first chunk (a `STREAM` handler parked in the
         # raw stream until #1021 step 6): the response is being written, so the connection is busy.
         path("/hang", function(req)
-            return Res.stream(; headers = ["Content-Type" => "text/plain"]) do body
+            return Res.stream(req; headers = ["Content-Type" => "text/plain"]) do body
                 write(body, "open")
                 notify(entered)
                 wait(release)
@@ -1057,7 +1057,7 @@ end
     @test !Nitro.Core._is_streaming_body(Nitro.Core.Messages.EmptyBody())
     @test !Nitro.Core._is_streaming_body(UInt8[1, 2])
     @test !Nitro.Core._is_streaming_body("text")
-    events = Nitro.Res.sse().body
+    events = Nitro.Res.sse(Nitro.Request("GET", "/events")).body
     try
         @test Nitro.Core._is_streaming_body(events)
     finally
@@ -1066,7 +1066,7 @@ end
 end
 
 @testset "only a streaming body with no length releases its slot early" begin
-    sse = Nitro.Res.sse()
+    sse = Nitro.Res.sse(Nitro.Request("GET", "/events"))
     try
         @test Nitro.Core._releases_slot_early(sse)
     finally
@@ -1122,7 +1122,7 @@ function _capacity_context(entered::Threads.Atomic{Bool}, release::Base.Event;
         path("/ok", req -> "ok"; method = "GET"),
         path("/echo", req -> String(req.body); method = "POST"),
         path("/boom", req -> error("boom"); method = "GET"),
-        path("/events", req -> Nitro.Res.sse() do events
+        path("/events", req -> Nitro.Res.sse(req) do events
             for i in 1:40
                 isopen(events) || break
                 write(events, Nitro.SSEEvent("tick-$i"))

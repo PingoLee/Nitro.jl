@@ -250,17 +250,112 @@ mutable struct SeekableFileBody{I<:IO} <: AbstractBody
     @atomic closed::Bool
 end
 
+# ── The server run's shutdown signal ───────────────────────────────────────────────────────────
+# Here, not in `Constants`, since #1073: a stream body (`ByteStream`, below) holds the signal of the
+# run that built it, and `Messages` loads first. `Constants` imports these names back.
+
+"""
+    ShutdownSignal()
+
+One server run's shutdown signal: a flag `terminate` sets once, plus the waiters it wakes when it
+does (#815). It replaced a bare `Threads.Atomic{Bool}` (#466), which a reader could only poll. A
+flag answered `cancel_reason(req)`, which a handler calls between steps, but not a task that
+*parks*: an `Res.sse` producer asleep between events outlived `terminate` by up to one sleep.
+
+- [`shutdown_started`](@ref) is the flag: one atomic load, which is all `cancel_reason(req)` pays.
+- [`signal_shutdown!`](@ref) sets it and wakes every registered waiter. `terminate` calls it.
+- A parked waiter registers a `Base.Event` of its own (`_add_waiter!`), and drops it when it wakes
+  (`_drop_waiter!`). That is what `Res.pause` does.
+
+**No wake can be lost.** `signal_shutdown!` sets the flag *before* it takes the lock to notify, and
+`_add_waiter!` reads the flag *under* that lock. So a waiter either registers before the notify and
+is woken by it, or registers after the flag is set, sees it, and does not park.
+
+A waiter is registered only while it is parked, so the table holds one `Event` per task that is
+parked right now, not one per connection served. `IdDict`: an `Event` has no value equality.
+"""
+mutable struct ShutdownSignal
+    @atomic set :: Bool
+    const lock    :: ReentrantLock
+    const waiters :: IdDict{Base.Event, Nothing}
+end
+
+ShutdownSignal() = ShutdownSignal(false, ReentrantLock(), IdDict{Base.Event, Nothing}())
+
+"""
+    shutdown_started(signal::ShutdownSignal) -> Bool
+
+Whether `terminate` has started stopping the server run `signal` belongs to.
+"""
+shutdown_started(s::ShutdownSignal)::Bool = @atomic :acquire s.set
+
+"""
+    signal_shutdown!(signal::ShutdownSignal) -> Nothing
+
+Set `signal` and wake every task parked on it. Idempotent. Never throws, because it runs on
+`terminate`'s path (concurrency §4): notifying a `Base.Event` does not throw.
+"""
+function signal_shutdown!(s::ShutdownSignal)::Nothing
+    @atomic :release s.set = true
+    lock(s.lock)
+    try
+        for woken in keys(s.waiters)
+            notify(woken)
+        end
+        empty!(s.waiters)
+    finally
+        unlock(s.lock)
+    end
+    return nothing
+end
+
+# Register `woken` to be notified by `signal_shutdown!`. Returns `false`, and registers nothing, if
+# the signal is already set: the caller must not park then. See `ShutdownSignal` for why reading the
+# flag under the lock is what makes the pair race-free.
+function _add_waiter!(s::ShutdownSignal, woken::Base.Event)::Bool
+    lock(s.lock)
+    try
+        shutdown_started(s) && return false
+        s.waiters[woken] = nothing
+        return true
+    finally
+        unlock(s.lock)
+    end
+end
+
+function _drop_waiter!(s::ShutdownSignal, woken::Base.Event)::Nothing
+    lock(s.lock)
+    try
+        delete!(s.waiters, woken)
+    finally
+        unlock(s.lock)
+    end
+    return nothing
+end
+
+# The shutdown signal of a pipeline that belongs to no server run, and of a request no pipeline has
+# run (`Constants.DEFAULT_REQUEST_SCOPE`). Shared, so building such a scope allocates nothing for
+# it. Never set it; nothing would ever clear it. Nor wait on it: `Res.pause` checks for it by
+# identity and parks on its own timer alone, so code outside a server run never contends on this
+# one shared table.
+const NEVER_SHUTTING_DOWN = ShutdownSignal()
+
 """
     Res.ByteStream
 
 The body of a `Res.stream` response: what its producer writes to. `write(body, bytes)` (or a
 string) queues bytes for the client, `isopen(body)` says whether the client can still receive them,
 and `close(body)` ends the response. Its fields are not API; its methods are in `Res`.
+
+`shutting_down` is the shutdown signal of the server run whose request built it
+(`Res.stream(req)`, `Res.sse(req)`, #1073): what `Res.pause` waits on, from the producer's own task.
+`NEVER_SHUTTING_DOWN` for a stream built from a request no pipeline has run.
 """
 mutable struct ByteStream <: AbstractBody
     const buffer::Base.BufferStream
     const lock::ReentrantLock
     const max_len::Int
+    const shutting_down::ShutdownSignal
 end
 
 """

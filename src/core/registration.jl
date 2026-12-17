@@ -392,7 +392,7 @@ end
 # registration that still asks for it, by method or by a handler typed on `HTTP.Stream`, is refused
 # with the replacement, rather than registered as something else.
 const _STREAM_REMOVED = "`method = \"STREAM\"` routes were removed (#1021 step 6): return " *
-    "`Res.stream(producer)` from a `GET` (or `POST`) route instead; the producer writes the body, and " *
+    "`Res.stream(producer, req)` from a `GET` (or `POST`) route instead; the producer writes the body, and " *
     "the middleware chain applies to it. See `Nitro.upgrade_guide()`, entry \"`Res.stream` replaces " *
     "`STREAM` routes\"."
 

@@ -269,7 +269,7 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
 
         handler = function(req::Request)
             response = Response(200, "OK")
-            set_cookie!(response, "flash", "saved"; encrypted=false, secure=false)
+            set_cookie!(App(), response, "flash", "saved"; encrypted=false, secure=false)
             getsession(req)["user_id"] = 42
             return response
         end

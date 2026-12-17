@@ -65,7 +65,7 @@ for resp in responses
     @test body_bytes(h) == body_bytes(resp)
 end
 # A streamed body is compared by draining both, never converted.
-@test_throws ArgumentError to_http(Res.sse())
+@test_throws ArgumentError to_http(Res.sse(Nitro.Request("GET", "/events")))
 end
 
 @testitem "HTTP oracle: HTTP.jl's request reader and Nitro's parser agree through from_http (#1049 step 5b)" tags=[:core] setup=[NitroCommon] begin

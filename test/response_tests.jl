@@ -444,9 +444,11 @@ end
     # middleware chain) lives in test/sse_tests.jl and HAS to: `internalrequest` never reaches
     # `_write_response_body!` at all (src/core/pipeline.jl), so nothing here proves a byte was
     # written. What this testset pins is the part that is decided in the BUILDER.
+    # Built from a request no pipeline has run: the stream then holds no server run's signal (#1073).
+    req = Request("GET", "/events")
 
     @testset "headers, framing signal, and body type" begin
-        resp = Res.sse()
+        resp = Res.sse(req)
         try
             @test resp.status == 200
             @test resp.body isa Nitro.Res.SSEStream
@@ -466,7 +468,7 @@ end
     end
 
     @testset "caller headers are applied last, like every other builder" begin
-        resp = Res.sse(; status = 201,
+        resp = Res.sse(req; status = 201,
                        headers = ["Cache-Control" => "no-store", "X-Trace" => "abc"])
         try
             @test resp.status == 201
@@ -479,7 +481,7 @@ end
     end
 
     @testset "the producer form runs the producer and closes the stream" begin
-        resp = Res.sse() do events
+        resp = Res.sse(req) do events
             write(events, SSEEvent("a"; event = "x"))
             write(events, SSEEvent("b"))
         end
@@ -499,7 +501,7 @@ end
     @testset "a throwing producer still closes the stream" begin
         # Otherwise the connection would be held open for the life of the process: the drain has
         # no other way to learn the producer is gone.
-        resp = Res.sse() do events
+        resp = Res.sse(req) do events
             write(events, SSEEvent("partial"))
             error("boom -- this @error line is expected")
         end
@@ -570,7 +572,7 @@ end
     end
 
     @testset "max_len caps one serialized event" begin
-        resp = Res.sse(; max_len = 32)
+        resp = Res.sse(req; max_len = 32)
         try
             @test_throws ArgumentError write(resp.body, SSEEvent("x"^256))
         finally

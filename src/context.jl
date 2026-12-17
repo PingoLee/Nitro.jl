@@ -273,9 +273,9 @@ end
     # Notified, under its own lock, every time a run goes back to `IDLE` (`_settle_idle!`), which is
     # what a `terminate` that found the run cancelling or stopping waits for (#834).
     phase_cond            :: Threads.Condition      = Threads.Condition()
-    # `serve(max_fields = …)`. The pipeline's outermost layer binds THIS cell, not a copy, in
-    # `REQUEST_SCOPE` for each request's extent (#327, #444), so a pipeline built before `serve`
-    # sets it still sees it. Concrete `RefValue` so the scope can hold it without a conversion.
+    # `serve(max_fields = …)`. The pipeline's `RequestScope` holds THIS cell, not a copy, and every
+    # request it runs carries that scope (#327, #1073), so a pipeline built before `serve` sets it
+    # still sees it. Concrete `RefValue` so the scope can hold it without a conversion.
     # `0` means unlimited.
     max_fields            :: Base.RefValue{Int64}   = Ref{Int64}(DEFAULT_MAX_FIELDS)
     # The never-firing `Timer` held while serving on the Julia versions `_needs_wake_guard`

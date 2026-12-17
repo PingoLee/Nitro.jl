@@ -423,7 +423,8 @@ function lag_body()
 end
 
 # MODE=bare_scoped (#782): one key, bound to a mutable object every request shares, as Nitro's
-# `RequestScope` is (#444), so the scope holds one insert and no box. Nothing reads it.
+# `RequestScope` was (#444) until #1073 moved it onto the request, so the scope holds one insert
+# and no box. Nothing reads it. Kept as the measurement of what a per-request `@with` costs.
 using Base.ScopedValues: ScopedValue, @with
 mutable struct BenchScope
     const n::Int

@@ -8,24 +8,24 @@ using Nitro
 # middleware chain applies to it: the headers `Cors`, `SecurityHeaders` and a session add are on the
 # wire, which a `STREAM` handler's writes on the raw stream lost.
 
-chunks(req) = Res.stream(; headers = ["Content-Type" => "text/plain"]) do body
+chunks(req) = Res.stream(req; headers = ["Content-Type" => "text/plain"]) do body
     for c in ("a", "b", "c")
         write(body, c)
     end
 end
-bytes(req) = Res.stream() do body
+bytes(req) = Res.stream(req) do body
     write(body, UInt8[0x00, 0x01, 0xff])
     write(body, 0x7f)
 end
 # A producer slower than the client: each chunk goes out as it is written.
-paced(req) = Res.stream() do body
+paced(req) = Res.stream(req) do body
     for i in 1:3
         write(body, string(i))
         Res.pause(body, 0.05) || break
     end
 end
-fails_at_once(req) = Res.stream(body -> error("boom before any byte"))
-fails_later(req) = Res.stream() do body
+fails_at_once(req) = Res.stream(body -> error("boom before any byte"), req)
+fails_later(req) = Res.stream(req) do body
     write(body, "partial")
     sleep(0.05)
     error("boom after the first chunk")
@@ -141,7 +141,7 @@ take_within(ch, secs, timed_out = :timed_out) =
 started = Threads.Atomic{Int}(0)
 stopped = Channel{Symbol}(Inf)
 # Writes until the client goes away: the next write after it throws, and the producer ends.
-endless(req) = Res.stream() do body
+endless(req) = Res.stream(req) do body
     Threads.atomic_add!(started, 1)
     try
         while true
@@ -153,7 +153,7 @@ endless(req) = Res.stream() do body
     end
 end
 # Paced with `Res.pause`, which `terminate` wakes at once.
-pacer(req) = Res.stream() do body
+pacer(req) = Res.stream(req) do body
     Threads.atomic_add!(started, 1)
     while Res.pause(body, 30)
         write(body, ".")
@@ -203,7 +203,7 @@ take_within(ch, secs, timed_out = :timed_out) =
 began = Threads.Atomic{Int}(0)
 ended = Channel{Symbol}(Inf)
 # Writes 64 KiB as fast as it is taken, for up to 60 s.
-flood(req) = Res.stream() do body
+flood(req) = Res.stream(req) do body
     Threads.atomic_add!(began, 1)
     chunk = zeros(UInt8, 64 * 1024)
     t0 = time()
