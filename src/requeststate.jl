@@ -142,26 +142,15 @@ const _NO_APP_CONTEXT = _NoAppContext()
 # pass without logging, as `serve` did when it read the started stream (#1021 step 9). Internal.
 
 """
-    RequestState
+    RequestStateCold
 
-Everything Nitro keeps about one request (#1049 step 5a): the router's result, the per-request
-caches, the transport's slots, the session's and CSRF's flags, the authenticated identity, and the
-application's own values (`extensions`). One allocation per request, made with the request: it is
-the request's `state` field (#1049 step 5b).
-
-Internal. An application reads and writes it through the accessors (`getuser`/`setuser!`,
-`getsession`/`setsession!`, `getsessionid`, `keep_session!`, `getcsrftoken`, `getip`/`setip!`,
-`getpeerip`, `getparams`, `getprincipal`) and `Nitro.extensions(req)`.
-
-Every field is concrete except the three noted `Any`, which hold the application's own values.
+The half of a request's `RequestState` that most requests
+never write (#1069): the per-request caches, the transport's optional slots, the session's and
+CSRF's, and `extensions`. Allocated on the first write to any of them (`_cold`), so a request that
+uses none of them, a plain GET above all, never allocates it. Internal, and named nowhere outside
+this file: every read and write goes through `RequestState`'s `getproperty`/`setproperty!`.
 """
-mutable struct RequestState
-    # ── The router (`_dispatch_resolved`, `_route_call`) ──
-    params           :: Union{Nothing, PathParams}         # was `:params`: the router's, still encoded
-    route            :: Union{Nothing, String}             # was `:route`: the matched pattern
-    route_resolution :: Union{Nothing, RouteResolution}    # was ROUTE_RESOLUTION_KEY (#80)
-    route_miss       :: Union{Nothing, Tuple{String,String}} # was ROUTE_MISS_KEY (#401)
-
+mutable struct RequestStateCold
     # ── Per-request caches (#38, #539). `nothing` = not built yet ──
     pathparams       :: Union{Nothing, Dict{String,String}}  # decoded `params`; never caches `nothing`
     query            :: Union{Nothing, Dict{String,String}}
@@ -178,28 +167,13 @@ mutable struct RequestState
     json             :: Any
     json_cached      :: Bool
 
-    # ── The transport ──
-    ip               :: Union{Nothing, IPv4, IPv6}  # `setip!`: the client, or `ExtractIP`'s resolution
+    # ── The transport's optional slots ──
     peer_ip          :: Union{Nothing, IPv4, IPv6}  # the socket peer `ExtractIP` saw first (#330)
-    peer             :: Union{Nothing, _H1Peer}     # was _H1_CONN_KEY: the loop's connection (#1021)
     admission        :: Union{Nothing, _Admission}  # was _ADMISSION_KEY: the WebSocket budget (#376)
     cancel           :: Union{Nothing, CancelToken} # was REQUEST_CANCEL_STATE_KEY (#466, #661)
     forwarded_proto  :: Union{Nothing, String}      # was REQUEST_FORWARDED_PROTO_KEY (#374)
     ws_origins       :: Union{Nothing, WebSocketOriginPolicy}  # was REQUEST_WS_ORIGINS_KEY (#382)
     ws_taken         :: Bool                        # was REQUEST_WS_TAKEN_KEY
-
-    # ── The app context (#31). `Any`: the payload passed to `serve(context = …)` is the
-    #    application's own type, wrapped in a `Context{T}`, or `missing` when there is none; read
-    #    through `getcontext(req, T)`, whose `::T` is the function barrier (nitro-core §7) ──
-    app_context      :: Any
-
-    # ── Authentication. `user` is `Any`: it is whatever the application's validator returned, read
-    #    back as-is by `getuser` and narrowed with `isa` by the guards (`_request_claims`).
-    #    `auth_claims` is `Any` for the same reason: a custom validator's `(user, claims)` pair
-    #    stores its claims as given; Nitro's readers narrow them (`isa Principal` in
-    #    `getprincipal`, `isa AbstractDict` in the claim guards) ──
-    user             :: Any
-    auth_claims      :: Any
 
     # ── `SessionMiddleware` ──
     session          :: Union{Nothing, Dict{String,Any}}
@@ -219,17 +193,111 @@ mutable struct RequestState
     # ── The application's own values: `extensions(req)`, allocated on first use ──
     ext              :: Union{Nothing, Dict{Symbol,Any}}
 
-    RequestState() = new(
-        nothing, nothing, nothing, nothing,                                # router
+    RequestStateCold() = new(
         nothing, nothing, nothing, nothing, nothing, nothing, nothing,     # caches
         nothing, false, nothing, false,                                    # input, json
-        nothing, nothing, nothing, nothing, nothing, nothing, nothing, false,  # transport
-        _NO_APP_CONTEXT,
-        nothing, nothing,                                                  # user, claims
+        nothing, nothing, nothing, nothing, nothing, false,                # transport
         nothing, nothing, false, false, false,                             # session
         nothing, nothing, nothing, false, false, false,                    # csrf
         nothing)                                                           # ext
 end
+
+"""
+    RequestState
+
+Everything Nitro keeps about one request (#1049 step 5a): the router's result, the per-request
+caches, the transport's slots, the session's and CSRF's flags, the authenticated identity, and the
+application's own values (`extensions`). It is the request's `state` field (#1049 step 5b), made
+with the request.
+
+Internal. An application reads and writes it through the accessors (`getuser`/`setuser!`,
+`getsession`/`setsession!`, `getsessionid`, `keep_session!`, `getcsrftoken`, `getip`/`setip!`,
+`getpeerip`, `getparams`, `getprincipal`) and `Nitro.extensions(req)`.
+
+**Two halves (#1069).** The fields a served request writes, whatever it is (the route, the app
+context, the client's address and connection), and the authenticated identity, are `RequestState`'s
+own: 104 bytes, one 112-byte allocation. Everything else lives in a `RequestStateCold` that the
+first write to one of its fields allocates (`_cold`). A
+plain request never writes one, so it never allocates the 240 bytes they take. `getproperty` and
+`setproperty!` hide the split: `st.session` reads the cold half's field, or its default (`nothing`,
+`false`) when the request has none, and `st.session = x` creates it. Every `st.field` in Nitro is
+written as before.
+
+Every field is concrete except the four noted `Any`, which hold the application's own values.
+"""
+mutable struct RequestState
+    # ── The router (`_dispatch_resolved`, `_route_call`) ──
+    params           :: Union{Nothing, PathParams}         # was `:params`: the router's, still encoded
+    route            :: Union{Nothing, String}             # was `:route`: the matched pattern
+    route_resolution :: Union{Nothing, RouteResolution}    # was ROUTE_RESOLUTION_KEY (#80)
+    route_miss       :: Union{Nothing, Tuple{String,String}} # was ROUTE_MISS_KEY (#401)
+
+    # ── The transport: what the loop writes for every served request ──
+    ip               :: Union{Nothing, IPv4, IPv6}  # `setip!`: the client, or `ExtractIP`'s resolution
+    peer             :: Union{Nothing, _H1Peer}     # was _H1_CONN_KEY: the loop's connection (#1021)
+
+    # ── The app context (#31). `Any`: the payload passed to `serve(context = …)` is the
+    #    application's own type, wrapped in a `Context{T}`, or `missing` when there is none; read
+    #    through `getcontext(req, T)`, whose `::T` is the function barrier (nitro-core §7) ──
+    app_context      :: Any
+
+    # ── Authentication. `user` is `Any`: it is whatever the application's validator returned, read
+    #    back as-is by `getuser` and narrowed with `isa` by the guards (`_request_claims`).
+    #    `auth_claims` is `Any` for the same reason: a custom validator's `(user, claims)` pair
+    #    stores its claims as given; Nitro's readers narrow them (`isa Principal` in
+    #    `getprincipal`, `isa AbstractDict` in the claim guards). Here, not in the cold half: every
+    #    authenticating middleware writes both (`_set_auth_claims!` writes `nothing` too), and the
+    #    struct stays in its 112-byte size class with them, so a bearer request never allocates the
+    #    cold half either (#1069) ──
+    user             :: Any
+    auth_claims      :: Any
+
+    # ── The rest, allocated on first write (`_cold`) ──
+    cold             :: Union{Nothing, RequestStateCold}
+
+    RequestState() = new(nothing, nothing, nothing, nothing, nothing, nothing, _NO_APP_CONTEXT,
+                         nothing, nothing, nothing)
+end
+
+# The cold half's defaults, for a request that has none: read, never written (`_cold` hands it out
+# only for a read, and `setproperty!` never writes through a read).
+const _COLD_DEFAULT = RequestStateCold()
+
+"""
+    _cold(st, write::Bool) -> RequestStateCold
+
+The one way to the cold half (#1069). For a read (`write = false`), the request's own, or the shared
+defaults (`_COLD_DEFAULT`) when it has none, so a read never allocates. For a write, the request's
+own, allocated on the first one. Only `getproperty` and `setproperty!` below call it.
+"""
+@inline function _cold(st::RequestState, write::Bool)::RequestStateCold
+    c = getfield(st, :cold)
+    c === nothing || return c
+    write || return _COLD_DEFAULT
+    c = RequestStateCold()
+    setfield!(st, :cold, c)
+    return c
+end
+
+# `hasfield` on a constant field name folds, so `st.session` infers the cold field's own type.
+@inline function Base.getproperty(st::RequestState, f::Symbol)
+    hasfield(RequestState, f) && return getfield(st, f)
+    return getfield(_cold(st, false), f)
+end
+
+@inline function Base.setproperty!(st::RequestState, f::Symbol, v)
+    hasfield(RequestState, f) && return setfield!(st, f, convert(fieldtype(RequestState, f), v))
+    T = fieldtype(RequestStateCold, f)
+    # A write of a field's own default to a request with no cold half changes nothing a read can
+    # see (it reads that default), so it allocates nothing: a clear to `nothing`, or a flag set to
+    # `false`. Against the field's default, not any `nothing` or `false`: `json` defaults to
+    # `nothing`, and a parsed JSON `false` must be stored.
+    getfield(st, :cold) === nothing && v === getfield(_COLD_DEFAULT, f) && return convert(T, v)
+    return setfield!(_cold(st, true), f, convert(T, v))
+end
+
+Base.propertynames(::RequestState, private::Bool = false) =
+    (filter(!=(:cold), fieldnames(RequestState))..., fieldnames(RequestStateCold)...)
 
 # The state is the request's, and it can hold a session or a token: never print it (the rule
 # `App`'s and `CancelToken`'s `show` follow).

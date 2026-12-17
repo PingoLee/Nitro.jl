@@ -308,7 +308,7 @@ end
     # a session the store would refuse. What converts is stored as a `Dict{String,Any}`; what does
     # not is refused at the write, so neither `SessionMiddleware` nor `regenerate_session!` (which
     # still check the type, `_stored_session`) ever meets one.
-    @test fieldtype(Nitro.Core.Types.RequestState, :session) === Union{Nothing, Dict{String,Any}}
+    @test fieldtype(Nitro.Core.Types.RequestStateCold, :session) === Union{Nothing, Dict{String,Any}}
     req = Request("GET", "/")
     Nitro.Core._state(req).session = Dict("user_id" => 424242)
     @test Nitro.Core._state(req).session isa Dict{String,Any}

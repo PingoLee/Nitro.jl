@@ -1015,9 +1015,10 @@ lines(mw, req) = begin
     lock(() -> [string(l.message) for l in logger.logs], logger.lock)
 end
 # An address goes in the request's state; anything else goes in the application's own values
-# (`Nitro.extensions`), which Nitro never reads.
+# (`Nitro.extensions`), which Nitro never reads. Through `setproperty!`, as Nitro writes it: since
+# #1069 `peer_ip` lives in the state's cold half, which `setfield!` on the state cannot reach.
 with_ip(key, value) = (r = Request("GET", "/x");
-                       value isa Sockets.IPAddr ? setfield!(Nitro.Core._state(r), key, value) :
+                       value isa Sockets.IPAddr ? setproperty!(Nitro.Core._state(r), key, value) :
                                                   (Nitro.extensions(r)[key] = value);
                        r)
 SECRET = "s3cret-1009-7a7a"

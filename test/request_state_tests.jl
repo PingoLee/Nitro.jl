@@ -7,11 +7,12 @@
 @testitem "RequestState -- every field concrete but the application's own values (#1049)" tags=[:core] setup=[NitroCommon] begin
     T = Nitro.Core.Types
     RS = T.RequestState
-    # The four `Any` fields hold values whose type is the application's or the client's, each read
-    # behind a function barrier: `getuser`, `getcontext(req, T)`, the `isa` checks on the verified
-    # claims, and `getjson`'s parsed body.
+    # Since #1069 the state is two structs, the cold half allocated on first write; both hold to
+    # the rule. The four `Any` fields hold values whose type is the application's or the client's,
+    # each read behind a function barrier: `getuser`, `getcontext(req, T)`, the `isa` checks on the
+    # verified claims, and `getjson`'s parsed body.
     any_fields = (:json, :app_context, :user, :auth_claims)
-    for (name, type) in zip(fieldnames(RS), fieldtypes(RS))
+    for S in (RS, T.RequestStateCold), (name, type) in zip(fieldnames(S), fieldtypes(S))
         if name in any_fields
             @test type === Any
         else
@@ -19,8 +20,8 @@
             @test isconcretetype(type) || all(isconcretetype, Base.uniontypes(type))
         end
     end
-    @test fieldtype(RS, :ext) === Union{Nothing, Dict{Symbol,Any}}
-    @test isconcretetype(RS)
+    @test fieldtype(T.RequestStateCold, :ext) === Union{Nothing, Dict{Symbol,Any}}
+    @test isconcretetype(RS) && isconcretetype(T.RequestStateCold)
     # Never printed: it can hold a session or a token.
     st = RS()
     st.session = Dict{String,Any}("token" => "s3cret-1049")
@@ -184,4 +185,91 @@ end
                 :session, :user, :ip)
         @test_throws FieldError getproperty(req, sym)
     end
+end
+
+@testitem "RequestState -- the cold half is allocated on first write, and a plain request never makes it (#1069)" tags=[:core, :network] setup=[NitroCommon] begin
+    using HTTP
+    T = Nitro.Core.Types
+    cold(req) = getfield(T._state(req), :cold)
+    # A plain request through a pipeline built once (as `serve` builds it), and one through a bearer
+    # validator, which writes `user` and `auth_claims`: both stay in the state itself.
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", [path("/plain", req -> "ok", method = "GET")])
+    for (label, mw, hdrs) in (("plain", (), Pair{String,String}[]),
+                              ("bearer", (BearerAuth(t -> t == "tok-1069" ? "client" : nothing),),
+                               ["Authorization" => "Bearer tok-1069"]))
+        pipeline = Nitro.Core.setupmiddleware(app; middleware = mw)
+        req = Nitro.precompile_request("GET", "/plain"; headers = hdrs)
+        @test pipeline(req).status == 200
+        @test (label, cold(req)) == (label, nothing)
+    end
+    # A served request, through the HTTP/1.1 loop, which also writes the client's address and its
+    # connection: still none.
+    seen = Ref{Any}(:unset)
+    app2 = App(mod = @__MODULE__)
+    urlpatterns(app2, "", [path("/plain", req -> (seen[] = cold(req); "ok"), method = "GET")])
+    server = Nitro.serve(app2; host = "127.0.0.1", port = 0, async = true, show_banner = false,
+                         access_log = nothing)
+    try
+        @test HTTP.get("http://127.0.0.1:$(server.port)/plain"; retry = false).status == 200
+        @test seen[] === nothing
+    finally
+        terminate(app2)
+    end
+    # A session does allocate it.
+    pipeline = Nitro.Core.setupmiddleware(app; middleware = (SessionMiddleware(store = MemoryStore()),))
+    req = Nitro.precompile_request("GET", "/plain")
+    @test pipeline(req).status == 200
+    @test cold(req) isa T.RequestStateCold
+
+    # Reads of a cold field answer its default and allocate nothing; a write of the default
+    # allocates nothing either; any other write allocates it once.
+    st = T.RequestState()
+    @test st.session === nothing && st.ws_taken === false && st.json === nothing
+    # In a function: at a test item's top level the call itself would allocate. It returns a
+    # `Bool`, not the values: a tuple of `Union`s can be boxed under CI's flags (16 bytes on the
+    # ubuntu 1-thread leg), which would measure the tuple, not the reads.
+    read_cold(s) = s.session === nothing && s.ws_taken === false && s.query === nothing
+    function read_cold_allocs(s)
+        read_cold(s)
+        return @allocated read_cold(s)
+    end
+    @test read_cold_allocs(st) == 0
+    st.cancel = nothing
+    st.ws_taken = false
+    @test getfield(st, :cold) === nothing
+    st.ws_taken = true
+    c = getfield(st, :cold)
+    @test c isa T.RequestStateCold && st.ws_taken === true
+    st.session = Dict{String,Any}("a" => 1)
+    @test getfield(st, :cold) === c
+    # The shared defaults are never written through.
+    @test T._COLD_DEFAULT.ws_taken === false && T._COLD_DEFAULT.session === nothing
+    # A parsed JSON `false` is a value, not the field's default (`nothing`): it is stored.
+    st2 = T.RequestState()
+    st2.json = false
+    st2.json_cached = true
+    @test st2.json === false && st2.json_cached === true
+    # The split is invisible to `propertynames`, and every field's read infers its own type.
+    @test :session in propertynames(st) && :route in propertynames(st) && !(:cold in propertynames(st))
+    @test Base.return_types(s -> s.session, (T.RequestState,)) == [Union{Nothing, Dict{String,Any}}]
+    @test Base.return_types(s -> s.session_new, (T.RequestState,)) == [Bool]
+    @test Base.return_types(s -> s.route, (T.RequestState,)) == [Union{Nothing, String}]
+end
+
+@testitem "RequestState -- nothing outside src/requeststate.jl names the cold half (#1069)" tags=[:core] setup=[NitroCommon] begin
+    # The one way to it is `RequestState`'s `getproperty`/`setproperty!`, through `_cold`.
+    root = pkgdir(Nitro)
+    hits = String[]
+    for dir in ("src", "ext"), (path, _, files) in walkdir(joinpath(root, dir)), f in files
+        endswith(f, ".jl") || continue
+        file = joinpath(path, f)
+        rel = relpath(file, root)
+        rel == joinpath("src", "requeststate.jl") && continue
+        for (i, line) in enumerate(eachline(file))
+            (occursin("RequestStateCold", line) || occursin(r"\b_cold\(", line) || occursin("_COLD_DEFAULT", line)) &&
+                push!(hits, "$rel:$i")
+        end
+    end
+    @test hits == String[]
 end
