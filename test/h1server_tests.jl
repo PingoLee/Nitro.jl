@@ -1031,3 +1031,264 @@ end
     @test isdefined(HTTP, :_body_allowed_for_status)
     @test all(s -> Nitro.Core._h1_body_allowed(s) == HTTP._body_allowed_for_status(s), 0:999)
 end
+
+@testitem "HTTP/1.1 server: read_header_timeout and idle_timeout on the once-a-second sweep (#1068)" tags=[:core, :network, :slow] setup=[NitroCommon, H1Fixtures] begin
+using Test
+using Sockets
+# The sweep wakes every `_H1_SWEEP_S` on a `Timer`, so a timeout fires between its deadline and one
+# sweep later; `SLACK` is the scheduling on top (the Timer's wake, the loop's close), generous
+# because CI runs at -O0 on shared runners. "Never early" is checked with a small tolerance for the
+# client's own clock reads.
+SWEEP = NC._H1_SWEEP_S
+SLACK = 0.75
+EARLY = 0.05
+H = "Host: localhost\r\n"
+wait_for(f; limit = 10.0) = timedwait(f, limit; pollint = 0.01) === :ok
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/ok", req -> "ok"; method = "GET"))
+pipeline = NC._pipeline_for(app; access_log = nothing)
+# Read one response to `GET /ok` off `sock`.
+function read_ok!(sock)
+    got = UInt8[]
+    while !endswith(String(copy(got)), "\r\n\r\nok")
+        chunk = readavailable(sock)
+        isempty(chunk) && break
+        append!(got, chunk)
+    end
+    return String(got)
+end
+h1 = NC._listen_h1(pipeline, "127.0.0.1", 0;
+                   timeouts = NC.H1Timeouts(read_header_ns = 1_000_000_000, idle_ns = 1_000_000_000))
+try
+    @test isassigned(h1.sweep_task) && !istaskdone(h1.sweep_task[])
+    @testset "an idle keep-alive connection closes within idle_timeout + 1 s, quietly (trial $trial)" for trial in 1:3
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\n")
+            @test startswith(read_ok!(sock), "HTTP/1.1 200")
+            t0 = time()
+            rest = read(sock)            # until the server closes it
+            dt = time() - t0
+            @test isempty(rest)
+            @test 1.0 - EARLY <= dt <= 1.0 + SWEEP + SLACK
+        finally
+            close(sock)
+        end
+    end
+    @testset "a slow head is answered 408 within read_header_timeout + 1 s" begin
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            t0 = time()
+            write(sock, "GET /ok HTTP/1.1\r\n")   # and never the rest
+            reply = String(read(sock))
+            dt = time() - t0
+            @test h1_statuses(reply) == [408]
+            @test occursin("Connection: close", reply)
+            @test 1.0 - EARLY <= dt <= 1.0 + SWEEP + SLACK
+        finally
+            close(sock)
+        end
+    end
+    @testset "a pipelined head that stalls is answered 408 within read_header_timeout + 1 s" begin
+        # One whole request and the start of the next in one write: the loop reads the second head
+        # straight after the first response, without going `IDLE`, so the connection is `ACTIVE`
+        # while that head stalls. The head's timeout must still fire.
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            t0 = time()
+            write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\nGET /ok HTTP/1.1\r\n")
+            reply = String(read(sock))
+            dt = time() - t0
+            @test h1_statuses(reply) == [200, 408]
+            @test 1.0 - EARLY <= dt <= 1.0 + SWEEP + SLACK
+        finally
+            close(sock)
+        end
+    end
+    @testset "a fresh connection that sends nothing is answered 408 within read_header_timeout + 1 s" begin
+        t0 = time()
+        reply = h1_exchange(h1.port, String[]; halfclose = false)
+        dt = time() - t0
+        @test h1_statuses(reply) == [408]
+        @test 1.0 - EARLY <= dt <= 1.0 + SWEEP + SLACK
+    end
+    @testset "with the defaults' shape, a keep-alive request arms no Reseau read deadline" begin
+        # The point of #1068: the head and idle deadlines live in the connection's field, so Reseau's
+        # timer heap is not touched per request. Before #1068 the idle wait armed `idle_timeout` here.
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            for _ in 1:3
+                write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\n")
+                @test startswith(read_ok!(sock), "HTTP/1.1 200")
+            end
+            conn = nothing
+            @test wait_for(() -> begin
+                lock(h1.lock) do
+                    for c in h1.conns
+                        (@atomic c.state) == NC._H1_IDLE && (conn = c)
+                    end
+                end
+                conn !== nothing
+            end)
+            @test (@atomic conn.deadline_ns) > Int64(time_ns())
+            @test (@atomic conn.tcp.fd.pfd.pd.rd_ns) == 0
+            @test (@atomic conn.tcp.fd.pfd.pd.wd_ns) == 0
+        finally
+            close(sock)
+        end
+    end
+finally
+    stop_h1(h1)
+end
+end
+
+@testitem "HTTP/1.1 server: the sweep never closes a connection whose request arrived first (#1068)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+using Sockets
+# The sweep is driven by hand here, with a `now_ns` past every deadline, so "the deadline has
+# passed" does not depend on timing. The server's own sweeper runs too, but the deadlines are 60 s
+# away, so it finds nothing on its own.
+H = "Host: localhost\r\n"
+wait_for(f; limit = 10.0) = timedwait(f, limit; pollint = 0.01) === :ok
+release = Channel{Nothing}(1)
+entered = Channel{Nothing}(1)
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/ok", req -> "ok"; method = "GET"),
+                           Nitro.path("/hold", req -> (put!(entered, nothing); take!(release); "held"); method = "GET"))
+pipeline = NC._pipeline_for(app; access_log = nothing)
+function read_until!(sock, suffix)
+    got = UInt8[]
+    while !endswith(String(copy(got)), suffix)
+        chunk = readavailable(sock)
+        isempty(chunk) && break
+        append!(got, chunk)
+    end
+    return String(got)
+end
+only_conn(s) = lock(s.lock) do
+    length(s.conns) == 1 ? first(s.conns) : nothing
+end
+h1 = NC._listen_h1(pipeline, "127.0.0.1", 0;
+                   timeouts = NC.H1Timeouts(read_header_ns = 60_000_000_000, idle_ns = 60_000_000_000))
+try
+    @testset "a request in progress (ACTIVE) is not touched, whatever the clock says" begin
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            write(sock, "GET /hold HTTP/1.1\r\n$(H)\r\n")
+            take!(entered)
+            c = only_conn(h1)
+            @test c !== nothing && (@atomic c.state) == NC._H1_ACTIVE
+            @test NC._h1_sweep!(h1, typemax(Int64)) == 0
+            put!(release, nothing)
+            @test startswith(read_until!(sock, "\r\n\r\nheld"), "HTTP/1.1 200")
+            # Still open, and served again.
+            write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\n")
+            @test startswith(read_until!(sock, "\r\n\r\nok"), "HTTP/1.1 200")
+        finally
+            close(sock)
+        end
+    end
+    @testset "a head that arrives after the idle deadline passed, before the sweep, is served" begin
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\n")
+            @test startswith(read_until!(sock, "\r\n\r\nok"), "HTTP/1.1 200")
+            @test wait_for(() -> (c = only_conn(h1); c !== nothing && (@atomic c.state) == NC._H1_IDLE))
+            c = only_conn(h1)
+            idle_dl = @atomic c.deadline_ns
+            @test idle_dl > 0
+            # The first bytes of the next head: the loop leaves the idle wait and writes the head's
+            # deadline, later than the idle one, while the connection is still `IDLE`.
+            write(sock, "GET /ok HTTP/1.1\r\n")
+            @test wait_for(() -> (@atomic c.deadline_ns) != idle_dl)
+            @test (@atomic c.state) == NC._H1_IDLE
+            # A sweep at an instant past the idle deadline, but not the head's: nothing to close.
+            @test NC._h1_sweep!(h1, idle_dl + 1) == 0
+            write(sock, "$(H)\r\n")
+            @test startswith(read_until!(sock, "\r\n\r\nok"), "HTTP/1.1 200")
+        finally
+            close(sock)
+        end
+    end
+    @testset "an idle connection past its deadline is closed by the sweep, quietly" begin
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            write(sock, "GET /ok HTTP/1.1\r\n$(H)\r\n")
+            @test startswith(read_until!(sock, "\r\n\r\nok"), "HTTP/1.1 200")
+            @test wait_for(() -> (c = only_conn(h1); c !== nothing && (@atomic c.state) == NC._H1_IDLE))
+            @test NC._h1_sweep!(h1, typemax(Int64)) == 1
+            @test isempty(read(sock))
+            @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        finally
+            close(sock)
+        end
+    end
+    @testset "a slow head past its deadline is answered 408 by the sweep" begin
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+        sock = Sockets.connect(Sockets.localhost, h1.port)
+        try
+            write(sock, "GET /ok HTTP/1.1\r\n")
+            @test wait_for(() -> (c = only_conn(h1); c !== nothing && (@atomic c.deadline_ns) > 0))
+            @test NC._h1_sweep!(h1, typemax(Int64)) == 1
+            @test h1_statuses(String(read(sock))) == [408]
+        finally
+            close(sock)
+        end
+    end
+finally
+    stop_h1(h1)
+end
+end
+
+@testitem "HTTP/1.1 server: the sweeper's life: started only for a swept timeout, stopped by terminate (#1068)" tags=[:core, :network] setup=[NitroCommon, H1Fixtures] begin
+using Test
+app = Nitro.App()
+Nitro.urlpatterns(app, "", Nitro.path("/ok", req -> "ok"; method = "GET"))
+pipeline = NC._pipeline_for(app; access_log = nothing)
+@testset "no sweeper with both swept timeouts off ($(label))" for (label, t) in (
+        ("all off", NC.H1Timeouts(read_header_ns = 0, idle_ns = 0)),
+        ("only read_timeout and write_timeout", NC.H1Timeouts(read_header_ns = 0, idle_ns = 0,
+                                                              read_ns = 1_000_000_000, write_ns = 1_000_000_000)))
+    s = NC._listen_h1(pipeline, "127.0.0.1", 0; timeouts = t)
+    try
+        @test !isassigned(s.sweep_task)
+        @test h1_statuses(h1_exchange(s.port, ["GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"])) == [200]
+    finally
+        stop_h1(s)
+    end
+end
+@testset "one sweeper for either swept timeout ($(label))" for (label, t) in (
+        ("read_header_timeout", NC.H1Timeouts(read_header_ns = 1_000_000_000, idle_ns = 0)),
+        ("idle_timeout", NC.H1Timeouts(read_header_ns = 0, idle_ns = 1_000_000_000)))
+    s = NC._listen_h1(pipeline, "127.0.0.1", 0; timeouts = t)
+    try
+        @test isassigned(s.sweep_task) && !istaskdone(s.sweep_task[])
+    finally
+        stop_h1(s)
+    end
+    @test istaskdone(s.sweep_task[])
+end
+@testset "serve's defaults run the sweeper, and terminate stops it" begin
+    app2 = Nitro.App()
+    Nitro.urlpatterns(app2, "", Nitro.path("/ok", req -> "ok"; method = "GET"))
+    server = Nitro.serve(app2; host = "127.0.0.1", port = 0, async = true, show_banner = false, access_log = nothing)
+    try
+        @test server isa Nitro.H1Server
+        @test isassigned(server.sweep_task)
+        task = server.sweep_task[]
+        @test !istaskdone(task)
+        @test task.sticky == false
+    finally
+        Nitro.terminate(app2)
+    end
+    @test istaskdone(server.sweep_task[])
+    @test !istaskfailed(server.sweep_task[])
+end
+@testset "the forced close stops it too" begin
+    s = NC._listen_h1(pipeline, "127.0.0.1", 0)
+    NC.AppContext._force_close(s)
+    @test istaskdone(s.sweep_task[]) && !istaskfailed(s.sweep_task[])
+end
+end

@@ -12,7 +12,9 @@
 # never listened, while the verifier's count FELL). Placement is HTTP.jl's and Nitro's
 # (concurrency.instructions.md §2): the accept loop and each connection on `:interactive`, and one
 # task per request on `:default`, unconditionally, which runs the pipeline and writes the response
-# (#453).
+# (#453). With `read_header_timeout` or `idle_timeout` set (the default), a third, one per server, on
+# `:interactive`: the sweeper, which closes the connections past those timeouts once a second
+# (`H1SweepTask`, #1068).
 #
 # Admission and lifecycle are `serve`'s (#1021 step 3): the `max_concurrent_requests` and
 # `max_upgraded_connections` caps with their refusals and hand-backs, `handler_timeout`, the run's
@@ -55,6 +57,10 @@ mutable struct H1Server{P} <: Types.AbstractH1Server
     const in_flight::Threads.Atomic{Int64}
     const upgraded::Threads.Atomic{Int64}
     @atomic closing::Bool
+    # The sweeper (#1068): its task, assigned only when it runs (`_h1_swept`), and the `Event` it
+    # parks on between ticks, which its `Timer` and the stop path (`_h1_stop_sweeper!`) notify.
+    const sweep_task::Base.RefValue{Task}
+    const sweep_wake::Base.Event
 end
 
 # The port and the state only: the pipeline captures the app's secrets (the rule `App`'s `show`
@@ -116,6 +122,141 @@ struct H1ConnTask{P} <: Function
     tcp::Reseau.TCP.Conn
 end
 (t::H1ConnTask)() = (_h1_serve_conn(t.server, t.tcp); nothing)
+
+# ── The sweeper: `read_header_timeout` and `idle_timeout`, once a second (#1068) ────────────────
+#
+# The connection's task writes its head or idle deadline into `H1Conn.deadline_ns` instead of
+# changing Reseau's timer heap (h1conn.jl, *Deadlines*). This task, one per server, on
+# `:interactive` like the server's other two (concurrency.instructions.md §2), wakes every
+# `_H1_SWEEP_S` and closes each connection past its deadline (`_h1_sweep!`). It holds no request
+# and runs no user code: one pass over the open connections a second, under the server's lock.
+#
+# It parks on `H1Server.sweep_wake`, which a one-shot `Timer` per tick notifies, and which the stop
+# path notifies too (concurrency §3): `terminate` ends it at once, and a `Timer` closed at process
+# exit ends only the `Timer`'s callback task, never this one (#772). A failed tick costs that tick:
+# the first failure is logged, later ones are not, and the next tick runs.
+#
+# An interrupt is rethrown out of the task, as the accept and connection tasks rethrow theirs, and
+# unlike a janitor, which ends quietly (`_janitor_loop`, #369). This task parks on thread 1 once a
+# second (the interactive thread at `N,1`, a default one at `N,0`), so it is often the task a REPL
+# Ctrl-C lands in. In a REPL, a task that ends with an interrupt hands it to the task running
+# `serve` (`task_done_hook`, #426), so one press stops the server; a task that swallowed it would
+# eat the press, and the server would run on (the #426 REPL test caught that).
+const _H1_SWEEP_S = 1.0
+
+struct H1SweepTask{P} <: Function
+    server::H1Server{P}
+end
+
+# The tick's `Timer` callback: a named callable, so a trimmed image compiles it.
+struct _H1SweepTick <: Function
+    wake::Base.Event
+end
+(t::_H1SweepTick)(::Timer) = (notify(t.wake); nothing)
+
+function (t::H1SweepTask)()
+    s = t.server
+    logged = false
+    try
+        while !(@atomic s.closing)
+            timer = Timer(_H1SweepTick(s.sweep_wake), _H1_SWEEP_S)
+            try
+                wait(s.sweep_wake)
+            finally
+                close(timer)
+            end
+            (@atomic s.closing) && break
+            try
+                _h1_sweep!(s, Int64(time_ns()))
+            catch err
+                err isa InterruptException && rethrow()
+                logged || _h1_sweep_failed(err)
+                logged = true
+            end
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        _h1_task_failed("sweeper", err)
+    end
+    return nothing
+end
+
+@noinline function _h1_sweep_failed(@nospecialize(err))::Nothing
+    @error "Nitro: a sweep of the HTTP/1.1 server's connection timeouts failed; it runs again every second, and further failures are not logged" exception = (loggable(err), catch_backtrace())
+    Types._trimmed_failure("the HTTP/1.1 server's timeout sweep", err)
+    return nothing
+end
+
+"""
+    _h1_sweep!(server, now_ns) -> Int
+
+Close each connection whose head or idle deadline (`H1Conn.deadline_ns`) is past `now_ns`, and return
+how many. It reads the server's connections as `_h1_close_idle!` does, under the server's lock.
+
+**Which connections it may close: those whose deadline field is non-zero and past, from any state
+but `CLOSED`.** The field is what says no request is in progress: the loop writes it when it starts
+waiting for a head (`NEW`, `IDLE`, or `ACTIVE` while it reads a pipelined request's head) or between
+requests (`IDLE`), and zeroes it as soon as a head is read, before the connection becomes `ACTIVE`
+for that request. So the handler, the body read and the response always
+run with it at `0`, and a connection whose request arrives in the same tick is not touched. It
+claims a connection by the drain's compare-and-swap to `CLOSED`, so the sweeper, the drain and the
+connection's own loop (whose move to `ACTIVE`, once a head is read, finds `CLOSED` and returns)
+agree on exactly one owner. After the claim the field is read again. If it changed, the loop moved
+on between the two reads, and the claim is given back.
+
+Then it sets an already-passed Reseau read deadline instead of closing the socket. The blocked read
+fails exactly as a passed deadline fails it, so the connection's own loop answers it: a `408` and a
+lingering close for a head, a quiet close for an idle wait. Those are the closes these timeouts
+caused before #1068, by the same code.
+
+One narrow race is left, and it is the one an exact deadline has too. A head that arrives after the
+deadline has passed, in the microseconds between the claim and the second read, is closed (or
+answered `408`) instead of served.
+"""
+function _h1_sweep!(s::H1Server, now_ns::Int64)::Int
+    swept = 0
+    lock(s.lock)
+    try
+        for c in s.conns
+            d = @atomic :monotonic c.deadline_ns
+            (d == 0 || now_ns < d) && continue
+            state = @atomic c.state
+            state == _H1_CLOSED && continue
+            (@atomicreplace c.state state => _H1_CLOSED).success || continue
+            if (@atomic :monotonic c.deadline_ns) != d
+                @atomicreplace c.state _H1_CLOSED => state
+                continue
+            end
+            try
+                # An already-passed instant: Reseau marks the read expired and wakes it, the state its
+                # own timer leaves when a deadline passes.
+                _H1_TCP.set_read_deadline!(c.tcp, Int64(1))
+            catch err
+                # Closed underneath: its loop has ended, or is ending.
+                err isa InterruptException && rethrow()
+            end
+            swept += 1
+        end
+    finally
+        unlock(s.lock)
+    end
+    return swept
+end
+
+# Stop the sweeper and wait for it: its tick is one pass over the connections, so the wait is short.
+# The callers have set `closing` first. A no-op when it never ran, or already stopped. A sweeper
+# that ended with an interrupt has handed it on already (above): its `TaskFailedException` is
+# not this stop's to raise.
+function _h1_stop_sweeper!(s::H1Server)::Nothing
+    isassigned(s.sweep_task) || return nothing
+    notify(s.sweep_wake)
+    try
+        wait(s.sweep_task[])
+    catch err
+        err isa TaskFailedException || rethrow()
+    end
+    return nothing
+end
 
 # A request's admission (`nothing` with no cap) and its armed deadline (`nothing` without
 # `handler_timeout`), carried together: one concrete type, so the request's own type is the only
@@ -193,8 +334,10 @@ function _h1_start(pipeline::P, host::String, port::Int, opts::H1Options, reusea
     actual = bound isa _H1_TCP.SocketAddrV4 ? Int(bound.port) :
              bound isa _H1_TCP.SocketAddrV6 ? Int(bound.port) : port
     server = H1Server{P}(listener, pipeline, opts, actual, Set{H1Conn}(), ReentrantLock(), Ref{Task}(),
-                         Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0), false)
+                         Threads.Atomic{Int64}(0), Threads.Atomic{Int64}(0), false, Ref{Task}(),
+                         Base.Event(true))
     server.accept_task[] = _h1_spawn(H1AcceptTask{P}(server), :interactive)
+    _h1_swept(opts.timeouts) && (server.sweep_task[] = _h1_spawn(H1SweepTask{P}(server), :interactive))
     return server
 end
 
@@ -251,6 +394,9 @@ end
 function AppContext._graceful_close(s::H1Server)::Nothing
     @atomic s.closing = true
     _h1_close_listener!(s)
+    # The drain closes idle connections now, and `NEW` ones after its grace: the sweeper has nothing
+    # left to enforce.
+    _h1_stop_sweeper!(s)
     wait(s)
     poll_s = 0.001
     while true
@@ -267,6 +413,7 @@ end
 function AppContext._force_close(s::H1Server)::Nothing
     @atomic s.closing = true
     _h1_close_listener!(s)
+    _h1_stop_sweeper!(s)
     lock(s.lock)
     try
         for c in s.conns
@@ -421,7 +568,11 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
             _h1_write_error!(c, 408)
             return nothing
         end
-        # The drain closed this connection as idle while its head arrived: the socket is gone.
+        # The head is in (or refused): out of the sweep before the connection is `ACTIVE`, so a
+        # non-zero deadline always means a head or an idle wait, never a request (#1068).
+        _h1_swept(t) && _h1_set_swept!(c, Int64(0))
+        # The drain closed this connection as idle while its head arrived, or the sweeper timed it
+        # out: the socket is gone, or its read deadline has passed.
         (@atomicswap c.state = _H1_ACTIVE) == _H1_CLOSED && return nothing
         if head isa _H1Abort
             _h1_write_error!(c, head.status)
@@ -743,5 +894,10 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(_h1_close_idle!, (H1Server{P},))
     ok &= precompile(AppContext._graceful_close, (H1Server{P},))
     ok &= precompile(AppContext._force_close, (H1Server{P},))
+    # The sweeper (#1068): its task, a tick, and its stop.
+    ok &= precompile(Tuple{H1SweepTask{P}})
+    ok &= precompile(Tuple{_H1SweepTick, Timer})
+    ok &= precompile(_h1_sweep!, (H1Server{P}, Int64))
+    ok &= precompile(_h1_stop_sweeper!, (H1Server{P},))
     return ok
 end

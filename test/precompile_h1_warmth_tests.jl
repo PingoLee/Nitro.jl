@@ -54,6 +54,8 @@ server = Nitro._h1_precompile_workload()
 @test server isa Nitro.Core.H1Server
 @test !isopen(server)
 @test istaskdone(server.accept_task[])
+# `serve`'s defaults run the timeout sweeper (#1068); `terminate` stops it.
+@test isassigned(server.sweep_task) && istaskdone(server.sweep_task[])
 @test Nitro.Core._h1_open_connections(server) == 0
 @test server.in_flight[] == 0
 @test server.upgraded[] == 0

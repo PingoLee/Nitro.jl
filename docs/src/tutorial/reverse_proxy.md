@@ -76,8 +76,8 @@ Nitro's own limits are the floor underneath, for a process the proxy is not in f
 
 | Limit | Default | What it bounds |
 |---|---|---|
-| `read_header_timeout` | 15 s | How long a connection may take to send a complete request head, counted on a keep-alive connection from the next request's first byte and on a new one from accept. A Slowloris client is answered `408` and dropped |
-| `idle_timeout` | 120 s | How long a keep-alive connection may sit idle between requests before it is closed |
+| `read_header_timeout` | 15 s | How long a connection may take to send a complete request head, counted on a keep-alive connection from the next request's first byte and on a new one from accept. A Slowloris client is answered `408` and dropped. Checked once a second, so it fires up to 1 s late, never early |
+| `idle_timeout` | 120 s | How long a keep-alive connection may sit idle between requests before it is closed. Checked once a second, like `read_header_timeout` |
 | `max_body_bytes` | 64 MiB | How much one request body may hold |
 | `max_concurrent_requests` | off | How many requests are held at once, and so, with `max_body_bytes`, how much body memory. Over it, a request is answered `503` before its body is read. A WebSocket holds one of these slots for as long as it is open, unless `max_upgraded_connections` gives WebSockets their own budget (and its handshake carried no body); see [Bounding requests in flight](@ref) |
 | `max_upgraded_connections` | off | How many WebSockets are open at once — how many, not how much memory each holds. A socket counts here from its handshake, and once its `101` is sent it no longer counts against `max_concurrent_requests` — unless the handshake carried a body; over it, an upgrade is answered `503` |

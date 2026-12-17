@@ -235,6 +235,12 @@ is explicit introspection, not accidental disclosure.)
   `0`; with both `0` an idle connection is kept until the client closes it. Behind nginx or an
   AWS ALB, whose idle upstream connections time out at 60 seconds, keep it above that so the
   proxy is the side that closes first.
+
+  These two are enforced by one task per server that checks every open connection **once a
+  second**, so each fires up to 1 s after it passes, never before: a 15 s head timeout closes
+  between 15 and 16 s (#1068). That is what lets a keep-alive request leave the socket's timer
+  untouched, which at `--threads=N,1` was about a tenth of the throughput of a route that does no
+  work. The two below, and the fallbacks to `read_timeout` above, are exact.
 - `read_timeout`, `write_timeout`: **off** by default.
   `read_timeout` is one deadline for the body *and* every read the handler makes, counted from
   the end of the head, and answers **408** when it fires. `write_timeout`
