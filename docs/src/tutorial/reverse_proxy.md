@@ -89,44 +89,43 @@ an AWS ALB both close idle connections at 60 seconds, and a backend that closes 
 the proxy reusing them, which surfaces as sporadic `502`s. Keep it above your proxy's idle
 timeout if you lower it.
 
-**What the two timeouts cost under load.** On a route that waits on a database, nothing
-measurable since Reseau 1.7. On a route that does no work, about 10% of throughput at the default
-thread layout.
+**What the two timeouts cost under load.** Since
+[#1068](https://github.com/PingoLee/Nitro.jl/issues/1068), next to nothing on the server. Nitro
+keeps each connection's head and idle deadline in a field of the connection, and one task per
+server checks every open connection once a second, so a keep-alive request changes no socket
+deadline at all. Before, it changed one three times per request, each change taking a lock that
+every socket in the process shares, on the thread that reads every connection at
+`--threads=N,1`.
 
-With both timeouts on, the server re-arms a keep-alive connection's read deadline for each request
-(HTTP.jl's server, which `serve` ran until #1021, did it about three times per request). In Reseau
-1.6, the transport under both servers, each re-arm took the one lock of the poller
-thread that every socket in the process waits through, the database driver's included. With
-several threads busy that lock was contended, and every socket wait in the process got slower.
-Reseau 1.7, the version Nitro pins, gives the deadlines' time heap a lock of its own
-([JuliaServices/Reseau.jl#238](https://github.com/JuliaServices/Reseau.jl/pull/238)).
+#1068 measured it with `oha` and 8 server CPUs, against the server as it was:
 
-[#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6976393933) measured a
-Nitro server, then on HTTP.jl's server, on 6 CPUs at `--threads=8,1`, with 50 clients and PormG on its Postgres.jl driver,
-on both Reseau versions in one block. On a route making 20 queries, with Reseau 1.7.0, it served
-1,677 requests per second with both timeouts at their defaults and 1,676 with both set to 0. With
-Reseau 1.6.6 it served 1,467 against 1,686: the timeouts cost 13% there, and 10% for HTTP.jl
-alone without Nitro.
+- **A route that does no work, at `--threads=8,1`:** 14–16% more requests per second, with 50 or
+  500 clients. That is within 0.5% of the same server with both timeouts off.
+- **The same route at `--threads=8,0`:** 2–3% more with 500 clients. With 50 clients, about 2%
+  fewer, which turning the timeouts off costs there too.
+- **The check itself:** one pass over 5,000 idle connections takes about 0.2 ms of the interactive
+  thread, once a second.
+- **A route that waits on a database** can lose instead. The server admits requests faster, so
+  more of them wait in the database pool at once. With 500 clients, a benchmark app's database
+  routes served 5–17% fewer requests per second than before, at a lower p99. The remedy is the
+  pool's size, or a bound on requests in flight: see [Sizing the database pool](@ref).
 
-A route that does no work still pays for the re-arms themselves.
-[#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6988371464) measured a
-plain-text route with 500 connections on Reseau 1.7.1. At `--threads=8,1` a Nitro server served
-90,177 requests per second with both timeouts at their defaults and 99,747 with both set to 0:
-about 10% less, and HTTP.jl alone without Nitro lost the same share. At `--threads=8,0` the
-difference was about 2%. The likely reason, which is inferred and not measured: with an
-interactive thread, every connection is read on that one thread, it is already the limit of such
-a route, and the three deadline changes per request are spent on it. Once a request does real
-work, that share shrinks to nothing measurable, as the database route shows. Turning off only one
-of the two recovers little on such a route at `--threads=8,1`: with only `idle_timeout` off it
-served 0.93 of the no-timeouts rate, and with only `read_header_timeout` off 0.91, against 0.90 with
-both on, because the cost is per deadline change on that thread, not per timeout
-([#947](https://github.com/PingoLee/Nitro.jl/issues/947#issuecomment-7439328796)).
+The history, for a server before #1068: each re-arm took Reseau 1.6's one poller lock, which every
+socket wait in the process went through, so with several threads busy the timeouts cost 13% even
+on a route making 20 database queries
+([#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6976393933)). Reseau 1.7, the
+version Nitro pins, gave the deadlines' time heap a lock of its own
+([JuliaServices/Reseau.jl#238](https://github.com/JuliaServices/Reseau.jl/pull/238)), which removed
+that cost. A route that does no work still paid about 10% at `--threads=8,1`, because of the three
+changes per request on the interactive thread
+([#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6988371464),
+[#947](https://github.com/PingoLee/Nitro.jl/issues/947#issuecomment-7439328796)). #1068 removed
+that cost.
 
 The defaults stay on, because they are what stops a client that never finishes its request head
-or never closes an idle connection. Setting both to 0 gains nothing measurable on a route that
-spends its time in a database, and about 10% on one that does no work. It leaves those clients to
-whatever is in front of Nitro, so it is a trade to make only when the proxy enforces its own
-header and idle timeouts on every client connection.
+or never closes an idle connection. Setting both to 0 no longer gains anything measurable on the
+server. It only leaves those clients to whatever is in front of Nitro, so make that trade only
+when the proxy enforces its own header and idle timeouts on every client connection.
 
 The other half of capacity is the process itself: how many threads it starts with, and how much
 memory its garbage collector aims for. Both are covered in
