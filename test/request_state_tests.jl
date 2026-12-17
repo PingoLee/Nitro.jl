@@ -226,8 +226,10 @@ end
     # allocates nothing either; any other write allocates it once.
     st = T.RequestState()
     @test st.session === nothing && st.ws_taken === false && st.json === nothing
-    # In a function: at a test item's top level the call itself would allocate.
-    read_cold(s) = (s.session, s.ws_taken, s.query)
+    # In a function: at a test item's top level the call itself would allocate. It returns a
+    # `Bool`, not the values: a tuple of `Union`s can be boxed under CI's flags (16 bytes on the
+    # ubuntu 1-thread leg), which would measure the tuple, not the reads.
+    read_cold(s) = s.session === nothing && s.ws_taken === false && s.query === nothing
     function read_cold_allocs(s)
         read_cold(s)
         return @allocated read_cold(s)
