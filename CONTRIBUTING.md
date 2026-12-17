@@ -155,7 +155,7 @@ exceptions on purpose — read the canonical section before writing code in that
 | Routes are declared with `path()` / `urlpatterns()` / `include_routes()` only — no macro or function registrars | [nitro-core §3](.github/instructions/nitro-core.instructions.md) |
 | Never feed unescaped user input into `Res.html()`, `Res.send(...; content_type=...)`, or a template rendered by `mustache()`/`otera()` — those are the markup sinks | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
 | Never mutate a `Response` returned by an inner middleware layer — build a new one | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
-| Never route response bodies through HTTP.jl's consuming write path | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
+| Never consume or close a buffered response body | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
 | `PormG` may be imported only inside `ext/NitroPormGExt.jl` — never in `src/` | [nitro-core §6](.github/instructions/nitro-core.instructions.md) |
 | No `Any` in the request hot path | [nitro-core §7](.github/instructions/nitro-core.instructions.md) |
 | No `Nitro.config` global — applications own their typed config structs | [nitro-config §1](.github/instructions/nitro-config.instructions.md) |
@@ -313,7 +313,7 @@ julia --project=. test/runtests.jl --shuffle 1234
 # guard/auth keyword signatures)
 julia .github/scripts/docs_lint.jl
 
-# Smoke test — loads, routes and serves using NOTHING test-only (Nitro + HTTP + stdlib).
+# Smoke test — loads, routes and serves using NOTHING test-only (Nitro + stdlib).
 # Use it when the test environment cannot load on a Julia version (a test-only dependency
 # lagging a release): `Pkg.test()` then dies before the first assertion, so the suite says
 # nothing about whether `src/` actually works there.
