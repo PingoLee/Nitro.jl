@@ -127,15 +127,8 @@ const _H1_IDLE = 0x02
 const _H1_CLOSED = 0x03
 const _H1_NEW_GRACE_S = 5
 
-# How a lingering close ended (`H1Conn.linger_end`, #1027): not run; skipped, since the peer had
-# already ended its side; the peer's EOF; the byte cap; the time cap; the socket failed or was closed
-# underneath (a reset, or `_force_close`).
-const _H1_LINGER_NONE = 0x00
-const _H1_LINGER_SKIPPED = 0x01
-const _H1_LINGER_EOF = 0x02
-const _H1_LINGER_BYTES = 0x03
-const _H1_LINGER_TIME = 0x04
-const _H1_LINGER_ERROR = 0x05
+# How a lingering close ended (`H1Conn.linger_end`, #1027) is one of `Messages._LINGER_*`, shared
+# with a WebSocket's close since #1079 (`Messages._linger_drain!`).
 
 """
     H1Conn
@@ -154,7 +147,7 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
   a `NEW` one.
 - `requests` counts the requests served on it.
 - `quiet_close` says the connection closes without lingering (#1027): the peer's EOF was read, a
-  write found the peer gone, or the lingering close already ran. `linger_end` (`_H1_LINGER_*`) and
+  write found the peer gone, or the lingering close already ran. `linger_end` (`Messages._LINGER_*`) and
   `lingered` (the bytes discarded) record how the lingering close ended. The connection's own task
   writes all three, before the task ends.
 - `ws_head` is the current request's head as the client sent it, copied before the middleware chain
@@ -203,7 +196,7 @@ function H1Conn(tcp::Reseau.TCP.Conn)
     # Fail closed (#404, `_UNKNOWN_PEER`): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
-                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, _H1_LINGER_NONE, 0,
+                  HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, Messages._LINGER_NONE, 0,
                   _H1_NO_WS_HEAD, false, Int64(0))
 end
 
@@ -522,39 +515,24 @@ Go's `closeWriteAndWait` and nginx's `lingering_close`; HTTP.jl 2.16's `_drain_b
 it runs after an error only. Skipped when the peer already ended its side or the linger already ran
 (`quiet_close`). Every failure ends it quietly except an interrupt: a socket the drain's
 `_force_close` closes underneath ends it at once. The read buffer is the scratch space, so nothing is
-allocated.
+allocated. Steps 1 and 2 are `Messages._linger_drain!`, which a WebSocket the server closes runs
+too (#1079); this method keeps the connection's own bookkeeping.
 """
 function _h1_close_lingering!(c::H1Conn)::Nothing
     if c.quiet_close
-        c.linger_end == _H1_LINGER_NONE && (c.linger_end = _H1_LINGER_SKIPPED)
+        c.linger_end == Messages._LINGER_NONE && (c.linger_end = Messages._LINGER_SKIPPED)
         return nothing
     end
     c.quiet_close = true
-    ended = _H1_LINGER_ERROR
-    drained = 0
-    # Bounded by its own exact deadline below, so out of the sweep: a sweep cannot cut it short.
+    # Bounded by its own exact deadline (the drain's), so out of the sweep: a sweep cannot cut it short.
     _h1_set_swept!(c, Int64(0))
-    try
-        closewrite(c.tcp)
-        _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(Constants.H1_LINGER_NS))
-        # What the buffer already holds counts, and is discarded without a read.
-        drained = max(0, c.hi - c.lo + 1)
-        c.lo = 1
-        c.hi = 0
-        buf = c.buf
-        ended = _H1_LINGER_BYTES
-        while drained < Constants.H1_LINGER_BYTES
-            n = readbytes!(c.tcp, buf, length(buf); all = false)
-            if n == 0
-                ended = _H1_LINGER_EOF
-                break
-            end
-            drained += n
-        end
-    catch err
-        err isa InterruptException && rethrow()
-        ended = _h1_timed_out(err) ? _H1_LINGER_TIME : _H1_LINGER_ERROR
-    end
+    # What the buffer already holds counts, and is discarded without a read.
+    buffered = max(0, c.hi - c.lo + 1)
+    c.lo = 1
+    c.hi = 0
+    # The read buffer is the scratch space, so nothing is allocated. No other task reads this
+    # socket: the connection's own task runs this.
+    drained, ended = Messages._linger_drain!(c.tcp, c.buf, buffered, nothing)
     c.lingered = drained
     c.linger_end = ended
     return nothing

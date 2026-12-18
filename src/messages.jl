@@ -25,9 +25,15 @@
 # through the test converters (`test/.helpers/http_oracle.jl`). A name matches in any ASCII case,
 # without allocating and without lowercasing the caller's key.
 #
+# Two pieces of the server's vocabulary live here too, for the load order alone: the run's shutdown
+# signal (#1073) and the lingering close (#1079), whose socket half the HTTP/1.1 loop and a WebSocket
+# the server closes share.
+#
 # Loaded first among Nitro's modules (src/core.jl): `Errors` names `Response`, and every module
 # after it can import this one. It depends on nothing in Nitro.
 module Messages
+
+import Reseau
 
 export Headers, Response
 
@@ -666,5 +672,83 @@ end
 appendheader!(h::Headers, key::AbstractString, value::AbstractString) = appendheader!(h, key => value)
 appendheader!(m::_Message, p::Pair) = (appendheader!(m.headers, p); m)
 appendheader!(m::_Message, key::AbstractString, value::AbstractString) = appendheader!(m, key => value)
+
+# ── The lingering close ───────────────────────────────────────────────────────────────────────
+# Here, not in `Constants` or beside the HTTP/1.1 loop, since #1079: the loop (`_h1_close_lingering!`,
+# src/core/h1conn.jl, #1027) and a WebSocket the server closes (`_close_transport!`,
+# src/websockets.jl) close the same way, and `WebSockets` loads before `Constants`. `Constants`
+# imports the two bounds back, so `Constants.H1_LINGER_NS` & co. still name them.
+#
+# Before it closes a socket whose client may still be sending, the server half-closes (a FIN after
+# what it wrote), then reads and discards what arrives until the client's own EOF, at most
+# `H1_LINGER_BYTES` and for at most `H1_LINGER_NS`, whichever comes first, and only then closes. A
+# socket closed with unread input makes the kernel answer with a reset (RFC 1122 §4.2.2.13), and a
+# reset can make the client drop what it had received but not yet read: on Windows it does so at
+# once (RFC 9112 §9.6). Go's `net/http` (`closeWriteAndWait`) and nginx (`lingering_close`) close
+# the same way.
+#
+# Both bounds keep a client that never stops sending from holding the connection. The values are
+# the ones the loop's refusals already drained with (HTTP.jl 2.16's `_drain_before_close!`: 500 ms,
+# Go's `rstAvoidanceDelay` too, and 1 MiB), so no closing path that lingered before changes its
+# bound. Not `serve` keywords: nobody has asked for one. `serve(shutdown_timeout = …)`'s force-close
+# still ends a linger in progress.
+const H1_LINGER_NS :: Int64 = 500_000_000
+const H1_LINGER_BYTES :: Int = 1024 * 1024
+
+# How a linger ended (`H1Conn.linger_end`, `WebSocket.linger_end`): not yet run, skipped (the peer
+# had already ended its side, or the linger ran before), the client's EOF, the byte bound, the time
+# bound, or a failure (a reset, a socket closed underneath).
+const _LINGER_NONE = 0x00
+const _LINGER_SKIPPED = 0x01
+const _LINGER_EOF = 0x02
+const _LINGER_BYTES = 0x03
+const _LINGER_TIME = 0x04
+const _LINGER_ERROR = 0x05
+
+"""
+    _linger_drain!(tcp, buf, drained, other_reader) -> (drained, ended)
+
+The lingering close's socket half, shared by the HTTP/1.1 loop and the WebSocket close (#1027,
+#1079): half-close `tcp`, arm a read deadline `H1_LINGER_NS` away, then read into `buf` and discard
+until the client's EOF or `H1_LINGER_BYTES` (counting the `drained` bytes the caller already
+discarded), and return the bytes discarded and how it ended (`_LINGER_*`). The caller closes the
+socket after it: with nothing unread left, the kernel sends no reset.
+
+`other_reader` is a task that may still be blocked in a read of `tcp` (a WebSocket's read task), or
+`nothing`. Two readers must not share the socket, so the drain waits for that task first, within
+the same deadline, which also ends the task's own read; if it has not ended by then the drain reads
+nothing (`_LINGER_TIME`).
+
+Every failure ends it quietly except an interrupt: a reset, the deadline, or a socket a forced close
+closed underneath all mean the linger is over.
+"""
+function _linger_drain!(tcp::Reseau.TCP.Conn, buf::Vector{UInt8}, drained::Int,
+                        other_reader::Union{Nothing, Task})::Tuple{Int, UInt8}
+    ended = _LINGER_ERROR
+    try
+        closewrite(tcp)
+        deadline = Int64(time_ns()) + H1_LINGER_NS
+        Reseau.TCP.set_read_deadline!(tcp, deadline)
+        if other_reader !== nothing && other_reader !== current_task() && !istaskdone(other_reader)
+            # Bounded by the deadline just armed: polled, as a short wait during a close may be.
+            left_s = max(0, deadline - Int64(time_ns())) / 1e9
+            timedwait(() -> istaskdone(other_reader), left_s; pollint = 0.005)
+            istaskdone(other_reader) || return (drained, _LINGER_TIME)
+        end
+        ended = _LINGER_BYTES
+        while drained < H1_LINGER_BYTES
+            n = readbytes!(tcp, buf, length(buf); all = false)
+            if n == 0
+                ended = _LINGER_EOF
+                break
+            end
+            drained += n
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        ended = err isa Reseau.IOPoll.DeadlineExceededError ? _LINGER_TIME : _LINGER_ERROR
+    end
+    return (drained, ended)
+end
 
 end # module Messages

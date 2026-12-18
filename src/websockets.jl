@@ -27,6 +27,7 @@ fragments.
 module WebSockets
 
 using Reseau
+using ..Messages: _linger_drain!, _LINGER_NONE, H1_LINGER_NS
 using SHA: sha1
 using Base64: base64encode, base64decode
 
@@ -588,6 +589,18 @@ mutable struct WebSocket
     const read_idle_timeout_ns::Int64
     # Bytes of received messages waiting in `readchannel` (`_enqueue_message!`).
     @atomic queued_bytes::Int
+    # Set once a close frame from the client has been read: the client sends nothing after it
+    # (RFC 6455 §5.5.1), so closing the socket then needs no lingering close (#1079).
+    @atomic peer_closed::Bool
+    # Claimed by the one caller that closes the socket (`_close_transport!`), so the read task's
+    # own close cannot cut short a lingering close that `close(ws)` is running.
+    @atomic transport_claimed::Bool
+    # Set once that caller has closed it (`_await_transport!`).
+    @atomic transport_closed::Bool
+    # How the lingering close ended (`Messages._LINGER_*`) and the bytes it discarded, as
+    # `H1Conn.linger_end`/`lingered` record it. Written by the task that claimed the socket.
+    linger_end::UInt8
+    lingered::Int
 end
 
 function WebSocket(tcp::_TCP.Conn; maxframesize::Integer = DEFAULT_MAX_FRAME_SIZE,
@@ -596,7 +609,8 @@ function WebSocket(tcp::_TCP.Conn; maxframesize::Integer = DEFAULT_MAX_FRAME_SIZ
     maxmessagesize > 0 || throw(ArgumentError("maxmessagesize must be > 0"))
     return WebSocket(tcp, _Codec(UInt64(maxframesize), UInt64(maxmessagesize)), Int(maxframesize),
                      Int(maxmessagesize), Channel{Union{String, Vector{UInt8}}}(Inf), nothing, false, false,
-                     ReentrantLock(), ReentrantLock(), 0x00, UInt8[], nothing, Int64(read_idle_timeout_ns), 0)
+                     ReentrantLock(), ReentrantLock(), 0x00, UInt8[], nothing, Int64(read_idle_timeout_ns), 0,
+                     false, false, false, _LINGER_NONE, 0)
 end
 
 # Never print the socket or the messages.
@@ -612,12 +626,44 @@ Whether both directions of `ws` are closed.
 """
 isclosed(ws::WebSocket)::Bool = (@atomic ws.readclosed) && (@atomic ws.writeclosed)
 
-function _close_transport!(ws::WebSocket)::Nothing
+# Close the socket, once, whichever task gets here first. With `linger`, the server has just sent a
+# close frame the client has not answered: the client may still be sending (a frame after a protocol
+# error, the rest of a large write), and closing a socket that holds unread bytes sends a reset
+# instead of a FIN, which can make the client drop the close frame it had received but not yet read
+# (Windows does so at once, #1079). So it lingers first, as the HTTP/1.1 loop does (#1027): a
+# half-close, then a drain bounded by `H1_LINGER_BYTES` and `H1_LINGER_NS`
+# (`Messages._linger_drain!`), on the task that called it: the read task after a protocol error, the
+# handler's task after a `close`. No task is started for it. The read task, when it is not the
+# caller, may still be blocked in a read; the drain waits for it within the same deadline, so the
+# socket never has two readers.
+function _close_transport!(ws::WebSocket; linger::Bool = false)::Nothing
+    (@atomicreplace ws.transport_claimed false => true).success || return nothing
+    if linger
+        drained, ended = _linger_drain!(ws.tcp, Vector{UInt8}(undef, DEFAULT_READ_BUFFER_BYTES), 0,
+                                        ws.readtask)
+        ws.lingered = drained
+        ws.linger_end = ended
+    end
     try
         close(ws.tcp)
     catch err
         err isa InterruptException && rethrow()
     end
+    @atomic ws.transport_closed = true
+    return nothing
+end
+
+# The handler's task waits here before it hands the connection back (`_run_handler!`): when the read
+# task owns the close (a protocol error it raised), the handler's own `close` returns at once, and
+# the HTTP/1.1 loop would then close the socket under the read task's linger, sending the very reset
+# the linger avoids (#1079). Bounded: the owner's linger ends within `H1_LINGER_NS`, and the bound
+# adds a second for the close itself. Polled, as a short wait during a close may be
+# (concurrency §3). The read task never waits here, so the two cannot wait on each other.
+function _await_transport!(ws::WebSocket)::Nothing
+    (@atomic ws.transport_closed) && return nothing
+    # Not `transport_claimed`: the read task may be inside `close(ws)` and not have claimed yet.
+    # Every path that closes both directions ends in `_close_transport!`, so the flag comes.
+    timedwait(() -> (@atomic ws.transport_closed), H1_LINGER_NS / 1e9 + 1.0; pollint = 0.005)
     return nothing
 end
 
@@ -688,6 +734,8 @@ function _process_incoming_frame!(ws::WebSocket, frame::WsFrame)::Nothing
     payload = frame.payload
     (op == OP_PING || op == OP_PONG) && return nothing
     if op == OP_CLOSE
+        # The client's last frame, whatever its code: nothing follows it, so no linger (#1079).
+        @atomic ws.peer_closed = true
         body = if length(payload) >= 2
             code, reason = _ws_decode_close_payload(payload)
             if !_valid_close_status(Int(code))
@@ -824,7 +872,12 @@ function _start!(ws::WebSocket, buffered::Vector{UInt8}; buffer_bytes::Int = DEF
             return ws
         end
     end
-    (@atomic ws.readclosed) && return ws
+    if (@atomic ws.readclosed)
+        # The buffered bytes held the client's close frame (both directions are closed, and no read
+        # task will run to close the socket), or a refusal the handler's `receive` will answer.
+        isclosed(ws) && _close_transport!(ws)
+        return ws
+    end
     task = Task(_ReadTask(ws, buffer_bytes))
     task.sticky = false
     ws.readtask = task
@@ -961,6 +1014,12 @@ Base.eltype(::Type{WebSocket}) = Union{String, Vector{UInt8}}
 
 Close `ws`: send a close frame (1000 by default, or `body`'s code and reason), wait up to 5 seconds
 for the client's, then close the connection. A 1006 `body` sends nothing (RFC 6455 §7.1.5).
+
+When the client's close frame has not arrived by then (or the server closes after a protocol error,
+a frame or message over its cap, or a full queue), the close lingers before it releases the socket
+(#1079): a half-close, then the client's bytes are read and discarded until its end of stream, for
+at most 1 MiB and 0.5 seconds. Closing a socket with unread bytes sends a reset, and a reset can make
+the client drop the close frame it had not read yet.
 """
 function Base.close(ws::WebSocket, body::Union{Nothing, CloseFrameBody} = nothing)::Nothing
     abnormal = body !== nothing && body.code == 1006
@@ -996,7 +1055,10 @@ function Base.close(ws::WebSocket, body::Union{Nothing, CloseFrameBody} = nothin
         end
         @atomic ws.readclosed = true
     end
-    _close_transport!(ws)
+    # The server sent a close frame and has not read the client's: linger before the socket closes
+    # (#1079). After the client's close frame (it closed first, or answered ours) the client sends
+    # nothing more, so there is nothing to drain; after a 1006 no close frame went out.
+    _close_transport!(ws; linger = !abnormal && !(@atomic ws.peer_closed))
     _close_channel!(ws)
     return nothing
 end
@@ -1029,6 +1091,8 @@ function _run_handler!(f::F, ws::WebSocket)::Nothing where {F}
                 err2 isa InterruptException && rethrow()
             end
         end
+        # Whoever closes the socket, it is closed before the connection goes back to the loop.
+        _await_transport!(ws)
     end
     return nothing
 end
