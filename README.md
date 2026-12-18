@@ -14,6 +14,13 @@ install it by URL:
 pkg> add https://github.com/PingoLee/Nitro.jl
 ```
 
+Nitro holds [Reseau](https://github.com/JuliaServices/Reseau.jl), the socket library its server
+runs on, to one minor series (`Reseau = "~1.7"` in its `Project.toml`): the server uses Reseau
+internals that no semantic version covers. If your application, or a package it uses, needs a
+Reseau outside that series, Pkg cannot resolve the environment, and its error names Reseau. Pin the
+other package to a version that accepts Reseau 1.7, or wait for (or ask for) Nitro to move its pin.
+Nitro moves it on purpose, with an entry in its upgrade log (`Nitro.upgrade_guide`).
+
 ## Quick Start
 
 ```julia
