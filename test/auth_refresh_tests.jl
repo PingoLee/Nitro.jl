@@ -9,12 +9,16 @@
 
     struct EmptyRefreshStore <: AbstractRefreshTokenStore end
     @test Set(missing_refresh_store_methods(EmptyRefreshStore)) ==
-          Set([:record_refresh_token!, :consume_refresh_token!, :revoke_refresh_family!, :prune_refresh_tokens!])
+          Set([:record_refresh_token!, :consume_refresh_token!, :revoke_refresh_family!,
+               :revoke_refresh_subject!, :prune_refresh_tokens!])
     @test isempty(missing_refresh_store_methods(MemoryRefreshTokenStore))
     s = EmptyRefreshStore()
     @test_throws Nitro.Errors.StoreInterfaceError consume_refresh_token!(s, "secret-fam", "secret-jti"; at = 0)
     @test_throws Nitro.Errors.StoreInterfaceError record_refresh_token!(s, RefreshTokenRecord("j", "f", "s", 0); new_family = true)
     @test_throws Nitro.Errors.StoreInterfaceError revoke_refresh_family!(s, "f")
+    # Required, with no no-op default: a "sign out everywhere" that signs nobody out fails open (#902).
+    @test_throws Nitro.Errors.StoreInterfaceError revoke_refresh_subject!(s, "secret-subject")
+    @test_throws Nitro.Errors.StoreInterfaceError revoke_refresh_subject(s, "secret-subject")
     @test_throws Nitro.Errors.StoreInterfaceError prune_refresh_tokens!(s; at = 0)
     # The interface error names the store, never the family or jti it was handed.
     err = try; consume_refresh_token!(s, "secret-fam", "secret-jti"; at = 0); catch e; e; end
@@ -392,6 +396,7 @@ end
         return outcome
     end
     Nitro.Auth.revoke_refresh_family!(s::RevokingStore, family::String) = revoke_refresh_family!(s.inner, family)
+    Nitro.Auth.revoke_refresh_subject!(s::RevokingStore, subject::String) = revoke_refresh_subject!(s.inner, subject)
     Nitro.Auth.prune_refresh_tokens!(s::RevokingStore; at::Int) = prune_refresh_tokens!(s.inner; at)
     @test isempty(missing_refresh_store_methods(RevokingStore))
 
@@ -469,4 +474,248 @@ end
 
     refused = try; rotate_refresh_token(store, rotation.refresh_token; secret); nothing; catch e; e; end
     @test refused isa RefreshTokenError && refused.reason === :unknown
+end
+
+# ── Revocation by subject and the absolute family lifetime (#902) ───────────────────────────
+
+@testitem "refresh tokens: revoke_refresh_subject ends every family of one subject, and only those (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+
+    secret = jwtkey("refresh")
+    store = MemoryRefreshTokenStore()
+    a = [issue_refresh_token(store, "A"; secret) for _ in 1:3]      # three sign-ins of A
+    b = [issue_refresh_token(store, "B"; secret) for _ in 1:2]
+    @test length(store.families) == 5
+
+    @test revoke_refresh_subject(store, "A") == 3
+    @test revoke_refresh_subject(store, "A") == 0                   # idempotent
+    @test revoke_refresh_subject!(store, "nobody") == 0
+    @test length(store.families) == 2
+    @test collect(keys(store.subjects)) == ["B"]
+    for t in a
+        err = try; rotate_refresh_token(store, t; secret); nothing; catch e; e; end
+        @test err isa RefreshTokenError && err.reason === :unknown
+    end
+    # B's families are untouched, and rotate.
+    for t in b
+        @test rotate_refresh_token(store, t; secret) isa RefreshRotation
+    end
+    # A sign-in after the revocation is a new family, and lives.
+    later = issue_refresh_token(store, "A"; secret)
+    @test rotate_refresh_token(store, later; secret) isa RefreshRotation
+    @test revoke_refresh_subject(store, "A") == 1
+    @test_throws ArgumentError revoke_refresh_subject(store, "")
+end
+
+@testitem "refresh tokens: a subject revoked mid-rotation refuses the new token (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+
+    # A revocation by subject landing between the rotation's consume and its record, without the
+    # race: the store revokes the subject right after the consume. The rotation must end `:revoked`
+    # (the existing absent-family refusal), never with a live successor.
+    struct SubjectRevokingStore <: AbstractRefreshTokenStore
+        inner::MemoryRefreshTokenStore
+    end
+    Nitro.Auth.record_refresh_token!(s::SubjectRevokingStore, r::RefreshTokenRecord; new_family::Bool) =
+        record_refresh_token!(s.inner, r; new_family)
+    function Nitro.Auth.consume_refresh_token!(s::SubjectRevokingStore, family::String, jti::String; at::Int)
+        outcome = consume_refresh_token!(s.inner, family, jti; at)
+        outcome isa RefreshTokenRecord && revoke_refresh_subject!(s.inner, outcome.subject)
+        return outcome
+    end
+    Nitro.Auth.revoke_refresh_family!(s::SubjectRevokingStore, family::String) = revoke_refresh_family!(s.inner, family)
+    Nitro.Auth.revoke_refresh_subject!(s::SubjectRevokingStore, subject::String) = revoke_refresh_subject!(s.inner, subject)
+    Nitro.Auth.prune_refresh_tokens!(s::SubjectRevokingStore; at::Int) = prune_refresh_tokens!(s.inner; at)
+    @test isempty(missing_refresh_store_methods(SubjectRevokingStore))
+
+    secret = jwtkey("refresh")
+    store = SubjectRevokingStore(MemoryRefreshTokenStore())
+    token = issue_refresh_token(store, "42"; secret)
+    err = try; rotate_refresh_token(store, token; secret); nothing; catch e; e; end
+    @test err isa RefreshTokenError && err.reason === :revoked
+    @test isempty(store.inner.families)
+    @test isempty(store.inner.subjects)
+end
+
+@testitem "refresh tokens: the subject index follows eviction, pruning and revocation (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+    const Logging = Base.CoreLogging
+    using .Logging: with_logger, NullLogger
+
+    secret = jwtkey("refresh")
+    ts() = Nitro.Auth._current_timestamp()
+    # The index holds exactly the families the table holds, each under its own subject.
+    function consistent(store)
+        indexed = Pair{String, String}[]
+        for (subject, families) in store.subjects
+            isempty(families) && return false
+            append!(indexed, [f => subject for f in families])
+        end
+        table = [family => state.subject for (family, state) in store.families]
+        return sort(indexed) == sort(table)
+    end
+
+    # Eviction: far more sign-ins than `max_tokens`, over a few subjects. Without the index's own
+    # eviction it would keep every family it ever saw, and `max_tokens` would bound nothing.
+    store = MemoryRefreshTokenStore(max_tokens = 2)
+    tokens = with_logger(NullLogger()) do
+        [issue_refresh_token(store, "u$(i % 3)"; secret) for i in 1:30]
+    end
+    @test length(store.families) == 2
+    @test sum(length, values(store.subjects)) == 2
+    @test consistent(store)
+    # The two that survive are the last two sign-ins, and they still rotate.
+    @test rotate_refresh_token(store, tokens[end]; secret) isa RefreshRotation
+    @test consistent(store)
+    err = try; rotate_refresh_token(store, tokens[1]; secret); nothing; catch e; e; end
+    @test err isa RefreshTokenError && err.reason === :unknown
+
+    # Pruning: every family expired.
+    store = MemoryRefreshTokenStore()
+    for i in 1:6
+        issue_refresh_token(store, "p$(i % 2)"; secret, ttl = 60)
+    end
+    @test consistent(store) && length(store.subjects) == 2
+    prune_refresh_tokens!(store; at = ts() + 3600)
+    @test isempty(store.families)
+    @test isempty(store.subjects)
+
+    # Revoking one family (a logout) drops it from the index too; the subject's other family stays.
+    store = MemoryRefreshTokenStore()
+    first_login = issue_refresh_token(store, "r"; secret)
+    issue_refresh_token(store, "r"; secret)
+    revoke_refresh_token(store, first_login; secret)
+    @test length(store.subjects["r"]) == 1
+    @test consistent(store)
+    # A reuse revokes its family through the same path.
+    spent = issue_refresh_token(store, "s"; secret)
+    rotate_refresh_token(store, spent; secret)
+    @test length(store.subjects["s"]) == 1
+    err = try; rotate_refresh_token(store, spent; secret); nothing; catch e; e; end
+    @test err isa RefreshTokenError && err.reason === :reused
+    @test !haskey(store.subjects, "s")
+    @test consistent(store)
+end
+
+@testitem "refresh tokens: the absolute family lifetime, fam_exp (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+
+    secret = jwtkey("refresh")
+    ts() = Nitro.Auth._current_timestamp()
+    claims(t) = decode_jwt(t, secret; require_exp = true)
+    store = MemoryRefreshTokenStore()
+
+    # The default: 30 days, signed at issue; the first token's `exp` is the 14-day ttl.
+    @test Nitro.Auth.DEFAULT_REFRESH_MAX_AGE_SECONDS == 30 * 86_400
+    c = claims(issue_refresh_token(store, "42"; secret))
+    @test c["fam_exp"] == c["iat"] + 30 * 86_400
+    @test c["exp"] == c["iat"] + Nitro.Auth.DEFAULT_REFRESH_TTL_SECONDS
+
+    # A `max_age` shorter than `ttl` caps the first token too.
+    c = claims(issue_refresh_token(store, "42"; secret, ttl = 3600, max_age = 600))
+    @test c["fam_exp"] == c["iat"] + 600
+    @test c["exp"] == c["fam_exp"]
+
+    # Rotation copies the family's deadline into the successor and caps its `exp` at it, whatever
+    # `max_age` the rotation is given: the family keeps the deadline it was born with.
+    t = issue_refresh_token(store, "42"; secret, ttl = 600, max_age = 3600)
+    c0 = claims(t)
+    @test c0["exp"] == c0["iat"] + 600
+    r = rotate_refresh_token(store, t; secret, ttl = 7200, max_age = 10)
+    c1 = claims(r.refresh_token)
+    @test c1["fam_exp"] == c0["fam_exp"]
+    @test c1["exp"] == min(c1["iat"] + 7200, c0["fam_exp"])
+    @test c1["exp"] == c1["fam_exp"]
+    # The deadline is the refresh token's business, not the access token's.
+    @test !haskey(r.access_claims, "fam_exp")
+
+    # `max_age = nothing` opts out, on both calls: no `fam_exp`, and the successor has none either.
+    t = issue_refresh_token(store, "42"; secret, max_age = nothing)
+    @test !haskey(claims(t), "fam_exp")
+    t2 = rotate_refresh_token(store, t; secret, max_age = nothing).refresh_token
+    @test !haskey(claims(t2), "fam_exp")
+    # A token without `fam_exp` reads like one minted before #902, so a rotation with the default
+    # `max_age` starts the lifetime: opting out takes `max_age = nothing` on the rotation too.
+    c = claims(rotate_refresh_token(store, t2; secret).refresh_token)
+    @test c["fam_exp"] == c["iat"] + 30 * 86_400
+
+    # An app's own claims cannot set it, nor can a bad `max_age` slip through.
+    err = try; issue_refresh_token(store, "42"; secret, claims = Dict("fam_exp" => ts() + 10^9)); catch e; e; end
+    @test err isa ArgumentError && occursin("fam_exp", err.msg)
+    @test_throws ArgumentError issue_refresh_token(store, "42"; secret, max_age = 0)
+    @test_throws ArgumentError rotate_refresh_token(store, t; secret, max_age = -1)
+end
+
+@testitem "refresh tokens: a family past fam_exp cannot rotate (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+
+    secret = jwtkey("refresh")
+    ts() = Nitro.Auth._current_timestamp()
+    store = MemoryRefreshTokenStore()
+
+    # A live row whose token is signed with a deadline already past: refused before the store is
+    # touched, so its current token stays current.
+    now = ts()
+    record_refresh_token!(store, RefreshTokenRecord("jti-x", "fam-x", "42", now + 600); new_family = true)
+    past = encode_jwt(Dict("sub" => "42", "jti" => "jti-x", "fam" => "fam-x", "token_use" => "refresh",
+                           "iat" => now, "exp" => now + 600, "fam_exp" => now - 1), secret)
+    err = try; rotate_refresh_token(store, past; secret); nothing; catch e; e; end
+    @test err isa RefreshTokenError && err.reason === :expired
+    @test consume_refresh_token!(store, "fam-x", "jti-x"; at = now) isa RefreshTokenRecord
+
+    # The natural path: a one-second family, presented after it ended (inside `decode_jwt`'s skew,
+    # so the deadline itself is what refuses it).
+    t = issue_refresh_token(store, "42"; secret, max_age = 1)
+    sleep(2.1)
+    err = try; rotate_refresh_token(store, t; secret); nothing; catch e; e; end
+    @test err isa RefreshTokenError && err.reason === :expired
+
+    # A `fam_exp` that is not a whole number of seconds does not verify.
+    for bad in ("soon", true, 1.5e9, big(2)^70)
+        record_refresh_token!(store, RefreshTokenRecord("jti-$bad", "fam-$bad", "42", now + 600); new_family = true)
+        tok = encode_jwt(Dict("sub" => "42", "jti" => "jti-$bad", "fam" => "fam-$bad", "token_use" => "refresh",
+                              "iat" => now, "exp" => now + 600, "fam_exp" => bad), secret)
+        err = try; rotate_refresh_token(store, tok; secret); nothing; catch e; e; end
+        @test err isa RefreshTokenError && err.reason === :invalid
+    end
+end
+
+@testitem "refresh tokens: a token minted before fam_exp is accepted, and its successor gets one (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+
+    secret = jwtkey("refresh")
+    ts() = Nitro.Auth._current_timestamp()
+    claims(t) = decode_jwt(t, secret; require_exp = true)
+    # A refresh token as Nitro signed it before #902: no `fam_exp`, and a live row in the store.
+    function legacy(store, n)
+        now = ts()
+        record_refresh_token!(store, RefreshTokenRecord("jti-$n", "fam-$n", "42", now + 600); new_family = true)
+        return encode_jwt(Dict("sub" => "42", "jti" => "jti-$n", "fam" => "fam-$n", "token_use" => "refresh",
+                               "iat" => now, "exp" => now + 600, "role" => "driver"), secret)
+    end
+    store = MemoryRefreshTokenStore()
+
+    # Accepted (an upgrade signs nobody out), and the absolute lifetime starts at this rotation.
+    r = rotate_refresh_token(store, legacy(store, 1); secret)
+    c = claims(r.refresh_token)
+    @test c["fam_exp"] == c["iat"] + Nitro.Auth.DEFAULT_REFRESH_MAX_AGE_SECONDS
+    @test c["role"] == "driver"
+    # And it holds from then on: the next rotation keeps that deadline.
+    c2 = claims(rotate_refresh_token(store, r.refresh_token; secret, max_age = 5).refresh_token)
+    @test c2["fam_exp"] == c["fam_exp"]
+
+    # The rotation's `max_age` decides the legacy successor's deadline.
+    c = claims(rotate_refresh_token(store, legacy(store, 2); secret, max_age = 100).refresh_token)
+    @test c["fam_exp"] == c["iat"] + 100
+    @test c["exp"] == c["fam_exp"]
+
+    # `max_age = nothing`: the successor carries none either.
+    c = claims(rotate_refresh_token(store, legacy(store, 3); secret, max_age = nothing).refresh_token)
+    @test !haskey(c, "fam_exp")
 end

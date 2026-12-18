@@ -546,6 +546,7 @@ however many refreshes other clients make.
 | `record_refresh_token!(store, record::RefreshTokenRecord; new_family::Bool)` | Make `record` its family's current token. With `new_family = true` the family must be **absent**, and is created. With `false` it must be **present, with no current token** (one `consume_refresh_token!` just took it), **and** `record.subject` must equal the family's subject. A family never changes hands. `rotate_refresh_token` checks the subject before it records, and the store refusing a mismatch too is load-bearing: it keeps a token for another subject out of the family whatever the caller does. Returns `true`, or `false` with no write otherwise |
 | `consume_refresh_token!(store, family::String, jti::String; at::Int)` | **One atomic step**: if `jti` is the family's current token and has not expired, clear the current token and return the [`RefreshTokenRecord`](@ref); otherwise return a [`RefreshTokenMiss`](@ref): `:unknown` (no such family), `:reused` (`jti` is not the current token), `:expired` |
 | `revoke_refresh_family!(store, family::String)` | Remove the family, idempotently. Afterwards its tokens are `:unknown` and nothing can be recorded into it |
+| `revoke_refresh_subject!(store, subject::String) -> Int` | Remove **every** family whose subject is `subject`, idempotently, and return how many were removed (`0` when there were none). Afterwards each removed family's tokens are `:unknown`, and a rotation caught between its consume and its record is refused by the record, as after `revoke_refresh_family!`. A family created afterwards (a new sign-in) is not affected. In SQL, `DELETE … WHERE subject = \$1` and the row count. It is required, with no no-op default: a "sign out everywhere" that silently signs nobody out would fail open |
 | `prune_refresh_tokens!(store; at::Int)` | Drop families whose every token has expired by `at` |
 
 `at` is Unix seconds, UTC.
@@ -569,6 +570,11 @@ a reuse and revokes it. So the one store call that follows a consume, `record_re
 `new_family = false`, should be as unlikely to fail as the store can make it: no extra round trip,
 lookup or validation that `consume_refresh_token!` could have done first. A persistent store keeps
 this order too, and must not move work of its own between the two.
+
+**The store does not see the absolute lifetime.** `issue_refresh_token(…; max_age)` signs the family's
+deadline into each token as the reserved `fam_exp` claim, and every token's `exp` is capped at it, so
+the expiry the store already keeps enforces it. A family's `expires_at` therefore never passes its
+`fam_exp`, and nothing in this contract changes for it.
 
 A store that loses a family (eviction, a missing row) must **fail closed**. Its tokens read as
 `:unknown`, never as live, and a record into it is refused.
@@ -659,6 +665,15 @@ Revoke every token in `family`, past and future. See [`AbstractRefreshTokenStore
     store_contract_error(revoke_refresh_family!, AbstractRefreshTokenStore, 1, store)
 
 """
+    revoke_refresh_subject!(store, subject::String) -> Int
+
+Revoke every family whose subject is `subject`, and return how many were removed. See
+[`AbstractRefreshTokenStore`](@ref).
+"""
+@noinline revoke_refresh_subject!(store::AbstractRefreshTokenStore, subject) =
+    store_contract_error(revoke_refresh_subject!, AbstractRefreshTokenStore, 1, store)
+
+"""
     prune_refresh_tokens!(store; at::Int) -> Nothing
 
 Drop the families whose every token has expired by `at`. See [`AbstractRefreshTokenStore`](@ref).
@@ -667,13 +682,14 @@ Drop the families whose every token has expired by `at`. See [`AbstractRefreshTo
     store_contract_error(prune_refresh_tokens!, AbstractRefreshTokenStore, 1, store)
 
 const REFRESH_STORE_INTERFACE = (record_refresh_token!, consume_refresh_token!,
-                                 revoke_refresh_family!, prune_refresh_tokens!)
+                                 revoke_refresh_family!, revoke_refresh_subject!,
+                                 prune_refresh_tokens!)
 
 """
     missing_refresh_store_methods(S::Type{<:AbstractRefreshTokenStore}) -> Vector{Symbol}
 
 The [`AbstractRefreshTokenStore`](@ref) methods `S` has not implemented. Empty means `S` is
-conforming. All four are required.
+conforming. All five are required.
 """
 function missing_refresh_store_methods(S::Type{<:AbstractRefreshTokenStore})
     names = Symbol[]

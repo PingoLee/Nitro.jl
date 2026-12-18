@@ -14,8 +14,14 @@
 #     one of them will present an invalidated refresh token, which will inform the authorization
 #     server of the breach", which then revokes the active refresh token, i.e. the family.
 #   * Auth0's "refresh token rotation with automatic reuse detection" -- the same family rule,
-#     including that two concurrent uses of one token ARE a reuse (Auth0 offers a leeway interval
-#     on top; Nitro does not, yet).
+#     including that two concurrent uses of one token ARE a reuse. Auth0 offers a leeway interval
+#     on top; Nitro does not (#902): a leeway accepts a rotated-away token for a while, which is the
+#     window in which a thief racing the client gets a pass, and Auth0's shape forks the family into
+#     two live tokens. The client makes its refreshes single-flight instead. Auth0's absolute
+#     lifetime (30 days by default) is Nitro's `max_age` (#902).
+#   * Spring Authorization Server's `OAuth2AuthorizationService` -- removal by principal, which is
+#     `revoke_refresh_subject` here (#902): delete the subject's families, so their tokens read as
+#     unknown, rather than keep a per-subject "not before" epoch the consume would have to check.
 #   * Spring Authorization Server -- where Spring puts this, apart from Spring Security's verifier.
 #     Same split here: `decode_jwt` verifies, this file keeps state.
 #
@@ -37,10 +43,19 @@ given: 14 days, in seconds. Each rotation issues a token with a fresh `ttl`, so 
 """
 const DEFAULT_REFRESH_TTL_SECONDS = 14 * 24 * 60 * 60
 
+"""
+The absolute lifetime of a refresh-token family when `issue_refresh_token` and `rotate_refresh_token`
+are given no `max_age`: 30 days, in seconds, Auth0's default for rotating tokens (#902). However
+often a client refreshes, its family ends this long after sign-in, and the user signs in again.
+`max_age = nothing` opts out: the family then lives as long as it keeps refreshing.
+"""
+const DEFAULT_REFRESH_MAX_AGE_SECONDS = 30 * 86_400
+
 # The claims rotation owns. An app's own claims may not set them: a caller-chosen `fam` would let a
 # token speak for another sign-in's family, a caller-chosen `jti` would collide with a current
-# token, and a caller-chosen `token_use` would mint a refresh token that reads as an access token.
-const _REFRESH_RESERVED_CLAIMS = ("jti", "fam", "sub", "token_use", "iat", "exp", "nbf")
+# token, a caller-chosen `token_use` would mint a refresh token that reads as an access token, and a
+# caller-chosen `fam_exp` would move the family's absolute deadline (#902).
+const _REFRESH_RESERVED_CLAIMS = ("jti", "fam", "sub", "token_use", "iat", "exp", "nbf", "fam_exp")
 const _REFRESH_REQUIRED_CLAIMS = ["jti", "fam", "sub", "token_use"]
 
 # 128 random bits, base64url (22 characters): a jti or a family id. Unguessable, so a family id the
@@ -84,9 +99,15 @@ client could fill the table and push every other sign-in out.
 
 One `ReentrantLock` guards the table. `consume_refresh_token!` holds it for the check and the
 clear, which is the compare-and-swap rotation depends on.
+
+A subject index (subject to its family ids) serves `revoke_refresh_subject!`. Every path that adds
+or removes a family keeps it in step under the same lock, eviction included, so it never holds a
+family the table does not, and `max_tokens` bounds it too.
 """
 struct MemoryRefreshTokenStore <: AbstractRefreshTokenStore
     families::BoundedLRU{String, _Family, typeof(_count_one)}
+    # Subject => the ids of its live families. An entry with no family left is removed.
+    subjects::Dict{String, Set{String}}
     lock::ReentrantLock
     max_tokens::Int
     warned_full::Threads.Atomic{Bool}
@@ -95,7 +116,8 @@ struct MemoryRefreshTokenStore <: AbstractRefreshTokenStore
         max_tokens > 0 || throw(ArgumentError(
             "MemoryRefreshTokenStore: max_tokens must be positive, got $max_tokens"))
         n = Int(max_tokens)
-        return new(BoundedLRU{String, _Family}(n), ReentrantLock(), n, Threads.Atomic{Bool}(false))
+        return new(BoundedLRU{String, _Family}(n), Dict{String, Set{String}}(), ReentrantLock(), n,
+                   Threads.Atomic{Bool}(false))
     end
 end
 
@@ -115,6 +137,27 @@ function _warn_refresh_store_full(store::MemoryRefreshTokenStore)
     return nothing
 end
 
+# The subject index, under `store.lock`. `_drop_family!` removes a row and its index entry together;
+# every removal goes through it, so the two cannot drift apart.
+function _index_family!(store::MemoryRefreshTokenStore, subject::String, family::String)::Nothing
+    push!(get!(Set{String}, store.subjects, subject), family)
+    return nothing
+end
+
+function _unindex_family!(store::MemoryRefreshTokenStore, subject::String, family::String)::Nothing
+    families = get(store.subjects, subject, nothing)
+    families === nothing && return nothing
+    delete!(families, family)
+    isempty(families) && delete!(store.subjects, subject)
+    return nothing
+end
+
+function _drop_family!(store::MemoryRefreshTokenStore, family::String, subject::String)::Nothing
+    delete!(store.families, family)
+    _unindex_family!(store, subject, family)
+    return nothing
+end
+
 function record_refresh_token!(store::MemoryRefreshTokenStore, record::RefreshTokenRecord;
                                new_family::Bool)
     # Only a new family adds a row, so only it can evict one: decided inside the lock, warned
@@ -124,8 +167,15 @@ function record_refresh_token!(store::MemoryRefreshTokenStore, record::RefreshTo
         if new_family
             state === nothing || return (false, false)
             evicts = length(store.families) >= store.max_tokens
+            # Evict here, not inside the `BoundedLRU`: it would drop the least recent row without
+            # saying which, and the subject index would keep that family for ever (#902).
+            if evicts
+                oldest = lru_oldest(store.families)
+                oldest === nothing || _drop_family!(store, oldest.first, oldest.second.subject)
+            end
             store.families[record.family] =
                 _Family(record.jti, record.subject, record.expires_at, record.expires_at)
+            _index_family!(store, record.subject, record.family)
             return (true, evicts)
         else
             # Only the rotation that consumed the current token may record its successor: the row
@@ -134,6 +184,7 @@ function record_refresh_token!(store::MemoryRefreshTokenStore, record::RefreshTo
             # cannot be outrun. A family never changes subject.
             (state === nothing || state.current !== nothing || state.subject != record.subject) &&
                 return (false, false)
+            # Same family, same subject: the index already holds it.
             store.families[record.family] = _Family(record.jti, record.subject, record.expires_at,
                                                     max(state.lives_until, record.expires_at))
             return (true, false)
@@ -162,20 +213,40 @@ end
 function revoke_refresh_family!(store::MemoryRefreshTokenStore, family::String)
     # Revoking is deleting: a family the store does not know reads as `:unknown` on every path, and
     # a random 128-bit family id is never issued twice, so nothing can bring it back. Idempotent.
-    lock(() -> delete!(store.families, family), store.lock)
+    lock(store.lock) do
+        state = get(store.families, family, nothing)
+        state === nothing || _drop_family!(store, family, state.subject)
+        return nothing
+    end
     return nothing
+end
+
+function revoke_refresh_subject!(store::MemoryRefreshTokenStore, subject::String)::Int
+    # Deleting each family, as `revoke_refresh_family!` does: a rotation between its consume and its
+    # record then finds no row and is refused (`:revoked`), and the subject's tokens read `:unknown`.
+    return lock(store.lock) do
+        families = pop!(store.subjects, subject, nothing)
+        families === nothing && return 0
+        removed = 0
+        for family in families
+            haskey(store.families, family) || continue
+            delete!(store.families, family)
+            removed += 1
+        end
+        return removed
+    end
 end
 
 function prune_refresh_tokens!(store::MemoryRefreshTokenStore; at::Int = _current_timestamp())
     lock(store.lock) do
         # Collect first, delete after: a `BoundedLRU`'s iteration throws on mutation (#850), as in
         # `cleanup_expired_sessions!(::MemoryStore)`. Iterating does not refresh recency.
-        dead = String[]
+        dead = Pair{String, String}[]
         for (family, state) in store.families
-            state.lives_until <= at && push!(dead, family)
+            state.lives_until <= at && push!(dead, family => state.subject)
         end
-        for family in dead
-            delete!(store.families, family)
+        for (family, subject) in dead
+            _drop_family!(store, family, subject)
         end
         return nothing
     end
@@ -243,9 +314,19 @@ function _app_claims(claims::AbstractDict)::Dict{String, Any}
 end
 
 # Sign one refresh token and build the record that matches it, from ONE clock read.
+#
+# The family's absolute deadline (#902) is `fam_exp` when the presented token carried one, else
+# `now + max_age` (a sign-in, or a token minted before `fam_exp` existed), else none. It is signed
+# into the token, and the token's `exp` is capped at it, so the `exp` check every verifier and store
+# already makes enforces it. A family past its deadline is refused here, before anything touches
+# the store: a token born expired is never signed.
 function _mint_refresh(subject::String, family::String, ttl::Int, app_claims::Dict{String, Any},
-                       secret)::Tuple{String, RefreshTokenRecord}
+                       secret, fam_exp::Nullable{Int},
+                       max_age::Nullable{Int})::Tuple{String, RefreshTokenRecord}
     now = _current_timestamp()
+    deadline = fam_exp !== nothing ? fam_exp : max_age === nothing ? nothing : now + max_age
+    exp = deadline === nothing ? now + ttl : min(now + ttl, deadline)
+    exp > now || throw(RefreshTokenError(:expired))
     jti = _refresh_id()
     payload = copy(app_claims)
     payload["sub"] = subject
@@ -253,9 +334,10 @@ function _mint_refresh(subject::String, family::String, ttl::Int, app_claims::Di
     payload["fam"] = family
     payload["token_use"] = "refresh"
     payload["iat"] = now
-    payload["exp"] = now + ttl
+    payload["exp"] = exp
+    deadline === nothing || (payload["fam_exp"] = deadline)
     token = encode_jwt(payload, secret)
-    return (token, RefreshTokenRecord(jti, family, subject, now + ttl))
+    return (token, RefreshTokenRecord(jti, family, subject, exp))
 end
 
 function _check_ttl(ttl::Integer)::Int
@@ -263,19 +345,36 @@ function _check_ttl(ttl::Integer)::Int
     return Int(ttl)
 end
 
+_check_max_age(::Nothing)::Nothing = nothing
+function _check_max_age(max_age::Integer)::Int
+    max_age > 0 || throw(ArgumentError(
+        "refresh-token max_age must be a positive number of seconds or `nothing`, got $max_age"))
+    return Int(max_age)
+end
+
 """
-    issue_refresh_token(store, subject; secret, ttl = 14 days, claims = Dict()) -> String
+    issue_refresh_token(store, subject; secret, ttl = 14 days, max_age = 30 days, claims = Dict()) -> String
 
 Mint the first refresh token of a new family for `subject` (at sign-in), record it in `store`, and
 return the signed token.
 
 The token is a JWT signed with `secret` (anything `encode_jwt` accepts) carrying `sub`, a fresh
-random `jti`, its family id `fam`, `token_use = "refresh"`, `iat`, `exp = iat + ttl` and the app's
-own `claims`. Those
+random `jti`, its family id `fam`, `token_use = "refresh"`, `iat`, `exp = iat + ttl`, the family's
+absolute deadline `fam_exp = iat + max_age` (with `exp` capped at it) and the app's own `claims`.
+Those
 claims are carried into every rotated token **and** into `RefreshRotation.access_claims`, so pass
 only claims meant for both. An `iss` or `aud` here is checked by `rotate_refresh_token(...; issuer,
 audience)` and then lands in the access claims too. Setting `jti`, `fam`, `sub`, `token_use`, `iat`,
-`exp` or `nbf` through `claims` is an `ArgumentError`.
+`exp`, `nbf` or `fam_exp` through `claims` is an `ArgumentError`.
+
+**`ttl` and `max_age` are two different bounds.** `ttl` (14 days by default) is how long one token
+lives, so a client that refreshes at least that often stays signed in. `max_age` (30 days by
+default, `Nitro.Auth.DEFAULT_REFRESH_MAX_AGE_SECONDS`) is how long the whole family lives, however
+often it refreshes: every rotated token carries the same `fam_exp`, and none outlives it. After it,
+the user signs in again. A `max_age` shorter than `ttl` caps the first token too. `max_age =
+nothing` opts out, and the family then lives as long as it keeps refreshing: pass it to
+`rotate_refresh_token` as well, since a token without `fam_exp` reads there like one minted before
+Nitro signed it, which a rotation with the default `max_age` gives a deadline.
 
 Each call starts a new family under a fresh random id: one family per sign-in. Rotation never
 starts one. The id is signed into every token of the family (`fam`), which is what lets any old
@@ -296,9 +395,11 @@ token = issue_refresh_token(refresh_store, string(driver.id); secret = REFRESH_S
 """
 function issue_refresh_token(store::AbstractRefreshTokenStore, subject::AbstractString; secret,
                              ttl::Integer = DEFAULT_REFRESH_TTL_SECONDS,
+                             max_age::Union{Nothing, Integer} = DEFAULT_REFRESH_MAX_AGE_SECONDS,
                              claims::AbstractDict = Dict{String, Any}())::String
     isempty(subject) && throw(ArgumentError("issue_refresh_token: subject must be non-empty"))
     seconds = _check_ttl(ttl)
+    lifetime = _check_max_age(max_age)
     app_claims = Dict{String, Any}()
     for (key, value) in pairs(claims)
         name = string(key)
@@ -306,7 +407,8 @@ function issue_refresh_token(store::AbstractRefreshTokenStore, subject::Abstract
             "issue_refresh_token: `$name` is set by rotation and cannot be passed in `claims`"))
         app_claims[name] = value
     end
-    token, record = _mint_refresh(String(subject), _refresh_id(), seconds, app_claims, secret)
+    token, record = _mint_refresh(String(subject), _refresh_id(), seconds, app_claims, secret, nothing,
+                                  lifetime)
     # A fresh 128-bit family id is never already held, so `false` means a store that broke its
     # contract, not a collision.
     record_refresh_token!(store, record; new_family = true) || throw(ArgumentError(
@@ -317,9 +419,10 @@ end
 # Verify a presented refresh token: signature and time bounds through `decode_jwt`, then the
 # claims rotation needs. Every refusal is `:invalid`, and the `AuthError`'s message is not kept:
 # "expired" against "bad signature" is not a client's to learn (the same choice `BearerAuth` makes).
-# Returns `(claims, family, jti, subject)`.
+# Returns `(claims, family, jti, subject, fam_exp)`, where `fam_exp` is `nothing` for a token minted
+# before #902 (no absolute deadline signed into it).
 function _verify_refresh(token::AbstractString, secret, issuer,
-                         audience)::Tuple{Dict{String, Any}, String, String, String}
+                         audience)::Tuple{Dict{String, Any}, String, String, String, Nullable{Int}}
     claims = try
         decode_jwt(token, secret; issuer = issuer, audience = audience, require_exp = true,
                    required_claims = _REFRESH_REQUIRED_CLAIMS)
@@ -336,7 +439,18 @@ function _verify_refresh(token::AbstractString, secret, issuer,
     (jti isa String && !isempty(jti)) || throw(RefreshTokenError(:invalid))
     subject = get(claims, "sub", nothing)
     (subject isa String && !isempty(subject)) || throw(RefreshTokenError(:invalid))
-    return (claims, family, jti, subject)
+    # Absent on a token minted before #902; present, it must be a whole number of seconds that fits
+    # an `Int` (a `Bool` is an `Integer` in Julia, and is not one; a parsed `BigInt` would make
+    # `Int(raw)` throw past this function's refusals).
+    raw = get(claims, "fam_exp", nothing)
+    fam_exp = if raw === nothing
+        nothing
+    elseif raw isa Integer && !(raw isa Bool) && typemin(Int) <= raw <= typemax(Int)
+        Int(raw)
+    else
+        throw(RefreshTokenError(:invalid))
+    end
+    return (claims, family, jti, subject, fam_exp)
 end
 
 # A store's answer to `consume_refresh_token!` as a record, or the refusal it means. The one place
@@ -365,16 +479,18 @@ function _admit(store::AbstractRefreshTokenStore, outcome, family::String,
 end
 
 """
-    rotate_refresh_token(store, token; secret, ttl = 14 days, issuer = nothing, audience = nothing) -> RefreshRotation
+    rotate_refresh_token(store, token; secret, ttl = 14 days, max_age = 30 days, issuer = nothing, audience = nothing) -> RefreshRotation
 
 Spend the refresh `token` and issue the next one in its family. This is the body of a refresh
 endpoint.
 
 1. Verifies `token` with `decode_jwt` (signature, `exp` required, `issuer`/`audience` when given),
    and requires `token_use = "refresh"`, a `jti`, a `fam` and a `sub`.
-2. Signs the next token in the same family, valid for `ttl` seconds from now. This comes before
-   the store is touched, so a signing failure leaves the presented token current and the client
-   can retry.
+2. Signs the next token in the same family, valid for `ttl` seconds from now but never past the
+   family's absolute deadline, the `fam_exp` the presented token carries (see
+   `issue_refresh_token`'s `max_age`). A family already past it is refused as `:expired`. This comes
+   before the store is touched, so a signing failure leaves the presented token current and the
+   client can retry.
 3. Consumes the presented token in `store`, atomically: it must be its family's current token.
    Exactly one of any number of concurrent rotations of one token gets past this point.
 4. Records the next token as the family's current one.
@@ -386,7 +502,16 @@ one revokes the whole family** (`:reused`): it was rotated away already, so two 
 lineage. The attacker's copy and the legitimate client's current token both stop working, and the
 user signs in again. This holds for as long as the family lives, however long ago the old token
 was rotated away. It includes a client that sends one token twice at once, for example from two
-tabs, so a client must serialize its refreshes.
+tabs, so a client must serialize its refreshes: one refresh in flight at a time, and every caller
+that needs a new access token meanwhile awaits that one. There is deliberately no leeway interval
+(#902): accepting a rotated-away token for a while is the window in which a thief racing the client
+gets a pass.
+
+`max_age` matters only for a token minted before Nitro signed `fam_exp` into refresh tokens (#902).
+Such a token is accepted, so an upgrade signs nobody out, and its successor gets `fam_exp = now +
+max_age`: the absolute lifetime starts counting at that first rotation. With `max_age = nothing` the
+successor carries none either. A token that carries `fam_exp` keeps its own, whatever `max_age` is
+passed here.
 
 The claims handed back are the ones given at sign-in. Re-check the subject before you sign them,
 because a disabled or demoted account should not get a fresh access token with yesterday's role:
@@ -405,17 +530,21 @@ end
 Uncaught, a `RefreshTokenError` is a fixed `401`.
 """
 function rotate_refresh_token(store::AbstractRefreshTokenStore, token::AbstractString; secret,
-                              ttl::Integer = DEFAULT_REFRESH_TTL_SECONDS, issuer = nothing,
-                              audience = nothing)::RefreshRotation
+                              ttl::Integer = DEFAULT_REFRESH_TTL_SECONDS,
+                              max_age::Union{Nothing, Integer} = DEFAULT_REFRESH_MAX_AGE_SECONDS,
+                              issuer = nothing, audience = nothing)::RefreshRotation
     seconds = _check_ttl(ttl)
-    claims, family, jti, subject = _verify_refresh(token, secret, issuer, audience)
+    lifetime = _check_max_age(max_age)
+    claims, family, jti, subject, fam_exp = _verify_refresh(token, secret, issuer, audience)
     app_claims = _app_claims(claims)
     # Mint the successor BEFORE the consume. Signing can throw (a keyset whose scoped signing key
     # refuses the payload), and a throw after the consume would leave the family with no current
     # token: the client's legitimate retry would then read as a reuse and revoke it. The
     # successor needs nothing the store returns: its family is the signed `fam`, which `_admit`
     # checks against the store's record. So only the record step follows the consume.
-    next, next_record = _mint_refresh(subject, family, seconds, app_claims, secret)
+    # The family keeps the deadline it was given; only a token from before #902 gets one now.
+    next, next_record = _mint_refresh(subject, family, seconds, app_claims, secret, fam_exp,
+                                      fam_exp === nothing ? lifetime : nothing)
     _admit(store, consume_refresh_token!(store, family, jti; at = _current_timestamp()),
            family, subject)
     # `false` means the family was revoked between our consume and now -- a concurrent reuse or a
@@ -460,7 +589,36 @@ end
 """
 function revoke_refresh_token(store::AbstractRefreshTokenStore, token::AbstractString; secret,
                               issuer = nothing, audience = nothing)::Nothing
-    _, family, _, _ = _verify_refresh(token, secret, issuer, audience)
+    _, family, _, _, _ = _verify_refresh(token, secret, issuer, audience)
     revoke_refresh_family!(store, family)
     return nothing
+end
+
+"""
+    revoke_refresh_subject(store, subject) -> Int
+
+Sign `subject` out everywhere: revoke every refresh-token family issued to it, and return how many
+there were. Call it after a password reset, an account disable or a demotion, so no client still
+holding a refresh token from before can get a new access token. Idempotent: a second call returns
+`0`.
+
+Every token of those families is refused from then on as `:unknown`, and a refresh that was under
+way when the call landed ends `:revoked` without issuing a token. A sign-in after the call starts a
+new family, which is not affected: that is a sign-in after the reset. Access tokens already issued
+stay valid until their own `exp`, so keep those short.
+
+```julia
+function reset_password(req, body::Json{ResetRequest})
+    user = complete_reset!(body.payload)          # the app's own reset
+    revoke_refresh_subject(refresh_store, string(user.id))
+    return Res.status(204)
+end
+```
+
+The store does the deletion: [`revoke_refresh_subject!`](@ref), which every
+[`AbstractRefreshTokenStore`](@ref) implements.
+"""
+function revoke_refresh_subject(store::AbstractRefreshTokenStore, subject::AbstractString)::Int
+    isempty(subject) && throw(ArgumentError("revoke_refresh_subject: subject must be non-empty"))
+    return revoke_refresh_subject!(store, String(subject))::Int
 end

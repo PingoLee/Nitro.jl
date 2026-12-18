@@ -38,6 +38,7 @@ refresh token per use, and a rotated-away token coming back revokes its whole fa
 Nitro.Auth.issue_refresh_token
 Nitro.Auth.rotate_refresh_token
 Nitro.Auth.revoke_refresh_token
+Nitro.Auth.revoke_refresh_subject
 Nitro.Auth.RefreshRotation
 Nitro.Errors.RefreshTokenError
 Nitro.Auth.MemoryRefreshTokenStore
@@ -48,6 +49,7 @@ Nitro.Auth.RefreshTokenMiss
 Nitro.Auth.record_refresh_token!
 Nitro.Auth.consume_refresh_token!
 Nitro.Auth.revoke_refresh_family!
+Nitro.Auth.revoke_refresh_subject!
 Nitro.Auth.prune_refresh_tokens!
 Nitro.Auth.missing_refresh_store_methods
 ```
