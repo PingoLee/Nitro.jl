@@ -1892,8 +1892,8 @@ end
 # `CONTEXT[]`, not the app serving the request. With an explicit `App` -- the recommended handle
 # since #31 -- they could not see its key: writes went out in plaintext and reads returned the
 # raw client value, and nothing errored. Since #1073 the serving app travels on the request:
-# `get_cookie(req, …)` reads it there, and `set_cookie!` takes the app, since a `Response`
-# carries no request.
+# `get_cookie(req, …)` and `set_cookie!(req, res, …)` read it there. `set_cookie!(res, …)`, which
+# had no request to read it from, is gone.
 @testitem "Cookie helpers use the serving App (#308, #1073)" tags=[:core, :security] setup=[NitroCommon] begin
 using Nitro
 using HTTP
@@ -1919,7 +1919,7 @@ opens_under(token, name, key) = Cookies.get_cookie(
     configcookies(app; secret_key = key_a)
     urlpatterns(app, "",
         path("/whoami", req -> Res.json(Dict("role" => get_cookie(req, "role")))),
-        path("/issue",  req -> (r = Res.send("ok"); set_cookie!(app, r, "role", "user"); r)))
+        path("/issue",  req -> (r = Res.send("ok"); set_cookie!(req, r, "role", "user"); r)))
 
     # A forged plaintext cookie is not trusted. It used to read back as "admin".
     forged = internalrequest(app, Request("GET", "/whoami", ["Cookie" => "role=admin"]))
@@ -1941,11 +1941,17 @@ end
     app = App(mod = @__MODULE__)
     configcookies(app; secret_key = key_a)
     urlpatterns(app, "",
-        path("/spawned", req -> Res.json(Dict("s" => fetch(Threads.@spawn get_cookie(req, "s"))))))
+        path("/spawned", req -> Res.json(Dict("s" => fetch(Threads.@spawn get_cookie(req, "s"))))),
+        path("/spawned_write", req -> (r = Res.send("ok");
+                                       wait(Threads.@spawn set_cookie!(req, r, "s", "w")); r)))
     token = token_of(set_cookie!(app, Response(200), "s", "v"), "s")
     @test json(internalrequest(app, Request("GET", "/spawned", ["Cookie" => "s=$token"])))["s"] == "v"
     # A raw value is not trusted there either.
     @test json(internalrequest(app, Request("GET", "/spawned", ["Cookie" => "s=v"])))["s"] === nothing
+    # ...and a cookie the task writes through `req` is sealed under the serving app's key.
+    written = internalrequest(app, Request("GET", "/spawned_write"))
+    @test !occursin("s=w", Nitro.header(written, "Set-Cookie"))
+    @test opens_under(token_of(written, "s"), "s", key_a) == "w"
 end
 
 @testset "set_cookie! without an app is gone (#1073)" begin
@@ -1958,8 +1964,9 @@ end
     keys = (key_a, key_b)
     for (app, key) in zip(apps, keys)
         configcookies(app; secret_key = key)
-        urlpatterns(app, "", path("/w", req -> (r = Res.send("ok"); set_cookie!(app, r, "w", "v"); r)))
-        # ...and reads with its own key, from the request.
+        # Each writes with its own key, read from the request...
+        urlpatterns(app, "", path("/w", req -> (r = Res.send("ok"); set_cookie!(req, r, "w", "v"); r)))
+        # ...and reads with it, from the request.
         urlpatterns(app, "", path("/r", req -> Res.send(something(get_cookie(req, "w"), "none"))))
     end
     n = 64
@@ -2023,16 +2030,14 @@ end
         configcookies(secret_key = key_g)
         @test Nitro.Core._state(Request("GET", "/")).scope.app === nothing
 
-        # A request no pipeline has run reads the global app. `set_cookie!` takes the app it writes
-        # with (#1073), here the global one.
-        g = Nitro.CONTEXT[]
-        token = token_of(set_cookie!(g, Response(200), "g", "v"), "g")
+        # A request no pipeline has run reads and writes with the global app.
+        token = token_of(set_cookie!(Request("GET", "/"), Response(200), "g", "v"), "g")
         @test opens_under(token, "g", key_g) == "v"
         @test get_cookie(Request("GET", "/", ["Cookie" => "g=$token"]), "g") == "v"
 
         # Inside a request served by the singleton app.
         urlpatterns("", path("/s308", req -> (r = Res.send(something(get_cookie(req, "g"), "none"));
-                                              set_cookie!(g, r, "g", "w"); r)))
+                                              set_cookie!(req, r, "g", "w"); r)))
         first = internalrequest(Request("GET", "/s308"))
         @test String(first.body) == "none"
         token = token_of(first, "g")

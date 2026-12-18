@@ -410,7 +410,7 @@ const GLOBAL_API_BASELINE = Dict{String, Int}(
     # Permanent: the convenience layer, and the retained Oxygen suite.
     "app_tests.jl"                         => 3,   # CONTEXT[] untouched by an explicit App
     "appcontext_race_tests.jl"             => 5,   # the global app under concurrency
-    "cookies_tests.jl"                     => 15,  # argument-less cookie helpers (#308); +1 in #1073: `set_cookie!` takes the app, so the global app's own testset names it
+    "cookies_tests.jl"                     => 14,  # argument-less cookie helpers (#308)
     "original_tests.jl"                    => 10,
     "server_lifecycle_tests.jl"            => 5,   # the singleton serve guard
     "workers_tests.jl"                     => 5,   # bare worker_startup (#322)

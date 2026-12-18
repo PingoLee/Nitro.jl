@@ -848,8 +848,8 @@ function _warn_shadowed_cookie_key(app::App, secret_key)
     isnothing(secret_key) || return nothing
     @warn "Nitro: a cookie secret_key is configured on the GLOBAL app (`configcookies(secret_key = …)`), " *
           "but the App being served has none, so its cookies are NOT encrypted. `get_cookie(req, …)` " *
-          "uses the configuration of the app serving the request (#308), and `set_cookie!` takes the " *
-          "app -- configure this one with `configcookies(app; secret_key = …)` or " *
+          "and `set_cookie!(req, res, …)` use the configuration of the app serving the request (#308) " *
+          "-- configure this one with `configcookies(app; secret_key = …)` or " *
           "`serve(app; secret_key = …)`. (An app that sets no cookies can ignore this.)" maxlog = 1
     return nothing
 end
@@ -864,13 +864,32 @@ an encrypted cookie that does not open reads as `default`. The same as
 `get_cookie(app, req, name, default; kwargs...)` with that app.
 
 The serving app travels on the request (#1073), so a task the handler hands `req` to reads the
-same app. There is no `set_cookie!(res, …)` counterpart: a `Response` carries no request, so
-`set_cookie!` takes the app, `set_cookie!(app, res, name, value; …)`.
+same app. Its write-side counterpart is `set_cookie!(req, res, name, value; …)`.
 """
 function get_cookie(req::Nitro.Request, name::String, default::Any=nothing; kwargs...)
+    return get_cookie(_serving_app(req), req, name, default; kwargs...)
+end
+
+"""
+    set_cookie!(req::Nitro.Request, res::Nitro.Response, name::String, value::Any; kwargs...)
+
+Append a `Set-Cookie` for `name` to `res` with the cookie configuration of the [`App`](@ref)
+**whose pipeline is running `req`** -- or the global app for a request no pipeline has run (one a
+test or a script built). Encrypts when that app has a `secret_key`. The same as
+`set_cookie!(app, res, name, value; kwargs...)` with that app, and the write-side counterpart of
+`get_cookie(req, …)`.
+
+The serving app travels on the request (#1073), so a task the handler hands `req` to writes with
+the same app's configuration.
+"""
+set_cookie!(req::Nitro.Request, res::Nitro.Response, name::String, value::Any; kwargs...) =
+    set_cookie!(_serving_app(req), res, name, value; kwargs...)
+
+# The app whose pipeline is running `req` (#308, #1073): the scope the pipeline stored on the
+# request, or the global app for a request no pipeline has run.
+function _serving_app(req::Nitro.Request)::App
     serving = Nitro.Core._state(req).scope.app
-    app = serving === nothing ? CONTEXT[] : serving::App
-    return get_cookie(app, req, name, default; kwargs...)
+    return serving === nothing ? CONTEXT[] : serving::App
 end
 
 

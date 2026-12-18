@@ -550,11 +550,11 @@ get_cookie(app, req, "cart", "")                           # "" when absent OR w
   bounds every cookie. Changing the key invalidates every cookie.
 - **A cookie that does not open reads as the default** (`nothing` for `Cookie{T}`), logged at
   `@debug` with the name only. Encrypting with no key at all is still a `CookieError`.
-- **Which app:** `get_cookie(req, …)` without `app` uses the `App` whose pipeline is running `req`
-  (#308; it travels on the request since #1073, so a task handed `req` reads the same app), and the
-  global app for a request no pipeline has run. `set_cookie!` always takes the app:
-  `set_cookie!(app, res, …)`. A key set on the global app does not reach an explicit `App`;
-  `serve(app)` warns once when that is the setup.
+- **Which app:** `get_cookie(req, …)` and `set_cookie!(req, res, …)` without `app` use the `App`
+  whose pipeline is running `req` (#308; it travels on the request since #1073, so a task handed
+  `req` reads the same app), and the global app for a request no pipeline has run.
+  `set_cookie!(res, …)`, with neither an app nor a request, is gone. A key set on the global app
+  does not reach an explicit `App`; `serve(app)` warns once when that is the setup.
 - **Parsing:** cookie names match **exactly**; the first occurrence wins; a request's `Set-Cookie`
   is ignored (only a `Response` is read from `Set-Cookie`). `Domain` must be `[A-Za-z0-9.-]`.
 - **Values:** `set_cookie!` refuses a `SecretString` value — pass `reveal(x)` if a secret really
