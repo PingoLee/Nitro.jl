@@ -2,58 +2,38 @@
 # Builds the per-request chain, and runs one request through it in-process.
 # Included into `module Core` by src/core.jl — not a submodule; see the hub for why.
 
-# Outermost wrapper that seeds the per-request context with the application
-# context (`serve(context = ...)`), so `getcontext(req)` works everywhere in the
-# pipeline — global/custom middleware, per-route middleware, and handlers alike.
-# Runs before any other middleware, so the app context is visible from the very
-# first hook a request passes through.
-# Seeds only when the key is ABSENT (#31). `internalrequest(context = ...)` stamps its
-# per-call override onto the request before handing it to this pipeline, and that override
-# must win — this layer supplies the server's default, it does not overwrite a caller's
-# choice.
+# Outermost wrapper: it stores the pipeline's `RequestScope` on the request (`RequestState.scope`,
+# #1073), so everything that runs on the request -- global/custom middleware, per-route
+# middleware, the handler, and any task the handler hands `req` to -- reads the pipeline's app
+# (#308), field cap (#327), run's shutdown signal (#466, #815) and app context (#31) from the
+# request. Runs before any other middleware, so the scope is there from the very first hook.
 #
-# There are exactly two reads of the app-context cell (`ctx.app_context`) left on the request
-# path — this one and `internalrequest`'s — plus `serve`'s one-shot startup write
-# (src/core/lifecycle.jl). Both
-# reads happen ONCE per request, before any middleware or handler runs, and each immediately
-# copies the value onto the request. Nothing downstream of here touches the shared cell, which
-# is what removes the window a concurrent request could observe.
+# The scope is built ONCE, here, outside the per-request closure, so the store is one pointer
+# write and allocates nothing. It used to be bound with `@with Constants.REQUEST_SCOPE => scope`
+# for the request's dynamic extent, which built a fresh dynamic scope per request (5 allocations),
+# and was the minimal trimmed app's two rows here: the `ScopedValue` insert hashes a key of the
+# abstract type `AbstractScopedValue`. Unlike the binding, the field is not restored when the
+# pipeline returns: a request is run by one pipeline, and `internalrequest`, the one entry that can
+# run a second pipeline on a request already in one, puts the outer scope back itself.
 #
-# Seeded only when the request carries no app context yet (`_seed_app_context!`): an
-# `internalrequest` stamps its own before the pipeline runs.
+# The app context is the scope's CELL (`context_cell`), not a copy: the app's own
+# `App.app_context`, which `serve` writes once at startup, so a pipeline built before `serve` still
+# sees it (#993), or a cell `internalrequest(context = …)` made for its one call. It used to be
+# read here and stamped on every request, which cost the request's state a field (#1073).
 #
-# It also binds `REQUEST_SCOPE` for the request's dynamic extent -- the serving app (#308) and its
-# field cap (#327). The `RequestScope` is built ONCE, here, outside the per-request closure: every
-# request binds the same heap object, which is one scope insert and no box (#444). See
-# `RequestScope` (src/constants.jl) for why its shape is what costs.
-#
-# The `@with` itself is still dynamic under `juliac --trim`, inside Base: the `ScopedValue` HAMT
-# insert hashes a key of the abstract type `AbstractScopedValue`. That is upstream's, and nothing
-# here works around it (docs/design/juliac-trim.md §3.5).
-#
-# The per-request closure captures the app-context CELL, not the `App` (#993). It reads nothing
-# else of the app, and the `App` captured by value made the served path pay for the `App`'s size:
-# #989's two denial-factory fields alone cost every request about 30 ns, with the same compiled
-# code. `serve` writes into the same cell, so the read is unchanged.
-function _app_context_seed(ctx::App)
-    scope = Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[])
-    cell = ctx.app_context
+# The closure captures the scope, which holds the `App` by reference, never the `App` by value
+# (#993): the `App` captured by value made the served path pay for the `App`'s size, and #989's two
+# denial-factory fields alone cost every request about 30 ns, with the same compiled code.
+function _app_context_seed(ctx::App, context_cell::Base.RefValue{Any} = ctx.app_context)
+    scope = Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[],
+                                   context_cell)
     return function(handler::Function)
         return function(req::Request)
-            _seed_app_context!(req, cell[])
-            return @with Constants.REQUEST_SCOPE => scope handler(req)
+            _state(req).scope = scope
+            return handler(req)
         end
     end
 end
-
-"""
-    serving_app() -> Union{App, Nothing}
-
-The [`App`](@ref) whose pipeline is running the current request, `nothing` outside a request.
-Bound by `_app_context_seed` for the request's whole dynamic extent; see
-[`Constants.REQUEST_SCOPE`](@ref) for what it is for (#308) and what does not inherit it (#209).
-"""
-serving_app()::Nullable{App} = Constants.REQUEST_SCOPE[].app
 
 """
     _dispatch_resolved(r, misses, req) -> response
@@ -361,7 +341,8 @@ follow a request through it (docs/design/juliac-trim.md §3.2):
 - user `middleware` is folded through a `Tuple`. A `Vector` is still accepted and converted once,
   here, which is dynamic. The `Tuple` form is the typed one.
 """
-function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize::Bool=true, catch_errors::Bool=true, show_errors::Bool=true, access_log=false, access_log_query::Bool=false, access_log_skip::Union{Nothing,Function}=nothing, security_headers::Union{Nothing,SecurityHeaders}=nothing)::Function
+function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize::Bool=true, catch_errors::Bool=true, show_errors::Bool=true, access_log=false, access_log_query::Bool=false, access_log_skip::Union{Nothing,Function}=nothing, security_headers::Union{Nothing,SecurityHeaders}=nothing,
+                         context_cell::Base.RefValue{Any}=ctx.app_context)::Function
     # `normalize_middleware`, NOT `process_middleware`: this runs once per `serve` but ONCE
     # PER CALL from `internalrequest`, so it must have no registration side effect. `serve`
     # registers explicitly, just before it calls this. (#68)
@@ -461,7 +442,8 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
         # `SecurityHeaders` rebuilds, never mutates.
         security_layer |>
         access_log_middleware |>
-        _app_context_seed(ctx)
+        # `context_cell` is internal: `internalrequest(context = …)` passes a cell of its own (#31).
+        _app_context_seed(ctx, context_cell)
 end
 
 # NOTE on STREAMING response bodies (#41). This runs the whole pipeline *minus* the socket layer,
@@ -482,43 +464,46 @@ function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}
     # is the most trusted value it could otherwise have had.
     getip(req) === nothing && setip!(req, IPv4("127.0.0.1"))
 
-    # Stamp the per-call override onto THIS REQUEST, never onto `ctx.app_context[]` (#31).
+    # The per-call override goes in a cell of THIS CALL's own (#31), handed to the pipeline it
+    # builds, never into `ctx.app_context[]`.
     #
     # The old shape was save / overwrite the shared `Ref` / restore in a `finally`. Because
-    # `serve()` dispatches every request on `Threads.@spawn` and `_app_context_seed` read that
-    # same cell per request, any live request entering the pipeline inside the window was
-    # seeded with THIS caller's context — `getcontext(req)` then returned the wrong tenant's
-    # object for that request's whole lifetime. Worse, `old_ctx` was snapshotted without
-    # synchronisation, so two overlapping calls clobbered the original permanently: the second
-    # `finally` wrote back whatever the first had installed.
+    # `serve()` dispatches every request on `Threads.@spawn` and every request read that same
+    # cell, any live request entering the pipeline inside the window was seeded with THIS
+    # caller's context — `getcontext(req)` then returned the wrong tenant's object for that
+    # request's whole lifetime. Worse, `old_ctx` was snapshotted without synchronisation, so two
+    # overlapping calls clobbered the original permanently: the second `finally` wrote back
+    # whatever the first had installed. Regression: test/appcontext_race_tests.jl.
     #
-    # Carrying it on the request removes the window by construction rather than narrowing it —
-    # there is no shared mutable state left for a concurrent request to observe. Regression:
-    # test/appcontext_race_tests.jl.
-    # ALWAYS stamp, even with no override — the value is then just what `_app_context_seed`
-    # would have supplied. Writing unconditionally is what makes the outcome independent of
-    # whatever the caller's `req` was already carrying.
-    #
-    # The conditional version of this leaked: `_app_context_seed` seeds only when the key is
-    # absent, so re-running a request object that had picked up an override on an earlier call
-    # kept the STALE context instead of resolving to the server's. That is the same class of
-    # defect this commit exists to remove — a request observing a context that is not its own —
-    # just reached by reuse rather than by a data race. Covered by the "a reused request object
-    # does not inherit a previous call's context" item in test/appcontext_race_tests.jl.
-    _stamp_app_context!(req, ismissing(context) ? ctx.app_context[] : Context(context))
+    # The pipeline built below is this call's alone, and it stores its scope, with this cell, on
+    # the request whatever the request already carried. So a request object re-run here never
+    # keeps a previous call's override ("a reused request object does not inherit a previous
+    # call's context", test/appcontext_race_tests.jl), and with no override the call reads the
+    # app's own cell, as a served request does (#1073: the context lives in the pipeline's
+    # scope, not on the request).
+    cell = ismissing(context) ? ctx.app_context : Ref{Any}(Context(context))
 
     # A request a route chain is still running on (a middleware that calls `internalrequest` with
     # its own `req`) carries that chain's stash, and the call below writes its own over it. Put the
     # outer one back, so that when the chain continues, its `RouteNext` goes on into ITS pipeline,
     # with its settings, and its terminal checks the route the chain was chosen for (#718).
+    #
+    # The same holds for the pipeline's scope (#1073): the pipeline below stores ITS scope on the
+    # request, and a middleware that called this with its own `req` must get its own app, field
+    # cap, shutdown signal and app context back when its chain continues. That is what `@with` used to give by
+    # construction, with the scope bound for the call's extent; the field needs it put back. Done
+    # on both paths, so a request reused after the call reads what it read before it.
     st = _state(req)
     outer = st.route_resolution
-    pipeline = setupmiddleware(ctx; middleware, serialize, catch_errors, security_headers)
+    outer_scope = st.scope
+    pipeline = setupmiddleware(ctx; middleware, serialize, catch_errors, security_headers,
+                               context_cell = cell)
     if outer === nothing
         _begin_internal_request!(req)
         try
             return _run_pipeline(pipeline, req)
         finally
+            st.scope = outer_scope
             _end_internal_request!(req)
         end
     end
@@ -526,6 +511,7 @@ function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}
         return _run_pipeline(pipeline, req)
     finally
         st.route_resolution = outer
+        st.scope = outer_scope
     end
 end
 

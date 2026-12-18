@@ -146,7 +146,8 @@ end
 using Test
 using HTTP
 using Nitro
-ours = Nitro.Res.sse()
+req = Nitro.Request("GET", "/events")
+ours = Nitro.Res.sse(req)
 theirs = HTTP.sse_stream(200)
 try
     @test ours.body isa Nitro.Res.SSEStream
@@ -154,7 +155,7 @@ try
     @test collect(ours.headers) == vcat(collect(theirs.headers), ["X-Accel-Buffering" => "no"])
     @test (ours.proto_major, ours.proto_minor, ours.reason) == (theirs.proto_major, theirs.proto_minor, theirs.reason)
     # Caller headers apply last and replace a default of the same name.
-    custom = Nitro.Res.sse(; status = 201, headers = ["Cache-Control" => "no-store", "X-A" => "1"])
+    custom = Nitro.Res.sse(req; status = 201, headers = ["Cache-Control" => "no-store", "X-A" => "1"])
     @test custom.status == 201
     @test Nitro.header(custom, "Cache-Control") == "no-store" && Nitro.header(custom, "X-A") == "1"
     close(custom.body)

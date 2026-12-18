@@ -23,7 +23,7 @@ other byte stream: an export written row by row, a log tail, a custom framing.
 using Nitro
 
 function ticks(req)
-    return Res.sse() do events
+    return Res.sse(req) do events
         for i in 1:10
             write(events, SSEEvent(string(i); event = "tick", id = string(i)))
             Res.pause(events, 1) || break      # the client hung up, or the server is stopping
@@ -76,12 +76,12 @@ event.
 ### Closing the stream is what ends the response
 
 The response is open until the stream is closed. With the `do`-block form, Nitro closes it when your
-producer returns or throws, so you rarely think about it. The argument-less form hands you the
-response with the stream still open, and closing it is then yours:
+producer returns or throws, so you rarely think about it. The form without a producer,
+`Res.sse(req)`, hands you the response with the stream still open, and closing it is then yours:
 
 ```julia
 function manual(req)
-    response = Res.sse()
+    response = Res.sse(req)
     events = response.body::Res.SSEStream
     Threads.@spawn begin
         try
@@ -106,8 +106,8 @@ A producer that returns without closing holds the connection open for the life o
     Nitro's framework middleware does not do this (`Cors`, `SecurityHeaders`, the session, CSRF and
     rate-limiter layers all add headers and keep the body), so you hit this only with a custom
     middleware that replaces a response after the handler has run. If you write one, exempt your
-    SSE routes from it, or use the argument-less form and spawn the producer yourself so you own
-    its lifetime.
+    SSE routes from it, or use the form without a producer and spawn the producer yourself so you
+    own its lifetime.
 
 ### Pace the producer, and check `isopen`
 
@@ -154,7 +154,7 @@ wakes. So wait between events with [`Res.pause`](@ref), which `terminate` wakes 
 
 ```julia
 function pings(req)
-    return Res.sse() do events
+    return Res.sse(req) do events
         while Res.pause(events, 15)
             write(events, SSEEvent(""; event = "ping"))
         end
@@ -172,6 +172,12 @@ on it ends with the server, not up to one interval later. It belongs to that run
 `App` serving in the same process keeps its streams, and the next `serve` of the same app starts
 its producers clean. A client that disconnects mid-pause is noticed when the pause ends, so pick
 the interval with that lag in mind.
+
+`Res.pause` finds the run through the stream: `Res.sse(req)` and `Res.stream(req)` take the request
+so that the stream they build carries the shutdown signal of the run serving it. That is why both
+take `req` first, and why any task that holds the stream can call `Res.pause` on it. The producer's
+task inherits nothing from the handler's, as in Go, where a goroutine reaches its request's
+context only through `r.Context()`.
 
 A producer that waits on something else — a `Channel` of updates, say — still needs a way out at
 shutdown. Close the channel from a `LifecycleMiddleware`'s `on_shutdown`, which runs *before* the
@@ -191,7 +197,7 @@ bytes to, on a task of its own, and the response ends when the producer returns.
 
 ```julia
 function export_rows(req)
-    return Res.stream(; headers = ["Content-Type" => "text/csv"]) do body
+    return Res.stream(req; headers = ["Content-Type" => "text/csv"]) do body
         write(body, "id,name\n")
         for row in rows()
             isopen(body) || break                    # the client left
@@ -325,7 +331,7 @@ function task_events(req, task_id::String)
     initial = get_task_status(app, task_id, owner)
     initial[:status] == "NOT_FOUND" && return Res.json(Dict("error" => "unknown task"); status = 404)
 
-    return Res.sse() do events
+    return Res.sse(req) do events
         last_progress = -1.0
         last_status = ""
         while isopen(events)

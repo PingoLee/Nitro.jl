@@ -2,8 +2,7 @@
 using Test
 using HTTP
 using Nitro
-using Base.ScopedValues: @with
-using Nitro.Core.Constants: REQUEST_SCOPE, RequestScope, ShutdownSignal, signal_shutdown!
+using Nitro.Core.Constants: RequestScope, ShutdownSignal, signal_shutdown!
 
 @testset "one function for a request and a worker run" begin
     @test Nitro.cancel_reason === Nitro.Workers.cancel_reason
@@ -34,15 +33,17 @@ end
     @test (Nitro.Core._state(asked).cancel !== nothing)
 end
 
-@testset "the run's flag: read through the scope, kept once read, sticky" begin
-    # The run's signal is a `ShutdownSignal` since #815 (a bare `Atomic{Bool}` before).
+@testset "the run's flag: read through the request's scope, kept once read, sticky" begin
+    # The run's signal is a `ShutdownSignal` since #815 (a bare `Atomic{Bool}` before). It reaches
+    # the token through the scope the pipeline stores on the request (#1073), set by hand here.
     flag = ShutdownSignal()
-    scope = RequestScope(nothing, Ref{Int64}(0), flag)
     req = Request("GET", "/")
-    @test (@with REQUEST_SCOPE => scope cancel_reason(req)) === :none
+    Nitro.Core._state(req).scope = RequestScope(nothing, Ref{Int64}(0), flag)
+    @test cancel_reason(req) === :none
+    # The token captured the flag on that first call: putting the default scope back changes
+    # nothing it reads.
+    Nitro.Core._state(req).scope = Nitro.Core.Constants.DEFAULT_REQUEST_SCOPE
     signal_shutdown!(flag)
-    # Read from OUTSIDE the scope, as a task the handler spawned with `_spawn_detached` would:
-    # the flag was captured with the state, on the first call.
     @test cancel_reason(req) === :shutdown
     @test cancel_requested(req)
     # A signal has no reset; clear the field by hand to show the REASON does not follow it.

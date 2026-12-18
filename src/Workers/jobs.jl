@@ -162,8 +162,8 @@ end
 # original: `==` on a mutable field, or a `Dict`'s iteration order, would refuse sound values.
 #
 # Both binds here and in `_bind_job_args` go through `stored_json_bind`, with no field cap. The
-# arguments are stored data, and the two sides would otherwise see different caps: the submit
-# often runs inside a request, under `serve(max_fields = …)`, and the run always outside one.
+# arguments are stored data, the app's own, and the request's field cap (#327) guards keys a
+# client chooses: the submit often runs inside a request, the run always on a background task.
 function _encode_job(registry::JobRegistry, job::Job)::String
     def = _job_definition(registry, job.name)
     def === nothing && throw(ArgumentError(

@@ -139,7 +139,9 @@ lives in the code comment it names, and that comment is canonical.
   `TaskInfo`, and on a `Request` (#466), where it reads `:client_disconnected` or
   `:shutdown`.
   - **Request side:** `terminate` sets a per-run flag before its hooks; each pipeline captures
-    its run's flag in `RequestScope`. A disconnect is a lazy, throttled, non-blocking
+    its run's flag in `RequestScope`, which every request it runs carries (`RequestState.scope`,
+    #1073), and `Res.sse(req)`/`Res.stream(req)` keep it in their stream for `Res.pause`, so a
+    spawned task reads it from what it is handed, never from an inherited scope. A disconnect is a lazy, throttled, non-blocking
     `MSG_PEEK` probe on the **caller's** task (`_peer_gone`, `src/core/transport.jl`), never
     work on the connection task (§2).
   - **A new cause** (a deadline, a token a spawned task or job can hold, #661, #662) extends that

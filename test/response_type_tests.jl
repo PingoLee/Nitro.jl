@@ -172,7 +172,7 @@ end
     built = Any[
         Res.send("x"), Res.json(Dict("a" => 1)), Res.json(UInt8[0x7b, 0x7d]), Res.html("<p>"),
         Res.status(204), Res.redirect("/"), Res.file(file), Res.file(req, file), Res.file(ranged, file),
-        Res.file(req, file; stream = true), Res.file(ranged, file; stream = true), Res.sse(), Res.stream(),
+        Res.file(req, file; stream = true), Res.file(ranged, file; stream = true), Res.sse(req), Res.stream(req),
         Nitro.Core.format_response("x"), Nitro.Core.format_response(Dict("a" => 1)),
         Response(404), Response(200, "x"),
         # A `loadfile` that returns some other byte array or string (#741's review).

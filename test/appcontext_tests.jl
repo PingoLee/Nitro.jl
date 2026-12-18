@@ -134,70 +134,122 @@ end
 terminate()
 
 end
-@testitem "request scope binds the serving app and its field cap, once (#444)" tags=[:core] setup=[NitroCommon] begin
+@testitem "The pipeline's scope travels on the request (#444, #1073)" tags=[:core] setup=[NitroCommon] begin
 using Test
-using HTTP
 using Nitro
-using Base.ScopedValues: @with
-using Nitro.Core: serving_app, _app_context_seed
-using Nitro.Core.Constants: REQUEST_SCOPE, RequestScope, request_max_fields, DEFAULT_MAX_FIELDS
+using Nitro.Core: _app_context_seed, _state
+using Nitro.Core.Constants: RequestScope, DEFAULT_REQUEST_SCOPE, DEFAULT_MAX_FIELDS, NEVER_SHUTTING_DOWN,
+    field_cap
 
 app = App(mod = @__MODULE__)
 app.service.max_fields[] = 7
 seen = Ref{Any}(nothing)
 urlpatterns(app, "",
     path("/scope", function(req)
-        # A spawned task inherits the scope, which is what makes it `Threads.@spawn`-safe.
-        seen[] = fetch(Threads.@spawn (serving_app(), request_max_fields()))
+        # A spawned task has no scope of its own: it reads the request it is handed.
+        seen[] = fetch(Threads.@spawn (_state(req).scope.app, field_cap(req)))
         return "ok"
     end, method = "GET"),
 )
 
-@testset "inside a request: the serving app and ITS cap" begin
+@testset "inside a request: the serving app and ITS cap, from the request" begin
     @test internalrequest(app, Request("GET", "/scope")).status == 200
     @test seen[][1] === app
     @test seen[][2] == 7
 end
 
-@testset "outside a request: no app, the default cap" begin
-    @test serving_app() === nothing
-    @test request_max_fields() == DEFAULT_MAX_FIELDS
+@testset "a request no pipeline ran holds the defaults" begin
+    req = Request("GET", "/")
+    scope = _state(req).scope
+    @test scope === DEFAULT_REQUEST_SCOPE
+    @test scope.app === nothing
+    @test field_cap(req) == DEFAULT_MAX_FIELDS
+    @test scope.shutting_down === NEVER_SHUTTING_DOWN
+    @test scope.app_context[] === missing
+    @test getcontext(req) === nothing
 end
 
 @testset "a cap set after the pipeline is built is still seen" begin
     # `serve` writes `max_fields` once at startup; the scope shares the app's cell, not a copy.
-    pipeline = _app_context_seed(app)((req::Request) -> request_max_fields())
+    pipeline = _app_context_seed(app)((req::Request) -> field_cap(req))
     app.service.max_fields[] = 11
     @test pipeline(Request("GET", "/")) == 11
+    app.service.max_fields[] = 7
 end
 
-# The seed layer binds ONE prebuilt heap object per request (#444). Measured against the cheapest
-# possible binding -- one `@with` of a prebuilt `RequestScope` -- rather than a constant, so the
-# bound tracks the Julia version's `PersistentDict` cost. A second `ScopedValue`, or a value that is
-# boxed on insert, makes the seed layer strictly more expensive than the reference.
-#
-# The reference binds the seed layer's OWN key. An insert costs more when its key shares a HAMT slot
-# with a key already bound around it, and a `ScopedValue` hashes by address, which differs per
-# process. On 1.13, where Test binds its testset stack in ScopedValues, a reference under a key of
-# its own read 6 while `REQUEST_SCOPE` collided and read 9 or 13 (#633); the same key gives both
-# sides the same placement.
-const REF_VALUE = RequestScope(nothing, Ref{Int64}(0))
-reference(req::Request) = @with REQUEST_SCOPE => REF_VALUE nothing
-
-# One fresh request per call. The request state and its app context are pre-seeded so the layer's
-# one-off creation of the state is not measured. The minimum of 5 runs of 1000 calls (`allocs`, #511).
-function allocs_per_request(f; calls = 1000, runs = 5)
-    reqs = [Request("GET", "/") for _ in 1:(2 * runs * calls + 1)]   # as many as `allocs` calls
-    foreach(r -> Nitro.Core._state(r).app_context = nothing, reqs)
+# The seed layer stores ONE prebuilt scope per pipeline (#444), now on the request rather than in
+# a `ScopedValue` (#1073): every request a pipeline runs carries the same object, by identity, and
+# storing it allocates nothing. The `@with` it replaced cost five allocations a request (#1073's
+# table), measured against a reference `@with` of the same key until then.
+@testset "every request carries the pipeline's one scope, stored without an allocation" begin
+    seed_layer = _app_context_seed(app)((req::Request) -> _state(req).scope)
+    a, b = seed_layer(Request("GET", "/")), seed_layer(Request("GET", "/"))
+    @test a === b
+    @test a isa RequestScope && a.app === app && a.max_fields === app.service.max_fields
+    @test a.app_context === app.app_context
+    # A second pipeline of the same app builds its own scope.
+    @test _app_context_seed(app)((req::Request) -> _state(req).scope)(Request("GET", "/")) !== a
+    # One fresh request per call, built outside the measurement; the minimum of 5 runs of 1000
+    # calls (`allocs`, #511).
+    reqs = [Request("GET", "/") for _ in 1:10_001]
     next = Ref(0)
-    return allocs(() -> f(reqs[next[] += 1]); calls, runs)
+    noop = _app_context_seed(app)((req::Request) -> nothing)
+    @test allocs(() -> noop(reqs[next[] += 1]); calls = 1000, runs = 5).count == 0
+end
 end
 
-@testset "one scope insert per request, nothing boxed" begin
-    seed_layer = _app_context_seed(app)((req::Request) -> nothing)
-    @testset let seed = allocs_per_request(seed_layer), ref = allocs_per_request(reference)
-        @test seed.count <= ref.count + 0.5
+@testitem "A nested pipeline: each request carries its own pipeline's scope (#1073)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro.Core: _state
+using Nitro.Core.Constants: field_cap
+
+inner = App(mod = @__MODULE__)
+inner.service.max_fields[] = 5
+urlpatterns(inner, "", path("/inner", req -> Res.json(Dict("cap" => field_cap(req),
+                                                          "ctx" => getcontext(req)))))
+outer = App(mod = @__MODULE__)
+outer.service.max_fields[] = 9
+outer.app_context[] = Nitro.Context("outer-ctx")
+urlpatterns(outer, "",
+    # A handler that makes an internal request of its own: a new request, another pipeline.
+    path("/handler", function(req)
+        r = json(internalrequest(inner, Request("GET", "/inner"); context = "inner-ctx"))
+        return Res.json(Dict("inner" => r, "cap" => field_cap(req), "ctx" => getcontext(req)))
+    end),
+)
+# A middleware that runs ANOTHER app's pipeline on its own request, then lets its chain go on:
+# the outer chain must get its own scope back.
+reenter = function(handler)
+    return function(req)
+        internalrequest(inner, req)
+        return handler(req)
     end
+end
+urlpatterns(outer, "", path("/reenter", req -> Res.json(Dict("cap" => field_cap(req),
+                                                            "ctx" => getcontext(req)));
+                            middleware = [reenter]))
+urlpatterns(inner, "", path("/reenter", req -> "inner"))
+
+@testset "an internalrequest from a handler" begin
+    r = json(internalrequest(outer, Request("GET", "/handler")))
+    @test r["inner"]["cap"] == 5
+    @test r["inner"]["ctx"] == "inner-ctx"
+    @test r["cap"] == 9
+    @test r["ctx"] == "outer-ctx"
+end
+
+@testset "a middleware that runs another pipeline on its own request" begin
+    r = json(internalrequest(outer, Request("GET", "/reenter")))
+    @test r["cap"] == 9
+    @test r["ctx"] == "outer-ctx"
+end
+
+@testset "internalrequest puts back the scope a reused request had" begin
+    req = Request("GET", "/inner")
+    before = _state(req).scope
+    @test internalrequest(inner, req).status == 200
+    @test _state(req).scope === before
 end
 end
 
@@ -210,7 +262,8 @@ end
     app = App()
     seed = Nitro.Core._app_context_seed(app)(identity)
     @test !(App in fieldtypes(typeof(seed)))
-    @test Base.RefValue{Any} in fieldtypes(typeof(seed))
+    # Since #1073 it holds the pipeline's scope, whose cell is the app's own.
+    @test Nitro.Core.Constants.RequestScope in fieldtypes(typeof(seed))
     @test !(App in fieldtypes(typeof(Nitro.Core.setupmiddleware(app))))
     # Still the same cell `serve` writes: a context set after the pipeline is built is the one a
     # request through that pipeline sees.

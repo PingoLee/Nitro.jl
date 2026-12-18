@@ -10,7 +10,7 @@ using ...Messages: Response, AbstractRequest, EmptyBody, RangeBody
 using ..Util: TypeMemo, memoized, reset!
 using ..Util: multipart_parts, MultipartTooManyParts, MultipartMalformed, MultipartHeaderTooLarge
 using ...Errors: is_unrecoverable, ValidationError
-using ...Constants: request_max_fields
+using ...Constants: field_cap, DEFAULT_MAX_FIELDS
 
 export text, binary, json, formdata, multipart, FormFile
 
@@ -685,15 +685,14 @@ end
 
 
 """
-    _check_field_count(s, source) -> nothing
+    _check_field_count(s, source, cap) -> nothing
 
 Throw a `ValidationError` if the `&`-separated string `s` (a query string or an urlencoded form
-body) holds more non-empty fields than the cap in force, `request_max_fields()` (#327). Counted
+body) holds more non-empty fields than `cap`, the request's (`field_cap(req)`, #327, #1073). Counted
 before the fields are parsed into a `Dict`, whose string hashing a client choosing its own keys
 can collide. Stops counting at the first field past the cap.
 """
-function _check_field_count(s::AbstractString, source::String)
-    cap = request_max_fields()
+function _check_field_count(s::AbstractString, source::String, cap::Int64)
     cap > 0 || return nothing
     n = 0
     for field in eachsplit(s, '&')
@@ -705,19 +704,20 @@ function _check_field_count(s::AbstractString, source::String)
 end
 
 """
-    _parse_json_bounded(buf, T = Any; max_fields = request_max_fields(), kwargs...)
+    _parse_json_bounded(buf, T = Any; max_fields = DEFAULT_MAX_FIELDS, kwargs...)
 
 `JSON.parse(buf, T; kwargs...)` after `_check_json_depth`. The one way Nitro parses JSON
 that came from a request -- body, query string, path segment, cookie, or JWT segment -- so the
 parser's recursion is bounded by `MAX_JSON_DEPTH` and never by the input (#314).
 Throws `ArgumentError` for a too-deep document, like any other malformed one.
 
-The same pass caps the document's object keys at `max_fields` -- the request's
-`serve(max_fields = …)` by default, `0` for none -- throwing a `ValidationError` past it (#327).
-The `Response` parsers pass `0`: a response is not client input.
+The same pass caps the document's object keys at `max_fields`, `0` for none, throwing a
+`ValidationError` past it (#327). A caller that has the request passes its cap, `field_cap(req)`
+(the request's `serve(max_fields = …)`, #1073); the default, `DEFAULT_MAX_FIELDS`, is for a document
+parsed with no request in reach. The `Response` parsers pass `0`: a response is not client input.
 """
 function _parse_json_bounded(buf::Union{AbstractVector{UInt8}, AbstractString}, ::Type{T} = Any;
-                             max_fields::Integer = request_max_fields(), kwargs...) where {T}
+                             max_fields::Integer = DEFAULT_MAX_FIELDS, kwargs...) where {T}
     _check_json_depth(buf, Int(max_fields))
     return JSON.parse(buf, T; kwargs...)
 end
@@ -731,14 +731,14 @@ end
 const _DICT_STRING_ANY = NamedTuple{(:max_fields, :dicttype), Tuple{Int, Type{Dict{String, Any}}}}
 
 """
-    _parse_json_dict_bounded(buf; max_fields = request_max_fields())
+    _parse_json_dict_bounded(buf; max_fields = DEFAULT_MAX_FIELDS)
 
 `_parse_json_bounded(buf; max_fields, dicttype = Dict{String, Any})` as a static call: the keywords
 go through `Core.kwcall` as a typed NamedTuple (`_DICT_STRING_ANY`), because a type keyword written
 the ordinary way is not resolvable. Same parse, same result, the same one door to `JSON.parse`.
 """
 _parse_json_dict_bounded(buf::Union{AbstractVector{UInt8}, AbstractString};
-                         max_fields::Integer = request_max_fields()) =
+                         max_fields::Integer = DEFAULT_MAX_FIELDS) =
     Core.kwcall(_DICT_STRING_ANY((Int(max_fields), Dict{String, Any})), _parse_json_bounded, buf, Any)
 
 ### Helper functions used to parse the body of a Request object
@@ -775,7 +775,7 @@ function formdata(req::AbstractRequest) :: Dict{String,String}
         return copy(EMPTY_FORM_DATA)
     end
     # Outside the `try`: too many fields is a refused request (a 400), not "no form" (#327).
-    _check_field_count(body, "The form body")
+    _check_field_count(body, "The form body", field_cap(req))
     try
         return URIs.queryparams(body)
     catch e
@@ -832,7 +832,8 @@ function json(req::AbstractRequest; kwargs...)
         return nothing
     end
     try
-        return _parse_json_bounded(payload; kwargs...)
+        # The request's cap (#1073); a caller's own `max_fields` keyword, later, wins.
+        return _parse_json_bounded(payload; max_fields = field_cap(req), kwargs...)
     catch e
         # `nothing` means "the body was not JSON", and that is the whole contract here. A
         # document nested past `MAX_JSON_DEPTH` is one of those: `_parse_json_bounded`
@@ -896,7 +897,8 @@ function json(req::AbstractRequest, class_type::Type{T}; kwargs...) where {T}
         return nothing
     end
     try
-        return _parse_json_bounded(payload, class_type; style = NITRO_READ_STYLE, kwargs...)
+        return _parse_json_bounded(payload, class_type; style = NITRO_READ_STYLE,
+                                   max_fields = field_cap(req), kwargs...)
     catch e
         # A body that does not bind is client input: a `ValidationError` (a 400), like the
         # `Json{T}` extractor answers the same body (#326). Rethrown raw it was a 500, and the
@@ -991,7 +993,7 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
     # fields", so a handler cannot read a broken form as an empty one; so is a part over the
     # header cap. The one body HTTP.jl rejects and this parser accepts is a closing delimiter
     # that ends the body with no CRLF after it, which RFC 2046 allows (#981). Any other exception is a bug, and propagates.
-    cap = request_max_fields()
+    cap = field_cap(req)
     parts = try
         multipart_parts(bytes, boundary, cap)
     catch e

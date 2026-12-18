@@ -1,7 +1,10 @@
 module Constants
-using ..Messages: Response
+using ..Messages: Response, AbstractRequest
+# The run's shutdown signal lives in `Messages`, beside the stream bodies that hold one (#1073);
+# imported here, so `Constants.ShutdownSignal` & co. still name it.
+using ..Messages: ShutdownSignal, shutdown_started, signal_shutdown!, _add_waiter!, _drop_waiter!,
+    NEVER_SHUTTING_DOWN
 using ..WebSockets: WebSocket
-using Base.ScopedValues: ScopedValue
 
 
 export PACKAGE_DIR,
@@ -222,158 +225,82 @@ without `Any`. `Constants` loads before `App` exists (src/core.jl).
 """
 abstract type AbstractApp end
 
-"""
-    ShutdownSignal()
-
-One server run's shutdown signal: a flag `terminate` sets once, plus the waiters it wakes when it
-does (#815). It replaced a bare `Threads.Atomic{Bool}` (#466), which a reader could only poll. A
-flag answered `cancel_reason(req)`, which a handler calls between steps, but not a task that
-*parks*: an `Res.sse` producer asleep between events outlived `terminate` by up to one sleep.
-
-- [`shutdown_started`](@ref) is the flag: one atomic load, which is all `cancel_reason(req)` pays.
-- [`signal_shutdown!`](@ref) sets it and wakes every registered waiter. `terminate` calls it.
-- A parked waiter registers a `Base.Event` of its own (`_add_waiter!`), and drops it when it wakes
-  (`_drop_waiter!`). That is what `Res.pause` does.
-
-**No wake can be lost.** `signal_shutdown!` sets the flag *before* it takes the lock to notify, and
-`_add_waiter!` reads the flag *under* that lock. So a waiter either registers before the notify and
-is woken by it, or registers after the flag is set, sees it, and does not park.
-
-A waiter is registered only while it is parked, so the table holds one `Event` per task that is
-parked right now, not one per connection served. `IdDict`: an `Event` has no value equality.
-"""
-mutable struct ShutdownSignal
-    @atomic set :: Bool
-    const lock    :: ReentrantLock
-    const waiters :: IdDict{Base.Event, Nothing}
-end
-
-ShutdownSignal() = ShutdownSignal(false, ReentrantLock(), IdDict{Base.Event, Nothing}())
 
 """
-    shutdown_started(signal::ShutdownSignal) -> Bool
+    RequestScope(app, max_fields[, shutting_down[, app_context]])
 
-Whether `terminate` has started stopping the server run `signal` belongs to.
-"""
-shutdown_started(s::ShutdownSignal)::Bool = @atomic :acquire s.set
+What a pipeline carries for every request it runs (#1073): built once per pipeline
+(`_app_context_seed`) and stored, by reference, in the request's state (`RequestState.scope`), so
+it travels on the request rather than in a task-local.
 
-"""
-    signal_shutdown!(signal::ShutdownSignal) -> Nothing
-
-Set `signal` and wake every task parked on it. Idempotent. Never throws, because it runs on
-`terminate`'s path (concurrency §4): notifying a `Base.Event` does not throw.
-"""
-function signal_shutdown!(s::ShutdownSignal)::Nothing
-    @atomic :release s.set = true
-    lock(s.lock)
-    try
-        for woken in keys(s.waiters)
-            notify(woken)
-        end
-        empty!(s.waiters)
-    finally
-        unlock(s.lock)
-    end
-    return nothing
-end
-
-# Register `woken` to be notified by `signal_shutdown!`. Returns `false`, and registers nothing, if
-# the signal is already set: the caller must not park then. See `ShutdownSignal` for why reading the
-# flag under the lock is what makes the pair race-free.
-function _add_waiter!(s::ShutdownSignal, woken::Base.Event)::Bool
-    lock(s.lock)
-    try
-        shutdown_started(s) && return false
-        s.waiters[woken] = nothing
-        return true
-    finally
-        unlock(s.lock)
-    end
-end
-
-function _drop_waiter!(s::ShutdownSignal, woken::Base.Event)::Nothing
-    lock(s.lock)
-    try
-        delete!(s.waiters, woken)
-    finally
-        unlock(s.lock)
-    end
-    return nothing
-end
-
-"""
-    RequestScope(app, max_fields[, shutting_down])
-
-What the pipeline binds for one request's dynamic extent, as the single value of
-[`REQUEST_SCOPE`](@ref):
-
-- `app` -- the `App` whose pipeline is running the request, `nothing` outside one. Read it through
-  `Nitro.Core.serving_app()`, which narrows it back to `App`.
+- `app` -- the `App` whose pipeline is running the request, `nothing` for a request no pipeline
+  has run. `get_cookie(req, …)` reads it (#308), and falls back to the global app when it is
+  `nothing`.
 - `max_fields` -- that app's own `service.max_fields` cell, shared rather than copied, so
-  `serve(max_fields = …)` is seen by every pipeline already built. Read it through
-  [`request_max_fields`](@ref).
-- `shutting_down` -- the [`ShutdownSignal`](@ref) `terminate` sets for the server run this
-  pipeline was built in: read by `cancel_reason(req)` as `:shutdown` (#466), and waited on by
-  `Res.pause` (#815). Captured per pipeline, not read off the service per request, so each server
-  run keeps its own signal and the next run of the same app starts with a clean one. A task the
-  handler spawns inherits the scope, which is how an `Res.sse` producer finds its run's signal. The
-  two-argument form uses `NEVER_SHUTTING_DOWN`, which is never set.
+  `serve(max_fields = …)` is seen by every pipeline already built. Every body parser and extractor
+  that has the request reads it through [`field_cap`](@ref) (#327).
+- `shutting_down` -- the [`ShutdownSignal`](@ref Nitro.Core.Messages.ShutdownSignal) `terminate`
+  sets for the server run this pipeline was built in: read by `cancel_reason(req)` as `:shutdown`
+  (#466), and stored in the stream `Res.sse(req)`/`Res.stream(req)` build, which is where
+  `Res.pause` waits on it (#815). Captured per pipeline, not read off the service per request, so
+  each server run keeps its own signal and the next run of the same app starts with a clean one.
+  The two-argument form uses `NEVER_SHUTTING_DOWN`, which is never set.
+- `app_context` -- the cell holding the payload of `serve(context = …)`, wrapped in a `Context{T}`,
+  or `missing`: the app's own `App.app_context` cell, shared rather than copied, so a context
+  `serve` writes after the pipeline is built is the one its requests see (#993), or a cell of its
+  own for an `internalrequest(context = …)` (#31). `getcontext(req)` reads it. It was a field of
+  the request's state, stamped on every request, until #1073 moved it here: it is per run, not per
+  request, and the hot half of `RequestState` only stays in its 112-byte size class without it.
 
-**Mutable only so that it is a heap object**, every field `const`. A scope stores its values in a
-`PersistentDict{ScopedValue, Any}`, so an immutable value is boxed on every insert. One instance is
-built per pipeline (`_app_context_seed`) and every request binds that same object, which costs one
-insert and no box (#444). It used to be two `ScopedValue`s (`SERVING_APP`, `REQUEST_MAX_FIELDS`),
-an `App` and an `Int64`: two inserts and two boxes per request.
+This is axum's `State<S>`: the router holds the state, and each request takes it from there. It
+replaced a `ScopedValue`, `REQUEST_SCOPE`, bound with `@with` around every request, which built a
+fresh dynamic scope (5 allocations) per request and was the trimmed app's two rows in the
+pipeline. The cost of the move: a task the handler spawns no longer inherits any of this. It gets
+it from the request it is handed (`getjson(req)`, `cancel_token(req)`), or from the stream
+(`Res.pause`).
+
+**Mutable so that the state's field is one pointer**, every field `const`.
 """
 mutable struct RequestScope
     # `Union{…, Nothing}` spelled out: `Nullable` lives in `Types`, which loads after this.
     const app        :: Union{AbstractApp, Nothing}
     const max_fields :: Base.RefValue{Int64}
     const shutting_down :: ShutdownSignal
+    const app_context   :: Base.RefValue{Any}
 end
 
-# The shutdown signal of a `RequestScope` that belongs to no server run: outside a request, and in
-# a scope built without one. Shared, so building such a scope allocates nothing for it. Never set
-# it; nothing would ever clear it. Nor wait on it: `Res.pause` checks for it by identity and parks
-# on its own timer alone, so code outside a request never contends on this one shared table.
-const NEVER_SHUTTING_DOWN = ShutdownSignal()
+# The context cell of a scope that has no app context: shared, read, never written.
+const NO_APP_CONTEXT_CELL = Ref{Any}(missing)
 
 RequestScope(app, max_fields) = RequestScope(app, max_fields, NEVER_SHUTTING_DOWN)
+RequestScope(app, max_fields, shutting_down) =
+    RequestScope(app, max_fields, shutting_down, NO_APP_CONTEXT_CELL)
 
 """
-    REQUEST_SCOPE :: ScopedValue{RequestScope}
+    DEFAULT_REQUEST_SCOPE
 
-The request being handled, bound by the pipeline's outermost layer (`_app_context_seed`) for the
-request's whole dynamic extent: every middleware, the handler, and any task the handler spawns.
-`internalrequest` runs the same pipeline, so it binds it too.
-
-Outside a request it holds no app and [`DEFAULT_MAX_FIELDS`](@ref), so a parser called directly --
-in a test, a script -- is still capped.
-
-It carries two things that cannot reach their readers through arguments:
-
-- **The serving app**, for the argument-less `get_cookie(req, …)`/`set_cookie!(res, …)` (#308). They
-  used to read the process-wide `CONTEXT[]`, so an app built with an explicit `App` -- the
-  recommended handle since #31 -- silently wrote plaintext cookies and trusted raw client values,
-  because the key lived on the serving app and the helpers looked somewhere else. A `Response`
-  carries no request, so `set_cookie!(res, …)` cannot find the serving app from its arguments; a
-  task-scoped binding is the one carrier both helpers can read. This is Spring's
-  `RequestContextHolder`, with Julia's `ScopedValue` in place of a thread-local, which is what keeps
-  it correct across `Threads.@spawn`.
-- **The field cap** (#327). The parsers that enforce it (`Util`'s body parsers) load before `App`
-  exists, so they read the cap from here rather than from the app.
-
-A background worker run deliberately does not inherit it: `_spawn_detached` clears the dynamic
-scope (#209).
+The scope of a request no pipeline has run -- one a test or a script built, or a parser called
+outside a request: no app, [`DEFAULT_MAX_FIELDS`](@ref), `NEVER_SHUTTING_DOWN` and no app context. Shared by
+every such request; nothing writes to it.
 """
-const REQUEST_SCOPE = ScopedValue{RequestScope}(RequestScope(nothing, Ref{Int64}(DEFAULT_MAX_FIELDS)))
+const DEFAULT_REQUEST_SCOPE = RequestScope(nothing, Ref{Int64}(DEFAULT_MAX_FIELDS))
 
 """
-    request_max_fields() -> Int64
+    request_scope(req) -> RequestScope
 
-The field cap in force for the request being handled: `serve(max_fields = …)` inside a request,
-[`DEFAULT_MAX_FIELDS`](@ref) outside one. `0` means unlimited (#327).
+The scope of the pipeline running `req` (#1073): `RequestState.scope` for a `Request` (the method
+is in `Types`, which defines the state), [`DEFAULT_REQUEST_SCOPE`](@ref) for any other request.
+Declared here so the modules that load before `Types` (`Res`, `Util`'s body parsers) can read it.
 """
-request_max_fields()::Int64 = REQUEST_SCOPE[].max_fields[]
+request_scope(::AbstractRequest)::RequestScope = DEFAULT_REQUEST_SCOPE
+
+"""
+    field_cap(req) -> Int64
+
+The field cap in force for `req` (#327): its pipeline's `serve(max_fields = …)`, or
+[`DEFAULT_MAX_FIELDS`](@ref) for a request no pipeline has run. `0` means unlimited. A parser called
+with no request at all uses `DEFAULT_MAX_FIELDS`.
+"""
+field_cap(req::AbstractRequest)::Int64 = request_scope(req).max_fields[]
 
 end

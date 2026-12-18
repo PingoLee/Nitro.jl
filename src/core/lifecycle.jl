@@ -596,8 +596,8 @@ function _serve_pipeline(ctx::App, configured_middelware::P, body_limit::Int64,
                          handler_timeout_ns::Int64, revise::Symbol, host, port, show_banner, async,
                          kwargs, claim::StartClaim) where {P<:Function}
     # The run's shutdown signal goes to the listener as well as to the pipeline (#661): with a
-    # `handler_timeout`, the loop creates the request's cancellation state before the pipeline binds
-    # `REQUEST_SCOPE`, and must capture the signal `setupmiddleware` captured.
+    # `handler_timeout`, the loop creates the request's cancellation state before the pipeline stores
+    # its `RequestScope` on the request, and must capture the signal `setupmiddleware` captured.
     start = _listener_start(configured_middelware, body_limit, request_limit,
                             upgraded_limit, security_headers, handler_timeout_ns,
                             ctx.service.shutting_down[], host, port)

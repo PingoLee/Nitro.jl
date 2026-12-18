@@ -411,10 +411,10 @@ is held as a `SecretString`, so no config or middleware prints it. With a key se
 `set_cookie!`/`get_cookie` encrypts and decrypts, and an encrypted value is **bound to its cookie
 name and to its `Max-Age`/`Expires`**, which the server enforces; a cookie with neither never
 expires server-side. A cookie that does not open — tampered, expired, another key, copied from
-another cookie — reads as the **default**, never a 500. The argument-less `get_cookie(req, …)` /
-`set_cookie!(res, …)` use the cookie config of the `App` **serving the request** (#308), so a key
-set only on the global app (`configcookies(secret_key = …)` without `app`) does not reach an explicit
-`App`. Cookie names match **exactly**. Never keep *who the user is* in a cookie — use the session
+another cookie — reads as the **default**, never a 500. `get_cookie(req, …)` and
+`set_cookie!(req, res, …)` without `app` use the cookie config of the `App` **serving the request**
+(#308), read from the request (#1073); there is no `set_cookie!(res, …)` with neither. A key set only on the global
+app (`configcookies(secret_key = …)` without `app`) does not reach an explicit `App`. Cookie names match **exactly**. Never keep *who the user is* in a cookie — use the session
 or a JWT with `exp`.
 
 ---

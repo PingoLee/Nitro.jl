@@ -129,7 +129,7 @@ end
     records() = lock(() -> copy(logger.logs), logger.lock)
     failed(l) = occursin("the event producer failed", string(l.message))
     Base.CoreLogging.with_logger(logger) do
-        Nitro.Res.sse(events -> needs_int(Dict("token" => "S3NT1NEL-sse")))
+        Nitro.Res.sse(events -> needs_int(Dict("token" => "S3NT1NEL-sse")), Nitro.Request("GET", "/events"))
     end
     @test timedwait(() -> any(failed, records()), 10.0; pollint = 0.05) === :ok
     logs = records()

@@ -757,7 +757,7 @@ big = rand(Random.RandomDevice(), UInt8, 1_500_000)
 write(joinpath(dir, "big.bin"), big)
 app = Nitro.App()
 function three_events(req)
-    return Nitro.Res.sse() do events
+    return Nitro.Res.sse(req) do events
         for i in 1:3
             write(events, Nitro.SSEEvent("event-$i"; event = "e", id = string(i)))
             sleep(0.05)
@@ -1026,7 +1026,7 @@ end
     # The loop never writes or drains a body for a status RFC 9110 gives no content (1xx, 204, 304):
     # draining one of those, an open-ended body would pin the request, connection and producer tasks
     # (#160). The rule (`_h1_body_allowed`, src/core/h1write.jl) is ported from HTTP.jl, the oracle,
-    # and held to it here, past 100..599 too: `Res.sse(; status::Int)` takes any `Int`. (The contract
+    # and held to it here, past 100..599 too: `Res.sse(req; status::Int)` takes any `Int`. (The contract
     # test pinned it until #1049 step 5b.)
     @test isdefined(HTTP, :_body_allowed_for_status)
     @test all(s -> Nitro.Core._h1_body_allowed(s) == HTTP._body_allowed_for_status(s), 0:999)

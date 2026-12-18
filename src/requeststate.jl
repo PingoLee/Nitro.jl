@@ -97,12 +97,6 @@ mutable struct _Admission
     body_buffered        :: Bool
 end
 
-# The marker of a request whose app context was never stamped: distinct from `missing`, which is a
-# stamped value (the serving app had none), so the seed's "only when absent" rule survives the move
-# from `haskey(req.context, …)` to a field.
-struct _NoAppContext end
-const _NO_APP_CONTEXT = _NoAppContext()
-
 # What five of the fields below carry. They were keys of the request context, each documented
 # where its constant was defined (src/types.jl) until #1049 step 5a:
 #
@@ -214,16 +208,18 @@ Internal. An application reads and writes it through the accessors (`getuser`/`s
 `getsession`/`setsession!`, `getsessionid`, `keep_session!`, `getcsrftoken`, `getip`/`setip!`,
 `getpeerip`, `getparams`, `getprincipal`) and `Nitro.extensions(req)`.
 
-**Two halves (#1069).** The fields a served request writes, whatever it is (the route, the app
-context, the client's address and connection), and the authenticated identity, are `RequestState`'s
-own: 104 bytes, one 112-byte allocation. Everything else lives in a `RequestStateCold` that the
+**Two halves (#1069).** The fields a served request writes, whatever it is (the route, the
+pipeline's scope, the client's address and connection), and the authenticated identity, are
+`RequestState`'s own: 96 bytes, one 112-byte allocation. Their size is a multiple of 16, because
+`ip` can hold an `IPv6`, so one more pointer field takes the struct to 112 bytes and the
+allocation to 128: #1073 moved the app context into the pipeline's scope to add `scope` here. Everything else lives in a `RequestStateCold` that the
 first write to one of its fields allocates (`_cold`). A
 plain request never writes one, so it never allocates the 240 bytes they take. `getproperty` and
 `setproperty!` hide the split: `st.session` reads the cold half's field, or its default (`nothing`,
 `false`) when the request has none, and `st.session = x` creates it. Every `st.field` in Nitro is
 written as before.
 
-Every field is concrete except the four noted `Any`, which hold the application's own values.
+Every field is concrete except the three noted `Any`, which hold the application's own values.
 """
 mutable struct RequestState
     # ── The router (`_dispatch_resolved`, `_route_call`) ──
@@ -236,11 +232,6 @@ mutable struct RequestState
     ip               :: Union{Nothing, IPv4, IPv6}  # `setip!`: the client, or `ExtractIP`'s resolution
     peer             :: Union{Nothing, _H1Peer}     # was _H1_CONN_KEY: the loop's connection (#1021)
 
-    # ── The app context (#31). `Any`: the payload passed to `serve(context = …)` is the
-    #    application's own type, wrapped in a `Context{T}`, or `missing` when there is none; read
-    #    through `getcontext(req, T)`, whose `::T` is the function barrier (nitro-core §7) ──
-    app_context      :: Any
-
     # ── Authentication. `user` is `Any`: it is whatever the application's validator returned, read
     #    back as-is by `getuser` and narrowed with `isa` by the guards (`_request_claims`).
     #    `auth_claims` is `Any` for the same reason: a custom validator's `(user, claims)` pair
@@ -252,11 +243,17 @@ mutable struct RequestState
     user             :: Any
     auth_claims      :: Any
 
+    # ── The pipeline running the request (#1073): its app, field cap, run's shutdown signal and
+    #    app context (#31: `getcontext(req, T)` reads it there). `_app_context_seed` stores its
+    #    own, built once per pipeline, so the write is one pointer and allocates nothing; a request
+    #    no pipeline has run holds the shared default ──
+    scope            :: Constants.RequestScope
+
     # ── The rest, allocated on first write (`_cold`) ──
     cold             :: Union{Nothing, RequestStateCold}
 
-    RequestState() = new(nothing, nothing, nothing, nothing, nothing, nothing, _NO_APP_CONTEXT,
-                         nothing, nothing, nothing)
+    RequestState() = new(nothing, nothing, nothing, nothing, nothing, nothing,
+                         nothing, nothing, Constants.DEFAULT_REQUEST_SCOPE, nothing)
 end
 
 # The cold half's defaults, for a request that has none: read, never written (`_cold` hands it out
@@ -384,6 +381,10 @@ Messages._request_type() = Request
 
 # The request's state. A field since #1049 step 5b: every request is built with one.
 @inline _state(req::Request)::RequestState = req.state
+
+# The pipeline's scope, for the modules that load before this one (#1073): the body parsers' field
+# cap (`Constants.field_cap`) and the stream builders' shutdown signal (`Res.sse`, `Res.stream`).
+@inline Constants.request_scope(req::Request)::Constants.RequestScope = req.state.scope
 
 """
     Nitro.extensions(req) -> Dict{Symbol, Any}

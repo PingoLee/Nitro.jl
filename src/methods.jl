@@ -833,11 +833,11 @@ function configcookies(; kwargs...)
     configcookies(Dict(string(k) => v for (k, v) in kwargs))
 end
 
-# #308 moved the argument-less helpers from the GLOBAL app's cookie config to the SERVING app's.
-# One setup is worse off for it: a key configured on the global app (`configcookies(secret_key =
-# …)`, no `app`) while an explicit `App` is served. Those helpers used to encrypt under the global
-# key by accident; now they would write plaintext without a word. Say so, once, where the mix is
-# visible. Never names the key.
+# #308 moved the argument-less `get_cookie(req, …)` from the GLOBAL app's cookie config to the
+# SERVING app's. One setup is worse off for it: a key configured on the global app
+# (`configcookies(secret_key = …)`, no `app`) while an explicit `App` is served. That helper used to
+# decrypt under the global key by accident; now it would read raw values without a word. Say so,
+# once, where the mix is visible. Never names the key.
 #
 # `secret_key` is the one `serve` keyword this reads, passed on its own rather than as the kwargs
 # bag (#571): a `get` on a `Base.Pairs` of unknown keys is a call `juliac --trim` cannot resolve.
@@ -847,40 +847,49 @@ function _warn_shadowed_cookie_key(app::App, secret_key)
     isnothing(app.service.cookies[].secret_key) || return nothing
     isnothing(secret_key) || return nothing
     @warn "Nitro: a cookie secret_key is configured on the GLOBAL app (`configcookies(secret_key = …)`), " *
-          "but the App being served has none, so any cookie it sets is NOT encrypted. `get_cookie`/" *
-          "`set_cookie!` use the configuration of the app serving the request (#308) -- configure " *
-          "this one with `configcookies(app; secret_key = …)` or `serve(app; secret_key = …)`. " *
-          "(An app that sets no cookies can ignore this.)" maxlog = 1
+          "but the App being served has none, so its cookies are NOT encrypted. `get_cookie(req, …)` " *
+          "and `set_cookie!(req, res, …)` use the configuration of the app serving the request (#308) " *
+          "-- configure this one with `configcookies(app; secret_key = …)` or " *
+          "`serve(app; secret_key = …)`. (An app that sets no cookies can ignore this.)" maxlog = 1
     return nothing
 end
-
-# The app whose cookie config the argument-less helpers use: the one SERVING this request, and
-# the global app only outside any request (#308). They used to read `CONTEXT[]` always, so an app
-# built with an explicit `App` silently wrote plaintext and trusted raw client values -- its key
-# lived on the serving app. See `Nitro.Core.serving_app` (src/core/pipeline.jl).
-_cookie_app() = something(Nitro.Core.serving_app(), CONTEXT[])
 
 """
     get_cookie(req::Nitro.Request, name::String, default::Any=nothing; kwargs...)
 
 Get a cookie value from an Nitro request, using the cookie configuration of the [`App`](@ref)
-**serving this request** — or the global app when called outside any request. Decrypts
-automatically when that app has a `secret_key`; an encrypted cookie that does not open reads as
-`default`. The same as `get_cookie(app, req, name, default; kwargs...)` with that app.
+**whose pipeline is running this request** (#308) -- or the global app for a request no pipeline
+has run (one a test or a script built). Decrypts automatically when that app has a `secret_key`;
+an encrypted cookie that does not open reads as `default`. The same as
+`get_cookie(app, req, name, default; kwargs...)` with that app.
+
+The serving app travels on the request (#1073), so a task the handler hands `req` to reads the
+same app. Its write-side counterpart is `set_cookie!(req, res, name, value; …)`.
 """
 function get_cookie(req::Nitro.Request, name::String, default::Any=nothing; kwargs...)
-    return get_cookie(_cookie_app(), req, name, default; kwargs...)
+    return get_cookie(_serving_app(req), req, name, default; kwargs...)
 end
 
 """
-    set_cookie!(res::Nitro.Response, name::String, value::Any; kwargs...)
+    set_cookie!(req::Nitro.Request, res::Nitro.Response, name::String, value::Any; kwargs...)
 
-Set a cookie on an Nitro response, using the cookie configuration of the [`App`](@ref)
-**serving this request** — or the global app when called outside any request. Encrypts when that
-app has a `secret_key`. The same as `set_cookie!(app, res, name, value; kwargs...)` with that app.
+Append a `Set-Cookie` for `name` to `res` with the cookie configuration of the [`App`](@ref)
+**whose pipeline is running `req`** -- or the global app for a request no pipeline has run (one a
+test or a script built). Encrypts when that app has a `secret_key`. The same as
+`set_cookie!(app, res, name, value; kwargs...)` with that app, and the write-side counterpart of
+`get_cookie(req, …)`.
+
+The serving app travels on the request (#1073), so a task the handler hands `req` to writes with
+the same app's configuration.
 """
-function set_cookie!(res::Nitro.Response, name::String, value::Any; kwargs...)
-    return set_cookie!(_cookie_app(), res, name, value; kwargs...)
+set_cookie!(req::Nitro.Request, res::Nitro.Response, name::String, value::Any; kwargs...) =
+    set_cookie!(_serving_app(req), res, name, value; kwargs...)
+
+# The app whose pipeline is running `req` (#308, #1073): the scope the pipeline stored on the
+# request, or the global app for a request no pipeline has run.
+function _serving_app(req::Nitro.Request)::App
+    serving = Nitro.Core._state(req).scope.app
+    return serving === nothing ? CONTEXT[] : serving::App
 end
 
 

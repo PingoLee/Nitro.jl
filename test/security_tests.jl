@@ -6,7 +6,7 @@ using HTTP
 @testset "Security: Crypto Robustness" begin
     res = Response(200)
     # This should succeed without error since cryptography is built-in
-    set_cookie!(res, "session", "secret-data", secret_key="my-key-0123456789abcdefghijklmnop")
+    set_cookie!(App(), res, "session", "secret-data", secret_key="my-key-0123456789abcdefghijklmnop")
     @test length(res.headers) == 1
     cookie_header = res.headers[1][2]
     @test contains(cookie_header, "session=")
@@ -21,20 +21,20 @@ using HTTP
     @test get_cookie(req, "session", encrypted=true, secret_key="wrong-key-0123456789abcdefghijklmnop") === nothing
 
     # Encrypted operations fail closed when the key is missing...
-    @test_throws Nitro.Core.Errors.CookieError set_cookie!(Response(200), "session", "secret-data", encrypted=true)
+    @test_throws Nitro.Core.Errors.CookieError set_cookie!(App(), Response(200), "session", "secret-data", encrypted=true)
     @test_throws Nitro.Core.Errors.CookieError get_cookie(Request("GET", "/", ["Cookie" => "session=plaintext"]), "session", encrypted=true)
     # ...and an EMPTY key is refused as an argument before it is used (#307): every key now
     # passes one normalizer, and an empty secret is an `ArgumentError` there, as it is for JWT
     # (#264) and CSRF (#269) secrets. It used to be a `CookieError` raised at the cipher.
-    @test_throws ArgumentError set_cookie!(Response(200), "session", "secret-data", encrypted=true, secret_key="")
+    @test_throws ArgumentError set_cookie!(App(), Response(200), "session", "secret-data", encrypted=true, secret_key="")
     @test_throws ArgumentError get_cookie(Request("GET", "/", ["Cookie" => "session=plaintext"]), "session", encrypted=true, secret_key="")
 end
 
 @testset "Security: Cookie Header Validation" begin
-    @test_throws ArgumentError set_cookie!(Response(200), "bad;name", "value", encrypted=false)
-    @test_throws ArgumentError set_cookie!(Response(200), "session", "abc; Domain=evil.com", encrypted=false)
-    @test_throws ArgumentError set_cookie!(Response(200), "session", "abc\r\nSet-Cookie: other=value", encrypted=false)
-    @test_throws ArgumentError set_cookie!(Response(200), "session", "value", path="/api;Secure", encrypted=false)
+    @test_throws ArgumentError set_cookie!(App(), Response(200), "bad;name", "value", encrypted=false)
+    @test_throws ArgumentError set_cookie!(App(), Response(200), "session", "abc; Domain=evil.com", encrypted=false)
+    @test_throws ArgumentError set_cookie!(App(), Response(200), "session", "abc\r\nSet-Cookie: other=value", encrypted=false)
+    @test_throws ArgumentError set_cookie!(App(), Response(200), "session", "value", path="/api;Secure", encrypted=false)
 end
 end
 

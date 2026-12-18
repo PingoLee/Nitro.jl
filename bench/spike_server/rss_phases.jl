@@ -24,7 +24,7 @@ function sse(req::Request)
     rate = parse(Float64, get(q, "rate", "10"))
     n = parse(Int, get(q, "n", "300"))
     interval = 1 / rate
-    return Res.sse() do events
+    return Res.sse(req) do events
         for _ in 1:n
             write(events, SSEEvent(string(time_ns())))
             Res.pause(events, interval) || break

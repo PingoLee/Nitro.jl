@@ -1752,7 +1752,7 @@ function _queryvars_uncached(req::AbstractRequest)
     # guard below covers what can -- the percent-decoding of the query.
     query = _target_query(req.target)
     # Before the parse, and outside the guard: too many fields is a refused request (#327).
-    Util.BodyParsers._check_field_count(query, "The query string")
+    Util.BodyParsers._check_field_count(query, "The query string", Constants.field_cap(req))
     vars = try
         URIs.queryparams(query)
     catch e

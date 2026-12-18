@@ -12,6 +12,10 @@ const Cookies = Nitro.Cookies
 # HTTP.jl v2 also exports `Cookie`; import Nitro's extractor explicitly to disambiguate.
 using Nitro: Cookie
 
+# The app the out-of-request `set_cookie!` calls write with: `set_cookie!` takes the app since
+# #1073, and this item's own one has the default cookie configuration a reset global app has.
+const capp = App(mod = @__MODULE__)
+
 @testset "Cookies with Encrypted Values" begin
 
     secret = "repro-token-1234567890-1234567890"
@@ -225,7 +229,7 @@ using Nitro: Cookie
         res = Response(200)
         
         # Set cookie with various attributes
-        set_cookie!(res, "attr_test", "test_value", 
+        set_cookie!(capp, res, "attr_test", "test_value", 
             attrs=Dict(
                 "path" => "/api/v1",
                 "domain" => "example.com",
@@ -333,7 +337,7 @@ using Nitro: Cookie
         # While retrieval is robust to handle untrusted client input, 
         # setting cookies is strictly validated to prevent developer error.
         res = Response(200)
-        @test_throws ArgumentError set_cookie!(res, "test", "val", attrs=Dict("httponly" => "not_a_bool"), encrypted=false)
+        @test_throws ArgumentError set_cookie!(capp, res, "test", "val", attrs=Dict("httponly" => "not_a_bool"), encrypted=false)
     end
 
     @testset "TYPE: Case-Insensitive Header Names, Case-Sensitive Cookie Names" begin
@@ -404,7 +408,7 @@ using Nitro: Cookie
         data = "session-123"
         res = Response(200)
         config = CookieConfig(secret_key=secret)
-        res = set_cookie!(res, "session_id", data, config=config, encrypted=true)
+        res = set_cookie!(capp, res, "session_id", data, config=config, encrypted=true)
         
         # Verify the cookie was added
         result = Cookies.get_cookie(res, "session_id", encrypted=true, secret_key=secret)
@@ -414,7 +418,7 @@ using Nitro: Cookie
     @testset "SET: Basic Non-Encrypted Cookie" begin
         data = "plain-preference"
         res = Response(200)
-        res = set_cookie!(res, "preference", data, encrypted=false)
+        res = set_cookie!(capp, res, "preference", data, encrypted=false)
         
         result = Cookies.get_cookie(res, "preference", encrypted=false)
         @test result == data
@@ -423,7 +427,7 @@ using Nitro: Cookie
     @testset "SET: Cookie with Path Attribute" begin
         res = Response(200)
         attrs = Dict("path" => "/api")
-        res = set_cookie!(res, "api_token", "token123", attrs=attrs, encrypted=false)
+        res = set_cookie!(capp, res, "api_token", "token123", attrs=attrs, encrypted=false)
         
         header = Nitro.header(res, "Set-Cookie")
         @test occursin("Path=/api", header)
@@ -432,7 +436,7 @@ using Nitro: Cookie
     @testset "SET: Cookie with SameSite=none (Auto-Secure)" begin
         res = Response(200)
         attrs = Dict("samesite" => "none")
-        res = set_cookie!(res, "samesite_none", "none_value", attrs=attrs, encrypted=false, secure=false)
+        res = set_cookie!(capp, res, "samesite_none", "none_value", attrs=attrs, encrypted=false, secure=false)
         
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("samesite=none", header)
@@ -441,7 +445,7 @@ using Nitro: Cookie
 
     @testset "SET: Logout Pattern (Max-Age=0)" begin
         res = Response(200)
-        res = set_cookie!(res, "logout", "", attrs=Dict("max_age" => 0), encrypted=false)
+        res = set_cookie!(capp, res, "logout", "", attrs=Dict("max_age" => 0), encrypted=false)
         
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("max-age=0", header)
@@ -455,7 +459,7 @@ using Nitro: Cookie
             "http_only" => true,
             "same_site" => "strict"
         )
-        res = set_cookie!(res, "normalized", "val", attrs=attrs, encrypted=false)
+        res = set_cookie!(capp, res, "normalized", "val", attrs=attrs, encrypted=false)
         
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("max-age=1800", header)
@@ -465,8 +469,8 @@ using Nitro: Cookie
 
     @testset "SET: Multiple Cookies" begin
         res = Response(200)
-        res = set_cookie!(res, "c1", "v1", encrypted=false)
-        res = set_cookie!(res, "c2", "v2", encrypted=false)
+        res = set_cookie!(capp, res, "c1", "v1", encrypted=false)
+        res = set_cookie!(capp, res, "c2", "v2", encrypted=false)
         
         headers = [v for (k, v) in res.headers if lowercase(k) == "set-cookie"]
         @test length(headers) == 2
@@ -476,7 +480,7 @@ using Nitro: Cookie
 
     @testset "SET: Numeric Value" begin
         res = Response(200)
-        res = set_cookie!(res, "count", 42, encrypted=false)
+        res = set_cookie!(capp, res, "count", 42, encrypted=false)
         @test Cookies.get_cookie(res, "count") == "42"
     end
 
@@ -484,7 +488,7 @@ using Nitro: Cookie
         # Should auto-encrypt if secret_key is in config and encrypted isn't specified
         res = Response(200)
         config = CookieConfig(secret_key=secret)
-        res = set_cookie!(res, "auto_enc", "secret_val", config=config)
+        res = set_cookie!(capp, res, "auto_enc", "secret_val", config=config)
         
         # Original data should not be visible in header
         header = Nitro.header(res, "Set-Cookie")
@@ -497,7 +501,7 @@ using Nitro: Cookie
     @testset "SET: Mixed Case and Underscore Attributes" begin
         res = Response(200)
         attrs = Dict("MAX_AGE" => 1800, "HTTP_ONLY" => true, "same_site" => "Strict")
-        res = set_cookie!(res, "mixed_attr", "val", attrs=attrs, encrypted=false)
+        res = set_cookie!(capp, res, "mixed_attr", "val", attrs=attrs, encrypted=false)
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("max-age=1800", header)
         @test occursin("httponly", header)
@@ -509,7 +513,7 @@ using Nitro: Cookie
         res = Response(200)
         
         # Override global domain with local one
-        res = set_cookie!(res, "local_cookie", "val", attrs=Dict("domain" => "local.com"), config=config, encrypted=false)
+        res = set_cookie!(capp, res, "local_cookie", "val", attrs=Dict("domain" => "local.com"), config=config, encrypted=false)
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("domain=local.com", header)
         @test !occursin("domain=global.com", header)
@@ -517,7 +521,7 @@ using Nitro: Cookie
 
     @testset "SET: String Expires Parsing (ISO 8601)" begin
         res = Response(200)
-        res = set_cookie!(res, "exp", "val", attrs=Dict("expires" => "2025-06-09T10:18:14Z"), encrypted=false)
+        res = set_cookie!(capp, res, "exp", "val", attrs=Dict("expires" => "2025-06-09T10:18:14Z"), encrypted=false)
         header = Nitro.header(res, "Set-Cookie")
         # Dates.format(dt, RFC1123Format) usually gives "Mon, 09 Jun 2025 10:18:14 GMT"
         @test occursin("Expires=Mon, 09 Jun 2025 10:18:14 GMT", header)
@@ -525,14 +529,14 @@ using Nitro: Cookie
 
     @testset "SET: String Expires Parsing (RFC 2822)" begin
         res = Response(200)
-        res = set_cookie!(res, "exp", "val", attrs=Dict("expires" => "Mon, 09 Jun 2025 10:18:14 GMT"), encrypted=false)
+        res = set_cookie!(capp, res, "exp", "val", attrs=Dict("expires" => "Mon, 09 Jun 2025 10:18:14 GMT"), encrypted=false)
         header = Nitro.header(res, "Set-Cookie")
         @test occursin("Expires=Mon, 09 Jun 2025 10:18:14 GMT", header)
     end
 
     @testset "SET: String Max-Age Parsing" begin
         res = Response(200)
-        res = set_cookie!(res, "ma", "val", attrs=Dict("max_age" => "3600"), encrypted=false)
+        res = set_cookie!(capp, res, "ma", "val", attrs=Dict("max_age" => "3600"), encrypted=false)
         header = Nitro.header(res, "Set-Cookie")
         @test occursin("Max-Age=3600", header)
     end
@@ -541,18 +545,18 @@ using Nitro: Cookie
         res = Response(200)
         
         # Valid domain
-        res = set_cookie!(res, "d1", "v1", attrs=Dict("domain" => "example.com"), encrypted=false)
+        res = set_cookie!(capp, res, "d1", "v1", attrs=Dict("domain" => "example.com"), encrypted=false)
         @test occursin("Domain=example.com", Nitro.header(res, "Set-Cookie"))
         
         # Invalid domain should throw
-        @test_throws ArgumentError set_cookie!(res, "d2", "v2", attrs=Dict("domain" => "invalid domain"), encrypted=false)
-        @test_throws ArgumentError set_cookie!(res, "d3", "v3", attrs=Dict("domain" => "example.com:8080"), encrypted=false)
+        @test_throws ArgumentError set_cookie!(capp, res, "d2", "v2", attrs=Dict("domain" => "invalid domain"), encrypted=false)
+        @test_throws ArgumentError set_cookie!(capp, res, "d3", "v3", attrs=Dict("domain" => "example.com:8080"), encrypted=false)
     end
 
     @testset "SET: SameSite=None implies Secure=true" begin
         res = Response(200)
         # Should warn and set secure=true
-        res = set_cookie!(res, "session", "val", attrs=Dict("same_site" => "None"), secure=false, encrypted=false)
+        res = set_cookie!(capp, res, "session", "val", attrs=Dict("same_site" => "None"), secure=false, encrypted=false)
         header = Nitro.header(res, "Set-Cookie")
         @test occursin("SameSite=None", header)
         @test occursin("Secure", header)
@@ -560,7 +564,7 @@ using Nitro: Cookie
 
     @testset "SET: Max-Age=0 creates logout cookie" begin
         res = Response(200)
-        res = set_cookie!(res, "logout", "true", attrs=Dict("max_age" => 0), encrypted=false)
+        res = set_cookie!(capp, res, "logout", "true", attrs=Dict("max_age" => 0), encrypted=false)
         header = Nitro.header(res, "Set-Cookie")
         @test occursin("Max-Age=0", header)
         @test occursin("Expires=Thu, 01 Jan 1970 00:00:00 GMT", header)
@@ -650,7 +654,7 @@ using Nitro: Cookie
         
         # 2. Set cookie without overriding defaults
         res = Response(200)
-        res = set_cookie!(res, "default_test", "val", config=conf, encrypted=false)
+        res = set_cookie!(capp, res, "default_test", "val", config=conf, encrypted=false)
         
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("httponly", header)
@@ -665,7 +669,7 @@ using Nitro: Cookie
         user_data = "user:123,role:admin,timestamp:1234567890"
         config = CookieConfig(secret_key=secret)
         
-        set_cookie!(res, "user_session", user_data, 
+        set_cookie!(capp, res, "user_session", user_data, 
             attrs=Dict("path" => "/admin", "httponly" => true, "maxage" => 86400),
             config=config, encrypted=true)
         
@@ -682,9 +686,9 @@ using Nitro: Cookie
         res = Response(200)
         config = CookieConfig(secret_key=secret)
         
-        set_cookie!(res, "session_id", "abc123xyz789", config=config, encrypted=true)
-        set_cookie!(res, "csrf_token", "csrf_123456", config=config, encrypted=false)
-        set_cookie!(res, "tracking", "track_987", encrypted=false)
+        set_cookie!(capp, res, "session_id", "abc123xyz789", config=config, encrypted=true)
+        set_cookie!(capp, res, "csrf_token", "csrf_123456", config=config, encrypted=false)
+        set_cookie!(capp, res, "tracking", "track_987", encrypted=false)
         
         # Simulate client sending them back
         headers = [
@@ -709,9 +713,9 @@ using Nitro: Cookie
         session_data = "user:42,role:admin,permissions:read|write"
         csrf_token = "csrf_abc123xyz789"
         
-        set_cookie!(login_response, "session", session_data, config=config, encrypted=true, 
+        set_cookie!(capp, login_response, "session", session_data, config=config, encrypted=true, 
                     attrs=Dict("path" => "/api", "max_age" => 3600, "same_site" => "Strict"))
-        set_cookie!(login_response, "csrf_token", csrf_token, encrypted=false, 
+        set_cookie!(capp, login_response, "csrf_token", csrf_token, encrypted=false, 
                     attrs=Dict("path" => "/api", "max_age" => 3600, "same_site" => "Strict"))
         
         # Verify cookies are set correctly
@@ -741,7 +745,7 @@ using Nitro: Cookie
         updated_session_data = "user:42,role:admin,permissions:read|write,timestamp:$(floor(Int, time()))"
         refresh_response = Response(200)
         
-        set_cookie!(refresh_response, "session", updated_session_data, config=config, encrypted=true, 
+        set_cookie!(capp, refresh_response, "session", updated_session_data, config=config, encrypted=true, 
                     attrs=Dict("path" => "/api", "max_age" => 3600))
         
         @test Cookies.get_cookie(refresh_response, "session", encrypted=true, secret_key=secret) == updated_session_data
@@ -755,9 +759,9 @@ using Nitro: Cookie
         # Server clears cookies with Max-Age=0
         logout_response = Response(200)
         
-        set_cookie!(logout_response, "session", "", encrypted=false, 
+        set_cookie!(capp, logout_response, "session", "", encrypted=false, 
                     attrs=Dict("path" => "/api", "max_age" => 0))
-        set_cookie!(logout_response, "csrf_token", "", encrypted=false, 
+        set_cookie!(capp, logout_response, "csrf_token", "", encrypted=false, 
                     attrs=Dict("path" => "/api", "max_age" => 0))
         
         # Verify logout cookies have epoch expiration
@@ -779,18 +783,18 @@ using Nitro: Cookie
         
         # ========== Set cookies with different Max-Age values ==========
         res1 = Response(200)
-        set_cookie!(res1, "short_lived", "expires_soon", attrs=Dict("max_age" => 60), encrypted=false)
+        set_cookie!(capp, res1, "short_lived", "expires_soon", attrs=Dict("max_age" => 60), encrypted=false)
         header1 = Nitro.header(res1, "Set-Cookie")
         @test occursin("Max-Age=60", header1)
         
         res2 = Response(200)
-        set_cookie!(res2, "long_lived", "expires_later", attrs=Dict("max_age" => 86400), encrypted=false)
+        set_cookie!(capp, res2, "long_lived", "expires_later", attrs=Dict("max_age" => 86400), encrypted=false)
         header2 = Nitro.header(res2, "Set-Cookie")
         @test occursin("Max-Age=86400", header2)
         
         # ========== Cleanup pattern: Max-Age=0 ==========
         cleanup_res = Response(200)
-        set_cookie!(cleanup_res, "short_lived", "", attrs=Dict("max_age" => 0), encrypted=false)
+        set_cookie!(capp, cleanup_res, "short_lived", "", attrs=Dict("max_age" => 0), encrypted=false)
         cleanup_header = Nitro.header(cleanup_res, "Set-Cookie")
         @test occursin("Max-Age=0", cleanup_header)
         @test occursin("Expires=Thu, 01 Jan 1970 00:00:00 GMT", cleanup_header)
@@ -798,20 +802,20 @@ using Nitro: Cookie
         # ========== Absolute expiration times ==========
         future_date = "2026-12-31T23:59:59Z"
         res3 = Response(200)
-        set_cookie!(res3, "future_cookie", "val", attrs=Dict("expires" => future_date), encrypted=false)
+        set_cookie!(capp, res3, "future_cookie", "val", attrs=Dict("expires" => future_date), encrypted=false)
         header3 = Nitro.header(res3, "Set-Cookie")
         @test occursin("Expires=", header3)
         
         past_date = "2000-01-01T00:00:00Z"
         res4 = Response(200)
-        set_cookie!(res4, "expired_cookie", "", attrs=Dict("expires" => past_date), encrypted=false)
+        set_cookie!(capp, res4, "expired_cookie", "", attrs=Dict("expires" => past_date), encrypted=false)
         header4 = Nitro.header(res4, "Set-Cookie")
         @test occursin("Expires=", header4)
         
         # ========== Batch cleanup (multiple cookies) ==========
         batch_cleanup = Response(200)
         for name in ["session", "csrf_token", "tracking", "preferences"]
-            set_cookie!(batch_cleanup, name, "", attrs=Dict("max_age" => 0), encrypted=false)
+            set_cookie!(capp, batch_cleanup, name, "", attrs=Dict("max_age" => 0), encrypted=false)
         end
         cleanup_headers = [v for (k, v) in batch_cleanup.headers if lowercase(k) == "set-cookie"]
         @test length(cleanup_headers) == 4
@@ -823,9 +827,9 @@ using Nitro: Cookie
         
         # ========== Set cookies with different paths ==========
         res1 = Response(200)
-        set_cookie!(res1, "api_session", "session_token_1", attrs=Dict("path" => "/api"), encrypted=false)
-        set_cookie!(res1, "admin_session", "session_token_2", attrs=Dict("path" => "/admin"), encrypted=false)
-        set_cookie!(res1, "root_session", "session_token_3", attrs=Dict("path" => "/"), encrypted=false)
+        set_cookie!(capp, res1, "api_session", "session_token_1", attrs=Dict("path" => "/api"), encrypted=false)
+        set_cookie!(capp, res1, "admin_session", "session_token_2", attrs=Dict("path" => "/admin"), encrypted=false)
+        set_cookie!(capp, res1, "root_session", "session_token_3", attrs=Dict("path" => "/"), encrypted=false)
         
         headers1 = [v for (k, v) in res1.headers if lowercase(k) == "set-cookie"]
         @test length(headers1) == 3
@@ -835,8 +839,8 @@ using Nitro: Cookie
         
         # ========== Set cookies with different domains ==========
         res2 = Response(200)
-        set_cookie!(res2, "global_cookie", "val1", attrs=Dict("domain" => "example.com"), encrypted=false)
-        set_cookie!(res2, "subdomain_cookie", "val2", attrs=Dict("domain" => ".sub.example.com"), encrypted=false)
+        set_cookie!(capp, res2, "global_cookie", "val1", attrs=Dict("domain" => "example.com"), encrypted=false)
+        set_cookie!(capp, res2, "subdomain_cookie", "val2", attrs=Dict("domain" => ".sub.example.com"), encrypted=false)
         
         headers2 = [v for (k, v) in res2.headers if lowercase(k) == "set-cookie"]
         @test any(occursin("Domain=example.com", h) for h in headers2)
@@ -1016,7 +1020,10 @@ using Nitro: Cookie
         # 1. Test kwargs configuration
         configcookies(samesite="Strict", httponly=true, secret_key="api-test-secret-1234567890123456")
         
-        conf = Nitro.CONTEXT[].service.cookies[]
+        # The global app, which `configcookies` without an app configures. `set_cookie!` takes the
+        # app since #1073, so the global config is reached through it.
+        g = Nitro.CONTEXT[]
+        conf = g.service.cookies[]
         @test conf.samesite == "Strict"
         @test conf.httponly == true
         @test conf.secret_key == "api-test-secret-1234567890123456"
@@ -1024,7 +1031,7 @@ using Nitro: Cookie
         # 2. Test set_cookie! using global config
         res = Response(200)
         # Should be encrypted because secret_key is set
-        set_cookie!(res, "session", "secret-data")
+        set_cookie!(g, res, "session", "secret-data")
         
         header = Nitro.header(res, "Set-Cookie")
         @test !occursin("secret-data", header)
@@ -1041,7 +1048,7 @@ using Nitro: Cookie
 
         # 4. Test manual override in high-level API
         res2 = Response(200)
-        set_cookie!(res2, "plain", "visible", encrypted=false)
+        set_cookie!(g, res2, "plain", "visible", encrypted=false)
         @test occursin("plain=visible", Nitro.header(res2, "Set-Cookie"))
         
         # Cleanup
@@ -1102,7 +1109,7 @@ using Nitro: Cookie
         res = Response(200)
 
         # #309: a key under 32 bytes is refused outright (it used to pass either way here).
-        @test_throws ArgumentError set_cookie!(res, "test", "value", secret_key=short_key, encrypted=true)
+        @test_throws ArgumentError set_cookie!(capp, res, "test", "value", secret_key=short_key, encrypted=true)
     end
 
     @testset "API: Path normalization" begin
@@ -1110,19 +1117,19 @@ using Nitro: Cookie
         
         # 1. Path with trailing slash
         res1 = Response(200)
-        set_cookie!(res1, "p1", "v1", attrs=Dict("path" => "/api/"), encrypted=false)
+        set_cookie!(capp, res1, "p1", "v1", attrs=Dict("path" => "/api/"), encrypted=false)
         header1 = Nitro.header(res1, "Set-Cookie")
         @test occursin("Path=/api/", header1)
 
         # 2. Path without leading slash should be fixed
         res2 = Response(200)
-        set_cookie!(res2, "p2", "v2", attrs=Dict("path" => "api"), encrypted=false)
+        set_cookie!(capp, res2, "p2", "v2", attrs=Dict("path" => "api"), encrypted=false)
         header2 = Nitro.header(res2, "Set-Cookie")
         @test occursin("Path=/", header2) # Should normalize to root
 
         # 3. Root path
         res3 = Response(200)
-        set_cookie!(res3, "p3", "v3", attrs=Dict("path" => "/"), encrypted=false)
+        set_cookie!(capp, res3, "p3", "v3", attrs=Dict("path" => "/"), encrypted=false)
         header3 = Nitro.header(res3, "Set-Cookie")
         @test occursin("Path=/", header3)
     end
@@ -1157,7 +1164,7 @@ using Nitro: Cookie
         # 1. Empty explicit key during write must fail closed. An `ArgumentError` since #307:
         #    every key passes one normalizer, which refuses an empty secret before it is used,
         #    as JWT (#264) and CSRF (#269) secrets are refused.
-        @test_throws ArgumentError set_cookie!(res, "test_empty_key", "value", secret_key="", encrypted=true)
+        @test_throws ArgumentError set_cookie!(capp, res, "test_empty_key", "value", secret_key="", encrypted=true)
 
         # 2. Empty explicit key during read must fail closed.
         req = Request("GET", "/", ["Cookie" => "test_empty_key=value"])
@@ -1286,7 +1293,7 @@ using Nitro: Cookie
         results = Vector{Response}(undef, n)
         Threads.@threads for i in 1:n
             res = Response(200)
-            set_cookie!(res, "id", "$i", encrypted=false)
+            set_cookie!(capp, res, "id", "$i", encrypted=false)
             results[i] = res
         end
         
@@ -1884,8 +1891,10 @@ end
 # #308: the argument-less `get_cookie(req, …)`/`set_cookie!(res, …)` read the process-wide
 # `CONTEXT[]`, not the app serving the request. With an explicit `App` -- the recommended handle
 # since #31 -- they could not see its key: writes went out in plaintext and reads returned the
-# raw client value, and nothing errored.
-@testitem "Argument-less cookie helpers use the serving App (#308)" tags=[:core, :security] setup=[NitroCommon] begin
+# raw client value, and nothing errored. Since #1073 the serving app travels on the request:
+# `get_cookie(req, …)` and `set_cookie!(req, res, …)` read it there. `set_cookie!(res, …)`, which
+# had no request to read it from, is gone.
+@testitem "Cookie helpers use the serving App (#308, #1073)" tags=[:core, :security] setup=[NitroCommon] begin
 using Nitro
 using HTTP
 using Test
@@ -1910,7 +1919,7 @@ opens_under(token, name, key) = Cookies.get_cookie(
     configcookies(app; secret_key = key_a)
     urlpatterns(app, "",
         path("/whoami", req -> Res.json(Dict("role" => get_cookie(req, "role")))),
-        path("/issue",  req -> (r = Res.send("ok"); set_cookie!(r, "role", "user"); r)))
+        path("/issue",  req -> (r = Res.send("ok"); set_cookie!(req, r, "role", "user"); r)))
 
     # A forged plaintext cookie is not trusted. It used to read back as "admin".
     forged = internalrequest(app, Request("GET", "/whoami", ["Cookie" => "role=admin"]))
@@ -1928,12 +1937,26 @@ opens_under(token, name, key) = Cookies.get_cookie(
     @test json(back)["role"] == "user"
 end
 
-@testset "a task the handler spawns still sees the serving app" begin
+@testset "a task the handler hands the request to reads the serving app from it" begin
     app = App(mod = @__MODULE__)
     configcookies(app; secret_key = key_a)
     urlpatterns(app, "",
-        path("/spawned", req -> (r = Res.send("ok"); fetch(Threads.@spawn set_cookie!(r, "s", "v")); r)))
-    @test opens_under(token_of(internalrequest(app, Request("GET", "/spawned")), "s"), "s", key_a) == "v"
+        path("/spawned", req -> Res.json(Dict("s" => fetch(Threads.@spawn get_cookie(req, "s"))))),
+        path("/spawned_write", req -> (r = Res.send("ok");
+                                       wait(Threads.@spawn set_cookie!(req, r, "s", "w")); r)))
+    token = token_of(set_cookie!(app, Response(200), "s", "v"), "s")
+    @test json(internalrequest(app, Request("GET", "/spawned", ["Cookie" => "s=$token"])))["s"] == "v"
+    # A raw value is not trusted there either.
+    @test json(internalrequest(app, Request("GET", "/spawned", ["Cookie" => "s=v"])))["s"] === nothing
+    # ...and a cookie the task writes through `req` is sealed under the serving app's key.
+    written = internalrequest(app, Request("GET", "/spawned_write"))
+    @test !occursin("s=w", Nitro.header(written, "Set-Cookie"))
+    @test opens_under(token_of(written, "s"), "s", key_a) == "w"
+end
+
+@testset "set_cookie! without an app is gone (#1073)" begin
+    @test_throws MethodError set_cookie!(Response(200), "s", "v")
+    @test !hasmethod(set_cookie!, Tuple{Response, String, String})
 end
 
 @testset "two apps serving concurrently each use their own key" begin
@@ -1941,7 +1964,10 @@ end
     keys = (key_a, key_b)
     for (app, key) in zip(apps, keys)
         configcookies(app; secret_key = key)
-        urlpatterns(app, "", path("/w", req -> (r = Res.send("ok"); set_cookie!(r, "w", "v"); r)))
+        # Each writes with its own key, read from the request...
+        urlpatterns(app, "", path("/w", req -> (r = Res.send("ok"); set_cookie!(req, r, "w", "v"); r)))
+        # ...and reads with it, from the request.
+        urlpatterns(app, "", path("/r", req -> Res.send(something(get_cookie(req, "w"), "none"))))
     end
     n = 64
     tokens = Vector{String}(undef, n)
@@ -1953,6 +1979,14 @@ end
         @test opens_under(tokens[i], "w", own) == "v"
         @test opens_under(tokens[i], "w", other) === nothing
     end
+    read_back = Vector{String}(undef, n)
+    @sync for i in 1:n
+        Threads.@spawn read_back[i] = Nitro.text(internalrequest(apps[isodd(i) ? 1 : 2],
+                                                 Request("GET", "/r", ["Cookie" => "w=$(tokens[i])"])))
+    end
+    @test all(==("v"), read_back)
+    # A token sealed under the other app's key does not open.
+    @test Nitro.text(internalrequest(apps[2], Request("GET", "/r", ["Cookie" => "w=$(tokens[1])"]))) == "none"
 end
 
 @testset "serving an App past a GLOBAL cookie key warns" begin
@@ -1990,20 +2024,20 @@ end
     @test_logs min_level = Base.CoreLogging.Warn Nitro._warn_shadowed_cookie_key(App(mod = @__MODULE__), nothing)
 end
 
-@testset "outside a request, and on the singleton, they mean the global app" begin
+@testset "a request no pipeline ran, and the singleton, mean the global app" begin
     resetstate()
     try
         configcookies(secret_key = key_g)
-        @test Nitro.Core.serving_app() === nothing
+        @test Nitro.Core._state(Request("GET", "/")).scope.app === nothing
 
-        # Outside any request.
-        token = token_of(set_cookie!(Response(200), "g", "v"), "g")
+        # A request no pipeline has run reads and writes with the global app.
+        token = token_of(set_cookie!(Request("GET", "/"), Response(200), "g", "v"), "g")
         @test opens_under(token, "g", key_g) == "v"
         @test get_cookie(Request("GET", "/", ["Cookie" => "g=$token"]), "g") == "v"
 
         # Inside a request served by the singleton app.
         urlpatterns("", path("/s308", req -> (r = Res.send(something(get_cookie(req, "g"), "none"));
-                                              set_cookie!(r, "g", "w"); r)))
+                                              set_cookie!(req, r, "g", "w"); r)))
         first = internalrequest(Request("GET", "/s308"))
         @test String(first.body) == "none"
         token = token_of(first, "g")

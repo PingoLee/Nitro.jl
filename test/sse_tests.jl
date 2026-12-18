@@ -49,7 +49,7 @@ const PRODUCER_WROTE = Threads.Atomic{Int}(0)
 
 # The ordinary shape: a paced producer that ends by returning.
 function ticks(req::Request)
-    return Res.sse() do events
+    return Res.sse(req) do events
         for i in 1:3
             isopen(events) || break
             write(events, SSEEvent("tick-$i"; event = "tick", id = string(i)))
@@ -63,7 +63,7 @@ end
 # `while !HTTP.body_closed(body)` pre-check never entered the loop and the client got an empty
 # stream with a 200. This route is the regression, and it fails on the unpatched writer.
 function fast_burst(req::Request)
-    response = Res.sse()
+    response = Res.sse(req)
     events = response.body::Nitro.Res.SSEStream
     write(events, SSEEvent("burst-1"))
     write(events, SSEEvent("burst-2"))
@@ -73,7 +73,7 @@ end
 
 # Caller headers must still win over the builder's defaults.
 function nostore(req::Request)
-    return Res.sse(; headers = ["Cache-Control" => "no-store", "X-Custom" => "1"]) do events
+    return Res.sse(req; headers = ["Cache-Control" => "no-store", "X-Custom" => "1"]) do events
         write(events, SSEEvent("once"))
     end
 end
@@ -81,7 +81,7 @@ end
 # A producer that throws after emitting. The head is already on the wire, so the status cannot
 # change -- the stream just ends, and the server must keep serving.
 function boom(req::Request)
-    return Res.sse() do events
+    return Res.sse(req) do events
         write(events, SSEEvent("before-the-throw"))
         error("producer exploded")
     end
@@ -90,7 +90,7 @@ end
 # Never-ending producer, for the disconnect test. It paces itself and checks `isopen`, which is the
 # contract `Res.sse`'s docstring tells applications to follow.
 function forever(req::Request)
-    return Res.sse() do events
+    return Res.sse(req) do events
         try
             while isopen(events)
                 write(events, SSEEvent("keepalive"))
@@ -137,9 +137,9 @@ const PROBES = Dict(route => (wrote = Threads.Atomic{Int}(0), stopped = Threads.
 # run writes into its counters. (The item ran once per server until #1021 step 9.)
 const PROBE_LIVE = Threads.Atomic{Int}(0)
 
-function paced_probe(route::String; status::Int = 200, n::Int = HEAD_EVENTS)
+function paced_probe(req::Request, route::String; status::Int = 200, n::Int = HEAD_EVENTS)
     probe = PROBES[route]
-    return Res.sse(; status = status) do events
+    return Res.sse(req; status = status) do events
         Threads.atomic_add!(PROBE_LIVE, 1)
         try
             for _ in 1:n
@@ -155,17 +155,17 @@ function paced_probe(route::String; status::Int = 200, n::Int = HEAD_EVENTS)
     end
 end
 
-head_probe(req::Request) = paced_probe("/events/head")
-head_auto_probe(req::Request) = paced_probe("/events/head-auto")
+head_probe(req::Request) = paced_probe(req, "/events/head")
+head_auto_probe(req::Request) = paced_probe(req, "/events/head-auto")
 
 # A bodyless STATUS is the same hazard as HEAD (#671). HTTP's `startwrite` sets `ignore_writes` for
 # 1xx, 204 and 304 as well, so a drain of these consumes the producer exactly as HEAD's used to --
-# and `Res.sse(; status)` takes any status, so nothing stops a handler
+# and `Res.sse(req; status)` takes any status, so nothing stops a handler
 # asking for one. 1xx is not exercised over the wire: a client reads it as an interim response and
 # waits for the final one. The predicate's agreement with HTTP's rule for every status, 1xx
 # included, is pinned in the HTTP.jl contract test (deleted in #1049 step 6).
-status_204(req::Request) = paced_probe("/events/status/204"; status = 204)
-status_304(req::Request) = paced_probe("/events/status/304"; status = 304)
+status_204(req::Request) = paced_probe(req, "/events/status/204"; status = 204)
+status_304(req::Request) = paced_probe(req, "/events/status/304"; status = 304)
 
 health(req::Request) = Res.send("alive")
 
@@ -377,7 +377,7 @@ end
 #
 # The producer is bounded at 30s of pacing -- far past every wait here, so an unguarded drain is
 # still running when they expire, yet a regression is a slow failure, never a hang.
-pin_probe(req::Request) = paced_probe("/events/pin"; status = 204, n = 3000)
+pin_probe(req::Request) = paced_probe(req, "/events/pin"; status = 204, n = 3000)
 
 @testset "a bodyless SSE response leaves terminate a graceful drain (#671)" begin
     probe = PROBES["/events/pin"]
@@ -455,7 +455,7 @@ end
     using Nitro
     const PARKED = Threads.Atomic{Int}(0)
     const STREAMS = map(1:5) do _
-        Nitro.Res.sse() do events
+        Nitro.Res.sse(Nitro.Request("GET", "/events")) do events
             Threads.atomic_add!(PARKED, 1)
             sleep(3600)
         end.body
@@ -504,7 +504,7 @@ end
     using Nitro
 
     @testset "outside a request it is a sleep that checks the stream" begin
-        events = Res.sse().body::Nitro.Res.SSEStream
+        events = Res.sse(Nitro.Request("GET", "/events")).body::Nitro.Res.SSEStream
         t0 = time()
         @test Res.pause(events, 0.05) === true
         @test time() - t0 >= 0.04
@@ -514,12 +514,12 @@ end
         @test Res.pause(events, 30) === false   # a closed stream answers at once
         @test time() - t0 < 5
         for bad in (-1, NaN, Inf)
-            @test_throws ArgumentError Res.pause(Res.sse().body::Nitro.Res.SSEStream, bad)
+            @test_throws ArgumentError Res.pause(Res.sse(Nitro.Request("GET", "/events")).body::Nitro.Res.SSEStream, bad)
         end
         # Outside a request the scope's signal is the shared never-set one, and pause must not
         # register on it. Asserted WHILE a pause is parked: every exit path drops its waiter, so
         # an empty table afterwards would prove nothing.
-        parked_events = Res.sse().body::Nitro.Res.SSEStream
+        parked_events = Res.sse(Nitro.Request("GET", "/events")).body::Nitro.Res.SSEStream
         parked = Threads.@spawn Res.pause(parked_events, 2)
         sleep(0.3)
         @test !istaskdone(parked)
@@ -547,9 +547,9 @@ end
     STATE = Dict(name => (started = Threads.Atomic{Int}(0), stopped = Threads.Atomic{Int}(0))
                  for name in ("a", "b"))
 
-    function pausing(name::String)
+    function pausing(req::Request, name::String)
         st = STATE[name]
-        return Res.sse() do events
+        return Res.sse(req) do events
             Threads.atomic_add!(st.started, 1)
             try
                 write(events, SSEEvent("hello"; event = "hello"))
@@ -561,8 +561,8 @@ end
             end
         end
     end
-    pause_a(req::Request) = pausing("a")
-    pause_b(req::Request) = pausing("b")
+    pause_a(req::Request) = pausing(req, "a")
+    pause_b(req::Request) = pausing(req, "b")
 
     # A client that reads until the server ends the stream. Bounded by `request_timeout` far past
     # every wait here, so a regression is a failure, never a hang.
