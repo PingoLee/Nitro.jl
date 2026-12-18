@@ -307,6 +307,48 @@ session_store_full(store::PormGSessionStore) =
 # pins that every `.objects` in this file goes through `.db(` (#532).
 _session_objects(store::PormGSessionStore) = store.model.objects.db(store.db_key)
 
+# The session store's statements, one function each (#1055). The store runs each with the default,
+# `show_query = :execute`, which calls the terminal exactly as before, with no keyword; the
+# extension's precompile workload (`_offline_store_workload`) passes `:sql` on an offline key, so the
+# statement a request runs is compiled into this extension's image, with no database. Both branches
+# are compiled with the method. Keep the stores going through these: a statement written inline is
+# one the workload does not compile. Each is reached only from inside its store method's policy
+# catch (#917).
+function _session_get(objects, session_id::String; show_query::Symbol = :execute)
+    q = objects.filter("session_key" => session_id)
+    return show_query === :execute ? q.first() : q.first(; show_query)
+end
+
+function _session_upsert(objects, session_id::String, serialized::String, expires_at::DateTime,
+                         now_utc::DateTime; show_query::Symbol = :execute)
+    defaults = [
+        "session_data" => serialized,
+        "expires_at"   => expires_at,
+        "created_at"   => now_utc,
+    ]
+    return show_query === :execute ?
+        objects.update_or_create("session_key" => session_id; defaults) :
+        objects.update_or_create("session_key" => session_id; defaults, show_query)
+end
+
+function _session_update(objects, session_id::String, serialized::String, now_utc::DateTime,
+                         expires_at::DateTime; show_query::Symbol = :execute)
+    q = objects.filter("session_key" => session_id, "expires_at__@gt" => now_utc)
+    return show_query === :execute ?
+        q.update("session_data" => serialized, "expires_at" => expires_at) :
+        q.update("session_data" => serialized, "expires_at" => expires_at; show_query)
+end
+
+function _session_delete(objects, session_id::String; show_query::Symbol = :execute)
+    q = objects.filter("session_key" => session_id)
+    return show_query === :execute ? q.delete() : q.delete(; show_query)
+end
+
+function _expired_sessions_delete(objects, now_utc::DateTime; show_query::Symbol = :execute)
+    q = objects.filter("expires_at__@lte" => now_utc)
+    return show_query === :execute ? q.delete() : q.delete(; show_query)
+end
+
 # -- Serialization helpers --
 
 # Stored JSON -- a session payload, a task's `result` -- is written by `_json_for_storage`
@@ -383,7 +425,7 @@ function Base.get(store::PormGSessionStore, session_id::String, default)
     # only, and any failure it does not recover (a permanent one, or the last transient one) must
     # still read as no session rather than throw into the request.
     result = try
-        _read_retrying(() -> _session_objects(store).filter("session_key" => session_id).first())
+        _read_retrying(() -> _session_get(_session_objects(store), session_id))
     catch e
         _unrecoverable(e) && rethrow(_bare(e))
         @warn "PormGSessionStore: failed to read session" _db_fault(e)...
@@ -477,14 +519,7 @@ function set_session!(store::PormGSessionStore, session_id::String, data::Dict{S
     # SQLite one `BEGIN IMMEDIATE` transaction. Both measured about 45% faster than the pair. Its
     # `created` flag is what the count follows, as the create branch alone used to.
     try
-        _, created = _session_objects(store).update_or_create(
-            "session_key" => session_id;
-            defaults = [
-                "session_data" => serialized,
-                "expires_at"   => expires_at,
-                "created_at"   => now_utc,
-            ],
-        )
+        _, created = _session_upsert(_session_objects(store), session_id, serialized, expires_at, now_utc)
         created && _capped(store) && Threads.atomic_add!(store.count, 1)
     catch e
         _unrecoverable(e) && rethrow(_bare(e))
@@ -505,11 +540,8 @@ function update_session!(store::PormGSessionStore, session_id::String, data::Dic
     serialized = _serialize_session(data)
 
     matched = try
-        _session_objects(store).filter("session_key" => session_id,
-                                       "expires_at__@gt" => now_utc).update(
-            "session_data" => serialized,
-            "expires_at"   => now_utc + Dates.Second(ttl),
-        )
+        _session_update(_session_objects(store), session_id, serialized, now_utc,
+                        now_utc + Dates.Second(ttl))
     catch e
         _unrecoverable(e) && rethrow(_bare(e))
         @warn "PormGSessionStore: failed to write session" _db_fault(e)...
@@ -571,7 +603,7 @@ end
 function delete_session!(store::PormGSessionStore, session_id::String)
     try
         # PormG's `delete()` returns `(total, per-table breakdown)`.
-        deleted = first(_session_objects(store).filter("session_key" => session_id).delete())
+        deleted = first(_session_delete(_session_objects(store), session_id))
         _capped(store) && Threads.atomic_sub!(store.count, Int(deleted))
     catch e
         _unrecoverable(e) && rethrow(_bare(e))
@@ -584,7 +616,7 @@ end
 function cleanup_expired_sessions!(store::PormGSessionStore)
     now_utc = Dates.now(Dates.UTC)
     try
-        _session_objects(store).filter("expires_at__@lte" => now_utc).delete()
+        _expired_sessions_delete(_session_objects(store), now_utc)
         # Re-read rather than subtract: the exact count also absorbs inserts and deletes made by
         # other processes on the same table since the last tick (#440).
         _capped(store) && _recount_sessions!(store)
@@ -853,6 +885,30 @@ end
 # bound to the same key, and the reasoning for keeping both is on `_session_objects` above.
 _task_objects(store::PormGWorkerStore) = store.model.objects.db(store.db_key)
 
+# The worker store's statements on its boot path and its hot path, one function each (#1055), as
+# the session store's are (`_session_get` and the rest): `:execute` calls the terminal as before,
+# the precompile workload passes `:sql`. Each is reached only from inside its store method's policy
+# catch (#917).
+function _task_get(objects, task_id::String; show_query::Symbol = :execute)
+    q = objects.filter("id" => task_id)
+    return show_query === :execute ? q.first() : q.first(; show_query)
+end
+
+# The zombie sweep's read (`list_running_task_refs`, #236): the RUNNING rows, four columns. A
+# queryset, not a statement: `_keyset_collect!` pages it.
+_running_rows(objects) =
+    objects.filter("status" => string(RUNNING)).values("id", "run_id", "started_at", "claimed_by")
+
+# The claim's write (`_claim_row!`), fenced on the run it read.
+function _claim_update(objects, task_id::String, read_run_id::String, new_run_id::String,
+                       consumer_id::String, expires::DateTime, attempt::Int, now::DateTime;
+                       show_query::Symbol = :execute)
+    q = objects.filter("id" => task_id, "run_id" => read_run_id, "status" => string(PENDING))
+    set = ("status" => string(RUNNING), "run_id" => new_run_id, "claimed_by" => consumer_id,
+           "lease_expires_at" => expires, "attempt" => attempt, "started_at" => now)
+    return show_query === :execute ? q.update(set...) : q.update(set...; show_query)
+end
+
 # -- Serialization Helpers --
 
 # PormG refuses a NUL in any bound text parameter since 0.8 (PormG#951): PostgreSQL text cannot
@@ -1055,7 +1111,7 @@ function get_task_info(store::PormGWorkerStore, task_id::String)
     # The read is retried on a transient failure first (`_read_retrying`, #791). What it does not
     # recover is logged and rethrown here as before.
     try
-        result = _read_retrying(() -> _task_objects(store).filter("id" => task_id).first())
+        result = _read_retrying(() -> _task_get(_task_objects(store), task_id))
         if isnothing(result)
             return nothing
         end
@@ -1361,20 +1417,31 @@ const _CLEANUP_PAGE = 500
 #
 # `status__@in` takes a Vector. PormG has no method for a Tuple, and the mocks refuse one too: the
 # Tuple this used to pass made every real sweep throw into the `catch` below and delete nothing.
+# The retention sweep's statements (#1055, as `_task_get` and the rest): which finished tasks are
+# past the cutoff, one keyset page of their ids, and the fenced delete of a page.
+_cleanup_eligible(cutoff::DateTime) =
+    ("completed_at__@lte" => cutoff,
+     "completed_at__@isnull" => false,
+     "status__@in" => String[string(s) for s in (COMPLETED, FAILED, CANCELLED)])
+
+_cleanup_page(objects, eligible, after) = _keyset!(objects.filter(eligible...).values("id"), after, _CLEANUP_PAGE)
+
+function _cleanup_delete(objects, ids::Vector{String}, eligible; show_query::Symbol = :execute)
+    q = objects.filter("id__@in" => ids, eligible...)
+    return show_query === :execute ? q.delete() : q.delete(; show_query)
+end
+
 function cleanup_tasks!(store::PormGWorkerStore, retain_days::Int)
     cutoff = Dates.now(Dates.UTC) - Dates.Day(retain_days)
-    eligible = ("completed_at__@lte" => cutoff,
-                "completed_at__@isnull" => false,
-                "status__@in" => String[string(s) for s in (COMPLETED, FAILED, CANCELLED)])
+    eligible = _cleanup_eligible(cutoff)
     deleted = 0
     after = nothing
     try
         while true
-            query = _task_objects(store).filter(eligible...).values("id")
-            rows = _keyset!(query, after, _CLEANUP_PAGE).list()
+            rows = _cleanup_page(_task_objects(store), eligible, after).list()
             isempty(rows) && break
             ids = String[_row_task_id(row) for row in rows]
-            n, _ = _task_objects(store).filter("id__@in" => ids, eligible...).delete()
+            n, _ = _cleanup_delete(_task_objects(store), ids, eligible)
             deleted += n
             length(rows) < _CLEANUP_PAGE && break
             # Past the last id READ, not the last deleted: a row the fence spared (a re-run) stays
@@ -1626,7 +1693,7 @@ end
 function list_running_task_refs(store::PormGWorkerStore; after::Union{Nothing, String}=nothing,
                                 limit::Union{Nothing, Int}=nothing)
     _check_page(after, limit)
-    query = () -> _task_objects(store).filter("status" => string(RUNNING)).values("id", "run_id", "started_at", "claimed_by")
+    query = () -> _running_rows(_task_objects(store))
     try
         return _keyset_collect!(RunningTaskRef[], query, after, limit) do refs, row
             ref = _running_ref_from_row(row)
@@ -1728,16 +1795,8 @@ function _claim_row!(store::PormGWorkerStore, row, queue_name::String, consumer_
         run.started_at = now
         # Fenced on the run we READ. `attempt` is written as a literal, not `attempt + 1` in SQL: every
         # writer of `attempt` also changes `run_id`, so the fence proves the value we read is current.
-        changed = _task_objects(store).filter(
-            "id" => task.id, "run_id" => string(task.run_id), "status" => string(PENDING),
-        ).update(
-            "status" => string(RUNNING),
-            "run_id" => string(run.run_id),
-            "claimed_by" => consumer_id,
-            "lease_expires_at" => expires,
-            "attempt" => run.attempt,
-            "started_at" => now,
-        )
+        changed = _claim_update(_task_objects(store), task.id, string(task.run_id),
+                                string(run.run_id), consumer_id, expires, run.attempt, now)
         return (changed isa Integer && changed >= 1) ? run : :lost
     catch e
         _unrecoverable(e) && rethrow(_bare(e))
@@ -2396,6 +2455,106 @@ function _newapp_postgres_driver(postgres_driver::Union{Nothing, String})::Union
         @info "newapp: no `postgres_driver:` in db/connection.yml, so PORMG_POSTGRES_DRIVER picked the " *
               "driver; set the key to keep it when that variable is unset" driver
     return String(PormG._PG_DRIVER_PACKAGES[driver])
+end
+
+# ============================================================================
+# SECTION: Precompile workload (#1055)
+# ============================================================================
+#
+# The worker and session stores compile into this extension's image instead of at boot. Without
+# this, `pormg_nitro_worker` compiled the task model and the store at run time, and the startup
+# hooks (the zombie sweep, then the queue processors) compiled the store's first queries, all
+# before `serve` opens its port (#799): about five seconds of store construction and most of the
+# hooks' six, measured on an application (#1055).
+#
+# What it compiles, with no database: both models (`_define_task_model`, `_define_session_model`),
+# both stores, and every statement in `_task_get`, `_running_rows`, `_claim_candidates`,
+# `_claim_update`, the retention sweep's (`_cleanup_page`, `_cleanup_delete`) and the session
+# store's (`_session_get`, `_session_upsert`, `_session_update`, `_session_delete`,
+# `_expired_sessions_delete`), rendered with `show_query = :sql`: the same functions the stores
+# run, so the code compiled here is the code a request runs. And the DDL `ensure_table!` renders
+# for each table at boot, through PormG's `Migrations._ensure_table_statements`: a render that reads
+# no database, and the larger part of `pormg_nitro_worker`'s boot (about 4 of its 5 s, measured in
+# the PR for #1055). That function is PormG's, not public; PormG offers no public render of it.
+#
+# Stays run-time compiled, because it needs a live connection or a row: `ensure_table!`'s locked
+# existence check and DDL (`_ensure_table_locked`), the upgrade probes of an existing table, and
+# reading a row back (`_from_db_record`).
+#
+# The key is offline (PormG's `register_offline` semantics): its pool connects to nothing, and PormG
+# refuses to execute on it. The `Settings` is written out, as PormG's own `_offline_postgres_workload`
+# writes it (PormG#1732), because `register_offline` refuses to run while a non-incremental image
+# (a sysimage, a `juliac` build) is being written, which also runs extension workloads. The pool is
+# PostgreSQL's with the Postgres.jl driver, the one Nitro's performance work runs on.
+#
+# Nothing it registers is meant to be found at run time (CONTRIBUTING, "No runtime side effects in
+# module bodies"): the `finally` closes the pool and removes the key from `PormG.config`, so no
+# configuration and no connection reaches the image. `test/extensions/pormg_precompile_workload_tests.jl`
+# holds both.
+const _WORKLOAD_KEY = "__nitro_precompile_pormg_store"
+
+function _offline_store_workload(key::String = _WORKLOAD_KEY)
+    C = PormG.Configuration
+    haskey(C.config, key) && return nothing      # never touch a key someone else registered
+    C.config[key] = C.Settings(
+        app_env = C.DEV, db_def_folder = key,
+        db_config_settings = C._offline_config_settings(:postgres, nothing),
+        change_data = true,
+        connections = PormG.ConnectionPool.PostgresConnectionPool(C._OFFLINE_CONNECTION;
+                                                                  pool_size = 1, driver = :postgres))
+    try
+        now = Dates.now(Dates.UTC)
+        id = "workload::task"
+
+        workers = PormGWorkerStore(db_key = key)
+        sessions_store = PormGSessionStore(db_key = key)
+        # A fresh queryset per statement, as the stores take one: PormG's `filter` and `order_by`
+        # accumulate onto the object they are called on (see `_authority_rows`).
+        tasks() = _task_objects(workers)
+        sessions() = _session_objects(sessions_store)
+        rendered = (
+            _task_get(tasks(), id; show_query = :sql),
+            _keyset!(_running_rows(tasks()), nothing, 100).list(; show_query = :sql),
+            _keyset!(_running_rows(tasks()), id, 100).list(; show_query = :sql),
+            _claim_candidates(tasks(), "queue").first(; show_query = :sql),
+            _claim_update(tasks(), id, string(UUIDs.uuid4()), string(UUIDs.uuid4()), "consumer",
+                          now + Dates.Second(30), 1, now; show_query = :sql),
+            _cleanup_page(tasks(), _cleanup_eligible(now), nothing).list(; show_query = :sql),
+            _cleanup_delete(tasks(), String[id], _cleanup_eligible(now); show_query = :sql),
+            _session_get(sessions(), "workload-session"; show_query = :sql),
+            _session_upsert(sessions(), "workload-session", "{}", now + Dates.Second(60), now;
+                            show_query = :sql),
+            _session_update(sessions(), "workload-session", "{}", now, now + Dates.Second(60);
+                            show_query = :sql),
+            _session_delete(sessions(), "workload-session"; show_query = :sql),
+            _expired_sessions_delete(sessions(), now; show_query = :sql),
+            # The DDL `ensure_table!` renders for each table at boot (`_ensure_task_table!`,
+            # `_ensure_session_table!`): a render, which reads nothing from a database.
+            PormG.Migrations._ensure_table_statements(C.config[key].connections, workers.model; indexes = true),
+            PormG.Migrations._ensure_table_statements(C.config[key].connections, sessions_store.model; indexes = true),
+        )
+        # Checked, not just called: a render that returned nothing warmed nothing.
+        for r in rendered
+            r isa Union{String, Dict, Vector} || throw(AssertionError(
+                "NitroPormGExt precompile workload: a show_query = :sql render returned a $(typeof(r))"))
+        end
+    catch e
+        _unrecoverable(e) && rethrow(_bare(e))
+        rethrow()
+    finally
+        s = get(C.config, key, nothing)
+        delete!(C.config, key)
+        s === nothing || C.close_pool!(s.connections)
+    end
+    return nothing
+end
+
+using PrecompileTools: PrecompileTools, @setup_workload, @compile_workload
+
+@setup_workload begin
+    @compile_workload begin
+        _offline_store_workload()
+    end
 end
 
 end # module NitroPormGExt

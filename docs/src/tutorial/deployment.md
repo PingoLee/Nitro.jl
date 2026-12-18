@@ -823,6 +823,16 @@ types, still compiles at the first request that reaches it. `precompile_routes` 
 when a signature no longer applies, so a workload can check it:
 `Nitro.precompile_routes(app) || error("a route no longer precompiles")`.
 
+### The PormG stores
+
+The PormG worker and session stores (`pormg_nitro_worker`, `pormg_nitro_session`) are warmed by
+Nitro itself: the PormG extension's own workload builds both stores on an offline PormG key and
+renders their table definitions and the statements they run, without a database (#1055). What a
+boot still compiles there is what needs the connection: `ensure_table!`'s locked check that the
+table exists (and its `CREATE TABLE` the first time), the upgrade probes of a table an older Nitro
+created, and reading a row back. Nothing to add to your workload for them; your own models' queries
+are yours to warm, as above.
+
 ### Warming at deploy time
 
 Whatever no workload reached is compiled by the first request that needs it, which matters
