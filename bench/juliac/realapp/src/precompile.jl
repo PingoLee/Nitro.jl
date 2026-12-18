@@ -95,6 +95,11 @@ _partB(precompile(Core.kwcall, (NamedTuple{(:defaults,), Tuple{Vector{Pair{Strin
 # session: `SessionMiddleware`'s closure over `PormGSessionStore`. Its type has no public name, so
 # a session route runs through `internalrequest` with a store of the same type and a placeholder
 # model: nothing connects, the store call fails, and the closure has been compiled by then.
+#
+# The failure is the placeholder's (`:workload` is a `Symbol`, so the store's first read of
+# `model.objects` is a `FieldError`), and it is expected. It runs under a `NullLogger`: the store's
+# value-free `@warn "PormGSessionStore: failed to write session"` and the error boundary's
+# `SessionStoreFault` record were printed on every instantiate and read as a bug.
 @setup_workload begin
     @compile_workload begin
         ext = Base.get_extension(Nitro, :NitroPormGExt)
@@ -103,7 +108,9 @@ _partB(precompile(Core.kwcall, (NamedTuple{(:defaults,), Tuple{Vector{Pair{Strin
                                 secure = false)
         urlpatterns(sapp, "", RouteDefinition[
             path("/session", MiscHandlers.session_visits, method = "GET", middleware = [smw])])
-        Nitro.internalrequest(sapp, Request("GET", "/session"))
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            Nitro.internalrequest(sapp, Request("GET", "/session"))
+        end
     end
 end
 
