@@ -650,7 +650,7 @@ pipeline = NC._pipeline_for(linger_app(hits); access_log = nothing)
         @test startswith(reply, "HTTP/1.1 200") && endswith(reply, "\r\n\r\nslow")
         @test wait_for(() -> NC._h1_open_connections(h1) == 0)   # ended
         if c isa NC.H1Conn
-            @test c.linger_end == NC._H1_LINGER_BYTES
+            @test c.linger_end == NC.Messages._LINGER_BYTES
             @test c.lingered >= NC.Constants.H1_LINGER_BYTES
         end
     finally
@@ -680,7 +680,7 @@ end
         @test lingered_s >= 0.4                           # the cap, not an early close
         @test lingered_s < 3.0                            # and not past it
         if c isa NC.H1Conn
-            @test c.linger_end == NC._H1_LINGER_TIME
+            @test c.linger_end == NC.Messages._LINGER_TIME
             @test 0 < c.lingered < NC.Constants.H1_LINGER_BYTES
         end
     finally
@@ -704,7 +704,7 @@ end
         close(sock)
         @test wait_for(() -> NC._h1_open_connections(h1) == 0)
         @test time() - t0 < 0.4                           # the client's EOF, not the time cap
-        c isa NC.H1Conn && @test c.linger_end == NC._H1_LINGER_EOF
+        c isa NC.H1Conn && @test c.linger_end == NC.Messages._LINGER_EOF
     finally
         close(sock)
         stop_h1(h1)

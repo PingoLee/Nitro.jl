@@ -747,11 +747,13 @@ The drain of Nitro's own HTTP/1.1 loop (`_h1_close_listener!`, `_h1_close_idle!`
 `AppContext._force_close` in `src/core/h1server.jl`, #1021 step 3) is shutdown code too: each catch
 wraps one socket `close`, rethrows only the interrupt, and swallows the rest, as HTTP.jl's own
 `close`/`forceclose` do there (`@try_ignore`). A socket that will not close costs nothing the drain
-can act on, and must not stop it closing the others. The loop's lingering close
-(`_h1_close_lingering!` in `src/core/h1conn.jl`, #1027) is group 1: one catch around a half-close, a
-read-deadline setter and a `readbytes!` loop that discards bytes, scan-based. It rethrows only the
-interrupt, since a reset, a passed deadline or a socket `_force_close` closed underneath all mean the
-same thing there: the linger is over, and the connection closes.
+can act on, and must not stop it closing the others. The lingering close (`Messages._linger_drain!`
+in `src/messages.jl`, which the loop's `_h1_close_lingering!` (#1027) and a WebSocket's
+`_close_transport!` (#1079) both run) is group 1: one catch around a half-close, a read-deadline
+setter, a bounded wait for the WebSocket's read task and a `readbytes!` loop that discards bytes,
+scan-based. It rethrows only the interrupt, since a reset, a passed deadline or a socket
+`_force_close` closed underneath all mean the same thing there: the linger is over, and the
+connection closes.
 
 The precompile workload's live round trip on Nitro's own HTTP/1.1 loop (`src/precompile.jl`, #1021
 step 7) is group 2's argument at build time: no request, no caller that could act on the failure,

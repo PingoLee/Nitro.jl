@@ -646,3 +646,232 @@ lock(logger.lock) do
     isempty(errors) || foreach(r -> println(r.message), errors)
 end
 end
+
+@testitem "A WebSocket the server closes lingers before it releases the socket (#1079)" tags=[:handler, :network, :slow] setup=[NitroCommon] begin
+using Test
+using Sockets
+using Nitro
+
+# The server closes on a protocol error while the client's bytes are still unread on its side: the
+# bad frame was first in one large write. Closing a socket with unread input makes the kernel send
+# a reset instead of a FIN, and a reset can make the client's stack drop the close frame it had
+# received but not yet read: Windows does so at once (seen on windows-latest, #1079). So the server
+# closes with a lingering close: its close frame, a half-close, a bounded drain, then the close.
+#
+# Linux never drops the frame (a read after a reset reports EOF, after the data), so the reset is
+# detected the way it shows there: a write the client makes after reading to the end of the stream
+# fails once a reset has arrived, and succeeds while the server is still draining.
+const NM = Nitro.Core.Messages
+const KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+handshake(port) = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\n" *
+                  "Connection: Upgrade\r\nSec-WebSocket-Key: $KEY\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+function masked(first::UInt8, payload::Vector{UInt8})
+    key = UInt8[0x37, 0xfa, 0x21, 0x3d]
+    return vcat(UInt8[first, 0x80 | UInt8(length(payload))], key,
+                [b ⊻ key[mod1(i, 4)] for (i, b) in enumerate(payload)])
+end
+# A text frame with RSV1 set: a protocol error the codec raises on the read task.
+bad_frame() = masked(0x80 | 0x40 | 0x01, Vector{UInt8}(codeunits("bad")))
+close_frame(code) = masked(0x88, UInt8[UInt8(code >> 8), UInt8(code & 0xff)])
+
+# Everything the server sends until the connection ends, and how it ended: `:eof`, or the error.
+function read_to_end(sock)
+    buf = UInt8[]
+    try
+        while !eof(sock)
+            append!(buf, readavailable(sock))
+        end
+        return buf, :eof
+    catch err
+        return buf, err
+    end
+end
+
+# The close code of the first close frame in what the server sent, `nothing` if there is none.
+function close_code(buf::Vector{UInt8})
+    i = 1
+    while i + 1 <= length(buf)
+        op, n, j = buf[i] & 0x0f, Int(buf[i+1] & 0x7f), i + 2
+        n >= 126 && return nothing                   # the server sends no long frame here
+        j + n - 1 <= length(buf) || return nothing
+        op == 0x08 && return n >= 2 ? (Int(buf[j]) << 8) | Int(buf[j+1]) : 1005
+        i = j + n
+    end
+    return nothing
+end
+
+# Whether the server reset the connection: two small writes after the end of the stream, 20 ms
+# apart (the first can be accepted locally before the reset it provokes comes back).
+function reset_seen(sock)
+    try
+        write(sock, UInt8[0x01, 0x02, 0x03]); flush(sock)
+        sleep(0.02)
+        write(sock, UInt8[0x01, 0x02, 0x03]); flush(sock)
+        return false
+    catch
+        return true
+    end
+end
+
+connect_ws(port) = (sock = Sockets.connect(Sockets.localhost, port);
+                    write(sock, handshake(port));
+                    head = readuntil(sock, "\r\n\r\n");
+                    @assert startswith(head, "HTTP/1.1 101") head;
+                    sock)
+
+# The protocol-error case: one write, the bad frame then `trailing` bytes (more than the server's
+# 16 KiB read buffer), then a wait before reading, so a reset, if one is sent, has landed.
+function protocol_error_case(port; trailing = 256 * 1024, wait_s = 0.2)
+    sock = connect_ws(port)
+    try
+        try
+            write(sock, vcat(bad_frame(), rand(UInt8, trailing))); flush(sock)
+        catch
+        end
+        sleep(wait_s)
+        buf, ended = read_to_end(sock)
+        return (close_code(buf), ended, reset_seen(sock) ? :reset : :no_reset)
+    finally
+        close(sock)
+    end
+end
+
+sockets = Channel{Nitro.WebSocket}(Inf)
+ctx, port = App(), get_free_port()
+urlpatterns(ctx, "",
+    path("/ws", function (ws::Nitro.WebSocket)
+        put!(sockets, ws)
+        for msg in ws
+            Nitro.WebSockets.send(ws, msg)
+        end
+    end; method = "WEBSOCKET"),
+    # Closes at once and never reads: the server's close frame goes first.
+    path("/close", function (ws::Nitro.WebSocket)
+        put!(sockets, ws)
+        close(ws)
+    end; method = "WEBSOCKET"))
+serve(ctx; port, host = HOST, async = true, show_banner = false, show_errors = false, access_log = nothing)
+# The server's side of the case just run, once its socket is closed.
+function server_side()
+    ws = take!(sockets)
+    timedwait(() -> (@atomic ws.transport_closed), 10.0; pollint = 0.01)
+    return ws
+end
+try
+    @testset "a protocol error: the client reads the 1002, then EOF, and no reset" begin
+        @test protocol_error_case(port) == (1002, :eof, :no_reset)
+        ws = server_side()
+        @test ws.linger_end in (NM._LINGER_EOF, NM._LINGER_TIME)
+        @test ws.lingered > 0
+        # Looped, with a shorter wait: the reset is a race on some stacks, and one pass may not meet it.
+        results = map(1:20) do _
+            r = protocol_error_case(port; trailing = 64 * 1024, wait_s = 0.05)
+            server_side()
+            r
+        end
+        @test count(==((1002, :eof, :no_reset)), results) == length(results)
+        all(==((1002, :eof, :no_reset)), results) || foreach(println, unique(results))
+    end
+
+    @testset "a client that keeps sending is cut at H1_LINGER_BYTES" begin
+        sock = connect_ws(port)
+        try
+            write(sock, bad_frame()); flush(sock)
+            chunk = rand(UInt8, 64 * 1024)
+            sent = 0
+            # Bounded: the server stops reading after the byte cap, and the writes then fail.
+            while sent < 64 * 1024 * 1024
+                try
+                    write(sock, chunk); flush(sock)
+                catch
+                    break
+                end
+                sent += length(chunk)
+            end
+            ws = server_side()
+            @test ws.linger_end == NM._LINGER_BYTES
+            @test ws.lingered >= NM.H1_LINGER_BYTES
+            @test sent < 64 * 1024 * 1024
+        finally
+            close(sock)
+        end
+    end
+
+    @testset "a close the client starts does not linger" begin
+        sock = connect_ws(port)
+        try
+            write(sock, close_frame(1000)); flush(sock)
+            buf, ended = read_to_end(sock)
+            @test close_code(buf) == 1000
+            @test ended == :eof
+            ws = server_side()
+            @test (@atomic ws.peer_closed)
+            @test ws.linger_end == NM._LINGER_NONE
+        finally
+            close(sock)
+        end
+    end
+
+    @testset "a close frame sent with the handshake closes the socket through the WebSocket" begin
+        # The loop hands those bytes to the WebSocket before any read task starts: the close is
+        # processed there, and nothing else is left to close the socket.
+        sock = Sockets.connect(Sockets.localhost, port)
+        try
+            write(sock, vcat(Vector{UInt8}(codeunits(handshake(port))), close_frame(1000))); flush(sock)
+            buf, ended = read_to_end(sock)
+            head = findfirst(UInt8[0x0d, 0x0a, 0x0d, 0x0a], buf)
+            @test head !== nothing && startswith(String(buf[1:last(head)]), "HTTP/1.1 101")
+            @test close_code(buf[last(head)+1:end]) == 1000
+            @test ended == :eof
+            ws = server_side()
+            @test (@atomic ws.transport_closed)
+            @test ws.linger_end == NM._LINGER_NONE
+        finally
+            close(sock)
+        end
+    end
+
+    @testset "a close the server starts and the client answers does not linger" begin
+        sock = Sockets.connect(Sockets.localhost, port)
+        try
+            write(sock, replace(handshake(port), "GET /ws " => "GET /close ")); readuntil(sock, "\r\n\r\n")
+            # The server's 1000 arrives; answer it, as a client does.
+            buf = UInt8[]
+            while close_code(buf) === nothing
+                append!(buf, readavailable(sock))
+            end
+            @test close_code(buf) == 1000
+            write(sock, close_frame(1000)); flush(sock)
+            _, ended = read_to_end(sock)
+            @test ended == :eof
+            ws = server_side()
+            @test ws.linger_end == NM._LINGER_NONE
+        finally
+            close(sock)
+        end
+    end
+
+    @testset "a client that never answers the server's close: the linger waits for the read task" begin
+        # `close(ws)` waits 5 s for the client's close frame, while the read task is still blocked
+        # in its read. The linger must end that read before it drains: one reader at a time.
+        sock = Sockets.connect(Sockets.localhost, port)
+        try
+            write(sock, replace(handshake(port), "GET /ws " => "GET /close ")); readuntil(sock, "\r\n\r\n")
+            t0 = time()
+            buf, ended = read_to_end(sock)          # the 1000, then the FIN after 5 s
+            @test close_code(buf) == 1000
+            @test ended == :eof
+            @test !reset_seen(sock)                  # still draining: a FIN, not a reset
+            ws = server_side()
+            elapsed = time() - t0
+            @test ws.linger_end == NM._LINGER_TIME   # this client never closes its side
+            @test elapsed < 5.0 + NM.H1_LINGER_NS / 1e9 + 3.0
+        finally
+            close(sock)
+        end
+    end
+finally
+    terminate(ctx)
+end
+end

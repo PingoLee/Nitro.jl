@@ -4,6 +4,8 @@ using ..Messages: Response, AbstractRequest
 # imported here, so `Constants.ShutdownSignal` & co. still name it.
 using ..Messages: ShutdownSignal, shutdown_started, signal_shutdown!, _add_waiter!, _drop_waiter!,
     NEVER_SHUTTING_DOWN
+# The lingering close's bounds, in `Messages` since #1079 (see below).
+using ..Messages: H1_LINGER_NS, H1_LINGER_BYTES
 using ..WebSockets: WebSocket
 
 
@@ -172,22 +174,9 @@ const HTTP1_MAX_HEADER_COUNT :: Int = 100
 const HTTP1_MAX_CHUNK_LINE_BYTES :: Int = 64 * 1024
 const HTTP1_MAX_TRAILER_BYTES :: Int = 1024 * 1024
 
-# The lingering close of Nitro's HTTP/1.1 loop (#1027, `_h1_close_lingering!` in
-# src/core/h1conn.jl): before the loop closes a connection whose client may still be sending, it
-# half-closes (FIN after the response), then reads and discards what arrives until the client's own
-# EOF, at most `H1_LINGER_BYTES` and for at most `H1_LINGER_NS`, whichever comes first, and only then
-# closes. A socket closed with unread input makes the kernel answer with a reset (RFC 1122
-# §4.2.2.13), and a reset can make the client drop a response it had received but not yet read: on
-# Windows it does so at once (RFC 9112 §9.6). Go's `net/http` (`closeWriteAndWait`) and nginx
-# (`lingering_close`) close the same way.
-#
-# Both bounds keep a client that never stops sending from holding the connection. The values are
-# the ones the loop's refusals already drained with (HTTP.jl 2.16's `_drain_before_close!`: 500 ms,
-# Go's `rstAvoidanceDelay` too, and 1 MiB), so no closing path that lingered before changes its
-# bound. Not `serve` keywords: nobody has asked for one. `serve(shutdown_timeout = …)`'s force-close
-# still ends a linger in progress.
-const H1_LINGER_NS :: Int64 = 500_000_000
-const H1_LINGER_BYTES :: Int = 1024 * 1024
+# The lingering close's bounds, `H1_LINGER_NS` and `H1_LINGER_BYTES`, live in `Messages` since #1079
+# (the HTTP/1.1 loop and a WebSocket the server closes both linger, and `WebSockets` loads before
+# this module); imported at the top of this module, so `Constants.H1_LINGER_NS` & co. still name them.
 
 # TCP keepalive on every connection the HTTP/1.1 loop accepts (`_h1_keepalive!`, src/core/h1server.jl):
 # the first probe after `H1_KEEPALIVE_IDLE_S` seconds without traffic, then one every
