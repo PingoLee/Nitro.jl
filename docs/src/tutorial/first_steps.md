@@ -44,6 +44,15 @@ That tracks Nitro's default branch. To pin, append a tag or commit to the URL:
     you do not need it unless you use that integration. If you do, add PormG yourself — it is
     also unregistered, so also by URL.
 
+!!! note "Reseau is held to one minor series"
+    Nitro's server runs on Reseau's sockets and uses Reseau internals that no semantic version
+    covers, so Nitro holds it to one minor series: `Reseau = "~1.7"` in Nitro's `Project.toml`. If
+    your application, or a package it uses, needs a Reseau outside that series, Pkg cannot resolve
+    the environment, and its error names Reseau. Pin the other package to a version that accepts
+    Reseau 1.7, or wait for (or ask for) Nitro to move its pin. Nitro moves it on purpose, and the
+    move comes with an entry in its upgrade log: run `Nitro.upgrade_guide(from = v"<your pin>")`
+    after updating.
+
 Press the backspace button to exit the package manager and return to the julia repl
 
 If everything was done correctly, you should see a `Project.toml` and `Manifest.toml` 
