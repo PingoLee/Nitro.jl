@@ -719,19 +719,25 @@ What each piece does, and what it leaves to you:
 
 - **`issue_refresh_token`** mints the first token of a new family at sign-in. It is a JWT
   carrying `sub`, a random `jti`, the family id `fam`, `token_use = "refresh"`, `iat`, `exp`
-  (14 days by default, `ttl` in seconds) and your `claims`. Those claims are carried into every
+  (14 days by default, `ttl` in seconds), the family's absolute deadline `fam_exp` (30 days by
+  default, `max_age` in seconds) and your `claims`. Those claims are carried into every
   rotated token and into the access claims, unchanged, which is why the handler above looks the
   driver up again.
 - **`rotate_refresh_token`** verifies the token with `decode_jwt` (signature and `exp`, plus
   `issuer`/`audience` when you pass them), atomically takes it as its family's current token,
   and records the next one. It returns a `RefreshRotation`: `access_claims` for you to sign, and
   the new `refresh_token`. Each rotation starts a fresh `ttl`, so `ttl` bounds **inactivity**.
-  There is no absolute lifetime for a family yet: an absolute cap is the handler's to enforce,
-  for example through a sign-in time you keep on the user.
+  `max_age` bounds the family as a whole: every rotated token carries the same `fam_exp`, its `exp`
+  never passes it, and once it has passed the rotation is refused with `:expired`, so the user
+  signs in again 30 days after signing in, however often the client refreshed. A `max_age`
+  shorter than `ttl` caps the first token too. Pass `max_age = nothing` to `issue_refresh_token`
+  **and** `rotate_refresh_token` for a family that lives as long as it keeps refreshing. A token
+  minted before Nitro signed `fam_exp` is still accepted; its successor gets `fam_exp = now +
+  max_age`, so the lifetime starts counting at that rotation.
 - **A refusal throws `RefreshTokenError(reason)`**: `:invalid` (did not verify), `:unknown` (no
   live family: signed out, revoked or expired), `:revoked` (the family was revoked while this
   rotation was under way), `:reused` (its family was just
-  revoked) or `:expired`. Uncaught, it is a fixed
+  revoked) or `:expired` (the token, or its family's `fam_exp`, has passed). Uncaught, it is a fixed
   `401` with no detail, logged at `@debug` with the reason only. Catch it to answer in your own
   shape (OAuth's `{"error": "invalid_grant"}` is the usual one), or to record a `:reused` as a
   security event. The error never carries the token or its `jti`, and nothing on the refresh
@@ -742,6 +748,20 @@ What each piece does, and what it leaves to you:
   nothing. The handler above answers `204` anyway, as
   [RFC 7009 §2.2](https://www.rfc-editor.org/rfc/rfc7009#section-2.2) says a revocation endpoint
   should: the client wanted to be signed out, and can do nothing useful with an error.
+- **`revoke_refresh_subject`** signs a user out everywhere: it revokes every family issued to
+  that subject and returns how many there were. Call it after a password reset, an account
+  disable or a demotion, so no client still holding a refresh token from before can get a new
+  access token. A refresh already under way ends `:revoked`; a sign-in after the call starts a
+  new family, which lives. Access tokens already issued stay valid until their own `exp`, which
+  is one more reason to keep them short.
+
+  ```julia
+  function reset_password(req, body::Json{ResetRequest})
+      user = complete_reset!(body.payload)              # your own reset
+      revoke_refresh_subject(refresh_store, string(user.id))
+      return Res.status(204)
+  end
+  ```
 - **`RefreshTokenPruner`** removes expired families in the background. Expired tokens are
   refused whether or not it runs; it keeps the store's bound for live sign-ins.
 
@@ -752,6 +772,35 @@ What each piece does, and what it leaves to you:
     per client: a single pending promise in an SPA, a mutex in a mobile app. For the same
     reason, a client that loses the response to a successful refresh has lost its only
     current token: its retry with the old one is a reuse, and the user signs in again.
+
+    Nitro offers no leeway window in which a rotated-away token is accepted once more: that
+    window is exactly when a thief racing the real client would get a pass. Make the refresh
+    single-flight on the client instead. In an SPA, every caller that needs a fresh access token
+    awaits the same promise:
+
+    ```javascript
+    let inFlight = null;
+
+    function refreshTokens() {
+      // One refresh at a time: concurrent callers share the request already under way.
+      inFlight ??= fetch("/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: store.refreshToken }),
+      })
+        .then((res) => (res.ok ? res.json() : Promise.reject(res)))
+        .then((tokens) => {
+          store.accessToken = tokens.access_token;
+          store.refreshToken = tokens.refresh_token;
+          return tokens;
+        })
+        .finally(() => { inFlight = null; });
+      return inFlight;
+    }
+    ```
+
+    Tabs of one browser share storage but not this variable. Give each tab its own sign-in, or
+    coordinate them, for example with the Web Locks API (`navigator.locks.request("refresh", …)`).
 
 **Sign refresh tokens with a different key from access tokens.** Then your access-token
 validator refuses a refresh token by its signature. If you share one key, the framework still
@@ -774,7 +823,8 @@ the only route that adds a row, so a client that loops it can fill the table and
 else out. Put one on the refresh route as well. Behind more than one process, implement
 `AbstractRefreshTokenStore` on your database. Its docstring is the contract, and the rule that
 matters most is that `consume_refresh_token!` checks and clears the current token in **one**
-atomic step.
+atomic step. Its `revoke_refresh_subject!` is a `DELETE … WHERE subject = $1` that returns the row
+count; it is required, since a sign-out-everywhere that quietly signed nobody out would fail open.
 
 #### Without a store: two tokens that differ by a claim
 

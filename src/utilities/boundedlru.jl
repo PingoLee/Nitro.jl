@@ -44,6 +44,7 @@ The contract, which is Nitro's to keep now that the type is:
   stale value under `k` would be wrong. Also LRUCache.jl 1.6's behaviour; changing it would change
   what a `:lazy` mount holds.
 - **`delete!` of a missing key is a no-op,** as for `Dict`.
+- **`lru_oldest(lru)`** reads the least recent entry without changing the order.
 - **Iteration** runs from most to least recent, and **any mutation invalidates it** -- a recency
   move included, since a hit relinks a node. The iterator checks, and throws a
   `ConcurrencyViolationError` rather than skip or repeat an entry. To delete while sweeping,
@@ -221,6 +222,21 @@ function Base.empty!(lru::BoundedLRU)
     h.next = h
     lru.total = 0
     return lru
+end
+
+"""
+    lru_oldest(lru::BoundedLRU) -> Union{Nothing, Pair{K, V}}
+
+The least recently used entry, the one eviction would drop next, or `nothing` when `lru` is empty.
+It leaves the order alone, like `haskey`. For an owner that must know what leaves: the refresh-token
+store evicts that entry itself before an insert that would evict it, so its subject index loses the
+same family (#902). `BoundedLRU` has no eviction callback, on purpose: a callback field would be a
+`Function`, which a trimmed image cannot call.
+"""
+function lru_oldest(lru::BoundedLRU{K, V})::Union{Nothing, Pair{K, V}} where {K, V}
+    tail = lru.head.prev
+    tail === lru.head && return nothing
+    return tail.key => tail.value
 end
 
 # ── Iteration ────────────────────────────────────────────────────────────────

@@ -266,3 +266,24 @@ for s in (repr(store), repr(store.data), sprint(show, MIME"text/plain"(), store.
 end
 @test occursin("(length = 1, maxsize = 4)", repr(store.data))
 end
+
+@testitem "BoundedLRU: lru_oldest names what eviction drops next, and leaves the order alone (#902)" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro
+const U = Nitro.Util
+
+lru = U.BoundedLRU{String, Int}(3)
+@test U.lru_oldest(lru) === nothing
+lru["a"] = 1; lru["b"] = 2; lru["c"] = 3
+@test U.lru_oldest(lru) == ("a" => 1)
+@test U.lru_oldest(lru) == ("a" => 1)          # reading it is not a use
+lru["a"]                                       # a use: "b" is now the least recent
+@test U.lru_oldest(lru) == ("b" => 2)
+# It is exactly what an insert past the bound evicts.
+victim = U.lru_oldest(lru)
+lru["d"] = 4
+@test !haskey(lru, victim.first)
+@test U.lru_oldest(lru) == ("c" => 3)
+delete!(lru, "c"); delete!(lru, "a"); delete!(lru, "d")
+@test U.lru_oldest(lru) === nothing
+end

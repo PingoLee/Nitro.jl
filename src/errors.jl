@@ -172,13 +172,15 @@ token (#231). `reason` is one of:
   subject that disagrees with the store;
 - `:unknown`: the store has no live family for it. It was never issued here, or its family was
   revoked (a logout or a detected reuse), pruned or evicted;
-- `:revoked`: its family was revoked while this rotation was under way, by a concurrent reuse or a
-  logout, so the next token was not issued;
+- `:revoked`: its family was revoked while this rotation was under way, by a concurrent reuse, a
+  logout or a `revoke_refresh_subject` (#902), so the next token was not issued;
 - `:reused`: the token is not its family's current one: it was rotated away already. **Its whole
   family has just been revoked**, so the legitimate client's current token is refused too. That is
   the point of reuse detection (RFC 9700 §4.14.2): the server cannot tell the thief from the
   client, so it ends both;
-- `:expired`: the store's current token expired (the token was inside `decode_jwt`'s clock skew).
+- `:expired`: the store's current token expired (the token was inside `decode_jwt`'s clock skew),
+  or its family is past its absolute lifetime, the `fam_exp` that `issue_refresh_token(…; max_age)`
+  signed into it (#902). Either way the user signs in again.
 
 Uncaught, it is answered like any other refused credential: a fixed `401` with no body detail,
 logged at `@debug` with `reason` only and no backtrace. Catch it to answer in your own shape (for
