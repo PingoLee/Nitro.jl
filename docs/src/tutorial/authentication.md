@@ -730,10 +730,11 @@ What each piece does, and what it leaves to you:
   `max_age` bounds the family as a whole: every rotated token carries the same `fam_exp`, its `exp`
   never passes it, and once it has passed the rotation is refused with `:expired`, so the user
   signs in again 30 days after signing in, however often the client refreshed. A `max_age`
-  shorter than `ttl` caps the first token too. Pass `max_age = nothing` to `issue_refresh_token`
-  **and** `rotate_refresh_token` for a family that lives as long as it keeps refreshing. A token
-  minted before Nitro signed `fam_exp` is still accepted; its successor gets `fam_exp = now +
-  max_age`, so the lifetime starts counting at that rotation.
+  shorter than `ttl` caps the first token too. The deadline is set once, at sign-in:
+  `rotate_refresh_token` takes no `max_age`, and copies the presented token's `fam_exp`, or sets
+  none when it has none. Pass `max_age = nothing` to `issue_refresh_token` for a family that lives
+  as long as it keeps refreshing. A token minted before Nitro signed `fam_exp` is still accepted,
+  and its family keeps no absolute lifetime until the user signs in again.
 - **A refusal throws `RefreshTokenError(reason)`**: `:invalid` (did not verify), `:unknown` (no
   live family: signed out, revoked or expired), `:revoked` (the family was revoked while this
   rotation was under way), `:reused` (its family was just

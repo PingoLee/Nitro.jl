@@ -621,11 +621,11 @@ end
     @test c["exp"] == c["fam_exp"]
 
     # Rotation copies the family's deadline into the successor and caps its `exp` at it, whatever
-    # `max_age` the rotation is given: the family keeps the deadline it was born with.
+    # `ttl` the rotation is given: the family keeps the deadline it was born with.
     t = issue_refresh_token(store, "42"; secret, ttl = 600, max_age = 3600)
     c0 = claims(t)
     @test c0["exp"] == c0["iat"] + 600
-    r = rotate_refresh_token(store, t; secret, ttl = 7200, max_age = 10)
+    r = rotate_refresh_token(store, t; secret, ttl = 7200)
     c1 = claims(r.refresh_token)
     @test c1["fam_exp"] == c0["fam_exp"]
     @test c1["exp"] == min(c1["iat"] + 7200, c0["fam_exp"])
@@ -633,21 +633,12 @@ end
     # The deadline is the refresh token's business, not the access token's.
     @test !haskey(r.access_claims, "fam_exp")
 
-    # `max_age = nothing` opts out, on both calls: no `fam_exp`, and the successor has none either.
-    t = issue_refresh_token(store, "42"; secret, max_age = nothing)
-    @test !haskey(claims(t), "fam_exp")
-    t2 = rotate_refresh_token(store, t; secret, max_age = nothing).refresh_token
-    @test !haskey(claims(t2), "fam_exp")
-    # A token without `fam_exp` reads like one minted before #902, so a rotation with the default
-    # `max_age` starts the lifetime: opting out takes `max_age = nothing` on the rotation too.
-    c = claims(rotate_refresh_token(store, t2; secret).refresh_token)
-    @test c["fam_exp"] == c["iat"] + 30 * 86_400
-
-    # An app's own claims cannot set it, nor can a bad `max_age` slip through.
+    # An app's own claims cannot set it, nor can a bad `max_age` slip through. The deadline is
+    # decided at issue only: `rotate_refresh_token` has no `max_age` keyword to move it with.
     err = try; issue_refresh_token(store, "42"; secret, claims = Dict("fam_exp" => ts() + 10^9)); catch e; e; end
     @test err isa ArgumentError && occursin("fam_exp", err.msg)
     @test_throws ArgumentError issue_refresh_token(store, "42"; secret, max_age = 0)
-    @test_throws ArgumentError rotate_refresh_token(store, t; secret, max_age = -1)
+    @test_throws MethodError rotate_refresh_token(store, r.refresh_token; secret, max_age = 10)
 end
 
 @testitem "refresh tokens: a family past fam_exp cannot rotate (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
@@ -685,37 +676,42 @@ end
     end
 end
 
-@testitem "refresh tokens: a token minted before fam_exp is accepted, and its successor gets one (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
+@testitem "refresh tokens: a family without fam_exp keeps none; one with it keeps it (#902)" tags=[:auth, :core] setup=[NitroCommon] begin
     using Test
     using Nitro.Auth
 
     secret = jwtkey("refresh")
-    ts() = Nitro.Auth._current_timestamp()
     claims(t) = decode_jwt(t, secret; require_exp = true)
-    # A refresh token as Nitro signed it before #902: no `fam_exp`, and a live row in the store.
-    function legacy(store, n)
-        now = ts()
-        record_refresh_token!(store, RefreshTokenRecord("jti-$n", "fam-$n", "42", now + 600); new_family = true)
-        return encode_jwt(Dict("sub" => "42", "jti" => "jti-$n", "fam" => "fam-$n", "token_use" => "refresh",
-                               "iat" => now, "exp" => now + 600, "role" => "driver"), secret)
-    end
     store = MemoryRefreshTokenStore()
 
-    # Accepted (an upgrade signs nobody out), and the absolute lifetime starts at this rotation.
-    r = rotate_refresh_token(store, legacy(store, 1); secret)
-    c = claims(r.refresh_token)
-    @test c["fam_exp"] == c["iat"] + Nitro.Auth.DEFAULT_REFRESH_MAX_AGE_SECONDS
-    @test c["role"] == "driver"
-    # And it holds from then on: the next rotation keeps that deadline.
-    c2 = claims(rotate_refresh_token(store, r.refresh_token; secret, max_age = 5).refresh_token)
-    @test c2["fam_exp"] == c["fam_exp"]
+    # `max_age = nothing` on `issue_refresh_token` alone opts out: no `fam_exp`, and no rotation
+    # adds one, whatever its arguments.
+    t = issue_refresh_token(store, "42"; secret, max_age = nothing, claims = Dict("role" => "driver"))
+    @test !haskey(claims(t), "fam_exp")
+    for kw in ((;), (; ttl = 60), (; ttl = 10^7), (; issuer = nothing, audience = nothing))
+        r = rotate_refresh_token(store, t; secret, kw...)
+        c = claims(r.refresh_token)
+        @test !haskey(c, "fam_exp")
+        @test c["role"] == "driver"
+        @test c["exp"] == c["iat"] + get(kw, :ttl, Nitro.Auth.DEFAULT_REFRESH_TTL_SECONDS)
+        t = r.refresh_token
+    end
 
-    # The rotation's `max_age` decides the legacy successor's deadline.
-    c = claims(rotate_refresh_token(store, legacy(store, 2); secret, max_age = 100).refresh_token)
-    @test c["fam_exp"] == c["iat"] + 100
-    @test c["exp"] == c["fam_exp"]
+    # A token without `fam_exp` and a live row, as Nitro signed one before #902: accepted, and its
+    # family keeps no absolute lifetime either.
+    now = Nitro.Auth._current_timestamp()
+    record_refresh_token!(store, RefreshTokenRecord("jti-old", "fam-old", "42", now + 600); new_family = true)
+    old = encode_jwt(Dict("sub" => "42", "jti" => "jti-old", "fam" => "fam-old", "token_use" => "refresh",
+                          "iat" => now, "exp" => now + 600), secret)
+    @test !haskey(claims(rotate_refresh_token(store, old; secret).refresh_token), "fam_exp")
 
-    # `max_age = nothing`: the successor carries none either.
-    c = claims(rotate_refresh_token(store, legacy(store, 3); secret, max_age = nothing).refresh_token)
-    @test !haskey(c, "fam_exp")
+    # A token with `fam_exp` keeps it through every rotation, whatever the rotation's `ttl`.
+    t = issue_refresh_token(store, "42"; secret, max_age = 3600)
+    deadline = claims(t)["fam_exp"]
+    for ttl in (60, Nitro.Auth.DEFAULT_REFRESH_TTL_SECONDS, 10^7)
+        t = rotate_refresh_token(store, t; secret, ttl).refresh_token
+        c = claims(t)
+        @test c["fam_exp"] == deadline
+        @test c["exp"] == min(c["iat"] + ttl, deadline)
+    end
 end
