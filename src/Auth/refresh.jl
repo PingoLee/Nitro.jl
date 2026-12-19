@@ -44,10 +44,10 @@ given: 14 days, in seconds. Each rotation issues a token with a fresh `ttl`, so 
 const DEFAULT_REFRESH_TTL_SECONDS = 14 * 24 * 60 * 60
 
 """
-The absolute lifetime of a refresh-token family when `issue_refresh_token` and `rotate_refresh_token`
-are given no `max_age`: 30 days, in seconds, Auth0's default for rotating tokens (#902). However
-often a client refreshes, its family ends this long after sign-in, and the user signs in again.
-`max_age = nothing` opts out: the family then lives as long as it keeps refreshing.
+The absolute lifetime of a refresh-token family when `issue_refresh_token` is given no `max_age`:
+30 days, in seconds, Auth0's default for rotating tokens (#902). However often a client refreshes,
+its family ends this long after sign-in, and the user signs in again. `max_age = nothing` opts out:
+the family then lives as long as it keeps refreshing.
 """
 const DEFAULT_REFRESH_MAX_AGE_SECONDS = 30 * 86_400
 
@@ -315,11 +315,12 @@ end
 
 # Sign one refresh token and build the record that matches it, from ONE clock read.
 #
-# The family's absolute deadline (#902) is `fam_exp` when the presented token carried one, else
-# `now + max_age` (a sign-in, or a token minted before `fam_exp` existed), else none. It is signed
-# into the token, and the token's `exp` is capped at it, so the `exp` check every verifier and store
-# already makes enforces it. A family past its deadline is refused here, before anything touches
-# the store: a token born expired is never signed.
+# The family's absolute deadline (#902) is set once, at sign-in: `now + max_age`, or none with
+# `max_age = nothing`. A rotation passes the presented token's `fam_exp` (or `nothing`) and no
+# `max_age`, so a family keeps the deadline it was born with, and one born without keeps none. It is
+# signed into the token, and the token's `exp` is capped at it, so the `exp` check every verifier
+# and store already makes enforces it. A family past its deadline is refused here, before anything
+# touches the store: a token born expired is never signed.
 function _mint_refresh(subject::String, family::String, ttl::Int, app_claims::Dict{String, Any},
                        secret, fam_exp::Nullable{Int},
                        max_age::Nullable{Int})::Tuple{String, RefreshTokenRecord}
@@ -372,9 +373,9 @@ lives, so a client that refreshes at least that often stays signed in. `max_age`
 default, `Nitro.Auth.DEFAULT_REFRESH_MAX_AGE_SECONDS`) is how long the whole family lives, however
 often it refreshes: every rotated token carries the same `fam_exp`, and none outlives it. After it,
 the user signs in again. A `max_age` shorter than `ttl` caps the first token too. `max_age =
-nothing` opts out, and the family then lives as long as it keeps refreshing: pass it to
-`rotate_refresh_token` as well, since a token without `fam_exp` reads there like one minted before
-Nitro signed it, which a rotation with the default `max_age` gives a deadline.
+nothing` opts out: the token carries no `fam_exp`, its rotations carry none either, and the family
+then lives as long as it keeps refreshing. The deadline is decided here only; `rotate_refresh_token`
+takes no `max_age`.
 
 Each call starts a new family under a fresh random id: one family per sign-in. Rotation never
 starts one. The id is signed into every token of the family (`fam`), which is what lets any old
@@ -419,8 +420,8 @@ end
 # Verify a presented refresh token: signature and time bounds through `decode_jwt`, then the
 # claims rotation needs. Every refusal is `:invalid`, and the `AuthError`'s message is not kept:
 # "expired" against "bad signature" is not a client's to learn (the same choice `BearerAuth` makes).
-# Returns `(claims, family, jti, subject, fam_exp)`, where `fam_exp` is `nothing` for a token minted
-# before #902 (no absolute deadline signed into it).
+# Returns `(claims, family, jti, subject, fam_exp)`, where `fam_exp` is `nothing` for a token that
+# carries no absolute deadline (issued with `max_age = nothing`, or minted before #902).
 function _verify_refresh(token::AbstractString, secret, issuer,
                          audience)::Tuple{Dict{String, Any}, String, String, String, Nullable{Int}}
     claims = try
@@ -439,9 +440,9 @@ function _verify_refresh(token::AbstractString, secret, issuer,
     (jti isa String && !isempty(jti)) || throw(RefreshTokenError(:invalid))
     subject = get(claims, "sub", nothing)
     (subject isa String && !isempty(subject)) || throw(RefreshTokenError(:invalid))
-    # Absent on a token minted before #902; present, it must be a whole number of seconds that fits
-    # an `Int` (a `Bool` is an `Integer` in Julia, and is not one; a parsed `BigInt` would make
-    # `Int(raw)` throw past this function's refusals).
+    # Absent on a family with no absolute deadline; present, it must be a whole number of seconds
+    # that fits an `Int` (a `Bool` is an `Integer` in Julia, and is not one; a parsed `BigInt` would
+    # make `Int(raw)` throw past this function's refusals).
     raw = get(claims, "fam_exp", nothing)
     fam_exp = if raw === nothing
         nothing
@@ -479,7 +480,7 @@ function _admit(store::AbstractRefreshTokenStore, outcome, family::String,
 end
 
 """
-    rotate_refresh_token(store, token; secret, ttl = 14 days, max_age = 30 days, issuer = nothing, audience = nothing) -> RefreshRotation
+    rotate_refresh_token(store, token; secret, ttl = 14 days, issuer = nothing, audience = nothing) -> RefreshRotation
 
 Spend the refresh `token` and issue the next one in its family. This is the body of a refresh
 endpoint.
@@ -507,11 +508,11 @@ that needs a new access token meanwhile awaits that one. There is deliberately n
 (#902): accepting a rotated-away token for a while is the window in which a thief racing the client
 gets a pass.
 
-`max_age` matters only for a token minted before Nitro signed `fam_exp` into refresh tokens (#902).
-Such a token is accepted, so an upgrade signs nobody out, and its successor gets `fam_exp = now +
-max_age`: the absolute lifetime starts counting at that first rotation. With `max_age = nothing` the
-successor carries none either. A token that carries `fam_exp` keeps its own, whatever `max_age` is
-passed here.
+The successor carries the presented token's `fam_exp` unchanged, and none when the presented token
+carries none: a family's absolute lifetime is decided once, by `issue_refresh_token`'s `max_age`,
+and no rotation sets, moves or adds it. A token without `fam_exp` (issued with `max_age = nothing`,
+or before Nitro signed `fam_exp` into refresh tokens, #902) is accepted, and its family keeps no
+absolute lifetime.
 
 The claims handed back are the ones given at sign-in. Re-check the subject before you sign them,
 because a disabled or demoted account should not get a fresh access token with yesterday's role:
@@ -531,10 +532,8 @@ Uncaught, a `RefreshTokenError` is a fixed `401`.
 """
 function rotate_refresh_token(store::AbstractRefreshTokenStore, token::AbstractString; secret,
                               ttl::Integer = DEFAULT_REFRESH_TTL_SECONDS,
-                              max_age::Union{Nothing, Integer} = DEFAULT_REFRESH_MAX_AGE_SECONDS,
                               issuer = nothing, audience = nothing)::RefreshRotation
     seconds = _check_ttl(ttl)
-    lifetime = _check_max_age(max_age)
     claims, family, jti, subject, fam_exp = _verify_refresh(token, secret, issuer, audience)
     app_claims = _app_claims(claims)
     # Mint the successor BEFORE the consume. Signing can throw (a keyset whose scoped signing key
@@ -542,9 +541,8 @@ function rotate_refresh_token(store::AbstractRefreshTokenStore, token::AbstractS
     # token: the client's legitimate retry would then read as a reuse and revoke it. The
     # successor needs nothing the store returns: its family is the signed `fam`, which `_admit`
     # checks against the store's record. So only the record step follows the consume.
-    # The family keeps the deadline it was given; only a token from before #902 gets one now.
-    next, next_record = _mint_refresh(subject, family, seconds, app_claims, secret, fam_exp,
-                                      fam_exp === nothing ? lifetime : nothing)
+    # The family keeps the deadline it was born with, or none: a rotation never sets one.
+    next, next_record = _mint_refresh(subject, family, seconds, app_claims, secret, fam_exp, nothing)
     _admit(store, consume_refresh_token!(store, family, jti; at = _current_timestamp()),
            family, subject)
     # `false` means the family was revoked between our consume and now -- a concurrent reuse or a
