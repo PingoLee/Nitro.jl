@@ -14,7 +14,8 @@
 could widen what `serve` accepted, with no Nitro change: HTTP.jl 2.16 added `invokelatest`, and
 `serve(app; invokelatest = true)` started to work, and changed how handlers are called.
 
-Now `serve` forwards to `HTTP.listen!` only the keywords its docstring documents as forwarded:
+Now `serve` forwards to its listener (HTTP.jl's `listen!` at this step, Nitro's own HTTP/1.1
+server since #1021 in the same train) only the keywords its docstring documents as forwarded:
 
 - `reuseaddr`;
 - `read_header_timeout`, `read_timeout`, `idle_timeout`, `write_timeout`, and their `_ns`

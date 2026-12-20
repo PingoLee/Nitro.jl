@@ -25,7 +25,8 @@ HTTP.jl 2.16's WebSocket and owns the type.
 - **The same on both servers:** `serve`, and Nitro's own HTTP/1.1 loop, which answered a WEBSOCKET
   route `501` until now.
 - **Not ported:** permessage-deflate, which Nitro never negotiated, and HTTP.jl's client
-  (`HTTP.WebSockets.open`). A client, a test's included, keeps using HTTP.jl's.
+  (`HTTP.WebSockets.open`). A client, a test's included, keeps using HTTP.jl's, which the app
+  adds to its own dependencies since #1049 (same train; the entry *Nitro no longer brings HTTP.jl*).
 
 `HTTP.WebSockets.send(ws, …)` on a `Nitro.WebSocket` is a `MethodError`: the functions are Nitro's
 own, not methods added to HTTP.jl's.
