@@ -1,6 +1,6 @@
 ## A raw-value response no longer carries a `Content-Length` header
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1078; `src/utilities/misc.jl` (`format_response`, `_formatted`)
 - **Recorded**: 2026-12-19
 - **Severity**: **behavior change**, for code that reads `Content-Length` from the response of a

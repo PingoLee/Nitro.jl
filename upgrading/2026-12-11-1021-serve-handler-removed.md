@@ -1,6 +1,6 @@
 ## `serve(handler = …)` is removed
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1021 step 9; `src/core/lifecycle.jl` (`_serve_with`, `_unforwarded_error`), `src/methods.jl`
 - **Recorded**: 2026-12-11
 - **Severity**: breaking, for an app that passed `handler` to `serve` or `precompile_server`. It is

@@ -1,6 +1,6 @@
 ## PormG worker store — a Ctrl-C during a claim, a transition or a lease query is bare too
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #917 (follow-up to #904); `ext/NitroPormGExt.jl` (every method that runs a PormG
   statement); `test/extensions/pormg_catch_policy_tests.jl`
 - **Recorded**: 2026-12-04

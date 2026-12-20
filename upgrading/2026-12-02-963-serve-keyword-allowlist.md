@@ -1,6 +1,6 @@
 ## `serve`, `precompile_server`: a keyword `serve` does not document is refused, and `invokelatest`, `queuesize` and `readtimeout` with it
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #963 ; `src/core/lifecycle.jl` (`serve`, `preprocesskwargs`, `_LISTEN_KWARGS`,
   `_SERVE_OWN_KWARGS`, `_refuse_unforwarded`), `src/methods.jl` (`precompile_server`);
   `test/server_lifecycle_tests.jl`, `test/precompilation_test.jl`

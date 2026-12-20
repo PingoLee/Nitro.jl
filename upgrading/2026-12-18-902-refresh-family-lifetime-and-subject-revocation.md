@@ -1,6 +1,6 @@
 ## Refresh-token families live 30 days at most, and a custom store owes `revoke_refresh_subject!`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #902; `src/Auth/refresh.jl` (`issue_refresh_token`, `rotate_refresh_token`,
   `revoke_refresh_subject`, `DEFAULT_REFRESH_MAX_AGE_SECONDS`), `src/types.jl`
   (`AbstractRefreshTokenStore`, `revoke_refresh_subject!`)

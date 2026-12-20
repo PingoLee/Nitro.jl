@@ -1,6 +1,6 @@
 ## A consumer records a run `FAILED` when its completing write throws, instead of leaving it to its lease
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1007 (follow-up of #918, #917); `src/Workers/consumer.jl` (`_run_claimed!`),
   `src/Workers/queue.jl` (`_record_unstored_outcome!`); `test/workers_tests.jl`
 - **Recorded**: 2026-12-05

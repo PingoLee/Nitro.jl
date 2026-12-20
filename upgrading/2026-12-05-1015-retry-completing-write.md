@@ -1,6 +1,6 @@
 ## A run's completing write is retried before the run is recorded `FAILED`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1015 (follow-up of #918, #1007); `src/Workers/queue.jl` (`_record_outcome!`);
   `test/workers_tests.jl`, `test/extensions/pormg_worker_tests.jl`
 - **Recorded**: 2026-12-05

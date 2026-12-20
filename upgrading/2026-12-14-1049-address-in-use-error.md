@@ -1,6 +1,6 @@
 ## A port already in use raises `Nitro.AddressInUseError`, not `HTTP.AddressInUseError`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1049 step 2; `src/errors.jl` (`AddressInUseError`), `src/core/h1server.jl`
   (`_h1_start`), `src/Nitro.jl`; `test/juliac_internals_contract_tests.jl`
 - **Recorded**: 2026-12-14

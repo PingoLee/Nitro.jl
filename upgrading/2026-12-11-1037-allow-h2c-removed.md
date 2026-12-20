@@ -1,6 +1,6 @@
 ## `serve(allow_h2c = …)` is refused, whatever its value
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1037; `src/core/lifecycle.jl` (`_refuse_unforwarded`, `_unforwarded_error`), `src/methods.jl`
 - **Recorded**: 2026-12-11
 - **Severity**: breaking, for an app that passes `allow_h2c` to `serve` or `precompile_server`. It is

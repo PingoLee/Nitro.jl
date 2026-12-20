@@ -1,6 +1,6 @@
 ## Accepted connections get Go's TCP keepalive: a vanished peer is dropped after about 150 s
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1050 ; `src/core/h1server.jl` (`_h1_keepalive!`), `src/constants.jl`
   (`H1_KEEPALIVE_IDLE_S`, `H1_KEEPALIVE_INTERVAL_S`, `H1_KEEPALIVE_COUNT`); `test/h1server_tests.jl`
 - **Recorded**: 2026-12-13
