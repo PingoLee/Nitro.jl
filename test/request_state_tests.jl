@@ -274,15 +274,18 @@ end
     @test hits == String[]
 end
 
-@testitem "A plain GET through a built pipeline allocates 5 times, 8 with the request (#1073)" tags=[:core] setup=[NitroCommon] begin
+@testitem "A plain GET through a built pipeline allocates 3 times, 6 with the request (#1073, #1078)" tags=[:core] setup=[NitroCommon] begin
     using Test
     using Nitro
     # #1073 took the pipeline's scope off a `ScopedValue` (`@with`, 5 allocations a request) and put
     # it on the request: at -O2, 13 allocations became 8, the request's construction (3) included.
-    # The pipeline's own share is 5 at every optimization level. At -O0, which CI runs, building
-    # the request costs more than 3, by an amount that depends on the call site (4 from
-    # `bench/request_allocs.jl`, 5 from this closure, the same on `main` before #1073), so there the
-    # total is pinned as the build plus those 5.
+    # #1078 took the `Content-Length` header off a raw-value response (`_formatted`): its
+    # `string(sizeof(body))` was two allocations (the digits' buffer and the `String`), so 8 became
+    # 6. The pipeline's own share is 3 at every optimization level: the response, its header
+    # vector and that vector's memory. At -O0, which CI runs, building the request costs more than
+    # 3, by an amount that depends on the call site (4 from `bench/request_allocs.jl`, 5 from this
+    # closure, the same on `main` before #1073), so there the total is pinned as the build plus
+    # those 3.
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", path("/plain", req -> "ok"; method = "GET"))
     pipeline = Nitro.Core.setupmiddleware(app)
@@ -294,8 +297,8 @@ end
                  built = allocs(build; calls = 200),
                  total = allocs(() -> pipeline(build()); calls = 200),
                  opt = Base.JLOptions().opt_level
-        @test through.count == 5
-        @test total.count == built.count + 5
-        @test opt == 0 || total.count == 8
+        @test through.count == 3
+        @test total.count == built.count + 3
+        @test opt == 0 || total.count == 6
     end
 end

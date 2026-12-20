@@ -743,6 +743,11 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
     path("/h/method", (req::Request) -> Response(200, ["X-Seen-Method" => req.method], BODY_TEXT)),
     # POST-only, so its HEAD is a 405 (#281).
     path("/h/empty-post", (req::Request) -> Res.status(201); method = "POST"),
+    # Raw values, formatted by `format_response` (#1078), GET-only so each HEAD is the auto-HEAD.
+    path("/raw/text",  (req::Request) -> BODY_TEXT),
+    path("/raw/data",  (req::Request) -> BODY_JSON),
+    path("/raw/num",   (req::Request) -> 42),
+    path("/raw/empty", (req::Request) -> ""),
 ])
 
 # On `serve`, Nitro's own HTTP/1.1 loop since #1021 step 9, which writes the streamed files
@@ -816,6 +821,29 @@ Nitro.Core.Routing.urlpatterns(ctx, "", Nitro.RouteDefinition[
                 r = HTTP.request("HEAD", "http://$HOST:$port$route"; status_exception = false)
                 @test r.status in (204, 304)
                 @test !HTTP.hasheader(r, "Content-Length")
+            end
+        end
+
+        @testset "a raw-value response has no Content-Length header; the wire has it (#1078)" begin
+            # `format_response` sets only `Content-Type`: the length is the response's
+            # `content_length`, and the writer frames from it, as for the `Res` builders. A HEAD
+            # gets its GET's length when the body is not empty; an empty body's HEAD gets none,
+            # the #146 rule `/h/empty` above already follows (RFC 9110 §8.6).
+            for (route, expected) in (("/raw/text", BODY_TEXT), ("/raw/data", JSON.json(BODY_JSON)),
+                                      ("/raw/num", "42"), ("/raw/empty", ""))
+                inproc = Nitro.Core.internalrequest(ctx, Request("GET", route))
+                @test !Nitro.hasheader(inproc, "Content-Length")
+                @test inproc.content_length == sizeof(expected)
+                got = HTTP.get("http://$HOST:$port$route")
+                @test String(got.body) == expected
+                @test HTTP.header(got, "Content-Length") == string(sizeof(expected))
+                head = HTTP.request("HEAD", "http://$HOST:$port$route")
+                @test head.status == 200 && isempty(head.body)
+                if isempty(expected)
+                    @test !HTTP.hasheader(head, "Content-Length")
+                else
+                    @test HTTP.header(head, "Content-Length") == string(sizeof(expected))
+                end
             end
         end
 

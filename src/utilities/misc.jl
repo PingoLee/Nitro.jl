@@ -458,12 +458,15 @@ function _is_http_jl_response(@nospecialize(T::Type))::Bool
     return nameof(U) === :Response && nameof(Base.moduleroot(parentmodule(U))) === :HTTP
 end
 
-# The response every `format_response` method builds: a 200 with exactly these two headers, made
-# through `Res._new_response` rather than HTTP's keyword constructor (#446).
+# The response every `format_response` method builds: a 200 with its `Content-Type` only, made
+# through `Res._new_response` rather than HTTP's keyword constructor (#446). No `Content-Length`
+# header (#1078): `_new_response` records the body's length in `resp.content_length`, and the
+# writer frames from that, as it does for every `Res` builder. A `HEAD` gets the length from the
+# same field when it is above 0; an empty body's `HEAD` gets none, the #146 rule `Res.send("")`
+# already follows (RFC 9110 §8.6: a missing length is allowed, a wrong one is not).
 function _formatted(body::String, content_type::String)
-    h = Headers(2)
+    h = Headers(1)
     push!(h, "Content-Type" => content_type)
-    push!(h, "Content-Length" => string(sizeof(body)))
     return Res._new_response(200, h, body)
 end
 
