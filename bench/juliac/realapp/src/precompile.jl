@@ -78,8 +78,9 @@ _partB(precompile(Res.json, (Dict{Symbol,Any},)), "Res.json(::Dict{Symbol,Any})"
 # the one `serve` registers: its two POSTs answered 200 and 400 while this package precompiled
 # (2026-12-03). Before, the `Json{ItemIn}(…)` default could not be evaluated during another
 # package's precompilation, the route bound a required query parameter, and both answered 400.
-_partB(precompile(Tuple{Nitro.Core.Extractors.JsonBinder{ItemHandlers.ItemIn}, Vector{UInt8}}),
-       "JsonBinder{ItemIn}(::Vector{UInt8})")
+# The served call passes the request's field cap too, since #1073.
+_partB(precompile(Tuple{Nitro.Core.Extractors.JsonBinder{ItemHandlers.ItemIn}, Vector{UInt8}, Int64}),
+       "JsonBinder{ItemIn}(::Vector{UInt8}, ::Int64)")
 
 # write: the model's `create`, at the handler's argument types, through the model's closure.
 _partB(precompile(appM.Item.objects.create, (Pair{String,String}, Pair{String,String}, Pair{String,Int})),

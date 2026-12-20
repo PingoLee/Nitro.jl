@@ -281,7 +281,7 @@ function _recount_sessions!(store::PormGSessionStore)
         store.count[] = Int(_session_objects(store).count())
         return nothing
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -416,9 +416,8 @@ const _READ_RETRY_BACKOFF = 0.05
 function Base.get(store::PormGSessionStore, session_id::String, default)
     # Both catches below follow #254: an interrupt, a stack overflow or an out-of-memory is not
     # "no session" -- reported as one, it would log the visitor out and carry on in a process
-    # that may be corrupted. They propagate; everything else still reads as `default`. A Ctrl-C
-    # arrives in PormG's wrapper, which `_unrecoverable` sees through (#904): `is_unrecoverable`
-    # alone read it as "no session".
+    # that may be corrupted. They propagate; everything else still reads as `default`. Read as
+    # "no session", a Ctrl-C used to log the visitor out (#904).
     #
     # The read is retried on a transient failure first (`_read_retrying`, #791), so a dropped
     # connection does not log the visitor out. The catch stays: the retry covers `OperationalError`
@@ -427,7 +426,7 @@ function Base.get(store::PormGSessionStore, session_id::String, default)
     result = try
         _read_retrying(() -> _session_get(_session_objects(store), session_id))
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to read session" _db_fault(e)...
         return default
     end
@@ -444,7 +443,7 @@ function Base.get(store::PormGSessionStore, session_id::String, default)
         data = _deserialize_session(result[:session_data])
         return SessionPayload(data, expires_at, created_at)
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to read session: the stored session does not decode" exception_type=typeof(e)
         return default
     end
@@ -522,7 +521,7 @@ function set_session!(store::PormGSessionStore, session_id::String, data::Dict{S
         _, created = _session_upsert(_session_objects(store), session_id, serialized, expires_at, now_utc)
         created && _capped(store) && Threads.atomic_add!(store.count, 1)
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to write session" _db_fault(e)...
         rethrow()
     end
@@ -543,7 +542,7 @@ function update_session!(store::PormGSessionStore, session_id::String, data::Dic
         _session_update(_session_objects(store), session_id, serialized, now_utc,
                         now_utc + Dates.Second(ttl))
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to write session" _db_fault(e)...
         rethrow()
     end
@@ -593,7 +592,7 @@ function rotate_session!(store::PormGSessionStore, old_id::String, new_id::Strin
             "created_at"   => created_at,
         )
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to rotate session" _db_fault(e)...
         rethrow()
     end
@@ -606,7 +605,7 @@ function delete_session!(store::PormGSessionStore, session_id::String)
         deleted = first(_session_delete(_session_objects(store), session_id))
         _capped(store) && Threads.atomic_sub!(store.count, Int(deleted))
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to delete session" _db_fault(e)...
         rethrow()
     end
@@ -621,9 +620,9 @@ function cleanup_expired_sessions!(store::PormGSessionStore)
         # other processes on the same table since the last tick (#440).
         _capped(store) && _recount_sessions!(store)
     catch e
-        # A Ctrl-C leaves bare (#904), so the janitor's `e isa InterruptException` stops on it as on
-        # a bare one; swallowed into the warning below, it made Ctrl-C during a prune a no-op.
-        _unrecoverable(e) && rethrow(_bare(e))
+        # A Ctrl-C leaves bare (#904), so the janitor's `e isa InterruptException` stops on it;
+        # swallowed into the warning below, it made Ctrl-C during a prune a no-op.
+        is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to cleanup expired sessions" _db_fault(e)...
     end
     return nothing
@@ -664,7 +663,7 @@ function _ensure_session_table!(db_key::String, model)
         outcome === :exists && _upgrade_session_table!(PormG.connection(key = db_key))
         return outcome
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1078,7 +1077,7 @@ function _parse_stored_json(shape::Function, raw::AbstractString, column::String
     parsed = try
         Some(shape(_parse_stored(raw)))
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         nothing
     end
     parsed === nothing &&
@@ -1117,7 +1116,7 @@ function get_task_info(store::PormGWorkerStore, task_id::String)
         end
         return _from_db_record(result)
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to read task" task_id exception_type=typeof(e)
         rethrow()
     end
@@ -1134,7 +1133,7 @@ function _may_read_durable(store::PormGWorkerStore, authority::Owner, task_id::S
         # Retried on a transient failure like `get_task_info`, the read it precedes (#791).
         _read_retrying(() -> _task_objects(store).filter("id" => task_id).values("watchers").first())
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to read task" task_id exception_type=typeof(e)
         rethrow()
     end
@@ -1228,7 +1227,7 @@ function _write_task!(store::PormGWorkerStore, task_id::String, task_info::TaskI
             _update_task_row!(store, task_id, record, false)
         end
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to write task" _db_fault(e)...
         rethrow()
     end
@@ -1255,7 +1254,7 @@ function _replace_task_row!(store::PormGWorkerStore, task_id::String, record, ta
                 # PostgreSQL transaction the failed INSERT has already aborted that transaction,
                 # so the re-read below throws instead and the submit fails loudly -- the app's
                 # transaction was lost either way.
-                _unrecoverable(e) && rethrow(_bare(e))
+                is_unrecoverable(e) && rethrow()
                 e isa PormG.IntegrityError || rethrow()
                 isnothing(_task_objects(store).filter("id" => task_id).first()) && rethrow()
             end
@@ -1310,7 +1309,7 @@ function add_watcher!(store::PormGWorkerStore, task_id::String, user_id::String)
               "$(_WATCHER_CAS_ATTEMPTS) attempts — either the row is under heavy contention, or its " *
               "`watchers` column is not in the canonical JSON form this store writes")
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1351,7 +1350,7 @@ function try_transition!(store::PormGWorkerStore, task_id::String, from, to::Tas
 
         return changed isa Integer && changed >= 1
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1360,7 +1359,7 @@ function delete_task!(store::PormGWorkerStore, task_id::String)
     try
         _task_objects(store).filter("id" => task_id).delete()
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to delete task" _db_fault(e)...
         rethrow()
     end
@@ -1396,7 +1395,7 @@ function try_delete_task!(store::PormGWorkerStore, task_id::String, from;
         deleted, _ = matched.delete()
         return deleted isa Integer && deleted >= 1
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1415,7 +1414,7 @@ const _CLEANUP_PAGE = 500
 # with `<` where this has `<=`, a boundary older than #398). (#379 fenced each row on
 # the `run_id` it read instead, which needed one OR-leg per row and a NULL `run_id` special case.)
 #
-# `status__@in` takes a Vector. PormG has no method for a Tuple, and the mocks refuse one too: the
+# `status__@in` takes a Vector. PormG refuses a Tuple (a `FilterError`), and the mocks do too: the
 # Tuple this used to pass made every real sweep throw into the `catch` below and delete nothing.
 # The retention sweep's statements (#1055, as `_task_get` and the rest): which finished tasks are
 # past the cutoff, one keyset page of their ids, and the fenced delete of a page.
@@ -1451,9 +1450,8 @@ function cleanup_tasks!(store::PormGWorkerStore, retain_days::Int)
         return deleted
     catch e
         # A Ctrl-C leaves BARE: the retention scheduler recognises `e isa InterruptException` and
-        # nothing else, and PormG hands it back wrapped in a `DatabaseError` (`_unrecoverable`).
-        # Swallowed into the warning below, it made Ctrl-C during a sweep a no-op.
-        _unrecoverable(e) && rethrow(_bare(e))
+        # nothing else. Swallowed into the warning below, it made Ctrl-C during a sweep a no-op.
+        is_unrecoverable(e) && rethrow()
         # What earlier pages already deleted is gone either way, so it is what this reports.
         @warn "PormGWorkerStore: failed to cleanup old tasks" deleted _db_fault(e)...
         return deleted
@@ -1587,7 +1585,7 @@ function get_all_tasks(store::PormGWorkerStore, authority::TaskAuthority;
                 _is_authorized(authority, task_info) && push!(out, task_info)
             end
         catch e
-            _unrecoverable(e) && rethrow(_bare(e))
+            is_unrecoverable(e) && rethrow()
             @warn "PormGWorkerStore: failed to list a page of tasks" exception_type=typeof(e)
             rethrow()
         end
@@ -1606,7 +1604,7 @@ function get_all_tasks(store::PormGWorkerStore, authority::TaskAuthority;
         end
         return tasks
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to list tasks" exception_type=typeof(e)
         rethrow()
     end
@@ -1636,7 +1634,7 @@ function _listed_task(row)::Union{Nothing, TaskInfo}
     catch e
         # Same #254 line as `_parse_stored_json`, which now rethrows these: skipping the row here
         # would swallow them again one frame up (#344).
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: skipping a task row that does not decode" task_id=id exception_type=typeof(e)
         return nothing
     end
@@ -1700,7 +1698,7 @@ function list_running_task_refs(store::PormGWorkerStore; after::Union{Nothing, S
             ref === nothing || push!(refs, ref)
         end
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to list running tasks" _db_fault(e)...
         rethrow()
     end
@@ -1767,7 +1765,7 @@ function claim_next!(store::PormGWorkerStore, queue_name::String, consumer_id::S
               "lost races -- other consumers kept taking the head row between this one's read and " *
               "its write")
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1778,7 +1776,7 @@ function _claim_row!(store::PormGWorkerStore, row, queue_name::String, consumer_
         task = try
             _from_db_record(row)
         catch e
-            _unrecoverable(e) && rethrow(_bare(e))
+            is_unrecoverable(e) && rethrow()
             # A SECOND head row that does not decode, in one call, says the cause is not the rows: a
             # decode regression, or stored timestamps a new PormG reads differently. Failing every
             # row in the queue would make that irreversible, so stop and say so instead. The type
@@ -1799,7 +1797,7 @@ function _claim_row!(store::PormGWorkerStore, row, queue_name::String, consumer_
                                 string(run.run_id), consumer_id, expires, run.attempt, now)
         return (changed isa Integer && changed >= 1) ? run : :lost
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1821,7 +1819,7 @@ function _fail_undecodable_head!(store::PormGWorkerStore, row, now::DateTime, ex
         )
         return (changed isa Integer && changed >= 1) ? :poisoned : :lost
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1844,7 +1842,7 @@ function renew_leases!(store::PormGWorkerStore, consumer_id::String,
         end
         return renewed
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1876,7 +1874,7 @@ function release_claim!(store::PormGWorkerStore, task_id::String, run_id::UUIDs.
         changed = _task_objects(store).filter(fence...).update(columns...)
         return changed isa Integer && changed >= 1
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1899,7 +1897,7 @@ function count_external_runs(store::PormGWorkerStore, statuses::AbstractVector{T
             "watchers__@startswith" => "[" * quoted * ",",
         )).count())
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -1955,7 +1953,7 @@ function requeue_expired!(store::PormGWorkerStore, now::DateTime;
         end
         return _ExpiryTally((requeued, failed, unknown, lost))
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -2050,7 +2048,7 @@ function _ensure_column!(conn, table::String, column::String, definition::String
         PormG.ConnectionPool.fetch(conn,
             "ALTER TABLE \"$table\" ADD COLUMN \"$column\" $definition")
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         _has_column(conn, table, column) || rethrow(e)
     end
     return nothing
@@ -2094,38 +2092,26 @@ function _has_column(conn, table::String, column::String)::Bool
         return true
     catch e
         # A Ctrl-C during the probe is not an answer: read as "missing", it would run the ALTER.
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         return false
     end
 end
 
-# A Ctrl-C, as it comes out of PormG's `fetch`. `fetch` hands every driver failure back through
-# PormG's error taxonomy, an interrupt included, so it arrives as a `DatabaseError` whose `cause`
-# is the `InterruptException` -- a bare `e isa InterruptException` never matches it.
-_interrupted(e) = e isa InterruptException ||
-    (e isa PormG.DatabaseError && e.cause isa InterruptException)
-
-# The ext's catch policy (#904): `is_unrecoverable` (#254), seeing through PormG's wrapper. Every
-# catch here opens with ONE line,
+# The ext's catch policy (#904). Every catch that guards a PormG statement opens with ONE line,
 #
-#     _unrecoverable(e) && rethrow(_bare(e))
+#     is_unrecoverable(e) && rethrow()
 #
-# and `test/extensions/pormg_catch_policy_tests.jl` holds the ext to it. Only a catch that guards no
-# PormG statement may say so with the marker `# not a PormG statement (#904)` instead; the decode
-# catches that used `is_unrecoverable` before keep the line, so there is one predicate in the file.
+# and every PormG statement runs inside such a catch (#917); `test/extensions/pormg_catch_policy_tests.jl`
+# holds the ext to both. Only a catch that guards no PormG statement may say so with the marker
+# `# not a PormG statement (#904)` instead.
 #
-# The shape is decided once. A Ctrl-C leaves BARE: `_bare` swaps PormG's wrapper for the
-# `InterruptException` it carries, because every catch above this one matches that type and not the
-# wrapper -- the janitor's per-tick `e isa InterruptException && rethrow()` and its outer stop
+# A Ctrl-C during a query leaves PormG as the bare `InterruptException` since PormG 0.12 (PormG
+# #1723), so the core predicate sees it as it is, and so does every catch above this one: the
+# janitor's per-tick `e isa InterruptException && rethrow()` and its outer stop
 # (`src/middleware/janitor.jl`), the Workers retention scheduler's loop, and the request path's
-# `is_unrecoverable` sites, which would read the wrapper as an ordinary store failure. Anything
-# else the predicate matches (an overflow, an out-of-memory) is passed on as itself. `rethrow`, not
-# `throw`, so the original backtrace stays in every case, as `is_unrecoverable`'s docstring asks.
-#
-# The unwrap lives here, not in `is_unrecoverable`: core cannot name PormG's types, and a hook
-# there would add process-wide mutable state to core for this one consumer.
-_unrecoverable(e) = _interrupted(e) || is_unrecoverable(e)
-_bare(e) = (e isa PormG.DatabaseError && e.cause isa InterruptException) ? InterruptException() : e
+# `is_unrecoverable` sites. Before 0.12 PormG wrapped it in a `DatabaseError`, which the ext
+# unwrapped through its own `_unrecoverable`/`_bare`; Nitro pins `^0.12`, so the unwrap is gone.
+# `rethrow()`, not `throw`, so the original backtrace stays, as `is_unrecoverable`'s docstring asks.
 
 """
     _ensure_task_table!(db_key, model) -> Symbol
@@ -2142,7 +2128,7 @@ function _ensure_task_table!(db_key::String, model)
         outcome === :exists && _upgrade_task_table!(PormG.connection(key = db_key))
         return outcome
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     end
 end
@@ -2539,7 +2525,7 @@ function _offline_store_workload(key::String = _WORKLOAD_KEY)
                 "NitroPormGExt precompile workload: a show_query = :sql render returned a $(typeof(r))"))
         end
     catch e
-        _unrecoverable(e) && rethrow(_bare(e))
+        is_unrecoverable(e) && rethrow()
         rethrow()
     finally
         s = get(C.config, key, nothing)

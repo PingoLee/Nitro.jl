@@ -1049,13 +1049,12 @@ end
         end
     end
 
-    @testset "a Ctrl-C in PormG's wrapper leaves every session-store call bare (#904)" begin
-        # PormG hands a Ctrl-C during a query back as a `DatabaseError` whose `cause` is the
-        # interrupt. `is_unrecoverable` alone does not see through that, so `get` read it as "no
-        # session" and the prune swallowed it. Every store call now rethrows it, as the bare
-        # `InterruptException` the janitor and the request path match on.
-        wrapped = PormG.StatementError("SQLite", InterruptException())
-        s = RealPormGSessionStore(model=ThrowingMockModel(wrapped))
+    @testset "a Ctrl-C leaves every session-store call bare (#904)" begin
+        # `get` read a Ctrl-C as "no session" and the prune swallowed it (#904; PormG then handed it
+        # back wrapped, and since PormG 0.12, #1723, it arrives bare). Every store call rethrows it,
+        # as the bare `InterruptException` the janitor and the request path match on.
+        ctrl_c = InterruptException()
+        s = RealPormGSessionStore(model=ThrowingMockModel(ctrl_c))
         payload = Dict{String,Any}("user_id" => 1)
         @test_throws InterruptException Base.get(s, "sess-ctrl-c", :fallback)
         @test_throws InterruptException cleanup_expired_sessions!(s)
@@ -1075,13 +1074,13 @@ end
         @test isempty(logger.logs)
     end
 
-    @testset "a wrapped Ctrl-C during the session prune stops the janitor, as a bare one does (#904, #369)" begin
+    @testset "a Ctrl-C during the session prune stops the janitor (#904, #369)" begin
         # The janitor's per-tick catch rethrows `InterruptException` only, and its outer handler
         # stops the loop with one warning. A prune that swallowed the wrapper instead kept the
         # janitor ticking, so the Ctrl-C was a no-op. The work stops the loop itself after a few
         # calls, so the swallowing version ends too, and fails the assertions instead of hanging.
-        wrapped = PormG.StatementError("SQLite", InterruptException())
-        s = RealPormGSessionStore(model=ThrowingMockModel(wrapped))
+        ctrl_c = InterruptException()
+        s = RealPormGSessionStore(model=ThrowingMockModel(ctrl_c))
         token = Ref(true)
         calls = Ref(0)
         work = () -> begin

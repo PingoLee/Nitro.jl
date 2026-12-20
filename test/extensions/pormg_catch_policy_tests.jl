@@ -1,13 +1,15 @@
-@testitem "PormG ext: every catch follows the wrapped-interrupt policy (#904)" tags=[:extension] begin
+@testitem "PormG ext: every catch follows the interrupt policy (#904)" tags=[:extension] begin
 
 using Test
 
-# PormG hands a Ctrl-C during a query back wrapped, as a `DatabaseError` whose `cause` is the
-# `InterruptException`. `is_unrecoverable` alone does not see through that, and #904 was two
-# catches that therefore read a Ctrl-C as "no session" and as a failed prune. The fix is one
-# predicate and one rethrow shape, defined beside `_interrupted` in the ext:
+# #904 was two catches that read a Ctrl-C as "no session" and as a failed prune. The policy is one
+# line at the top of every catch that guards a PormG statement:
 #
-#     _unrecoverable(e) && rethrow(_bare(e))
+#     is_unrecoverable(e) && rethrow()
+#
+# PormG used to hand a Ctrl-C back wrapped in a `DatabaseError`, and the ext unwrapped it through
+# its own `_unrecoverable`/`_bare`. Since PormG 0.12 (PormG #1723) it arrives bare, and Nitro pins
+# `^0.12`, so the core predicate is the policy and the unwrap is gone.
 #
 # This reads the source, so the NEXT catch someone adds is held to it too: a catch either opens
 # with that line or says, with the marker, that it guards no PormG statement.
@@ -26,21 +28,11 @@ function code_lines(pattern)
     return out
 end
 
-@testset "is_unrecoverable is used only through _unrecoverable" begin
-    uses = code_lines("is_unrecoverable")
-    allowed(s) = startswith(s, "import Nitro.Core.Errors:") ||
-                 startswith(s, "_unrecoverable(e) = _interrupted(e) || is_unrecoverable(e)")
-    stray = [i for (i, s) in uses if !allowed(s)]
-    @test isempty(stray)
-    isempty(stray) || @info "is_unrecoverable outside the predicate" lines = stray
-    # The definition is there, once.
-    @test count(((_, s),) -> startswith(s, "_unrecoverable(e) ="), uses) == 1
-end
-
-@testset "no catch rethrows or rebuilds a wrapped interrupt by hand" begin
-    old = first.(code_lines(r"_interrupted\(\w+\) && (rethrow|throw)\("))
+@testset "the pre-0.12 unwrap is gone (PormG #1723)" begin
+    # A Ctrl-C arrives bare, so nothing in the ext looks for one inside a `DatabaseError`.
+    old = first.(code_lines(r"\b_unrecoverable\(|\b_bare\(|\b_interrupted\(|cause isa InterruptException"))
     @test isempty(old)
-    isempty(old) || @info "an old interrupt shape remains" lines = old
+    isempty(old) || @info "the old wrapped-interrupt shape remains" lines = old
 end
 
 @testset "every catch opens with the policy line, or carries the marker" begin
@@ -66,7 +58,7 @@ end
             first_stmt = t
             break
         end
-        policy = var === nothing ? nothing : "_unrecoverable($var) && rethrow(_bare($var))"
+        policy = var === nothing ? nothing : "is_unrecoverable($var) && rethrow()"
         (marked || first_stmt == policy) || push!(offenders, i)
     end
     @test ncatch > 0                      # the scan found the ext's catches at all
@@ -74,8 +66,8 @@ end
     isempty(offenders) || @info "catches without the policy line or the marker" lines = offenders
 end
 
-# The methods with NO catch of their own handed PormG's wrapper up as it came (#917), and a caller
-# in src/Workers that matches only a bare `InterruptException` missed it. So every PormG statement
+# The methods with NO catch of their own handed PormG's wrapped interrupt up as it came (#917), and a
+# caller in src/Workers that matches only a bare `InterruptException` missed it. So every PormG statement
 # in the ext must run inside a `try` whose catch opens with the policy line.
 #
 # "Runs a statement" is a property call to one of PormG's terminal verbs, `x.update(…)`,
@@ -87,8 +79,7 @@ end
 # inside a policy catch, or inside another such helper: the allowlist is checked, not trusted.
 const VERBS = Set([:update, :delete, :create, :first, :list, :count, :run_in_transaction, :fetch,
                    :ensure_table!, :update_or_create, :get_or_create, :bulk_insert, :bulk_update])
-policy_line(var) = Expr(:&&, Expr(:call, :_unrecoverable, var),
-                        Expr(:call, :rethrow, Expr(:call, :_bare, var)))
+policy_line(var) = Expr(:&&, Expr(:call, :is_unrecoverable, var), Expr(:call, :rethrow))
 function first_statement(block)
     block isa Expr && block.head === :block || return block
     for x in block.args
