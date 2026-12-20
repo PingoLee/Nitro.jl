@@ -1,25 +1,25 @@
-﻿# First Steps
+# First Steps
 
-In this tutorial, you'll learn about all the core features of Nitro ia a simple step-by-step approach.
-This guide will be aimed at beginner/intermediate users and will gradually build upon each other. 
+In this tutorial, you'll learn the core features of Nitro in a simple step-by-step approach.
+It is aimed at beginner and intermediate users, and each section builds on the one before.
 
 ## Setup your first project
 
-Navigate to your projects folder (If you're using and editor like vscode, just open up your project folder
+Navigate to your projects folder (if you're using an editor like VS Code, just open your project folder):
 
 `cd /path/to/your/project`
 
-Open open a terminal and start the julia repl with this command
+Open a terminal and start the Julia REPL with this command:
 
 ```
 julia
 ```
 
-Before we go any further, lets create a new environment for this project.
-Press the `]` key inside the repl to use Pkg (julia's jult in package manager) 
-you should see something similar to `(v1.7) pkg>` in the repl
+Before we go any further, let's create a new environment for this project.
+Press the `]` key inside the REPL to use Pkg (Julia's built-in package manager).
+You should see something similar to `(@v1.13) pkg>` in the REPL.
 
-Activate your current environment 
+Activate your current environment:
 
 ```
 pkg> activate .
@@ -36,13 +36,32 @@ WebSocket client) adds HTTP.jl itself, `pkg> add HTTP`, and writes `import HTTP`
 pkg> add https://github.com/PingoLee/Nitro.jl
 ```
 
-That tracks Nitro's default branch. To pin, append a tag or commit to the URL:
-`add https://github.com/PingoLee/Nitro.jl#v0.4.0`.
+That tracks Nitro's default branch, `main`, which carries changes not yet released. For an
+application, pin a release instead: append the **commit** a release tag points at, never the tag
+name, because a tag can be moved. Find the newest release on the
+[tags page](https://github.com/PingoLee/Nitro.jl/tags), then its commit with
+`git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.9.0^{}'`:
+
+```
+pkg> add https://github.com/PingoLee/Nitro.jl#<40-character commit SHA>
+```
+
+`Nitro.newapp` (below) copies whatever you installed into the app it writes, and warns when that is
+a branch or a tag. [Upgrading Nitro](../upgrading.md) explains the pin and how to move it to a newer
+release.
 
 !!! note
     Nitro's PormG (ORM) integration is a **weak** dependency: it is not installed with Nitro and
-    you do not need it unless you use that integration. If you do, add PormG yourself — it is
-    also unregistered, so also by URL.
+    you do not need it unless you use that integration. If you do, add PormG yourself. It is also
+    unregistered, so also by URL, at the commit this Nitro release was tested with: the `rev` of
+    the `PormG` line under `[sources]` in Nitro's `Project.toml`
+    (`pkgdir(Nitro)/Project.toml` once Nitro is installed):
+
+    ```
+    pkg> add https://github.com/PingoLee/PormG.jl#<the rev from Nitro's [sources]>
+    ```
+
+    `Nitro.newapp(...; pormg = true)` pins it that way in the app it writes.
 
 !!! note "Reseau is held to one minor series"
     Nitro's server runs on Reseau's sockets and uses Reseau internals that no semantic version
@@ -53,13 +72,13 @@ That tracks Nitro's default branch. To pin, append a tag or commit to the URL:
     move comes with an entry in its upgrade log: run `Nitro.upgrade_guide(from = v"<your pin>")`
     after updating.
 
-Press the backspace button to exit the package manager and return to the julia repl
+Press the backspace key to exit the package manager and return to the Julia REPL.
 
-If everything was done correctly, you should see a `Project.toml` and `Manifest.toml` 
-file created in your project folder
+If everything was done correctly, you should see a `Project.toml` and a `Manifest.toml`
+file in your project folder.
 
-Next lets create our `src` folder and our `main.jl` file. Once that's complete, our project 
-should ook something like this.
+Next, let's create our `src` folder and our `main.jl` file. Once that's done, our project
+should look something like this:
 
 ```
 project
@@ -70,7 +89,7 @@ project
 
 ```
 
-For the duration of this guide, we will be working out of the `src/main.jl` file 
+For the rest of this guide, we will be working in the `src/main.jl` file.
 
 ## Creating your first web server
 
@@ -106,9 +125,8 @@ include("src/main.jl")
 using Nitro
 ```
 
-Here we pull in the both libraries our api depends on. The `App` type and the `path()`,
-`urlpatterns()` and `serve()` functions come from Nitro, and the `Request` type comes from the
-HTTP library.
+Here we pull in Nitro, the only library our API depends on. The `App` type, the `Request` type
+and the `path()`, `urlpatterns()` and `serve()` functions all come from Nitro.
 
 ```julia
 const app = App(mod = @__MODULE__)
@@ -157,10 +175,11 @@ serve(app; port=8000)
 
 ## Try out your endpoints
 
-You should see the server starting up inside the console. 
-You should be able to hit `http://127.0.0.1:8080/greet` inside your browser and see the following:
+You should see the server starting up inside the console.
+Open `http://127.0.0.1:8080/greet` in your browser and you should see the following (a returned
+`String` is sent as `text/plain`):
 ```
-"hello world!"
+hello world!
 ```
 
 ## Starting a real project
