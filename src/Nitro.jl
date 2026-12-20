@@ -68,6 +68,7 @@ include("exts.jl")
 include("methods.jl")
 include("upgrading.jl")
 include("newapp.jl")
+include("aiskills.jl")
 
 export  # The application handle
         App,
@@ -139,6 +140,10 @@ public body_read!, body_close!
 # Public, not exported (#417): a maximally generic verb for a one-off lifecycle helper does not
 # belong in every `using Nitro` namespace. Called qualified, `Nitro.newapp(...)`.
 public newapp
+
+# Public, not exported (#1064): a one-off setup helper, like `newapp`. Called qualified,
+# `Nitro.install_ai_skills()`.
+public install_ai_skills
 
 # Public, not exported (#827): an application's precompile workload calls it once, qualified as
 # `Nitro.precompile_server(app; …)`, and the bare name would read as HTTP.jl's own.

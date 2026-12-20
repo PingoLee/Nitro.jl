@@ -7,6 +7,7 @@ convenient in a script, but prefer an explicit `App` in library code and tests.
 ```@docs
 App
 Nitro.newapp
+Nitro.install_ai_skills
 serve
 terminate
 internalrequest

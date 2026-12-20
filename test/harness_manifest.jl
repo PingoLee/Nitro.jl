@@ -67,6 +67,7 @@ const TEST_FILES = [
     "environment_tests.jl",
     "upgrade_guide_tests.jl",
     "newapp_tests.jl",
+    "install_ai_skills_tests.jl",
     "examples_tests.jl",
     "precompiled_defaults_tests.jl",
     "precompiled_routes_tests.jl",
