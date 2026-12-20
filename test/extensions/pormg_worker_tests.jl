@@ -239,12 +239,13 @@ function _filtered_rows_locked(qs::MockTaskQuerySet)
         else
             k in MODELLED_FILTER_KEYS || _reject_filter_key(k)
         end
-        # PormG has no `__@in` method for a Tuple -- it throws a `MethodError` from
-        # `_get_pair_to_oper`. This mock used to accept one, which is how `cleanup_tasks!`
-        # passed a Tuple for years, threw on every real sweep, and stayed green here (#379).
+        # PormG refuses a Tuple for `__@in` (a `FilterError` on 0.11 and 0.12; a `MethodError`
+        # from `_get_pair_to_oper` when #379 was found). This mock used to accept one, which is how
+        # `cleanup_tasks!` passed a Tuple for years, threw on every real sweep, and stayed green
+        # here (#379).
         endswith(k, "__@in") && !(v isa AbstractVector) &&
             error("MockTaskQuerySet: '$k' was given a $(typeof(v)); PormG accepts only a " *
-                  "Vector for `__@in` and throws a MethodError for anything else.")
+                  "Vector for `__@in` and refuses anything else.")
     end
 
     # Recorded AFTER validation, so `_filters_seen` holds only filters a query could actually
@@ -911,8 +912,8 @@ Base.codeunit(t::ExplodingText, ::Int) = throw(t.exc)
 Base.isvalid(::ExplodingText, ::Int) = true
 Base.iterate(t::ExplodingText, ::Int = 1) = throw(t.exc)
 
-# Every query raises `exc`, as the session tests' `ThrowingMockModel` does: for a Ctrl-C arriving
-# in PormG's wrapper on every task-store call (#904).
+# Every query raises `exc`, as the session tests' `ThrowingMockModel` does: for a Ctrl-C on every
+# task-store call (#904).
 struct ThrowingTaskModel
     exc::Exception
 end
@@ -1501,8 +1502,8 @@ else
             @test cleanup_tasks!(store_p, 7) == PormGExt._CLEANUP_PAGE
 
             # A Ctrl-C leaves BARE, so the retention scheduler's `e isa InterruptException` sees
-            # it. PormG hands it back wrapped, and the sweep's catch-all used to swallow it.
-            mdb.before_delete[] = () -> throw(PormG.OperationalError("sqlite", InterruptException()))
+            # it. The sweep's catch-all used to swallow it.
+            mdb.before_delete[] = () -> throw(InterruptException())
             @test_throws InterruptException cleanup_tasks!(store_p, 7)
         end
 
@@ -2261,12 +2262,13 @@ else
             end
         end
 
-        @testset "a Ctrl-C in PormG's wrapper leaves every task-store call bare (#904)" begin
-            # The task store's catches logged and rethrew PormG's wrapper, and one frame up a
-            # narrow catch still missed it: zombie recovery's `e isa InterruptException`, around
-            # `list_running_task_refs`, read it as a failed tick. Each now rethrows it bare.
-            wrapped = PormG.StatementError("SQLite", InterruptException())
-            store_i = RealPormGWorkerStore(model=ThrowingTaskModel(wrapped))
+        @testset "a Ctrl-C leaves every task-store call bare (#904)" begin
+            # The task store's catches logged and rethrew PormG's wrapped interrupt (before PormG
+            # 0.12, #1723), and one frame up a narrow catch missed it: zombie recovery's
+            # `e isa InterruptException`, around `list_running_task_refs`, read it as a failed
+            # tick. Each rethrows the Ctrl-C bare, and logs nothing.
+            ctrl_c = InterruptException()
+            store_i = RealPormGWorkerStore(model=ThrowingTaskModel(ctrl_c))
             t = TaskInfo("alice::ctrl-c")
             calls = (
                 () -> get_task_info(store_i, t.id),
@@ -2288,12 +2290,12 @@ else
             @test isempty(logger.logs)
         end
 
-        @testset "a Ctrl-C in PormG's wrapper leaves the store methods with no catch of their own bare too (#917)" begin
-            # #904 fixed every CATCH in the ext; the methods with none handed the wrapper up as it
-            # came, and several callers in src/Workers match only a bare `InterruptException`. Each
-            # method below now opens the same policy catch.
-            wrapped = PormG.StatementError("SQLite", InterruptException())
-            throwing() = RealPormGWorkerStore(model=ThrowingTaskModel(wrapped))
+        @testset "a Ctrl-C leaves the store methods with no catch of their own bare too (#917)" begin
+            # #904 fixed every CATCH in the ext; the methods with none handed PormG's wrapped
+            # interrupt up as it came, and several callers in src/Workers match only a bare
+            # `InterruptException`. Each method below opens the same policy catch.
+            ctrl_c = InterruptException()
+            throwing() = RealPormGWorkerStore(model=ThrowingTaskModel(ctrl_c))
             store_i = throwing()
             t = TaskInfo("alice::ctrl-c-917"; queue_name = "heavy", external = true)
             now917 = DateTime(2026, 1, 1)
@@ -2308,7 +2310,7 @@ else
                 () -> release_claim!(store_i, t.id, t.run_id; policy = LeasePolicy(:requeue)),
                 () -> count_external_runs(store_i, [PENDING]),
                 () -> requeue_expired!(store_i, now917; policies),
-                () -> PormGExt.PormGSessionStore(model = ThrowingTaskModel(wrapped), max_sessions = 10),
+                () -> PormGExt.PormGSessionStore(model = ThrowingTaskModel(ctrl_c), max_sessions = 10),
             )
             logger = Test.TestLogger(; min_level = Base.CoreLogging.Warn)
             Base.CoreLogging.with_logger(logger) do
@@ -2326,13 +2328,13 @@ else
             m = InterloperModel()
             s = RealPormGWorkerStore(model = m)
             replace_task!(s, t.id, t)
-            m.hooks[:before_set_watchers] = _ -> throw(wrapped)
+            m.hooks[:before_set_watchers] = _ -> throw(ctrl_c)
             @test_throws InterruptException add_watcher!(s, t.id, "bob")
-            m.hooks[:before_claim_update] = _ -> throw(wrapped)
+            m.hooks[:before_claim_update] = _ -> throw(ctrl_c)
             @test_throws InterruptException claim_next!(s, "heavy", "c1"; lease_seconds = 60, now = now917)
 
-            # One per path in #917's table: where the wrapped interrupt was handed, and that a
-            # bare `InterruptException` now reaches that caller.
+            # One per path in #917's table: where the wrapped interrupt was handed, and that the
+            # bare `InterruptException` reaches that caller.
             W = Nitro.Workers
             # The completion write: `_complete_task!` -> `try_transition!`, whose caller
             # `_record_outcome!` records an unrecoverable exception FAILED, by its type. The
@@ -2345,7 +2347,7 @@ else
             done = TaskInfo("alice::complete-917")
             replace_task!(s1, done.id, done)
             rt1 = WorkerRuntime(s1)
-            m1.hooks[:before_status_COMPLETED] = _ -> throw(wrapped)
+            m1.hooks[:before_status_COMPLETED] = _ -> throw(ctrl_c)
             try
                 Base.CoreLogging.with_logger(Test.TestLogger()) do
                     W._record_outcome!(rt1, done, "done", (i, r) -> W._complete_task!(rt1, i, r),
@@ -2364,7 +2366,7 @@ else
             replace_task!(s2, queued.id, queued)
             rt2 = WorkerRuntime(s2)
             ran = Threads.Atomic{Bool}(false)
-            m2.hooks[:before_status_RUNNING] = _ -> throw(wrapped)
+            m2.hooks[:before_status_RUNNING] = _ -> throw(ctrl_c)
             try
                 item = W.QueueItem(queued.id, queued.run_id, () -> (ran[] = true; "done"), TaskOptions())
                 @test_throws InterruptException W._execute_queued_task(rt2, item)
@@ -2382,7 +2384,7 @@ else
             zombie.started_at = now917
             replace_task!(s3, zombie.id, zombie)
             rt3 = WorkerRuntime(s3)
-            m3.hooks[:before_status_FAILED] = _ -> throw(wrapped)
+            m3.hooks[:before_status_FAILED] = _ -> throw(ctrl_c)
             try
                 @test_throws InterruptException W._recover_zombie_tasks!(rt3, nothing, 10; periodic = true)
             finally
@@ -2413,7 +2415,7 @@ else
             owner = Owner("u-917")
             id5 = scoped_task_key("job", owner)
             replace_task!(s5, id5, TaskInfo(id5))
-            m5.hooks[:before_cancel_update] = _ -> throw(wrapped)
+            m5.hooks[:before_cancel_update] = _ -> throw(ctrl_c)
             rt5 = WorkerRuntime(s5)
             try
                 @test_throws InterruptException cancel_task(id5, owner; runtime = rt5)
@@ -3950,18 +3952,16 @@ else
             @test length(denied.sql) == 3   # the re-probe ran before the rethrow
 
             # A Ctrl-C during the probe propagates instead of reading as "missing" and running the
-            # ALTER. It arrives in PormG's shape, not bare: `fetch` wraps every driver failure,
-            # an interrupt included, as a `DatabaseError` whose `cause` is the interrupt. It
-            # leaves bare, the ext's one shape for it (#904).
+            # ALTER, bare (#904; PormG 0.12 raises it bare, #1723).
             interrupted = FakeSchemaPool(true;
-                probe_error=PormG.StatementError("SQLite", InterruptException()))
+                probe_error=InterruptException())
             @test_throws InterruptException ensure!(interrupted)
             @test !any(is_alter, interrupted.sql)
 
             # The same for a Ctrl-C during the ALTER: it propagates without the re-probe, which
             # would otherwise run one more statement after the user asked to stop.
             ialter = FakeSchemaPool(false;
-                alter_error=PormG.StatementError("SQLite", InterruptException()))
+                alter_error=InterruptException())
             @test_throws InterruptException ensure!(ialter)
             @test length(ialter.sql) == 2   # probe, ALTER -- no re-probe
         end
