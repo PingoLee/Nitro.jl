@@ -8,5 +8,6 @@ per-request threading, Express-style response builders and middleware, Spring-st
   @CONTRIBUTING.md
 - **Writing an application that *uses* Nitro** — read
   [`.github/skills/nitro-usage/SKILL.md`](.github/skills/nitro-usage/SKILL.md) (`/nitro-usage` in
-  Claude Code); [`add-route`](.github/skills/add-route/SKILL.md) and
-  [`deploy-checklist`](.github/skills/deploy-checklist/SKILL.md) ship beside it.
+  Claude Code); [`add-route`](.github/skills/add-route/SKILL.md),
+  [`deploy-checklist`](.github/skills/deploy-checklist/SKILL.md) and
+  [`nitro-upgrade`](.github/skills/nitro-upgrade/SKILL.md) ship beside it.
