@@ -456,7 +456,7 @@ proxy, not behind these checks (`docs/design/static-serving-boundary.md`):
 |---|---|
 | Hidden entries: any path component starting with `.`, **relative to the mounted folder** (`.env`, all of `.git/`). Interior dots (`file.min.js`) are unaffected | `include_hidden=true` |
 | Symlinks resolving outside the folder (Windows directory junctions included) | `allow_symlink_escape=true` |
-| Filenames the router reads as patterns: `*`/`**` (HTTP.jl wildcards — they shadow sibling URLs) and any name containing `{` or `}` (parsed as a path parameter, which threw at registration and stopped `serve()` booting) | none |
+| Filenames the router reads as patterns: `*`/`**` (route-tree wildcards — they shadow sibling URLs) and any name containing `{` or `}` (parsed as a path parameter, which threw at registration and stopped `serve()` booting) | none |
 | Anything that is not a regular file — symlinked directories, FIFOs, devices | none |
 
 The folder's own name is never tested, so `staticfiles(app, "public/.well-known", ".well-known")` works.
