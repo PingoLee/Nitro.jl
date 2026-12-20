@@ -1,6 +1,6 @@
 ## `serve(async = true)` returns Nitro's own server handle, not an `HTTP.Server`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1021 step 9, #1038 (`public`, `src/Nitro.jl`); `src/core/h1server.jl` (`H1Server`),
   `src/context.jl` (`ServerHandle`),
   `src/methods.jl`

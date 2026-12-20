@@ -1,6 +1,6 @@
 ## Nitro no longer brings HTTP.jl: add it yourself if you use its client
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1049 step 6; `Project.toml` (`HTTP` moved from `[deps]` to `[extras]`),
   `test/no_http_in_runtime_tests.jl`, `test/reseau_internals_contract_tests.jl`
 - **Recorded**: 2026-12-16

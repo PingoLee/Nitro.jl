@@ -1,6 +1,6 @@
 ## `setsession!` and `setip!` take only `Dict{String,Any}` and `IPv4`/`IPv6`, and the reads return those types
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1001 (follows #983); `src/core/request.jl` (`getsession`, `setsession!`,
   `with_session`, `getip`, `setip!`, `getpeerip`), `src/middleware/extract_ip.jl`,
   `src/middleware/access_log.jl`, `src/middleware/guards.jl`, `src/middleware/csrf_middleware.jl`;

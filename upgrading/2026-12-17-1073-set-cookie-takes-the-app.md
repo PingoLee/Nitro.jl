@@ -1,6 +1,6 @@
 ## `set_cookie!(res, …)` is gone: write `set_cookie!(req, res, …)` or `set_cookie!(app, res, …)`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1073; `src/methods.jl` (`get_cookie(req, …)`), `src/core/pipeline.jl`
   (`_app_context_seed`), `src/constants.jl` (`RequestScope`); `test/cookies_tests.jl`
 - **Recorded**: 2026-12-17

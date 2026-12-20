@@ -1,6 +1,6 @@
 ## The app's router is Nitro's own route tree, no longer an `HTTP.Router`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #966 (stage 1 of #964); `src/routetree.jl` (new: `NitroRouter`, `RouteNode`,
   `RouteLeaf`, `register_route!`, `route_lookup`), `src/routerhof.jl` (`_gethandler`),
   `src/core/pipeline.jl` (`_allowed_methods`), `src/core/registration.jl`;

@@ -1,6 +1,6 @@
 ## `write_timeout` now bounds a write to a stalled client on Windows too
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1021 step 9 (the fix is #1021 step 2, #1024); `src/core/h1write.jl`
   (`_H1_WRITE_PIECE_BYTES`); `test/h1server_tests.jl`
 - **Recorded**: 2026-12-11

@@ -1,6 +1,6 @@
 ## Extractor constructors no longer take a validator, and extractors have no `validate` field
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #992 (follows #984) ; `src/extractors.jl` (the `@extractor` types, `Claims`,
   `try_validate`), `src/types.jl` (`Cookie`, `Session`), `src/core/registration.jl`
   (`_const_extractor_default`); `test/extractor_tests.jl`, `test/reflection_tests.jl`

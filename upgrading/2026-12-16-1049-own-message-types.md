@@ -1,6 +1,6 @@
 ## Nitro's own `Request`, `Response` and `Headers` replace HTTP.jl's
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1049 step 5b, #1060; `src/messages.jl` (`Headers`, `Response`, the bodies),
   `src/requeststate.jl` (`Request`), `src/routeendpoint.jl` (`with_body`),
   `src/core/registration.jl` (the refusal of a handler typed `HTTP.Request`);

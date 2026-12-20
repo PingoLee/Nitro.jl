@@ -1,6 +1,6 @@
 ## `Res.sse` and `Res.stream` take the request
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1073; `src/response.jl` (`sse`, `stream`, `pause`), `src/messages.jl`
   (`ByteStream`); `test/sse_tests.jl`, `test/streaming_tests.jl`
 - **Recorded**: 2026-12-17

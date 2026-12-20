@@ -1,6 +1,6 @@
 ## Handler defaults with a conditional bind the branch their condition takes; one whose condition cannot be evaluated at registration is refused
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #974 ; `src/reflection.jl` (`reconstruct`), `src/core/registration.jl`
   (`refuse_unevaluable_extractor_defaults`); `test/reflection_tests.jl`,
   `test/precompiled_defaults_tests.jl`

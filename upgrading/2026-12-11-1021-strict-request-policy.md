@@ -1,6 +1,6 @@
 ## `serve` answers malformed requests by Nitro's strict HTTP/1.1 policy, not HTTP.jl's
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1021 step 9 (the policy is steps 0–1: #1022, #1023); `src/utilities/http1parser.jl`,
   `src/core/h1conn.jl`, `src/core/h1server.jl`; `test/http1_conformance_tests.jl` (the two corpora),
   `test/.helpers/http1/httpjl_diverges.jl` (the list below, case by case)

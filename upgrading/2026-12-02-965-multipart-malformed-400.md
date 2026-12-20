@@ -1,6 +1,6 @@
 ## `multipart`, `getfiles`, `getpost`, `payload`, `Files{…}`, `MultipartForm{T}`: a malformed multipart body is a `400`, and a part's headers are capped
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #965 ; `src/utilities/multipart.jl`, `src/utilities/bodyparsers.jl` (`multipart`),
   `src/constants.jl` (`MULTIPART_MAX_PART_HEADERS`, `MULTIPART_MAX_PART_HEADER_BYTES`);
   `test/multipart_parser_tests.jl`

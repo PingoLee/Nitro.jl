@@ -1,6 +1,6 @@
 ## A WebSocket handler takes `Nitro.WebSocket`, and its functions are `Nitro.WebSockets.*`
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1021 step 5; `src/websockets.jl`, `src/core/transport.jl` (`_upgrade_websocket!`),
   `src/core/h1server.jl`; `test/websocket_tests.jl`, `test/websocket_codec_tests.jl`
 - **Recorded**: 2026-12-10

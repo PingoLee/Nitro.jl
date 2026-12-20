@@ -1,6 +1,6 @@
 ## `read_header_timeout` and `idle_timeout` fire up to 1 s late
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #1068; `src/core/h1conn.jl` (the *Deadlines* section, `H1Conn.deadline_ns`),
   `src/core/h1server.jl` (`H1SweepTask`, `_h1_sweep!`); `test/h1server_tests.jl`
 - **Recorded**: 2026-12-17

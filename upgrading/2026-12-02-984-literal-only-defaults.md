@@ -1,6 +1,6 @@
 ## Handler defaults are literals only: configured extractor defaults and computed defaults are refused, and keyword parameters bind from the request
 
-- **Version**: Unreleased
+- **Version**: 0.9.0
 - **Nitro ref**: #984, #987 (and #988 for the typed homes) ; `src/reflection.jl` (`splitdef`,
   `_literal_defaults`, `_extractor_build`), `src/core/registration.jl`
   (`refuse_default_configuration`, `apply_literal_defaults`), `src/core/parambinding.jl`,
