@@ -10,6 +10,11 @@
 
 ### What changed
 
+**Superseded by #984 in the same train** (the entry *Handler defaults are literals only*). #984
+stopped evaluating defaults altogether: every conditional default, one on a `const` included, is
+refused at registration with #984's *"is computed"* `ArgumentError`, and so is a default that calls
+a function. An app moving from 0.8.0 migrates by that entry; this one records the step between.
+
 Nitro reads a handler's default values when the route is registered, by evaluating the lowered
 code of the shorter method Julia generates for them. A conditional default (`?:`, `if`/`else`,
 `&&`, `||`) lowers to a branch that assigns one slot on each side. That code used to be walked
@@ -87,6 +92,7 @@ page(req, a::Int, n = a > 0 ? 100 : 20) = list_items(n)
 page(req, a::Int, n::Union{Int, Nothing} = nothing) = list_items(something(n, a > 0 ? 100 : 20))
 ```
 
-A condition on a global constant (`n = DEBUG ? 100 : 20`) needs no edit; check that the value it now
-binds is the one you meant. A default with a loop or a `try` can move into a helper function,
-called as the default (`n = default_limit()`): a call is evaluated as a whole.
+A condition on a global constant (`n = DEBUG ? 100 : 20`) is refused too since #984: decide it
+in a `const` and name that (`const PAGE = DEBUG ? 100 : 20`, then `n = PAGE`). A default with a loop
+or a `try` goes the same way, into a `const` computed when the module loads; a call as the default
+(`n = default_limit()`) is refused since #984.

@@ -76,11 +76,12 @@ catch e
 end
 ```
 
-A test that sent a broken body and asserted an empty result now asserts the refusal:
+A test that sent a broken body and asserted an empty result now asserts the refusal (with Nitro's
+own `Request` since #1049, same train):
 
 ```julia
 # ✗ before
-@test isempty(multipart(HTTP.Request("POST", "/", ["Content-Type" => "multipart/form-data; boundary=x"], "garbage")))
+@test isempty(multipart(Request("POST", "/", ["Content-Type" => "multipart/form-data; boundary=x"], "garbage")))
 # ✓ after
-@test_throws ValidationError multipart(HTTP.Request("POST", "/", ["Content-Type" => "multipart/form-data; boundary=x"], "garbage"))
+@test_throws ValidationError multipart(Request("POST", "/", ["Content-Type" => "multipart/form-data; boundary=x"], "garbage"))
 ```

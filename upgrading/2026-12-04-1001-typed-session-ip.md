@@ -31,6 +31,10 @@ stored any value, so the reads could not promise a type. Now:
 writing `req.context`. `SessionMiddleware`, `serve`, `ExtractIP` and `internalrequest` already
 store these types.
 
+Since #1049, in the same train, a request has no `req.context`: the setters are the only way to
+store a session or an address, so the `req.context` cases above no longer arise (see the entry
+*Nitro no longer reads `req.context`*).
+
 ### How to find the calls to migrate
 
 ```bash

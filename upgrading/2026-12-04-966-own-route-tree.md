@@ -14,9 +14,10 @@
 `app.service.router` (a `NitroRouter`) used to be an `HTTP.Router`, and every route was registered
 with `HTTP.register!`. It is now Nitro's own route tree, with HTTP.jl's matching rules: the same
 precedence (exact, pattern variable, variable or `*`, then `**`), the same percent-decoding of
-segments, the same `"*"` leaves, the same `404`/`405` answers with `Allow`. Path parameters are
-still a `Dict{String,String}` under `req.context[:params]`, so `getparams(req)`, `HTTP.getparams(req)`
-and `HTTP.getroute(req)` read what they did.
+segments, the same `"*"` leaves, the same `404`/`405` answers with `Allow`. `getparams(req)` reads
+the path parameters as before. (At this step they were still kept under `req.context[:params]`,
+where `HTTP.getparams(req)` and `HTTP.getroute(req)` read them too; since #1049, in the same
+train, a request has no `context`: see the entry *Nitro no longer reads `req.context`*.)
 
 What is gone is HTTP.jl's router API on it: `HTTP.register!(app.service.router, …)` and
 `HTTP.Handlers.gethandler(app.service.router, …)` are a `MethodError`, and the router has no
