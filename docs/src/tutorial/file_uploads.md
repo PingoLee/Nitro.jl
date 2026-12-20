@@ -322,7 +322,9 @@ back to a runtime the app did not install.
 
 ## Sending multipart requests (client side)
 
-Use `HTTP.jl` to build multipart requests from the client:
+Use `HTTP.jl` to build multipart requests from the client. Nitro does not bring HTTP.jl (#1049):
+add it to the client's own project first (`pkg> add HTTP`), and load it with `import HTTP`, so its
+`Form` does not clash with Nitro's.
 
 ```julia
 import HTTP
