@@ -50,7 +50,10 @@ It writes `.github/skills/<name>/`, which any assistant can read, and a discover
 `.claude/skills/<name>/SKILL.md`, which is where Claude Code looks (it then offers `/nitro-usage`
 and the others). It deletes nothing and never edits your `AGENTS.md` or `CLAUDE.md`. When neither
 mentions the skills, it prints the line to add. Run it again after each Nitro upgrade, so the
-skills match the version you run. It lists files an older version left behind as `stale`.
+skills match the version you run. It lists files an older version left behind as `stale`. It
+updates only the skills it installed itself (each holds a `.nitro-installed` marker file): a skill
+of the same name your app wrote, `add-route` for example, is left untouched and listed under
+`conflicts`.
 
 ## Recommended project layout
 

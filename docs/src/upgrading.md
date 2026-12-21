@@ -212,7 +212,8 @@ julia> Nitro.install_ai_skills()
 It copies every skill Nitro ships into `.github/skills/<name>/`, which any assistant reads, and
 writes a discovery stub for each in `.claude/skills/<name>/SKILL.md`, which is where Claude Code
 looks. Claude Code then offers `/nitro-upgrade`. Run it again after each upgrade, so the skill
-matches the Nitro you run.
+matches the Nitro you run. It updates only the skills it installed: one your app wrote under the
+same name is left untouched and reported under `conflicts`.
 
 **Make it trigger on its own** with one line in your app's `AGENTS.md` or `CLAUDE.md`:
 
