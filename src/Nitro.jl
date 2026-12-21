@@ -81,7 +81,7 @@ export  # The application handle
         staticfiles, dynamicfiles, spafiles,
         # Util
         getparams, getquery, getjson, getform, getfiles, getpost,
-        getsession, setsession!, getuser, getprincipal, getip, setip!, getpeerip, getcontext, payload, getexternalurl,
+        getsession, setsession!, getuser, getprincipal, getip, setip!, getpeerip, getcontext, setcontext!, payload, getexternalurl,
         setuser!, getsessionid, keep_session!, getcsrftoken,
         route_missed,
         # Cooperative cancellation (#466): one function, with methods for a request and a worker run;
@@ -158,6 +158,12 @@ public precompile_routes
 # beside `internalrequest`, not in methods.jl.
 using .Core: precompile_request
 public precompile_request
+
+# Public, not exported (#1095): a handler's unit test builds its request with
+# `Nitro.test_request(app, method, target; …)`, the request the app's pipeline would hand the
+# handler. Like `precompile_request`, a test-time helper, not a name for every namespace.
+using .Core: test_request
+public test_request
 
 # Public, not exported (#662): the type of `cancel_token(req)`, named so a signature can take one
 # (`parent::Union{Nothing, Nitro.CancelToken}`). Opaque: `cancel_requested`/`cancel_reason` read it.

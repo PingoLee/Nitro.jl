@@ -129,6 +129,7 @@ const TEST_FILES = [
     "json_value_tests.jl",
     "appcontext_tests.jl",
     "appcontext_race_tests.jl",
+    "test_request_tests.jl",
     "path_prefix_tests.jl",
     "request_target_tests.jl",
     "routing_tests.jl",

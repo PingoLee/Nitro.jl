@@ -47,6 +47,11 @@ what they document and a handler's use of them is a static call. A custom authen
 middleware attaches the identity it verified with `setuser!(req, user)`, which the guards read;
 `keep_session!(req)` asks `SessionMiddleware` to save a session nothing changed.
 
+A handler's unit test gives a request it built an app context with `setcontext!(req, ctx)`, which
+changes that request only, or builds the whole request as the app's pipeline would with
+`Nitro.test_request(app, method, target; headers, body, context, user)` (public, not exported).
+See [Testing a handler](@ref) in *Bigger Applications*.
+
 Each accessor reads a field of the request's state, one typed value per request (#1049).
 `Nitro.Request` is Nitro's own type and has no `context` (HTTP.jl's metadata `Dict`): keep your own
 per-request values in `Nitro.extensions(req)`, and attach an identity with `setuser!`.
@@ -74,6 +79,8 @@ getcsrftoken
 getip
 setip!
 getcontext
+setcontext!
+Nitro.test_request
 Nitro.Principal
 ```
 
