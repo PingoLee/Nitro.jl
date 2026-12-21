@@ -678,10 +678,12 @@ function _json_for_storage(value)::String
     return serialized
 end
 
-# The field cap (#327): one message for every source, naming the source and the cap -- never a
-# key, which is client input.
+# The field cap (#327): one message for every source, naming the source, the cap and the setting
+# that raises it -- never a key, which is client input. The client sees only the generic 400; the
+# message is for the server's log and for an app that catches the `ValidationError`.
 @noinline _throw_too_many_fields(source::String, cap::Int) =
-    throw(ValidationError("$source has more than $cap fields"))
+    throw(ValidationError("$source has more than $cap fields; raise the cap with " *
+                          "`serve(max_fields = …)` (0 is unlimited)"))
 
 
 """

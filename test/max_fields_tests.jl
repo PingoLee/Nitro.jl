@@ -142,7 +142,7 @@ end
         e
     end
     @test err isa ValidationError
-    @test err.msg == "The form body has more than 1 fields"
+    @test err.msg == "The form body has more than 1 fields; raise the cap with `serve(max_fields = …)` (0 is unlimited)"
 end
 
 @testset "a request no pipeline ran has the default; 0 lifts it; responses are not capped" begin
@@ -168,7 +168,7 @@ end
         e
     end
     @test err isa ValidationError
-    @test err.msg == "The multipart body has more than 1000 fields"
+    @test err.msg == "The multipart body has more than 1000 fields; raise the cap with `serve(max_fields = …)` (0 is unlimited)"
     @test length(multipart(capped(mp(1500), 0))) == 1500
     @test length(multipart(capped(mp(1200), 1200))) == 1200
 end

@@ -67,6 +67,30 @@ rather than the `500` itself.
 The authorization guards (`GuardMiddleware` and friends) are on
 [Authorization And Secrets](@ref); the session middleware is on [Cookies And Sessions API](@ref).
 
+## Ordering Global Middleware
+
+`serve(app; middleware = [...])` runs its list top-down: the first entry is the outermost layer,
+which sees the request first and the response last. Group middleware (`include_routes`) and route
+middleware (`path`) run after the whole global list, and never on a request no route matches, so
+what must see every request stays global. The order below satisfies every constraint Nitro's
+layers have; leave out the ones you do not use:
+
+| Order | Layer | Why it sits here |
+|--:|---|---|
+| 1 | `ExtractIP` | Resolves the client address `getip(req)` returns. Everything below that reads it (the access log, the rate limiter, your handlers) must come after it. |
+| 2 | `AccessLog` | Records every request that reaches it, including the ones a layer below refuses (a `429`, a CSRF `403`), with the address `ExtractIP` resolved. |
+| 3 | `RateLimiter` | Refuses a flood before any session is loaded or body parsed. |
+| 4 | `Cors` | Answers a preflight (`OPTIONS`) itself, before routing and before anything that needs credentials, since a preflight carries none. On every other request it adds its headers to whatever comes back from below, a `401` or `403` included, so a browser can read the refusal. |
+| 5 | `SessionMiddleware` | Loads the session the layers below read. |
+| 6 | `CSRFMiddleware` or `CrossOriginProtection` | `CSRFMiddleware` checks a token signed with the session id, so it must be inside `SessionMiddleware`. `CrossOriginProtection` needs no session; put it in the same place. |
+| 7 | your own global layers | They run with the address, the session and the CSRF check already done. |
+
+Authentication (`BearerAuth`, `CookieAuthMiddleware`) and the guards usually go on a route group
+or a route rather than the global list, which keeps public routes public. A
+[`LifecycleMiddleware`](@ref Nitro.Core.Types.LifecycleMiddleware) whose request function passes
+the request through untouched, such as the one `worker_startup` returns, can go anywhere: only its
+start and stop hooks do anything.
+
 ## Authentication Middleware
 
 ```@docs
@@ -75,6 +99,13 @@ CookieAuthMiddleware
 ```
 
 ## Headers, CORS And CSRF
+
+**Put `Cors` in the global list.** A preflight is an `OPTIONS` request, and a route usually has no
+`OPTIONS` method, so the request is a route miss: the router answers `405` and route or group
+middleware never runs. A `Cors` placed on a route or a group therefore adds its headers to that
+route's responses but never answers its preflight, and a browser refuses the cross-origin request.
+To limit CORS to some paths, keep `Cors` global and give it `paths`; a preflight to a path
+outside them gets the router's `405`, the correct refusal for a path that did not opt in.
 
 ```@docs
 Cors
