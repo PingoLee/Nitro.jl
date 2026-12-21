@@ -201,6 +201,12 @@ _body_view(body::RangeBody) = body.data
 _body_view(::Nothing) = UInt8[]
 _body_view(body::AbstractVector{UInt8}) = body
 _body_view(body::AbstractString) = codeunits(body)
+# A streamed response body (a file, `Res.stream`, `Res.sse`) is a cursor: reading it whole here
+# would consume it, so the readers refuse it by name rather than with a `MethodError` on this
+# internal function (#1097).
+@noinline _body_view(body::Messages.AbstractBody) = throw(ArgumentError(
+    "a streamed response body ($(nameof(typeof(body)))) cannot be read whole: read it with " *
+    "`Nitro.body_read!` until it returns 0, or close it with `Nitro.body_close!`"))
 
 # The body as a `String`: no copy when it already is one (a `String` body is stored as its code
 # units), otherwise exactly one. Not `String(Vector{UInt8}(bytes))`: on Julia 1.12 and 1.13 that

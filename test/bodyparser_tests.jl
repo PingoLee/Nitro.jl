@@ -1460,3 +1460,42 @@ end
     end
 end
 end
+
+@testitem "Body readers: isempty on buffered bodies, a named refusal for a streamed one (#1097)" tags=[:core] setup=[NitroCommon] begin
+    using Test
+    using Nitro
+    M = Nitro.Core.Messages
+
+    # Every buffered body answers `isempty`, so a test can ask it of any `resp.body`.
+    @test isempty(Nitro.Response(204).body)
+    @test M.EmptyBody() |> isempty
+    @test !isempty(M.RangeBody(view(UInt8[0x61, 0x62, 0x63], 1:2)))
+    @test isempty(M.RangeBody(view(UInt8[0x61], 1:0)))
+    app = App()
+    urlpatterns(app, "", path("/x", req -> "x"; method = "GET"))
+    @test isempty(internalrequest(app, Request("GET", "/nope")).body)   # the default 404
+    @test text(Nitro.Response(204)) == ""
+
+    # The readers never consume: `text`, `binary` and `json` read the same body again.
+    req = Request("POST", "/x", ["Content-Type" => "application/json"], """{"a":1}""")
+    @test text(req) == text(req) == """{"a":1}"""
+    b = binary(req); fill!(b, 0x20)
+    @test json(req)["a"] == 1
+    @test length(req.body) == 7
+
+    # A streamed body is refused by name, and left unread.
+    path_ = tempname(); write(path_, "streamed content")
+    urlpatterns(app, "", path("/file", req -> Res.file(req, path_; stream = true); method = "GET"))
+    resp = internalrequest(app, Request("GET", "/file"))
+    @test resp.body isa M.SeekableFileBody
+    for read_whole in (text, binary, json)
+        err = try read_whole(resp); nothing catch e; e end
+        @test err isa ArgumentError
+        @test occursin("streamed response body", err.msg) && occursin("body_read!", err.msg)
+    end
+    buf = Vector{UInt8}(undef, 64)
+    n = Nitro.body_read!(resp.body, buf)
+    @test String(buf[1:n]) == "streamed content"
+    Nitro.body_close!(resp.body)
+    rm(path_)
+end

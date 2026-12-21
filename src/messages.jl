@@ -237,6 +237,12 @@ struct RangeBody <: AbstractBody
     data::RangeBytes
 end
 
+# The two buffered body types answer `isempty`, as a `String` or bytes body does (#1097), so a test
+# can ask it of any buffered `resp.body`. A streamed body does not: its emptiness is not known until
+# it is read, and asking must not read it.
+Base.isempty(::EmptyBody) = true
+Base.isempty(body::RangeBody) = isempty(body.data)
+
 """
     SeekableFileBody{I<:IO}
 
