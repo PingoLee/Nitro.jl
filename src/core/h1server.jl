@@ -546,7 +546,8 @@ end
 HTTP.jl 2.16's `_serve_h1_conn!`, over Nitro's parser and write path:
 
 1. the head deadline, then the head (`parse_request_head!`); a refusal answers its status and
-   closes, a passed deadline answers `408`, a stream that ends inside the head `400`;
+   closes, a passed deadline answers `408`, a stream that ends inside the head `400`, and one that
+   ends before the connection's first byte closes with no response (#1089);
 2. the request (`_h1_request!`): admission, the body, the request on a task of its own;
 3. the deadlines cleared; the connection closes if the request or the response says so, or the
    server is closing, with a lingering close (#1027): the client may have sent more already;
@@ -566,6 +567,12 @@ function _h1_conn_loop(s::H1Server{P}, c::H1Conn)::Nothing where {P}
         end
         _h1_header_deadline!(c, t)
         head = try
+            # A peer that closes before its first byte sent no request, so it gets no 400 (#1089,
+            # HTTP.jl#1576): a TCP health check, an unused preconnect, a port scan. Only a
+            # connection's first head can arrive here with nothing buffered: every later one was
+            # read by the idle wait below, which already ends quietly on a zero-byte read. Under
+            # the head deadline, so a peer that stays silent is still answered 408.
+            c.lo > c.hi && _h1_fill!(c, cap) == 0 && return nothing
             _h1_read_head!(c, opts.limits)
         catch err
             _h1_timed_out(err) || rethrow()
