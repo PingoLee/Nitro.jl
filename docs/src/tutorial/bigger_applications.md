@@ -33,6 +33,25 @@ $ julia --project main.jl
 `main.jl` is the program: it calls `MyApp.main()` and catches a failed start-up, and it is the
 file a JuliaC build compiles (see *The entry point `newapp` writes* below).
 
+### Give your coding assistant Nitro's skills
+
+Nitro ships the instructions an AI coding assistant needs to write code on it, as **skills**:
+`nitro-usage` (routing, handlers, extractors, auth, sessions, workers), `add-route` (a new endpoint
+end to end), `deploy-checklist` (a pre-production audit) and `nitro-upgrade` (moving the app to a
+newer Nitro). Copy them into the app from its directory:
+
+```julia
+julia> using Nitro
+
+julia> Nitro.install_ai_skills()      # or Nitro.install_ai_skills("path/to/myapp")
+```
+
+It writes `.github/skills/<name>/`, which any assistant can read, and a discovery stub per skill in
+`.claude/skills/<name>/SKILL.md`, which is where Claude Code looks (it then offers `/nitro-usage`
+and the others). It deletes nothing and never edits your `AGENTS.md` or `CLAUDE.md`. When neither
+mentions the skills, it prints the line to add. Run it again after each Nitro upgrade, so the
+skills match the version you run. It lists files an older version left behind as `stale`.
+
 ## Recommended project layout
 
 ```

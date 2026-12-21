@@ -138,6 +138,9 @@ const H1_LOOP_DIFFERS = Dict{String,String}(
     "HEAD empty" =>
         "HTTP.jl's writer puts `Content-Length: 0` on a HEAD response whose body is empty; Nitro's `serve` wrote " *
         "no length there before the switch (the GET's own length, here none), and the loop keeps that",
+    "nothing sent" =>
+        "a connection closed before its first byte: the oracle, HTTP.jl 2.16, answers 400; Nitro closes without " *
+        "a response (#1089), as HTTP.jl does from 2.17.0 (JuliaWeb/HTTP.jl#1576)",
 )
 # (Before #1021 step 9 this list also held `expect/100-continue-http10`: HTTP.jl's stream server sent
 # `HTTP/1.0 100 Continue` to an HTTP/1.0 client, which RFC 9110 §10.1.1 forbids. HTTP.jl's
@@ -352,6 +355,21 @@ try
     end
     @testset "a fresh connection that sends nothing is answered 408" begin
         @test h1_statuses(h1_exchange(h1.port, String[]; halfclose = false)) == [408]
+    end
+    # #1089, as HTTP.jl#1576: a connection that ends before its first byte sent no request.
+    @testset "a fresh connection that closes without a byte gets no response" begin
+        @test h1_exchange(h1.port, String[]) == ""
+        @test wait_for(() -> NC._h1_open_connections(h1) == 0)
+    end
+    @testset "a full request, then a half-close, is answered 200" begin
+        reply = h1_exchange(h1.port, ["GET /ok HTTP/1.1\r\n$(H)\r\n"])
+        @test h1_statuses(reply) == [200]
+        @test endswith(reply, "ok")
+    end
+    @testset "a head that started, then a half-close, is still answered 400" begin
+        reply = h1_exchange(h1.port, ["G"])
+        @test h1_statuses(reply) == [400]
+        @test occursin("Connection: close", reply)
     end
     @testset "an idle keep-alive connection is closed at the idle deadline, without a word" begin
         t0 = time()

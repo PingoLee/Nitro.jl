@@ -6,7 +6,7 @@
 # pointer, `CONTRIBUTING.md` is the canonical hub (design lineage, the rules that apply
 # everywhere, the hard-stop index, the area rule table, the architecture map, the
 # verification commands), the area files under `.github/instructions/` own their area,
-# and `.github/skills/` holds the three skills this repository ships. The maintainer's
+# and `.github/skills/` holds the four skills this repository ships. The maintainer's
 # process rules, process skills and subagent are NOT in this repository: they reach a
 # local checkout only as gitignored symlinks and a gitignored `CLAUDE.local.md`, so a
 # fresh clone — and CI — never sees them. The hub stays honest only if every
@@ -90,7 +90,7 @@ const INSTRUCTIONS_DIR  = joinpath(ROOT, ".github", "instructions")
 # maintainer's process skills and ruleset left this repository on purpose and reach a
 # checkout only as gitignored symlinks — one of them reappearing as a tracked file is the
 # regression check E exists to catch.
-const PUBLIC_SKILLS = String["add-route", "deploy-checklist", "nitro-usage"]
+const PUBLIC_SKILLS = String["add-route", "deploy-checklist", "nitro-upgrade", "nitro-usage"]
 const PUBLIC_RULES  = String[
     "concurrency.instructions.md",
     "nitro-config.instructions.md",

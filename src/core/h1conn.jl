@@ -353,8 +353,9 @@ struct _H1Abort
     drain::Bool
 end
 # The stream ended inside a head or a body: HTTP.jl's reader raises a `ParseError` there, which its
-# loop answers 400 before closing, even to a fresh connection that sent nothing at all. An end of
-# stream BETWEEN requests (the idle wait) closes quietly, in both.
+# loop answers 400 before closing. A head that never started is not this: an end of stream before a
+# connection's first byte (`_h1_conn_loop`, #1089, as HTTP.jl 2.17 does) and one BETWEEN requests
+# (the idle wait) both close quietly.
 const _H1_TRUNCATED = _H1Abort(Int16(400), false)
 
 """

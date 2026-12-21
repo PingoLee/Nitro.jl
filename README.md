@@ -7,12 +7,18 @@ The current public routing contract is centered on `path()`, `urlpatterns()`, an
 ## Installation
 
 Nitro is not in Julia's General registry yet
-([#117](https://github.com/PingoLee/Nitro.jl/issues/117)), so `add Nitro` will not find it —
-install it by URL:
+([#1064](https://github.com/PingoLee/Nitro.jl/issues/1064) tracks the registration), so `add Nitro`
+will not find it — install it by URL:
 
 ```julia
 pkg> add https://github.com/PingoLee/Nitro.jl
 ```
+
+That tracks the `main` branch, which carries changes not yet released. For an application, pin a
+release by the commit its tag points at (a tag can be moved, a commit cannot):
+`pkg> add https://github.com/PingoLee/Nitro.jl#<40-character commit SHA>`, with the SHA from
+`git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.9.0^{}'`. Moving to a newer release
+is covered in [Upgrading Nitro](docs/src/upgrading.md).
 
 Nitro holds [Reseau](https://github.com/JuliaServices/Reseau.jl), the socket library its server
 runs on, to one minor series (`Reseau = "~1.7"` in its `Project.toml`): the server uses Reseau
