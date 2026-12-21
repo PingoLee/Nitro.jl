@@ -637,6 +637,33 @@ a re-serve): add `pormg_nitro_pools(keys = ["db"])` to `serve`'s middleware. It 
 `terminate` has stopped accepting and the requests in flight have finished, never during the
 drain. A key that is not loaded is an error when it is built, so build it after `load_many`.
 
+**Warm the first request in the package's precompile workload**, or it pays the compile. Without
+one, a small app's first requests took about 1.5 s; with the three public helpers, about 50 ms on
+the first and under 4 ms on the rest. Build `serve`'s keywords in one function and hand the same
+ones to the workload, since a different middleware tuple is a different server type and the
+first request compiles it again:
+
+```julia
+using PrecompileTools: @compile_workload
+
+server_options() = (; middleware = (ExtractIP(),), access_log = nothing)   # what `main` serves with
+
+@compile_workload begin
+    wapp = App(mod = @__MODULE__)              # never the served `app`: nothing here may serve
+    urlpatterns(wapp, "", Routes.urlpatterns())
+    Nitro.precompile_routes(wapp)                 # every handler and route chain, none called
+    Nitro.precompile_server(wapp; server_options()...)   # the connection loop for that stack
+    Nitro.internalrequest(wapp, Nitro.precompile_request("GET", "/health"))
+end
+```
+
+- `precompile_server` is the one that matters most: a workload that only runs requests through
+  `internalrequest` still leaves about 0.8 s on the first served request, for the server loop.
+- `precompile_routes` compiles a handler without calling it, so it reaches routes that need a
+  database or a worker runtime; a workload installs neither.
+- Each middleware is constructed at precompile time, so it must not connect or read a secret when
+  it is built. The recipe and its rules: *Deployment → Warming your own server shape*.
+
 `current_env()` **reports**; it must never **gate**. Selecting a config file, log verbosity, seed
 data: fine. Deciding whether a cookie gets `Secure`, whether CSRF is enforced, or whether error
 detail is rendered: no — those must fail closed on their own switch, because the environment
