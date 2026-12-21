@@ -200,13 +200,19 @@ The procedure is mechanical, so a coding assistant can run it. Nitro ships it as
 **`nitro-upgrade`**, in its repository at
 [`.github/skills/nitro-upgrade/SKILL.md`](https://github.com/PingoLee/Nitro.jl/blob/main/.github/skills/nitro-upgrade/SKILL.md).
 
-**Install it** by copying that file into your app at the same path,
-`.github/skills/nitro-upgrade/SKILL.md`. For Claude Code, also copy the discovery stub
-[`.claude/skills/nitro-upgrade/SKILL.md`](https://github.com/PingoLee/Nitro.jl/blob/main/.claude/skills/nitro-upgrade/SKILL.md)
-to the same path in your app: Claude Code registers skills only from `.claude/skills/`, and the stub
-points it at the full file. Claude Code then offers `/nitro-upgrade`. Any other assistant reads the
-`.github/skills/` file directly. Copy them again after each upgrade, so the skill matches the
-Nitro you run.
+**Install it** from your app's directory with
+[`Nitro.install_ai_skills`](@ref Nitro.install_ai_skills):
+
+```julia
+julia> using Nitro
+
+julia> Nitro.install_ai_skills()
+```
+
+It copies every skill Nitro ships into `.github/skills/<name>/`, which any assistant reads, and
+writes a discovery stub for each in `.claude/skills/<name>/SKILL.md`, which is where Claude Code
+looks. Claude Code then offers `/nitro-upgrade`. Run it again after each upgrade, so the skill
+matches the Nitro you run.
 
 **Make it trigger on its own** with one line in your app's `AGENTS.md` or `CLAUDE.md`:
 
