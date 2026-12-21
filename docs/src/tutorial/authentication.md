@@ -314,10 +314,23 @@ isnothing(jwt_secret) && error("JWT_SECRET must be set")
 
 validator = jwt_validator(jwt_secret)
 
+# The verified claims are the request's user.
+profile(req::Request) = Res.json(getuser(req))
+
 urlpatterns(app, "",
     path("/profile", profile, method="GET", middleware=[BearerAuth(validator)]),
 )
 ```
+
+To try it, sign a token with the same secret and send it as `Authorization: Bearer <token>`:
+
+```julia
+token = encode_jwt(Dict("sub" => "42", "role" => "admin"), jwt_secret; expires_in = 900)
+```
+
+To require a role as well, put a guard after the authentication middleware:
+`middleware=[BearerAuth(validator), GuardMiddleware(role_required("admin"))]`. A request with no
+valid token is answered `401`, and one whose token lacks the role is answered `403`.
 
 The secret may also be a [`SecretString`](@ref), the form an app config struct holds it in —
 `jwt_validator(config.jwt_secret)`. Either way the validator keeps it as a `SecretString`, so an
