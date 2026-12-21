@@ -569,3 +569,50 @@ end
     Build the target yourself, as above, from values you have already validated (`id` is an
     `Int` here). A handler that passes a client-supplied path to `internalrequest` lets that
     client reach every route guarded only by global middleware, as loopback.
+---
+
+## Testing a handler
+
+A handler is a function of a request, so its unit test calls it with one. Build that request with
+`Nitro.test_request(app, method, target; headers, body, context, user)`: it is the request the
+app's pipeline would hand the handler, carrying the app's context and field cap, without running
+the pipeline. No middleware, guard or session runs, and no route is matched, so a handler that
+takes path parameters is called with them as arguments.
+
+```julia
+# test/runtests.jl
+using Test, Nitro, MyApp
+
+@testset "MathHandlers.multiply" begin
+    req = Nitro.test_request(MyApp.app, "GET", "/api/math/multiply/3/4")
+    resp = MyApp.MathHandlers.multiply(req, 3.0, 4.0)    # path parameters are arguments
+    @test resp.status == 200
+    @test Nitro.json(resp) == 12.0
+end
+
+# `AppConfig` stands for your app's typed config struct, the one `serve(context = …)` takes
+# (see App Configuration).
+@testset "a handler that reads the app's config and the user" begin
+    req = Nitro.test_request(MyApp.app, "POST", "/api/products";
+                             headers = ["Content-Type" => "application/json"],
+                             body = """{"name":"widget","category":"tools"}""",
+                             context = MyApp.AppConfig(env = "test"),  # what getcontext(req, AppConfig) reads
+                             user = Dict("sub" => "user-1"))          # what getuser(req) reads
+    resp = MyApp.ProductHandlers.create_product(req)
+    @test resp.status == 201
+end
+```
+
+`context` replaces the app's context for that one request; leave it out and the handler reads the
+app's own, as a served request would. On a request you built yourself, `setcontext!(req, ctx)`,
+`setuser!(req, user)`, `setsession!(req, session)` and `setip!(req, ip)` set the same pieces one by
+one. `setcontext!` changes that request only: the app and its other requests keep their context.
+
+To test a route as a client reaches it, with its group and route middleware and its guards, run a
+`Request` through `internalrequest(app, req)`, as in [Internal requests](@ref) above,
+and check the response it returns.
+
+!!! note "Replacing a hand-built request scope"
+    A test helper that assigned `req.state.scope = Nitro.Core.Constants.RequestScope(…)` to give a
+    request a context reached into Nitro's internals, which change without an upgrade note. Replace
+    it with `setcontext!(req, ctx)`, or build the request with `Nitro.test_request`.

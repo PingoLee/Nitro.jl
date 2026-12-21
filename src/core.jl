@@ -64,6 +64,7 @@ function getip end
 function setip! end
 function getpeerip end
 function getcontext end
+function setcontext! end
 function route_missed end
 # Not exported: CSRF and the guards read the session through it (docs/design/juliac-trim.md §3),
 # and `core/request.jl` holds the body.
@@ -95,7 +96,7 @@ include("routing.jl");      @reexport using .Routing
 export serve, terminate,
     internalrequest, staticfiles, dynamicfiles, spafiles,
     getparams, getquery, getjson, getform, getfiles, getpost,
-    getsession, setsession!, getuser, getprincipal, getip, setip!, getpeerip, getcontext, payload, route_missed,
+    getsession, setsession!, getuser, getprincipal, getip, setip!, getpeerip, getcontext, setcontext!, payload, route_missed,
     setuser!, getsessionid, keep_session!, getcsrftoken,
     cancel_requested, cancel_reason, cancel_token
 

@@ -24,9 +24,15 @@
 # The closure captures the scope, which holds the `App` by reference, never the `App` by value
 # (#993): the `App` captured by value made the served path pay for the `App`'s size, and #989's two
 # denial-factory fields alone cost every request about 30 ns, with the same compiled code.
+#
+# `_request_scope` is the one place an app's scope is built: here, once per pipeline, and in
+# `test_request`, which gives a request built for a handler's unit test the scope this pipeline
+# would (#1095).
+_request_scope(ctx::App, context_cell::Base.RefValue{Any})::Constants.RequestScope =
+    Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[], context_cell)
+
 function _app_context_seed(ctx::App, context_cell::Base.RefValue{Any} = ctx.app_context)
-    scope = Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[],
-                                   context_cell)
+    scope = _request_scope(ctx, context_cell)
     return function(handler::Function)
         return function(req::Request)
             _state(req).scope = scope
@@ -481,7 +487,7 @@ function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}
     # call's context", test/appcontext_race_tests.jl), and with no override the call reads the
     # app's own cell, as a served request does (#1073: the context lives in the pipeline's
     # scope, not on the request).
-    cell = ismissing(context) ? ctx.app_context : Ref{Any}(Context(context))
+    cell = ismissing(context) ? ctx.app_context : _context_cell(context)
 
     # A request a route chain is still running on (a middleware that calls `internalrequest` with
     # its own `req`) carries that chain's stash, and the call below writes its own over it. Put the
@@ -584,4 +590,56 @@ function precompile_request(method::AbstractString, target::AbstractString;
     # the constructor too, so a caller that reuses its buffer cannot change a request it built.
     return _transport_request(String(method), String(target), Headers(headers), nothing,
                               bytes, nothing, UInt8(1), UInt8(1), false)
+end
+
+"""
+    Nitro.test_request(app, method, target; headers = [], body = nothing,
+                       context = missing, user = nothing) -> Request
+
+Build a request for a handler's **unit test**: the request `app`'s pipeline would hand the handler,
+without running the pipeline (#1095). Call the handler with it directly:
+
+```julia
+req = Nitro.test_request(app, "POST", "/items";
+                         headers = ["Content-Type" => "application/json"],
+                         body = \"\"\"{"name":"widget"}\"\"\",
+                         context = AppConfig(env = "test"),
+                         user = Dict("sub" => "user-1"))
+resp = ItemHandlers.create_item(req)
+```
+
+- The request is built as the transport builds a served one ([`Nitro.precompile_request`](@ref Nitro.Core.precompile_request));
+  `headers` and `body` are copied, so the request shares nothing with the caller.
+- It carries `app`'s scope: its field cap (`serve(max_fields = …)`) and its app context, so
+  [`getcontext`](@ref) reads what a served request of `app` would. `context` replaces the context
+  **for this request only**, through [`setcontext!`](@ref): the app's own context is never written.
+- `user` is set through [`setuser!`](@ref), as an authentication middleware would. Nothing
+  verifies it: a unit test vouches for the caller itself.
+- Its client address ([`getip`](@ref)) is `127.0.0.1`, as for [`internalrequest`](@ref Nitro.internalrequest).
+
+Nothing else runs: no middleware, no guard, no session, no route match, so path parameters are
+not bound ([`getparams`](@ref) returns `nothing`) and a handler that takes its path parameters as arguments
+is called with them. To test a route with its middleware and guards, build the request with
+`Request(...)` and run it through [`internalrequest`](@ref Nitro.internalrequest).
+
+Throws an `ArgumentError` for an empty `method` or `target`, or a `body` that is not a string,
+bytes or `nothing`.
+
+Public, not exported: call it as `Nitro.test_request`.
+"""
+function test_request(app::App, method::AbstractString, target::AbstractString;
+                      headers = Pair{String, String}[], body = nothing, context = missing,
+                      user = nothing)::Request
+    isempty(method) && throw(ArgumentError("test_request: method must not be empty"))
+    isempty(target) && throw(ArgumentError("test_request: target must not be empty"))
+    body isa Union{Nothing, AbstractString, AbstractVector{UInt8}} || throw(ArgumentError(
+        "test_request: body must be a string, bytes or `nothing`; got a $(typeof(body))"))
+    req = precompile_request(method, target; headers, body)
+    # The app's own scope, as its pipeline stores it: the app's context cell is shared here and
+    # only ever read. A per-request `context` gets a cell of its own, through `setcontext!`.
+    _state(req).scope = _request_scope(app, app.app_context)
+    ismissing(context) || setcontext!(req, context)
+    user === nothing || setuser!(req, user)
+    setip!(req, IPv4("127.0.0.1"))
+    return req
 end

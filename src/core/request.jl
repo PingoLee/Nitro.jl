@@ -491,6 +491,35 @@ end
 request_app_context(req::Request) = _state(req).scope.app_context[]
 
 """
+    setcontext!(req::Request, ctx) -> ctx
+
+Gives `req` the app context `ctx`, what [`getcontext`](@ref) returns for it: the same value
+`serve(context = …)` takes, which `getcontext(req, T)` then reads as a `T`. For a handler's unit
+test, beside [`setuser!`](@ref), [`setsession!`](@ref) and [`setip!`](@ref), and for a middleware
+that hands a request on with a context of its own. [`Nitro.test_request`](@ref Nitro.Core.test_request) calls it.
+
+**It changes this request only** (#1095). A request's context lives in its pipeline's scope, which
+every request of that pipeline shares, and holds the app's own context cell. `setcontext!` never
+writes that cell: it gives `req` a scope of its own, with the same app, field cap and shutdown
+signal and a new cell holding `ctx`. Every other request of the app, and the app itself, keep
+reading the app's context.
+
+A pipeline the request enters afterwards stores its own scope: [`internalrequest`](@ref Nitro.internalrequest) and a
+served run read the app's context (or `internalrequest`'s `context = …`), not this one.
+"""
+function setcontext!(req::Request, ctx)
+    st = _state(req)
+    old = st.scope
+    st.scope = Constants.RequestScope(old.app, old.max_fields, old.shutting_down, _context_cell(ctx))
+    return ctx
+end
+
+# A new context cell holding `ctx`, wrapped as `serve(context = …)` wraps it: the one way a cell of
+# a request's own is made, for `setcontext!` and for `internalrequest(context = …)` (#31). Never
+# the app's cell, which only `serve` writes.
+_context_cell(ctx)::Base.RefValue{Any} = Ref{Any}(Context(ctx))
+
+"""
     getcontext(req::Request, ::Type{T}) -> T
 
 Returns the application context payload typed as `T`, so field access is statically

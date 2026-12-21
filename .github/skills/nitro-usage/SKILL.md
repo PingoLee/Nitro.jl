@@ -171,6 +171,24 @@ re-parse on every call, take keyword arguments, and also accept a `Response`. `g
 `getpost` are filtered views of a multipart body — `multipart(req)` returns files and text fields
 together and is not a substitute for either.
 
+**Testing a handler.** A handler's unit test calls the handler with a request built by
+`Nitro.test_request(app, method, target; headers, body, context, user)` (public, not exported):
+the request the app's pipeline would hand the handler, with the app's context and field cap, and
+no middleware, guard, session or route match run, so path parameters are passed as arguments.
+`context` replaces the context for that request only; `setcontext!(req, ctx)` does the same on a
+request you built, beside `setuser!`/`setsession!`/`setip!`. Never assign `req.state.scope`: it
+is internal, and its scope is shared by every request of the pipeline. To test a route with its
+middleware and guards, run a `Request` through `internalrequest(app, req)` instead.
+
+```julia
+req  = Nitro.test_request(app, "POST", "/api/products";
+                          headers = ["Content-Type" => "application/json"],
+                          body = """{"name":"widget"}""",
+                          context = AppConfig(env = "test"), user = Dict("sub" => "user-1"))
+resp = ProductHandlers.create_product(req)
+@test resp.status == 201
+```
+
 ---
 
 ## 4. Responses
@@ -559,7 +577,8 @@ it. Never interpolate a secret into an `error(...)` or `ArgumentError` message t
 the line keeps those messages verbatim.
 
 There is **no `Nitro.config`**. Applications own their typed config structs; inject through the app
-context, never a hidden global. Config must be swappable in tests without mutating framework state.
+context, never a hidden global. Config must be swappable in tests without mutating framework state:
+a handler's unit test passes its own with `Nitro.test_request(app, …; context = cfg)` (§3).
 
 **The environment name, though, is Nitro's.** `current_env()` returns `"dev"`, `"prod"` or
 `"test"`, resolved from `NITRO_ENV`, then `GENIE_ENV`, then `"dev"`, and validated — an
