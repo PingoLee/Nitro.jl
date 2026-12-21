@@ -4,10 +4,11 @@
 human or agent — needs to find their way around the source, the rules that apply to every change,
 and the commands that verify one. User documentation is at
 [pingolee.github.io/Nitro.jl](https://pingolee.github.io/Nitro.jl/); writing an application *on*
-Nitro is covered by the [`nitro-usage`](.github/skills/nitro-usage/SKILL.md) skill, and two
+Nitro is covered by the [`nitro-usage`](.github/skills/nitro-usage/SKILL.md) skill, and three
 smaller workflow skills ship beside it: [`add-route`](.github/skills/add-route/SKILL.md) (a new
-endpoint end-to-end) and [`deploy-checklist`](.github/skills/deploy-checklist/SKILL.md) (a
-pre-production audit). Claude Code finds each one through its tracked discovery stub
+endpoint end-to-end), [`deploy-checklist`](.github/skills/deploy-checklist/SKILL.md) (a
+pre-production audit) and [`nitro-upgrade`](.github/skills/nitro-upgrade/SKILL.md) (moving an app
+to a newer Nitro with `upgrade_guide`). Claude Code finds each one through its tracked discovery stub
 `.claude/skills/<name>/SKILL.md`; every other agent reads `.github/skills/<name>/SKILL.md`
 directly.
 
