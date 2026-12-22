@@ -524,3 +524,377 @@ function multipart_parts(bytes::AbstractVector{UInt8}, boundary::AbstractString,
     end
     return parts
 end
+
+# ── The incremental parser ──────────────────────────────────────────────────────────────────────
+#
+# The same rules as `multipart_parts`, for a body that arrives in chunks (#1026). Nothing calls it
+# yet: its first caller will be the server's body read. `multipart_parts` is its oracle:
+# `test/multipart_parser_tests.jl` holds the two to the same parts, bytes and refusals for every way
+# of cutting a body.
+#
+# What it may have to hold back at the end of a chunk is a delimiter that has only begun: the
+# longest suffix of the bytes so far that is a prefix of `line = "\r\n--boundary"`. Those bytes are
+# known, so the state is their count, `h`, and a held-back piece of content is a range in `line`.
+# `line` starts with its only CR (a boundary holds no CR or LF), so when the next byte does not
+# continue it, no shorter suffix does either, and everything held back is content. A body and a
+# part both start with `h = 2`: a delimiter right there is at the start of a line. Only a header
+# section is buffered, because its readers need it whole.
+
+"What a `MultipartEvent` reports. See `next_event!`."
+@enum MultipartEventKind::UInt8 MP_MORE MP_PART_BEGIN MP_CONTENT MP_PART_END MP_FINISHED
+
+"""
+    MultipartEvent
+
+One step of a `MultipartParser`: its `kind`; `next`, the index in the chunk to continue from; and,
+for `MP_CONTENT`, the piece of content `lo:hi`, a range in the parser's own `line` when `held` is
+set and in the chunk otherwise. `multipart_content` returns the bytes either way.
+"""
+struct MultipartEvent
+    kind::MultipartEventKind
+    held::Bool
+    next::Int
+    lo::Int
+    hi::Int
+end
+MultipartEvent(kind::MultipartEventKind, next::Int) = MultipartEvent(kind, false, next, 1, 0)
+
+"What a named part declares: `MultipartPart` without the content."
+struct MultipartPartHead
+    name::String
+    filename::String
+    has_filename::Bool
+    content_type::String
+end
+
+const _MPS_SCAN = 0x01        # the preamble, a part's content, or a skipped part, up to a delimiter
+const _MPS_PART_END = 0x02    # a delimiter has matched; the part it ends is not reported yet
+const _MPS_AFTER = 0x03       # right after `--boundary`
+const _MPS_DASH = 0x04        # one dash after it
+const _MPS_PAD = 0x05         # transport padding
+const _MPS_CR = 0x06          # the CR that ends the delimiter line
+const _MPS_CLOSE_PAD = 0x07   # after `--boundary--`, padding included: the body may end here
+const _MPS_CLOSE_CR = 0x08
+const _MPS_HEADERS = 0x09     # a part's header section
+const _MPS_HEADERS_END = 0x0a # its blank line has arrived; the next bytes may make it a delimiter's
+const _MPS_FINISHED = 0x0b
+const _MPS_REFUSED = 0x0c
+
+"""
+    MultipartParser(boundary, max_parts)
+
+The state of one `multipart/form-data` body fed in chunks: `next_event!` reads it, `finish!` ends
+it. `max_parts` caps the parts, skipped ones included (`0` for no cap). `part` is the part last
+begun, until the next one begins.
+
+It holds one part's header section at most: `MULTIPART_MAX_PART_HEADER_BYTES` plus the length of a
+delimiter line, whatever the size of the body.
+"""
+mutable struct MultipartParser
+    const delimiter::MultipartDelimiter
+    const line::Vector{UInt8}           # "\r\n--boundary"
+    const max_parts::Int
+    const head::Vector{UInt8}           # the header section being read
+    phase::UInt8
+    q::Int                              # the automaton's row offset, when `h == 0`
+    h::Int                              # bytes held back: `line[1:h]`
+    skip::Int                           # how many of those belong to the header section
+    named::Bool                         # the part being read is reported
+    opened::Int                         # parts begun
+    head_line::Int                      # where the header line being read starts in `head`
+    headers::Int
+    part::MultipartPartHead
+    refusal::Union{Nothing, MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts}
+end
+
+function MultipartParser(boundary::AbstractString, max_parts::Integer)
+    any(b -> b == _MP_CR || b == _MP_LF, codeunits(boundary)) &&
+        throw(ArgumentError("a multipart boundary holds no CR or LF"))
+    delimiter = MultipartDelimiter(boundary)
+    return MultipartParser(delimiter, vcat(UInt8[_MP_CR, _MP_LF], delimiter.pattern), Int(max_parts), UInt8[],
+                           _MPS_SCAN, 0, 2, 0, false, 0, 1, 0, MultipartPartHead("", "", false, ""), nothing)
+end
+
+@noinline function _mps_refuse!(p::MultipartParser, e::Union{MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts})::Union{}
+    p.phase = _MPS_REFUSED
+    p.refusal = e
+    throw(e)
+end
+
+"""
+    next_event!(p, chunk, lo, hi) -> MultipartEvent
+
+Read the body bytes `chunk[lo:hi]`, which follow the ones `p` has read, up to the next event:
+
+- `MP_PART_BEGIN`: a named part begins; `p.part` holds its name, filename and content type;
+- `MP_CONTENT`: a piece of its content, `multipart_content(p, chunk, event)`;
+- `MP_PART_END`: the part has ended;
+- `MP_MORE`: every byte given has been read. Call again with the next chunk, or `finish!`;
+- `MP_FINISHED`: the closing delimiter has been read. The rest of the chunk, and any later one, is
+  the epilogue and is ignored.
+
+Until `MP_MORE` or `MP_FINISHED`, call again with the same chunk and `lo = event.next`. A chunk may
+have any size, zero included. A part with no name, or no headers, is skipped: it has no events.
+
+The content is not copied. A piece is a range in `chunk`, so it is valid as long as the caller
+leaves those bytes alone, or in `p.line`, bytes an earlier chunk ended with, which stay valid as
+long as `p` does.
+
+**Everything reported is provisional until `MP_FINISHED`**: a part is reported before the bytes
+after it have been read, and those may still make the body malformed. A caller that is refused must
+discard what it received.
+
+Throws what `multipart_parts` throws, for the same bodies: `MultipartMalformed`,
+`MultipartHeaderTooLarge` or `MultipartTooManyParts`, the last as soon as a part over the cap
+begins. A body with two defects may be refused here for the one that comes first in the body, and
+there for the other. After a refusal every call throws the same exception.
+"""
+function next_event!(p::MultipartParser, chunk::AbstractVector{UInt8}, lo::Int, hi::Int)::MultipartEvent
+    Base.require_one_based_indexing(chunk)
+    (1 <= lo && hi <= length(chunk)) || throw(BoundsError(chunk, lo:hi))
+    k = lo
+    while true
+        phase = p.phase
+        if phase == _MPS_REFUSED
+            _mps_rethrow(p)
+        elseif phase == _MPS_FINISHED
+            return MultipartEvent(MP_FINISHED, max(k, hi + 1))
+        elseif phase == _MPS_PART_END
+            p.phase = _MPS_AFTER
+            if p.named
+                p.named = false
+                return MultipartEvent(MP_PART_END, k)
+            end
+        elseif k > hi
+            return MultipartEvent(MP_MORE, k)
+        elseif phase == _MPS_SCAN
+            event = _mps_scan!(p, chunk, k, hi)
+            event.kind == MP_CONTENT && return event
+            k = event.next
+        elseif phase == _MPS_HEADERS
+            k = _mps_headers!(p, chunk, k, hi)
+        elseif phase == _MPS_HEADERS_END
+            k = _mps_headers_end!(p, chunk, k, hi)
+            p.phase == _MPS_SCAN && p.named && return MultipartEvent(MP_PART_BEGIN, k)
+        else
+            k = _mps_delimiter_line!(p, chunk, k, hi)
+        end
+    end
+end
+
+"""
+    finish!(p) -> MultipartEvent
+
+The body has ended. Returns `MP_FINISHED` when it is complete, which only this call can tell for a
+closing delimiter with no CRLF after it, and throws `MultipartMalformed` otherwise. Call it after
+`MP_MORE`.
+"""
+function finish!(p::MultipartParser)::MultipartEvent
+    phase = p.phase
+    phase == _MPS_REFUSED && _mps_rethrow(p)
+    if phase == _MPS_CLOSE_PAD || phase == _MPS_FINISHED
+        p.phase = _MPS_FINISHED
+        return MultipartEvent(MP_FINISHED, 1)
+    end
+    scanning = phase == _MPS_SCAN || phase == _MPS_HEADERS || phase == _MPS_HEADERS_END
+    _mps_refuse!(p, MultipartMalformed(!scanning ? "a boundary delimiter is not followed by CRLF" :
+                                       p.opened == 0 ? "it has no boundary delimiter" :
+                                                       "its closing boundary delimiter is missing"))
+end
+
+"The bytes of an `MP_CONTENT` event, as a view: `chunk` is the one its `next_event!` was given."
+multipart_content(p::MultipartParser, chunk::AbstractVector{UInt8}, event::MultipartEvent) =
+    event.held ? view(p.line, event.lo:event.hi) : view(chunk, event.lo:event.hi)
+
+@noinline function _mps_rethrow(p::MultipartParser)::Union{}
+    e = p.refusal
+    e === nothing && error("unreachable: refused with no refusal")
+    throw(e)
+end
+
+# How many of the last bytes of `bytes[first:last]` are a prefix of "\r\n--boundary", when the
+# automaton has matched `matched` bytes of `--boundary` at `last`.
+@inline function _mps_held(bytes::AbstractVector{UInt8}, first::Int, last::Int, matched::Int)::Int
+    if matched > 0
+        s = last - matched + 1
+        return s - 2 >= first && bytes[s-2] == _MP_CR && bytes[s-1] == _MP_LF ? matched + 2 : 0
+    end
+    bytes[last] == _MP_CR && return 1
+    return last > first && bytes[last] == _MP_LF && bytes[last-1] == _MP_CR ? 2 : 0
+end
+
+# `chunk[lo:hi]` up to the next delimiter: an `MP_CONTENT` event, or `MP_MORE` when there is none to
+# report before `next`. The loop is `_mp_find_delimiter`'s, resumed from `p.q`.
+function _mps_scan!(p::MultipartParser, chunk::AbstractVector{UInt8}, lo::Int, hi::Int)::MultipartEvent
+    line = p.line
+    k = lo
+    while p.h > 0
+        k > hi && return MultipartEvent(MP_MORE, k)
+        h = p.h
+        if chunk[k] == line[h+1]
+            k += 1
+            p.h = h + 1
+            if h + 1 == length(line)
+                p.h = 0
+                p.skip = 0
+                p.phase = _MPS_PART_END
+                return MultipartEvent(MP_MORE, k)
+            end
+        else
+            from = p.skip + 1
+            p.q = max(0, h - 2) * p.delimiter.width
+            p.h = 0
+            p.skip = 0
+            p.named && from <= h && return MultipartEvent(MP_CONTENT, true, k, from, h)
+        end
+    end
+    k > hi && return MultipartEvent(MP_MORE, k)
+
+    first = k
+    class = p.delimiter.class
+    next = p.delimiter.next
+    width = p.delimiter.width
+    first_byte = p.delimiter.pattern[1]
+    m = length(p.delimiter.pattern)
+    matched = m * width
+    q = p.q
+    idle = 0
+    while k <= hi
+        window_end = min(hi, k + _MP_SCAN_WINDOW)
+        while k <= window_end
+            q = Int(@inbounds next[q + class[chunk[k] + 1] + 1])
+            idle = ifelse(q == 0, idle + 1, 0)
+            if idle >= 2
+                idle = 0
+                j = k < window_end ? _mp_next_byte(chunk, first_byte, k + 1, window_end) : 0
+                k = j == 0 ? window_end + 1 : j
+                continue
+            end
+            if q == matched
+                # A match whose CRLF is not in `first:k` is mid-line: had an earlier chunk ended with
+                # that CRLF, it would have been held back, and matched in the loop above.
+                s = k - m + 1
+                (s - 2 >= first && chunk[s-2] == _MP_CR && chunk[s-1] == _MP_LF) ||
+                    _mps_refuse!(p, MultipartMalformed("a boundary delimiter is not at the start of a line"))
+                p.q = 0
+                p.phase = _MPS_PART_END
+                return _mps_piece(p, first, s - 3, k + 1)
+            end
+            k += 1
+        end
+        GC.safepoint()
+    end
+    p.q = q
+    p.h = _mps_held(chunk, first, hi, q ÷ width)
+    return _mps_piece(p, first, hi - p.h, hi + 1)
+end
+
+@inline _mps_piece(p::MultipartParser, first::Int, last::Int, next::Int)::MultipartEvent =
+    p.named && first <= last ? MultipartEvent(MP_CONTENT, false, next, first, last) : MultipartEvent(MP_MORE, next)
+
+# The rest of a delimiter line, after `--boundary`: `_mp_delimiter_line`'s checks, a byte at a time.
+# Padding has no limit, so none of it is kept. Returns the index after the last byte read.
+function _mps_delimiter_line!(p::MultipartParser, chunk::AbstractVector{UInt8}, lo::Int, hi::Int)::Int
+    phase = p.phase
+    k = lo
+    while k <= hi
+        b = chunk[k]
+        k += 1
+        if (phase == _MPS_AFTER || phase == _MPS_PAD) && _mp_is_blank(b)
+            phase = _MPS_PAD
+        elseif (phase == _MPS_AFTER || phase == _MPS_PAD) && b == _MP_CR
+            phase = _MPS_CR
+        elseif phase == _MPS_AFTER && b == _MP_DASH
+            phase = _MPS_DASH
+        elseif phase == _MPS_DASH && b == _MP_DASH
+            phase = _MPS_CLOSE_PAD
+        elseif phase == _MPS_CLOSE_PAD && _mp_is_blank(b)
+        elseif phase == _MPS_CLOSE_PAD && b == _MP_CR
+            phase = _MPS_CLOSE_CR
+        elseif phase == _MPS_CR && b == _MP_LF
+            p.opened += 1
+            p.max_parts > 0 && p.opened > p.max_parts && _mps_refuse!(p, MultipartTooManyParts(p.max_parts))
+            empty!(p.head)
+            p.head_line = 1
+            p.headers = 0
+            p.q = 0
+            p.phase = _MPS_HEADERS
+            return k
+        elseif phase == _MPS_CLOSE_CR && b == _MP_LF
+            p.phase = _MPS_FINISHED
+            return k
+        else
+            _mps_refuse!(p, MultipartMalformed("a boundary delimiter is not followed by CRLF"))
+        end
+        (k & (_MP_SCAN_WINDOW - 1)) == 0 && GC.safepoint()
+    end
+    p.phase = phase
+    return k
+end
+
+# A part's header section, up to the blank line that ends it, with the caps applied as its bytes
+# arrive. The bytes are buffered in `p.head`. Returns the index after the last byte read.
+function _mps_headers!(p::MultipartParser, chunk::AbstractVector{UInt8}, lo::Int, hi::Int)::Int
+    head = p.head
+    class = p.delimiter.class
+    next = p.delimiter.next
+    width = p.delimiter.width
+    m = length(p.delimiter.pattern)
+    cap = MULTIPART_MAX_PART_HEADER_BYTES
+    k = lo
+    while k <= hi
+        b = chunk[k]
+        k += 1
+        push!(head, b)
+        n = length(head)
+        p.q = Int(@inbounds next[p.q + class[b + 1] + 1])
+        if p.q == m * width
+            s = n - m + 1
+            (s == 1 || (s >= 3 && head[s-2] == _MP_CR && head[s-1] == _MP_LF)) ||
+                _mps_refuse!(p, MultipartMalformed("a boundary delimiter is not at the start of a line"))
+            _mps_refuse!(p, MultipartMalformed("a part has no blank line ending its headers"))
+        end
+        if b == _MP_LF && n >= 2 && head[n-1] == _MP_CR
+            if n - 1 > p.head_line
+                # `_mp_header_count`'s rule, a line at a time: a folded line is not a header.
+                (p.head_line == 1 || !_mp_is_blank(head[p.head_line])) && (p.headers += 1)
+                p.headers > MULTIPART_MAX_PART_HEADERS &&
+                    _mps_refuse!(p, MultipartHeaderTooLarge("a part has more than $MULTIPART_MAX_PART_HEADERS headers"))
+            elseif n <= cap
+                p.h = 2
+                p.phase = _MPS_HEADERS_END
+                return k
+            end
+            p.head_line = n + 1
+        end
+        # Past the cap, the last bytes may still be the CRLF and `--boundary` that end the part.
+        n > cap && n - _mps_held(head, 1, n, p.q ÷ width) > cap &&
+            _mps_refuse!(p, MultipartHeaderTooLarge("a part's header section is over $cap bytes"))
+    end
+    return k
+end
+
+# After the blank line. Its CRLF may be the one before a delimiter, and then the part has no blank
+# line, so the part begins only at the first byte that rules that out, which is left unread.
+function _mps_headers_end!(p::MultipartParser, chunk::AbstractVector{UInt8}, lo::Int, hi::Int)::Int
+    k = lo
+    while k <= hi
+        if chunk[k] != p.line[p.h+1]
+            declared = _mp_part_headers(p.head, 1, length(p.head))
+            if declared === nothing
+                p.named = false
+            else
+                name, filename, content_type = declared
+                p.named = true
+                p.part = MultipartPartHead(name, something(filename, ""), filename !== nothing, content_type)
+            end
+            p.skip = 2
+            p.phase = _MPS_SCAN
+            return k
+        end
+        k += 1
+        p.h += 1
+        p.h == length(p.line) && _mps_refuse!(p, MultipartMalformed("a part has no blank line ending its headers"))
+    end
+    return k
+end
