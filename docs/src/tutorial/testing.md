@@ -90,7 +90,8 @@ end
 
 `internalrequest(app, req)` runs the request as the server would after reading it: the route is
 matched, extractors bind, and the route's and its group's middleware and guards run. The limits of the
-read itself do not apply: a body over `max_body_bytes`, the server's or a route's, is not refused here. Build the request
+read itself do not apply: a body over `max_body_bytes`, the server's or a route's, is not refused here,
+and a [`stream_body`](@ref stream-body) route gets the body it was built with, in memory: no file goes to disk. Build the request
 with `Request(method, target, headers, body)`:
 
 ```julia

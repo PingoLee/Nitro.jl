@@ -20,6 +20,8 @@ using .Util: HTTP1Head, HTTP1HeadScanner, HTTP1Refused, HTTP1Limits, HTTP1Chunke
     HTTP1_FRAMING_NONE, HTTP1_FRAMING_LENGTH, HTTP1_FRAMING_CHUNKED, parse_request_head!, decode_chunked!,
     chunked_done
 
+using .Util.BodyParsers: SpoolDir
+
 const _H1_TCP = Reseau.TCP
 
 # HTTP.jl `_ConnReader`'s buffer. It grows only with the bytes a head occupies, up to the parser's
@@ -70,8 +72,8 @@ end
     H1RouteCaps(on, router, prefix)
 
 What the loop needs to find a request's route before its body is read (#1026): the app's route tree,
-and `serve`'s normalized `prefix` (`""` for none). `on` says whether any route had a cap as the
-server started (`_route_caps`); when it is `false`, nothing is ever looked up. A field and not a
+and `serve`'s normalized `prefix` (`""` for none). `on` says whether any route had a cap, or
+`stream_body`, as the server started (`_route_caps`); when it is `false`, nothing is ever looked up. A field and not a
 `Nullable`, because a `Union` passed on as a keyword is a dynamic call in a `--trim` build.
 """
 struct H1RouteCaps
@@ -88,7 +90,8 @@ _route_caps(router::Types.NitroRouter, prefix::Nullable{String})::H1RouteCaps =
 """
     H1Options(timeouts, limits, max_body_bytes, rejection_headers,
               max_concurrent_requests = 0, max_upgraded_connections = 0, handler_timeout_ns = 0,
-              shutting_down = NEVER_SHUTTING_DOWN, keepalive = (15, 15, 9), route_caps = _NO_ROUTE_CAPS)
+              shutting_down = NEVER_SHUTTING_DOWN, keepalive = (15, 15, 9), route_caps = _NO_ROUTE_CAPS,
+              spool_dir = SpoolDir())
 
 What one `_listen_h1` server applies to every connection: the timeouts, the parser's limits, the
 body cap (`0` = none, as `serve(max_body_bytes = nothing)`), and the headers a refusal written
@@ -104,7 +107,7 @@ Go's 15 s / 15 s / 9 (`Constants.H1_KEEPALIVE_*`). `serve` always passes those; 
 to force `set_keepalive!` to fail (`_h1_keepalive!`).
 
 `route_caps` is where a request's route is looked up for its own body cap (#1026), off when no route
-had one as the server started.
+had one as the server started. `spool_dir` is where a streamed body's files go (#1026).
 """
 struct H1Options
     timeouts::H1Timeouts
@@ -117,6 +120,7 @@ struct H1Options
     shutting_down::Constants.ShutdownSignal
     keepalive::NTuple{3,Int}
     route_caps::H1RouteCaps
+    spool_dir::SpoolDir
 end
 
 const _H1_KEEPALIVE = (Constants.H1_KEEPALIVE_IDLE_S, Constants.H1_KEEPALIVE_INTERVAL_S,
@@ -127,7 +131,7 @@ H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
           max_upgraded_connections::Int64, handler_timeout_ns::Int64,
           shutting_down::Constants.ShutdownSignal) =
     H1Options(timeouts, limits, max_body_bytes, rejection_headers, max_concurrent_requests,
-              max_upgraded_connections, handler_timeout_ns, shutting_down, _H1_KEEPALIVE, _NO_ROUTE_CAPS)
+              max_upgraded_connections, handler_timeout_ns, shutting_down, _H1_KEEPALIVE, _NO_ROUTE_CAPS, SpoolDir())
 
 H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
           rejection_headers::Vector{Pair{String,String}}) =
@@ -184,6 +188,8 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
   out (`read_header_timeout`, `idle_timeout`), `0` for none (#1068). The connection's task writes it;
   the server's sweeper (`H1SweepTask`) reads it once a second and closes the connection past it
   (*Deadlines* below).
+- `stream` is the current request's body when its handler reads it (#1026), else `nothing`. The
+  connection's task writes it around the request, and the request's task and a forced close read it.
 """
 mutable struct H1Conn <: Types.AbstractH1Conn
     const tcp::Reseau.TCP.Conn
@@ -208,6 +214,7 @@ mutable struct H1Conn <: Types.AbstractH1Conn
     # AArch64, so the request path pays nothing for it. Nothing is ordered through this field: the
     # sweeper claims a connection by its `state` (`_h1_sweep!`).
     @atomic deadline_ns::Int64
+    @atomic stream::Union{Nothing, Types.StreamedBody}
 end
 
 # What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
@@ -220,7 +227,7 @@ function H1Conn(tcp::Reseau.TCP.Conn)
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
                   HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, Messages._LINGER_NONE, 0,
-                  _H1_NO_WS_HEAD, false, Int64(0))
+                  _H1_NO_WS_HEAD, false, Int64(0), nothing)
 end
 
 # ── Deadlines (#1068) ───────────────────────────────────────────────────────────────────────────
@@ -408,39 +415,46 @@ end
 # an HTTP/1.0 client asking for one does not get it (RFC 9110 §10.1.1); HTTP.jl sends it anyway.
 const _H1_CONTINUE = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
 
-# The body cap of the request `head` starts: its route's own, else the server's (#1026). A request with
-# no body, and an app with no route cap, take the server's without a lookup.
-@inline function _h1_body_limit(head::HTTP1Head, opts::H1Options)::Int64
+# The body cap of the request `head` starts, its route's own or the server's, and whether its handler
+# reads the body (#1026). A request with no body, and an app with no such route, take the server's
+# without a lookup.
+@inline function _h1_body_rule(head::HTTP1Head, opts::H1Options)::Tuple{Int64, Bool}
     caps = opts.route_caps
-    (!caps.on || head.framing == HTTP1_FRAMING_NONE) && return opts.max_body_bytes
-    return _h1_route_limit(caps, head, opts.max_body_bytes)
+    (!caps.on || head.framing == HTTP1_FRAMING_NONE) && return opts.max_body_bytes, false
+    return _h1_route_rule(caps, head, opts.max_body_bytes)
+end
+
+# A target the pipeline refuses, or that matches no route, gets the server's cap.
+function _h1_route_rule(caps::H1RouteCaps, head::HTTP1Head, server_limit::Int64)::Tuple{Int64, Bool}
+    leaf = _h1_route_leaf(caps.router, caps.prefix, head.method, head.target)
+    leaf === nothing && return server_limit, false
+    return leaf.body_cap == Types.NO_BODY_CAP ? server_limit : leaf.body_cap, leaf.stream_body
 end
 
 # The route the pipeline will match: the target in the form `OriginFormMiddleware` gives it, less the
 # prefix `PrefixStripMiddleware` removes, looked up as `RouterHOF._gethandler` does. Skipping the
-# first step would give `/%75pload` the server's cap and `/upload` the route's. A target the pipeline
-# refuses, or that matches no route, gets the server's cap.
-function _h1_route_limit(caps::H1RouteCaps, head::HTTP1Head, server_limit::Int64)::Int64
+# first step would give `/%75pload` the server's cap and `/upload` the route's.
+function _h1_route_leaf(router::Types.NitroRouter, prefix::String, method::String,
+                        raw_target::String)::Union{Nothing, Types.RouteLeaf}
     target = try
-        _origin_form(head.target)
+        _origin_form(raw_target)
     catch err
         err isa InterruptException && rethrow()
-        return server_limit          # a malformed escape: the pipeline answers it 400
+        return nothing               # a malformed escape: the pipeline answers it 400
     end
-    target === nothing && return server_limit
-    n = ncodeunits(caps.prefix)
+    target === nothing && return nothing
+    n = ncodeunits(prefix)
     if n > 0
-        target = _strip_prefix(target, caps.prefix, n)
-        target === nothing && return server_limit
+        target = _strip_prefix(target, prefix, n)
+        target === nothing && return nothing
     end
-    leaf = RouterHOF._lookup_leaf(caps.router, head.method, target)
-    return leaf === nothing || leaf.body_cap == Types.NO_BODY_CAP ? server_limit : leaf.body_cap
+    return RouterHOF._lookup_leaf(router, method, target)
 end
 
 """
     _h1_read_body!(c, head, opts, limit = opts.max_body_bytes) -> Vector{UInt8} | _H1Abort
 
-Read the request's body whole, under `limit` (`_h1_body_limit`; `0` for no cap), as the HTTP.jl-era `stream_handler`'s
+Read the request's body whole, under `limit` (`_h1_body_rule`; `0` for no cap), as the HTTP.jl-era `stream_handler`'s
 `_http_stream_request` did:
 
 - a `Content-Length` over the cap is refused before any read (`413`, and no `100 Continue`, so a

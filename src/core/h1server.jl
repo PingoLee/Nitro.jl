@@ -283,7 +283,7 @@ end
 """
     _listen_h1(pipeline, host, port; timeouts, limits, max_body_bytes, rejection_headers,
                max_concurrent_requests, max_upgraded_connections, handler_timeout_ns,
-               shutting_down, reuseaddr, backlog, route_caps) -> H1Server
+               shutting_down, reuseaddr, backlog, route_caps, spool_dir) -> H1Server
 
 Bind `host:port` (`0` for an ephemeral port) and serve `pipeline` on it. Internal; `serve` is the
 form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl). The keywords and their defaults are `serve`'s: `H1Timeouts()`, the parser's
@@ -291,7 +291,8 @@ form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl
 no WebSocket budget, no handler deadline (`0` each), a shutdown signal that never fires,
 `reuseaddr` off on Windows, HTTP.jl's backlog of 128. `keepalive`, internal and not a `serve`
 keyword, is the TCP keepalive set on each accepted connection (`H1Options`), Go's by default.
-`route_caps` finds a route's own body cap (`_route_caps`, #1026), off by default.
+`route_caps` finds a route's own body cap (`_route_caps`, #1026), off by default, and `spool_dir` is
+where a streamed body's files go.
 """
 function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     timeouts::H1Timeouts = H1Timeouts(), limits::HTTP1Limits = HTTP1Limits(),
@@ -302,14 +303,15 @@ function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     shutting_down::Constants.ShutdownSignal = Constants.NEVER_SHUTTING_DOWN,
                     reuseaddr::Bool = !Sys.iswindows(), backlog::Integer = 128,
                     keepalive::NTuple{3,Int} = _H1_KEEPALIVE,
-                    route_caps::H1RouteCaps = _NO_ROUTE_CAPS) where {P}
+                    route_caps::H1RouteCaps = _NO_ROUTE_CAPS,
+                    spool_dir::SpoolDir = SpoolDir()) where {P}
     max_body_bytes >= 0 || throw(ArgumentError("max_body_bytes must be >= 0 (0 = no cap)"))
     (max_concurrent_requests >= 0 && max_upgraded_connections >= 0 && handler_timeout_ns >= 0) ||
         throw(ArgumentError("max_concurrent_requests, max_upgraded_connections and " *
                             "handler_timeout_ns must be >= 0 (0 = off)"))
     opts = H1Options(timeouts, limits, Int64(max_body_bytes), rejection_headers,
                      Int64(max_concurrent_requests), Int64(max_upgraded_connections),
-                     Int64(handler_timeout_ns), shutting_down, keepalive, route_caps)
+                     Int64(handler_timeout_ns), shutting_down, keepalive, route_caps, spool_dir)
     return _h1_start(pipeline, String(host), Int(port), opts, reuseaddr, Int(backlog))
 end
 
@@ -410,6 +412,7 @@ function AppContext._graceful_close(s::H1Server)::Nothing
         sleep(poll_s)
         poll_s < 0.5 && (poll_s = min(poll_s * 2, 0.5))
     end
+    _close_spool_dir!(s.opts.spool_dir)
     return nothing
 end
 
@@ -428,10 +431,14 @@ function AppContext._force_close(s::H1Server)::Nothing
             catch err
                 err isa InterruptException && rethrow()
             end
+            stream = @atomic c.stream
+            stream === nothing || _stream_abandon!(stream)
         end
     finally
         unlock(s.lock)
     end
+    # Also what a handler that runs on still holds: nothing of a stopped server stays on disk (#1026).
+    _close_spool_dir!(s.opts.spool_dir)
     wait(s)
     return nothing
 end
@@ -637,8 +644,9 @@ One accepted head, as the HTTP.jl-era `stream_handler` served it:
    bounds the bodies held at once; over the cap the request is answered `503` and the connection
    closes;
 3. the body deadline, then the body, whole, under its route's `max_body_bytes` or the server's
-   (`_h1_body_limit`, #1026; `413`, the slot given back
-   first, #894), chunked included, with `100 Continue` when asked for;
+   (`_h1_body_rule`, #1026; `413`, the slot given back
+   first, #894), chunked included, with `100 Continue` when asked for. On a `stream_body` route only
+   the declared length is checked: the handler reads the body (src/core/streambody.jl);
 4. the request (`_transport_request`, with the peer IP and the socket for the disconnect probe),
    its admission under `max_upgraded_connections` (the state's `admission`, #376) and its eager token
    under `handler_timeout`, then the request on a task of its own, which runs the pipeline and
@@ -662,14 +670,16 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         @atomic (adm::_Admission).held = true
     end
     try
-        _h1_body_deadline!(c, opts.timeouts)
-        limit = _h1_body_limit(head, opts)
+        limit, streams = _h1_body_rule(head, opts)
+        stream = streams ? _h1_streamed_body(c, head, opts, limit) : nothing
+        # A streamed body's clock starts at its first read (`_stream_begin!`).
+        stream === nothing && _h1_body_deadline!(c, opts.timeouts)
         # Every refusal below gives the slot back BEFORE it writes: the answer and the lingering close
         # after it (up to `Constants.H1_LINGER_NS`, #1027) hold no body, and under HTTP.jl's server (before #1021 step 9) the slot
         # is already free when HTTP.jl writes its 400 or 408 (the HTTP.jl-era `stream_handler`'s `finally` runs
         # first), as it is before a 413's swallow (#894).
         body = try
-            _h1_read_body!(c, head, opts, limit)
+            stream === nothing ? _h1_read_body!(c, head, opts, limit) : Types.EMPTY_BODY
         catch err
             _h1_timed_out(err) || rethrow()
             adm === nothing || _release_request_slot!(adm)
@@ -685,10 +695,16 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
             end
             return false
         end
-        trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : nothing
-        req = _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
-                                 head.major, head.minor, head.close)
+        req = if stream === nothing
+            trailers = head.framing == HTTP1_FRAMING_CHUNKED ? _h1_take_trailers!(c) : nothing
+            _transport_request(head.method, head.target, head.headers, trailers, body, head.host,
+                               head.major, head.minor, head.close)
+        else
+            _streamed_request(head.method, head.target, head.headers, head.host, head.major, head.minor,
+                              head.close)
+        end
         st = _state(req)
+        stream === nothing || (st.stream = stream)
         st.ip = c.ip
         # The socket for a cancellation token's disconnect probe, the request's end (`_cancel_state`,
         # `_ended`), and the connection for a WebSocket upgrade: one field, written once.
@@ -697,17 +713,36 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         # Only the WebSocket branch reads it, and only a WebSocket budget gives it work (#376).
         if opts.max_upgraded_connections > 0
             a = adm::_Admission
-            a.body_buffered = !isempty(req.body)
+            a.body_buffered = Types._holds_body(req)
             st.admission = a
         end
         deadline = opts.handler_timeout_ns > 0 ?
             _arm_deadline!(req, peer, opts.shutting_down, started_ns + UInt64(opts.handler_timeout_ns)) :
             nothing
         c.requests += 1
-        return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline, peer))
+        stream === nothing &&
+            return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline, peer))
+        @atomic c.stream = stream
+        try
+            return _h1_run_request!(s, c, req, _H1Request(head), _H1Lifecycle(adm, deadline, peer))
+        finally
+            @atomic c.stream = nothing
+        end
     finally
         adm === nothing || _release_request_slot!(adm)
     end
+end
+
+# The body of a request to a `stream_body` route, left on the connection for its handler (#1026), or
+# `nothing` for the ordinary read: no body bytes are coming, or the declared length is over the cap,
+# which that read refuses.
+function _h1_streamed_body(c::H1Conn, head::HTTP1Head, opts::H1Options,
+                           limit::Int64)::Nullable{Types.StreamedBody}
+    declared = head.content_length
+    chunked = head.framing == HTTP1_FRAMING_CHUNKED
+    chunked || (declared > 0 && !(limit > 0 && declared > limit)) || return nothing
+    return Types.StreamedBody(c, opts.spool_dir, opts.limits, chunked, chunked ? zero(Int64) : declared,
+                              limit, opts.timeouts.read_ns, head.expect_continue)
 end
 
 # The request on a task of its own (`:default`), as HTTP.jl-era `parallel_stream_handler` runs it, and the
@@ -737,6 +772,7 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
                     life::_H1Lifecycle)::Bool where {P, Q}
     adm = life.adm
     deadline = life.deadline
+    stream = @atomic c.stream       # a body the handler reads (#1026)
     # A request that asks to upgrade keeps a copy of its head, made before any middleware runs: what
     # the handshake is checked against (`_ws_head_request`). On this task, not the connection's, and
     # only for such a request, so every other request pays one header scan.
@@ -747,11 +783,15 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         catch err
             err isa InterruptException && rethrow()
             # A WebSocket's close is not logged, as under HTTP.jl's server (before #1021 step 9) (`_report_escaped!`).
-            err isa WebSockets.WebSocketError || _h1_report_escaped(err)
+            # A streamed body's failure is the client's (#1026), and reaches here with
+            # `catch_errors = false`: its own status, and no record a client could write at will.
+            of_client = err isa Errors.BodyReadError
+            err isa WebSockets.WebSocketError || of_client || _h1_report_escaped(err)
             # The slot first, as under HTTP.jl's server (before #1021 step 9), where it is free before HTTP.jl writes the 500.
             adm === nothing || _release_request_slot!(adm)
+            stream === nothing || _stream_seal!(stream)
             # A connection a WebSocket took gets nothing more written on it.
-            c.upgraded || _h1_write_error!(c, 500)
+            c.upgraded || _h1_write_error!(c, of_client ? Errors.body_read_status(err) : 500)
             return false
         end
         # The handler is done (#661): no `:timeout` after this point.
@@ -759,10 +799,13 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         # A WebSocket took the connection (#1021 step 5): its handshake, and its session, were the
         # response. Nothing more is written, and the connection closes.
         c.upgraded && return false
+        # What the handler did not read is not the next request: the response ends the connection.
+        stream === nothing || _stream_seal!(stream) || (rq = _H1Request(rq.is_head, rq.http10, rq.close, true))
         return try
             if !(result isa Response)
                 _h1_send!(nothing, c, rq, opts)
-            elseif adm === nothing
+            elseif adm === nothing || (stream !== nothing && _stream_owns_files(stream))
+                # Not early (`_h1_send_admitted!`) while files are on disk: the slot is what bounds them.
                 _h1_send!(result, c, rq, opts)
             else
                 _h1_send_admitted!(result, c, rq, opts, adm)
@@ -779,6 +822,11 @@ function _h1_handle(pipeline::P, c::H1Conn, req::Q, rq::_H1Request, opts::H1Opti
         # A pipeline that threw skipped `_deadline_returned!`; disarm here too, so a token a task
         # still holds never reads `:timeout` afterwards. Idempotent, and only with a deadline.
         deadline === nothing || _disarm_deadline!(deadline)
+        # After the write, since the response may have been read from one of them.
+        if stream !== nothing
+            _stream_seal!(stream)
+            _stream_release!(stream)
+        end
         # A `cancel_token(req)` a task still holds reads `:completed` from now on, on every path,
         # as an `internalrequest`'s does (#662): this request has no `HTTP.Stream` whose
         # `write_closed` would say so, and its peer's `ended` does instead (`_ended`).
@@ -894,7 +942,7 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(_h1_conn_loop, (H1Server{P}, H1Conn))
     ok &= precompile(_h1_start, (P, String, Int, H1Options, Bool, Int))
     ok &= precompile(_h1_request!, (H1Server{P}, H1Conn, HTTP1Head))
-    ok &= precompile(_h1_route_limit, (H1RouteCaps, HTTP1Head, Int64))
+    ok &= precompile(_h1_route_rule, (H1RouteCaps, HTTP1Head, Int64))
     ok &= precompile(_h1_run_request!, (H1Server{P}, H1Conn, Request, _H1Request, _H1Lifecycle))
     ok &= precompile(Tuple{H1RequestTask{P, Request}})
     ok &= precompile(_h1_handle, (P, H1Conn, Request, _H1Request, H1Options, _H1Lifecycle))

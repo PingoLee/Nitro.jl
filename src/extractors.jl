@@ -15,7 +15,8 @@ using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded,
 using ..Util: TypeMemo, memoized, reset!
 using ..Reflection: struct_builder, extract_struct_info, kw_construct, kw_constructible
 using ..Util: _check_denial_factory, _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
-using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, is_unrecoverable
+using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
+    SpoolFault, is_unrecoverable
 # The Core stubs `getjson`/`getform`/`getprincipal` bind to (their bodies are in core/request.jl,
 # included later).
 using ...Core: getjson, getform, getprincipal
@@ -432,7 +433,8 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         #
         # A further wrap site must copy this line too.
         is_unrecoverable(e) && rethrow()
-        if e isa ValidationError || e isa UnsupportedMediaTypeError
+        # A streamed body that broke off, or a spool directory that is full, has a status of its own (#1026).
+        if e isa ValidationError || e isa UnsupportedMediaTypeError || e isa BodyReadError || e isa SpoolFault
             throw(e)
         end
         # If the function fails, we throw a ValidationError with the parameter name and type.

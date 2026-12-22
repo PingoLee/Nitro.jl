@@ -162,11 +162,18 @@ is explicit introspection, not accidental disclosure.)
 - `max_body_bytes=64*1024*1024`: ceiling on a buffered request body. A request declaring or
   sending more is answered **413** before any middleware runs, and its connection is closed.
   Pass `nothing` to buffer without a ceiling (#17). A route's own `path(…; max_body_bytes = n)`
-  takes its place for that route (#1026). Two limits of the check are worth knowing: it
+  takes its place for that route (#1026), and on a route with `stream_body = true` a body with no
+  declared length is refused while the handler reads it. Two limits of the check are worth knowing: it
   does **not** cover WebSocket frames, which leave HTTP entirely at upgrade and are bounded by
   `Nitro.WebSocket`'s own frame cap (16 MiB); and it is a floor, not a replacement for
   `client_max_body_size` at your reverse proxy, which rejects oversized uploads before they
   reach Julia at all.
+- `spool_dir=nothing`: where a route with `path(…; stream_body = true)` writes the uploaded files it
+  does not keep in memory (#1026); `nothing` means `tempdir()`. It must exist and be writable. Each
+  server creates a directory of its own in it, `nitro-spool-<random>` (`0700`, its files `0600`), on
+  the first such file, and `terminate` removes it. A process ended by a signal, `SIGTERM` included,
+  leaves its directory behind.
+  Give it a real disk: a `tmpfs` holds the files in memory.
 - `max_fields=1000`: ceiling on the number of fields in one request, per source: query
   parameters, urlencoded form fields, and multipart parts. A request over it is answered **400**
   before those fields are hashed into a `Dict` (#327). `0` means unlimited. Django's
@@ -248,7 +255,9 @@ is explicit introspection, not accidental disclosure.)
   work. The two below, and the fallbacks to `read_timeout` above, are exact.
 - `read_timeout`, `write_timeout`: **off** by default.
   `read_timeout` is one deadline for the body *and* every read the handler makes, counted from
-  the end of the head, and answers **408** when it fires. `write_timeout`
+  the end of the head, and answers **408** when it fires. On a route with `stream_body = true` it
+  counts from the first read, and still covers the whole body: size it for the largest upload.
+  `write_timeout`
   limits each write to the socket. A streamed body — `Res.file(req, path)` of a file over 8 MiB
   or with `stream = true`, a mounted file over `stream_threshold` — is written in 64 KiB chunks,
   so it bounds each chunk: a long download is cut only when the client takes longer than

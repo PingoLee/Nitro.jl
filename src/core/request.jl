@@ -40,6 +40,12 @@ function request_input(req::Request) :: Dict{String,Any}
     # the same header and answers `nothing` or an empty `Dict` when it fails, so skipping them
     # changes nothing in the merge -- it saves building, and caching, the empty answers.
     content_type = Messages.header(req, "Content-Type", "")
+    # A route that streams its body takes `multipart/form-data` (#1026). The client chose the type, so
+    # another one is its 415, not the 500 the parsers below would throw.
+    if Constants.body_mode(req) != Constants.BODY_ORDINARY &&
+       (Util.BodyParsers.is_json_media_type(content_type) || Util.BodyParsers.is_form_media_type(content_type))
+        throw(UnsupportedMediaTypeError("this route streams its body (`stream_body = true`), which must be multipart/form-data"))
+    end
     Util.BodyParsers.is_json_media_type(content_type) && merge_request_input!(merged, getjson(req))
     Util.BodyParsers.is_form_media_type(content_type) && merge_request_input!(merged, getform(req))
     Util.BodyParsers.is_multipart_form_media_type(content_type) &&

@@ -24,8 +24,10 @@ struct _H1Request
     is_head::Bool
     http10::Bool
     close::Bool       # the request ends the connection: HTTP/1.0 without keep-alive, or `Connection: close`
+    unread::Bool      # its handler left body bytes unread (#1026): the connection ends, and the response says so
 end
-_H1Request(head::HTTP1Head) = _H1Request(head.method == "HEAD", head.major == 0x01 && head.minor == 0x00, head.close)
+_H1Request(head::HTTP1Head) =
+    _H1Request(head.method == "HEAD", head.major == 0x01 && head.minor == 0x00, head.close, false)
 
 # ── Bytes into the head buffer ──────────────────────────────────────────────────────────────────
 
@@ -342,7 +344,7 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
     end
     # `_should_close_connection` on the response's own headers and version, after the mode, which
     # closes an HTTP/1.0 response sent without a length.
-    resp_close = resp.close || mode == _H1_IDENTITY ||
+    resp_close = resp.close || rq.unread || mode == _H1_IDENTITY ||
                  (resp_http10 ? !_h1_header_has_token(headers, "Connection", "keep-alive") :
                                 _h1_header_has_token(headers, "Connection", "close"))
 

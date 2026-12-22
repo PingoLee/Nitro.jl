@@ -157,6 +157,26 @@ end
     end
 end
 
+@testset "a request that ends during an mv" begin
+    mktempdir() do dir
+        # The mv then fails: nobody else is left to remove the file.
+        f = spooled(dir)
+        spool = getfield(f, :spool)
+        @atomic spool.state = BP._SPOOL_MOVING
+        @test BP._release_spool!(spool)
+        @test length(readdir(dir)) == 1
+        BP._unmove_spool!(spool)
+        @test isempty(readdir(dir))
+        @test_throws ArgumentError read(f)
+        # The system's message names the file; Nitro's does not.
+        g = spooled(dir)
+        failure = try mv(g, joinpath(dir, "no", "such", "place"); force = true); nothing catch e; e end
+        @test failure isa Union{Base.IOError, SystemError}
+        @test !occursin(dir, sprint(showerror, failure)) && occursin("mv(f, dest)", sprint(showerror, failure))
+        @test read(g) == BYTES
+    end
+end
+
 @testset "displayed without content or path" begin
     mktempdir() do dir
         secret = Vector{UInt8}("top-secret-content")

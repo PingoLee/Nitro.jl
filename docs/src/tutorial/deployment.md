@@ -566,7 +566,8 @@ serve(app; max_body_bytes = 16 * 1024^2, max_concurrent_requests = 64)
 
 If one route takes larger bodies than the rest (`path(…; max_body_bytes = …)`), count with that
 route's cap: every request in flight can be one of those, and none has been authenticated when its
-body is read.
+body is read. A route with [`stream_body = true`](@ref stream-body) is the exception: it reads the body
+after its middleware, and keeps at most about 8 MiB of it in memory.
 
 A request that arrives with the limit already in flight is answered `503` with `Retry-After: 1`
 before its body is read, and its connection is then closed. A request holds its slot while its
@@ -640,6 +641,33 @@ to your slowest client.
 In front of Nitro, nginx's `max_conns` on the `upstream` block's `server` line is the proxy-side
 equivalent. Open-source nginx has no queue behind it, so requests over its limit get a `502`
 rather than waiting.
+
+### [Uploads on disk](@id stream-body-disk)
+
+A route with [`stream_body = true`](@ref stream-body) writes each uploaded file over 1 MiB to
+`serve(spool_dir = …)`, which defaults to `tempdir()`. Each server creates a directory of its own in
+it, `nitro-spool-<random>`, on the first such upload. That directory is `0700` and its files are
+`0600`. Plan for these:
+
+- **Space.** One request can write up to its route's `max_body_bytes`, and only
+  `max_concurrent_requests` bounds how many do so at once. A disk that fills up answers that upload
+  with a `500` and one `@error`; the partial file is removed.
+- **Not a `tmpfs`.** On many distributions `/tmp` is one, and in a container it often is. Files there
+  are memory, and count against the container's limit. `stat -f -c %T /tmp` prints the type. Give
+  `spool_dir` a directory on a real disk, and preferably on the file system that holds the files you
+  keep, so that `mv` is a rename.
+- **Files left by a stopped process.** Nitro removes each file with its request, and the directory in
+  `terminate()`. A process ended by a signal does not get there, and that includes the `SIGTERM` of an
+  ordinary `systemctl restart`: its directory stays, with the files of the uploads that were in
+  progress. Nitro does not remove it at the next start, because another live process may be using the
+  same `spool_dir`. Give each service a `spool_dir` of its own and empty it before the start, for
+  instance `ExecStartPre=/usr/bin/find /var/lib/myapp/spool -mindepth 1 -delete`.
+- **The proxy has its own limit and its own copy.** nginx answers `413` over `client_max_body_size`
+  (1 MiB by default), so raise it for that location. It also writes the whole request body to its own
+  disk before it calls Nitro, so the client is refused only after sending everything.
+  `proxy_request_buffering off;` on that location passes the body through as it arrives. A slow
+  client then holds a Nitro request slot for the whole upload, so set `read_timeout` and
+  `max_concurrent_requests` with it.
 
 ### Sizing the database pool
 
