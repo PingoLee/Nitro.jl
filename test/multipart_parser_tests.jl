@@ -14,10 +14,14 @@
 @testsetup module MultipartFixtures
 using HTTP
 using Nitro
-using Nitro.Core.Util: multipart_parts, MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts
+using Random
+using Nitro.Core.Util: multipart_parts, MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts,
+                       MultipartParser, next_event!, finish!, multipart_content,
+                       MP_MORE, MP_PART_BEGIN, MP_CONTENT, MP_PART_END, MP_FINISHED
 
 export CURL_BOUNDARY, CURL_BODY, CHROMIUM_BOUNDARY, CHROMIUM_BODY, nitro_parts, http_parts,
-       mp_request, REFUSED
+       mp_request, REFUSED, base_corpus, aimed_corpus, folded_corpus, feed, chunks_of, reference,
+       disagreement
 
 # Captured on the test machine from curl 8.5.0, with
 #   curl -F 'title=Quarterly report' -F $'note=line one\nline two' -F 'report=@report.csv;type=text/csv' \
@@ -70,6 +74,326 @@ end
 
 mp_request(body, boundary) = Nitro.Request("POST", "/upload",
     ["Content-Type" => "multipart/form-data; boundary=$boundary"], body)
+
+# The generated bodies: the items below feed the same ones, from fixed seeds, to `multipart_parts` and
+# HTTP.jl's parser, and to `multipart_parts` and the incremental parser.
+const BCHARS = collect("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?")
+const NAMECHARS = collect("abcdefghijklmnopqrstuvwxyz0123456789_-. []")
+
+randstr(rng, chars, lo, hi) = String(rand(rng, chars, rand(rng, lo:hi)))
+
+function header_case(rng, s)
+    r = rand(rng, 1:3)
+    return r == 1 ? s : r == 2 ? lowercase(s) : uppercase(s)
+end
+
+function random_content(rng, boundary)
+    pieces = String[]
+    for _ in 1:rand(rng, 0:4)
+        k = rand(rng, 1:6)
+        push!(pieces, k == 1 ? randstr(rng, BCHARS, 0, 40) :
+                      k == 2 ? "\r\n" :
+                      k == 3 ? String(rand(rng, UInt8, rand(rng, 0:64))) :
+                      k == 4 ? "--" * boundary[1:max(0, length(boundary) - 1)] :   # boundary-like, never the boundary
+                      k == 5 ? "\r\n\r\n" : "\n")
+    end
+    bytes = Vector{UInt8}(join(pieces))
+    # Random bytes could spell the delimiter by chance; keep the generated body well-formed.
+    delimiter = Vector{UInt8}("\r\n--" * boundary)
+    while !isnothing(findfirst(delimiter, bytes))
+        bytes = bytes[1:end-1]
+    end
+    return bytes
+end
+
+function random_part(rng, boundary)
+    kind = rand(rng, 1:10)
+    content = random_content(rng, boundary)
+    kind == 1 && return vcat(Vector{UInt8}("\r\n"), content)                  # no headers at all
+    lines = String[]
+    name = randstr(rng, NAMECHARS, 0, 12)
+    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, (" ", "", "\t")) * "form-data;" *
+                  rand(rng, (" ", "", "  "))
+    if kind == 2                                                               # disposition without a name
+        disposition *= "filename=\"" * name * ".bin\""
+    elseif kind == 3                                                           # no disposition at all
+        disposition = ""
+    elseif kind == 4                                                           # a flag before the name
+        disposition *= "inline; name=\"" * name * "\""
+    else
+        disposition *= "name=\"" * name * "\""
+        rand(rng) < 0.5 && (disposition *= "; filename=\"" * randstr(rng, NAMECHARS, 0, 10) * "\"")
+    end
+    isempty(disposition) || push!(lines, disposition)
+    if rand(rng) < 0.5
+        push!(lines, header_case(rng, "Content-Type") * ": " * rand(rng, ("text/plain", "application/octet-stream",
+              "image/png", "text/csv; charset=utf-8", "application/json")))
+    end
+    rand(rng) < 0.2 && push!(lines, "X-Extra: " * randstr(rng, BCHARS, 0, 10))
+    rand(rng) < 0.5 && reverse!(lines)
+    isempty(lines) && push!(lines, "X-Only: 1")
+    return vcat(Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n"), content)
+end
+
+function random_body(rng)
+    boundary = randstr(rng, BCHARS, 1, 70)
+    d = "--" * boundary
+    io = IOBuffer()
+    rand(rng) < 0.2 && write(io, randstr(rng, BCHARS, 0, 30) * "\r\n")        # a preamble
+    for _ in 1:rand(rng, 0:6)
+        write(io, d, rand(rng, ("", "", "", " ", "\t ")), "\r\n")         # transport padding too
+        write(io, random_part(rng, boundary))
+        write(io, "\r\n")
+    end
+    write(io, d, "--", rand(rng, ("", " ", "\t ")), "\r\n")
+    rand(rng) < 0.2 && write(io, randstr(rng, BCHARS, 0, 30))                  # an epilogue
+    return take!(io), boundary
+end
+
+function mutate(rng, bytes::Vector{UInt8}, boundary)
+    k = rand(rng, 1:7)
+    isempty(bytes) && return bytes
+    if k == 1                                                                  # truncated
+        return bytes[1:rand(rng, 0:length(bytes)-1)]
+    elseif k == 2                                                              # one CRLF becomes a bare LF
+        crlfs = findall(Vector{UInt8}("\r\n"), bytes)
+        isempty(crlfs) && return bytes
+        r = rand(rng, crlfs)
+        return vcat(bytes[1:first(r)-1], bytes[last(r):end])
+    elseif k == 3                                                              # every CRLF a bare LF
+        return Vector{UInt8}(replace(String(copy(bytes)), "\r\n" => "\n"))
+    elseif k == 4                                                              # the closing CRLF dropped
+        return endswith(String(copy(bytes)), "\r\n") ? bytes[1:end-2] : bytes
+    elseif k == 5                                                              # a header terminator dropped
+        r = findnext(Vector{UInt8}("\r\n\r\n"), bytes, 3)
+        return isnothing(r) ? bytes : vcat(bytes[1:first(r)+1], bytes[last(r)+1:end])
+    elseif k == 6                                                              # the delimiter mid-line
+        at = rand(rng, 1:length(bytes))
+        return vcat(bytes[1:at], Vector{UInt8}("x--" * boundary * "\r\n"), bytes[at+1:end])
+    else                                                                       # one byte flipped
+        out = copy(bytes)
+        out[rand(rng, eachindex(out))] = rand(rng, UInt8)
+        return out
+    end
+end
+
+function base_corpus()
+    corpus = Tuple{Vector{UInt8}, String}[(CURL_BODY, CURL_BOUNDARY), (CHROMIUM_BODY, CHROMIUM_BOUNDARY)]
+    rng = Random.Xoshiro(965)
+    for _ in 1:600
+        push!(corpus, random_body(rng))
+    end
+    for i in 1:600
+        body, boundary = corpus[rand(rng, 1:length(corpus))]
+        push!(corpus, (mutate(rng, body, boundary), boundary))
+    end
+    # A part cap on some of them, the same for both parsers.
+    caps = [rand(rng) < 0.15 ? rand(rng, 1:4) : 0 for _ in corpus]
+    return corpus, caps
+end
+
+const NEAR_BOUNDARIES = ["-"^69 * "x", "-"^34 * "x", "-", "--", "x", "aaaaaaab", "abababac", "a--b--c",
+                         "--x--", "ab-ab-ab-", "-"^70]
+
+function nearmatch_content(rng, boundary)
+    delimiter = "--" * boundary
+    pieces = String[]
+    for _ in 1:rand(rng, 1:8)
+        k = rand(rng, 1:6)
+        push!(pieces, k == 1 ? "-"^rand(rng, 1:200) :
+                      k == 2 ? delimiter[1:rand(rng, 1:length(delimiter)-1)] :            # a near-match
+                      k == 3 ? "\r\n" * delimiter[1:rand(rng, 1:length(delimiter)-1)] :
+                      k == 4 ? boundary[1:rand(rng, 1:length(boundary))]^rand(rng, 1:5) :
+                      k == 5 ? "\r\n" : randstr(rng, BCHARS, 0, 20))
+    end
+    bytes = Vector{UInt8}(join(pieces))
+    # Never the delimiter itself, anywhere: a mid-line one is a refusal, and this corpus wants
+    # well-formed bodies to compare parts on (the mutations below break them).
+    while !isnothing(findfirst(Vector{UInt8}(delimiter), bytes))
+        bytes = bytes[1:end-1]
+    end
+    return bytes
+end
+
+const HEADER_PIECES = ["name=\"n\"", "filename=\"f.bin\"", "name = \"spaced\"", "name=\t\"tab\"",
+    "x-flag", "inline", "attachment", ";", "; ", ";\t", " ", "\t", "=", "\"", "\"\"", "name=\"a;b\"",
+    "name=\"q\"x\"", "key=\"v\";", "k=v", "é=\"u\"", "١", "\u00a0", "\xff", "\xc3", "\xed\xa0\x80", "ᜀ",
+    "name", "filename", "name=\"" * "z"^40 * "\""]
+
+function header_heavy_part(rng)
+    params = join(rand(rng, HEADER_PIECES, rand(rng, 0:24)))
+    lines = String[]
+    kind = rand(rng, 1:4)
+    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, ("", " ", "\t ")) *
+                  header_case(rng, "form-data") * ";" * rand(rng, ("", " ", "\t"))
+    if kind == 1
+        push!(lines, disposition * params)
+    elseif kind == 2
+        push!(lines, disposition * "name=\"first\"; " * params)
+    elseif kind == 3                                     # two dispositions: the first one wins
+        push!(lines, disposition * params, disposition * "name=\"second\"")
+    else
+        push!(lines, "X-Before: " * params, disposition * params * "; name=\"last\"")
+    end
+    if rand(rng) < 0.6
+        push!(lines, header_case(rng, "Content-Type") * ":" * rand(rng, ("", " ", "\t")) *
+              rand(rng, ("text/plain", "a;", ";;", "x;y", "image/png ;", "\u00a0b", "é/ü", "\xffx", "", ";")))
+    end
+    rand(rng) < 0.3 && reverse!(lines)
+    return Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n")
+end
+
+function aimed_body(rng)
+    near = rand(rng) < 0.5
+    boundary = near ? rand(rng, NEAR_BOUNDARIES) : randstr(rng, BCHARS, 1, 70)
+    d = "--" * boundary
+    io = IOBuffer()
+    for _ in 1:rand(rng, 1:4)
+        write(io, d, rand(rng, ("", "", " ")), "\r\n")
+        write(io, near ? vcat(Vector{UInt8}("Content-Disposition: form-data; name=\"p\"\r\n\r\n"),
+                              nearmatch_content(rng, boundary)) :
+                         vcat(header_heavy_part(rng), random_content(rng, boundary)))
+        write(io, "\r\n")
+    end
+    write(io, d, "--", rand(rng, ("", " ")), "\r\n")
+    return take!(io), boundary
+end
+
+function aimed_corpus()
+    rng2 = Random.Xoshiro(981)
+    aimed = Tuple{Vector{UInt8}, String}[aimed_body(rng2) for _ in 1:600]
+    for _ in 1:300
+        body, boundary = aimed[rand(rng2, 1:length(aimed))]
+        push!(aimed, (mutate(rng2, body, boundary), boundary))
+    end
+    return aimed
+end
+
+fold(rng) = "\r\n" * rand(rng, (" ", "\t", "  ", " \t"))
+function folded_part(rng, boundary)
+    name = randstr(rng, NAMECHARS, 1, 12)
+    kind = rand(rng, 1:4)
+    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, (" ", "", "\t")) * "form-data;"
+    if kind == 1                                         # folded before the name: no name, skipped
+        disposition *= fold(rng) * "name=\"" * name * "\""
+    elseif kind == 2                                     # folded after the name: filename lost
+        disposition *= " name=\"" * name * "\";" * fold(rng) * "filename=\"f.bin\""
+    elseif kind == 3                                     # folded right after the colon: skipped
+        disposition = header_case(rng, "Content-Disposition") * ":" * fold(rng) * "form-data; name=\"" * name * "\""
+    else
+        disposition *= " name=\"" * name * "\""
+    end
+    lines = [disposition]
+    for i in 1:rand(rng, 0:(rand(rng) < 0.4 ? 30 : 4))   # up to 31 more headers, so 32 in all
+        push!(lines, "X-F$i: " * randstr(rng, BCHARS, 0, 6) * join(fold(rng) * randstr(rng, BCHARS, 1, 6)
+                                                                    for _ in 1:rand(rng, 0:2)))
+    end
+    rand(rng) < 0.4 && push!(lines, header_case(rng, "Content-Type") * ":" *
+                                    rand(rng, (" text/plain", fold(rng) * "text/csv", " a/b;" * fold(rng) * "x=y")))
+    rand(rng) < 0.3 && reverse!(lines)
+    return vcat(Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n"), random_content(rng, boundary))
+end
+function folded_body(rng)
+    boundary = randstr(rng, BCHARS, 1, 70)
+    d = "--" * boundary
+    io = IOBuffer()
+    for _ in 1:rand(rng, 1:4)
+        write(io, d, "\r\n", folded_part(rng, boundary), "\r\n")
+    end
+    write(io, d, "--\r\n")
+    return take!(io), boundary
+end
+
+function folded_corpus()
+    rng3 = Random.Xoshiro(1008)
+    folded = Tuple{Vector{UInt8}, String}[folded_body(rng3) for _ in 1:400]
+    for _ in 1:200
+        body, boundary = folded[rand(rng3, 1:length(folded))]
+        push!(folded, (mutate(rng3, body, boundary), boundary))
+    end
+    return folded
+end
+
+# ── The incremental parser (#1026) ──────────────────────────────────────────────────────────────
+
+# `bytes` in chunks of `n`.
+chunks_of(bytes, n) = [k:min(k + n - 1, length(bytes)) for k in 1:n:length(bytes)]
+
+# Feed `bytes` to a `MultipartParser` one range of `chunks` at a time. Returns the parts, as
+# `nitro_parts` does, or the exception it refused with, and how many bytes it had been given by then.
+# Each chunk is a copy that is overwritten once it is read, so a piece that outlived it would show.
+# `watch(p)` runs after every event.
+function feed(bytes::Vector{UInt8}, boundary::AbstractString, chunks; max_parts::Int = 0, watch = Returns(nothing))
+    p = MultipartParser(boundary, max_parts)
+    parts = Tuple{String, Union{Nothing, String}, String, Vector{UInt8}}[]
+    open = false
+    given = 0
+    try
+        for r in chunks
+            chunk = bytes[r]
+            given = max(given, last(r))
+            k = 1
+            while true
+                event = next_event!(p, chunk, k, length(chunk))
+                watch(p)
+                event.next >= k || error("the parser went back")
+                k = event.next
+                if event.kind == MP_PART_BEGIN
+                    open && error("a part began inside another")
+                    open = true
+                    push!(parts, (p.part.name, p.part.has_filename ? p.part.filename : nothing, p.part.content_type, UInt8[]))
+                elseif event.kind == MP_CONTENT
+                    open || error("content outside a part")
+                    piece = multipart_content(p, chunk, event)
+                    isempty(piece) && error("an empty piece")
+                    append!(parts[end][4], piece)
+                elseif event.kind == MP_PART_END
+                    open || error("a part ended twice")
+                    open = false
+                else
+                    k == length(chunk) + 1 || error("a chunk was left unread")
+                    break
+                end
+            end
+            fill!(chunk, 0xaa)
+        end
+        finish!(p).kind == MP_FINISHED || error("finish! answered something else")
+    catch e
+        e isa Union{MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts} || rethrow()
+        return e, given
+    end
+    open && error("a finished body left a part open")
+    return parts, given
+end
+
+# `multipart_parts`' answer in the same form: the parts, or the exception it refused with.
+function reference(bytes::Vector{UInt8}, boundary::AbstractString; max_parts::Int = 0)
+    parts = try
+        multipart_parts(bytes, boundary, max_parts)
+    catch e
+        e isa Union{MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts} || rethrow()
+        return e
+    end
+    return Tuple{String, Union{Nothing, String}, String, Vector{UInt8}}[
+        (p.name, p.has_filename ? p.filename : nothing, p.content_type, bytes[p.range]) for p in parts]
+end
+
+# How the incremental parser, fed a byte at a time, compares with `multipart_parts`: `:same`;
+# `:two_defects` when both refuse and name different defects; or `:different`. `multipart_parts` finds
+# every delimiter before it reads a header, so of two defects it may name the later one. That is
+# checked, not assumed: the body cut where the incremental parser refused it, and closed there, must
+# make `multipart_parts` name that defect too. Returns the incremental answer as well.
+function disagreement(bytes::Vector{UInt8}, boundary::AbstractString; max_parts::Int = 0)
+    ours, given = feed(bytes, boundary, chunks_of(bytes, 1); max_parts)
+    theirs = reference(bytes, boundary; max_parts)
+    ours == theirs && return :same, ours
+    (ours isa Exception && theirs isa Exception) || return :different, ours
+    for closing in ("--\r\n", "\r\n\r\n--$boundary--\r\n")
+        cut = vcat(bytes[1:given], Vector{UInt8}(closing))
+        reference(cut, boundary; max_parts) == ours && return :two_defects, ours
+    end
+    return :different, ours
+end
 end # module MultipartFixtures
 
 @testitem "Multipart parser -- HTTP.jl's multipart cases, ported (#965)" tags=[:core] setup=[NitroCommon, MultipartFixtures] begin
@@ -248,117 +572,7 @@ const CLASSIFIED_DIVERGENCES = Tuple{String, Function, String}[
      "the CRLF is optional at the end of the body; HTTP.jl requires it."),
 ]
 
-const BCHARS = collect("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'()+_,-./:=?")
-const NAMECHARS = collect("abcdefghijklmnopqrstuvwxyz0123456789_-. []")
-
-randstr(rng, chars, lo, hi) = String(rand(rng, chars, rand(rng, lo:hi)))
-
-function header_case(rng, s)
-    r = rand(rng, 1:3)
-    return r == 1 ? s : r == 2 ? lowercase(s) : uppercase(s)
-end
-
-function random_content(rng, boundary)
-    pieces = String[]
-    for _ in 1:rand(rng, 0:4)
-        k = rand(rng, 1:6)
-        push!(pieces, k == 1 ? randstr(rng, BCHARS, 0, 40) :
-                      k == 2 ? "\r\n" :
-                      k == 3 ? String(rand(rng, UInt8, rand(rng, 0:64))) :
-                      k == 4 ? "--" * boundary[1:max(0, length(boundary) - 1)] :   # boundary-like, never the boundary
-                      k == 5 ? "\r\n\r\n" : "\n")
-    end
-    bytes = Vector{UInt8}(join(pieces))
-    # Random bytes could spell the delimiter by chance; keep the generated body well-formed.
-    delimiter = Vector{UInt8}("\r\n--" * boundary)
-    while !isnothing(findfirst(delimiter, bytes))
-        bytes = bytes[1:end-1]
-    end
-    return bytes
-end
-
-function random_part(rng, boundary)
-    kind = rand(rng, 1:10)
-    content = random_content(rng, boundary)
-    kind == 1 && return vcat(Vector{UInt8}("\r\n"), content)                  # no headers at all
-    lines = String[]
-    name = randstr(rng, NAMECHARS, 0, 12)
-    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, (" ", "", "\t")) * "form-data;" *
-                  rand(rng, (" ", "", "  "))
-    if kind == 2                                                               # disposition without a name
-        disposition *= "filename=\"" * name * ".bin\""
-    elseif kind == 3                                                           # no disposition at all
-        disposition = ""
-    elseif kind == 4                                                           # a flag before the name
-        disposition *= "inline; name=\"" * name * "\""
-    else
-        disposition *= "name=\"" * name * "\""
-        rand(rng) < 0.5 && (disposition *= "; filename=\"" * randstr(rng, NAMECHARS, 0, 10) * "\"")
-    end
-    isempty(disposition) || push!(lines, disposition)
-    if rand(rng) < 0.5
-        push!(lines, header_case(rng, "Content-Type") * ": " * rand(rng, ("text/plain", "application/octet-stream",
-              "image/png", "text/csv; charset=utf-8", "application/json")))
-    end
-    rand(rng) < 0.2 && push!(lines, "X-Extra: " * randstr(rng, BCHARS, 0, 10))
-    rand(rng) < 0.5 && reverse!(lines)
-    isempty(lines) && push!(lines, "X-Only: 1")
-    return vcat(Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n"), content)
-end
-
-function random_body(rng)
-    boundary = randstr(rng, BCHARS, 1, 70)
-    d = "--" * boundary
-    io = IOBuffer()
-    rand(rng) < 0.2 && write(io, randstr(rng, BCHARS, 0, 30) * "\r\n")        # a preamble
-    for _ in 1:rand(rng, 0:6)
-        write(io, d, rand(rng, ("", "", "", " ", "\t ")), "\r\n")         # transport padding too
-        write(io, random_part(rng, boundary))
-        write(io, "\r\n")
-    end
-    write(io, d, "--", rand(rng, ("", " ", "\t ")), "\r\n")
-    rand(rng) < 0.2 && write(io, randstr(rng, BCHARS, 0, 30))                  # an epilogue
-    return take!(io), boundary
-end
-
-function mutate(rng, bytes::Vector{UInt8}, boundary)
-    k = rand(rng, 1:7)
-    isempty(bytes) && return bytes
-    if k == 1                                                                  # truncated
-        return bytes[1:rand(rng, 0:length(bytes)-1)]
-    elseif k == 2                                                              # one CRLF becomes a bare LF
-        crlfs = findall(Vector{UInt8}("\r\n"), bytes)
-        isempty(crlfs) && return bytes
-        r = rand(rng, crlfs)
-        return vcat(bytes[1:first(r)-1], bytes[last(r):end])
-    elseif k == 3                                                              # every CRLF a bare LF
-        return Vector{UInt8}(replace(String(copy(bytes)), "\r\n" => "\n"))
-    elseif k == 4                                                              # the closing CRLF dropped
-        return endswith(String(copy(bytes)), "\r\n") ? bytes[1:end-2] : bytes
-    elseif k == 5                                                              # a header terminator dropped
-        r = findnext(Vector{UInt8}("\r\n\r\n"), bytes, 3)
-        return isnothing(r) ? bytes : vcat(bytes[1:first(r)+1], bytes[last(r)+1:end])
-    elseif k == 6                                                              # the delimiter mid-line
-        at = rand(rng, 1:length(bytes))
-        return vcat(bytes[1:at], Vector{UInt8}("x--" * boundary * "\r\n"), bytes[at+1:end])
-    else                                                                       # one byte flipped
-        out = copy(bytes)
-        out[rand(rng, eachindex(out))] = rand(rng, UInt8)
-        return out
-    end
-end
-
-corpus = Tuple{Vector{UInt8}, String}[(CURL_BODY, CURL_BOUNDARY), (CHROMIUM_BODY, CHROMIUM_BOUNDARY)]
-rng = Random.Xoshiro(965)
-for _ in 1:600
-    push!(corpus, random_body(rng))
-end
-for i in 1:600
-    body, boundary = corpus[rand(rng, 1:length(corpus))]
-    push!(corpus, (mutate(rng, body, boundary), boundary))
-end
-# A part cap on some of them, the same for both parsers.
-caps = [rand(rng) < 0.15 ? rand(rng, 1:4) : 0 for _ in corpus]
+corpus, caps = base_corpus()
 
 # Compare both parsers on one body; tally it in `stats` (accepted, refused, with parts, classified).
 function compare!(stats, unclassified, body, boundary, cap)
@@ -401,79 +615,7 @@ isempty(unclassified) || foreach(println, unclassified)
 # boundaries a body can near-match at every position (dashes, a boundary that is a prefix of
 # itself, one that holds `--`), and part headers with many parameters, odd blanks, quotes, flags,
 # non-ASCII and invalid UTF-8.
-const NEAR_BOUNDARIES = ["-"^69 * "x", "-"^34 * "x", "-", "--", "x", "aaaaaaab", "abababac", "a--b--c",
-                         "--x--", "ab-ab-ab-", "-"^70]
-
-function nearmatch_content(rng, boundary)
-    delimiter = "--" * boundary
-    pieces = String[]
-    for _ in 1:rand(rng, 1:8)
-        k = rand(rng, 1:6)
-        push!(pieces, k == 1 ? "-"^rand(rng, 1:200) :
-                      k == 2 ? delimiter[1:rand(rng, 1:length(delimiter)-1)] :            # a near-match
-                      k == 3 ? "\r\n" * delimiter[1:rand(rng, 1:length(delimiter)-1)] :
-                      k == 4 ? boundary[1:rand(rng, 1:length(boundary))]^rand(rng, 1:5) :
-                      k == 5 ? "\r\n" : randstr(rng, BCHARS, 0, 20))
-    end
-    bytes = Vector{UInt8}(join(pieces))
-    # Never the delimiter itself, anywhere: a mid-line one is a refusal, and this corpus wants
-    # well-formed bodies to compare parts on (the mutations below break them).
-    while !isnothing(findfirst(Vector{UInt8}(delimiter), bytes))
-        bytes = bytes[1:end-1]
-    end
-    return bytes
-end
-
-const HEADER_PIECES = ["name=\"n\"", "filename=\"f.bin\"", "name = \"spaced\"", "name=\t\"tab\"",
-    "x-flag", "inline", "attachment", ";", "; ", ";\t", " ", "\t", "=", "\"", "\"\"", "name=\"a;b\"",
-    "name=\"q\"x\"", "key=\"v\";", "k=v", "é=\"u\"", "١", "\u00a0", "\xff", "\xc3", "\xed\xa0\x80", "ᜀ",
-    "name", "filename", "name=\"" * "z"^40 * "\""]
-
-function header_heavy_part(rng)
-    params = join(rand(rng, HEADER_PIECES, rand(rng, 0:24)))
-    lines = String[]
-    kind = rand(rng, 1:4)
-    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, ("", " ", "\t ")) *
-                  header_case(rng, "form-data") * ";" * rand(rng, ("", " ", "\t"))
-    if kind == 1
-        push!(lines, disposition * params)
-    elseif kind == 2
-        push!(lines, disposition * "name=\"first\"; " * params)
-    elseif kind == 3                                     # two dispositions: the first one wins
-        push!(lines, disposition * params, disposition * "name=\"second\"")
-    else
-        push!(lines, "X-Before: " * params, disposition * params * "; name=\"last\"")
-    end
-    if rand(rng) < 0.6
-        push!(lines, header_case(rng, "Content-Type") * ":" * rand(rng, ("", " ", "\t")) *
-              rand(rng, ("text/plain", "a;", ";;", "x;y", "image/png ;", "\u00a0b", "é/ü", "\xffx", "", ";")))
-    end
-    rand(rng) < 0.3 && reverse!(lines)
-    return Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n")
-end
-
-function aimed_body(rng)
-    near = rand(rng) < 0.5
-    boundary = near ? rand(rng, NEAR_BOUNDARIES) : randstr(rng, BCHARS, 1, 70)
-    d = "--" * boundary
-    io = IOBuffer()
-    for _ in 1:rand(rng, 1:4)
-        write(io, d, rand(rng, ("", "", " ")), "\r\n")
-        write(io, near ? vcat(Vector{UInt8}("Content-Disposition: form-data; name=\"p\"\r\n\r\n"),
-                              nearmatch_content(rng, boundary)) :
-                         vcat(header_heavy_part(rng), random_content(rng, boundary)))
-        write(io, "\r\n")
-    end
-    write(io, d, "--", rand(rng, ("", " ")), "\r\n")
-    return take!(io), boundary
-end
-
-rng2 = Random.Xoshiro(981)
-aimed = Tuple{Vector{UInt8}, String}[aimed_body(rng2) for _ in 1:600]
-for _ in 1:300
-    body, boundary = aimed[rand(rng2, 1:length(aimed))]
-    push!(aimed, (mutate(rng2, body, boundary), boundary))
-end
+aimed = aimed_corpus()
 stats2 = [0, 0, 0, 0]
 unclassified2 = String[]
 for (body, boundary) in aimed
@@ -490,46 +632,7 @@ isempty(unclassified2) || foreach(println, unclassified2)
 # three lines each, so they hold more than 32 CRLF lines but at most 32 headers: the cap counts
 # headers, not lines, so both parsers must accept them. Its own seed, so the corpora above do not
 # move.
-fold(rng) = "\r\n" * rand(rng, (" ", "\t", "  ", " \t"))
-function folded_part(rng, boundary)
-    name = randstr(rng, NAMECHARS, 1, 12)
-    kind = rand(rng, 1:4)
-    disposition = header_case(rng, "Content-Disposition") * ":" * rand(rng, (" ", "", "\t")) * "form-data;"
-    if kind == 1                                         # folded before the name: no name, skipped
-        disposition *= fold(rng) * "name=\"" * name * "\""
-    elseif kind == 2                                     # folded after the name: filename lost
-        disposition *= " name=\"" * name * "\";" * fold(rng) * "filename=\"f.bin\""
-    elseif kind == 3                                     # folded right after the colon: skipped
-        disposition = header_case(rng, "Content-Disposition") * ":" * fold(rng) * "form-data; name=\"" * name * "\""
-    else
-        disposition *= " name=\"" * name * "\""
-    end
-    lines = [disposition]
-    for i in 1:rand(rng, 0:(rand(rng) < 0.4 ? 30 : 4))   # up to 31 more headers, so 32 in all
-        push!(lines, "X-F$i: " * randstr(rng, BCHARS, 0, 6) * join(fold(rng) * randstr(rng, BCHARS, 1, 6)
-                                                                    for _ in 1:rand(rng, 0:2)))
-    end
-    rand(rng) < 0.4 && push!(lines, header_case(rng, "Content-Type") * ":" *
-                                    rand(rng, (" text/plain", fold(rng) * "text/csv", " a/b;" * fold(rng) * "x=y")))
-    rand(rng) < 0.3 && reverse!(lines)
-    return vcat(Vector{UInt8}(join(lines, "\r\n") * "\r\n\r\n"), random_content(rng, boundary))
-end
-function folded_body(rng)
-    boundary = randstr(rng, BCHARS, 1, 70)
-    d = "--" * boundary
-    io = IOBuffer()
-    for _ in 1:rand(rng, 1:4)
-        write(io, d, "\r\n", folded_part(rng, boundary), "\r\n")
-    end
-    write(io, d, "--\r\n")
-    return take!(io), boundary
-end
-rng3 = Random.Xoshiro(1008)
-folded = Tuple{Vector{UInt8}, String}[folded_body(rng3) for _ in 1:400]
-for _ in 1:200
-    body, boundary = folded[rand(rng3, 1:length(folded))]
-    push!(folded, (mutate(rng3, body, boundary), boundary))
-end
+folded = folded_corpus()
 stats3 = [0, 0, 0, 0]
 unclassified3 = String[]
 for (body, boundary) in folded
@@ -816,4 +919,385 @@ for target in ("/post", "/files", "/form")
     @test ask(target, over).status == 400
 end
 app.service.max_fields[] = 1000
+end
+
+@testitem "Incremental multipart parser -- differential against multipart_parts, over random splits (#1026)" tags=[:core, :security] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using Random
+using Nitro.Core.Util: MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts
+
+# For every body and every way of cutting it, the incremental parser returns the parts and bytes
+# `multipart_parts` returns, or refuses when it refuses. The corpora are the ones that hold
+# `multipart_parts` to HTTP.jl above. The splits come from a seed of their own, which is printed.
+seed = rand(Random.RandomDevice(), UInt32)
+rng = Random.Xoshiro(seed)
+println("incremental multipart: split seed $seed")
+
+function random_chunks(rng, n)
+    chunks = UnitRange{Int}[]
+    longest = rand(rng, (3, 20, 200))
+    k = 1
+    while k <= n
+        len = rand(rng, 0:longest)                            # an empty chunk now and then
+        push!(chunks, k:min(n, k + len - 1))
+        k += len
+    end
+    return chunks
+end
+
+const REASONS = Set(["it has no boundary delimiter", "its closing boundary delimiter is missing",
+    "a boundary delimiter is not at the start of a line", "a boundary delimiter is not followed by CRLF",
+    "a part has no blank line ending its headers", "a part has more than 32 headers",
+    "a part's header section is over 16384 bytes"])
+
+function run_corpus(corpus, caps, rng)
+    tally = Dict(:same => 0, :two_defects => 0, :different => 0)
+    accepted = splits = 0
+    bad = String[]
+    for ((body, boundary), cap) in zip(corpus, caps)
+        kind, ours = disagreement(body, boundary; max_parts = cap)
+        tally[kind] += 1
+        ours isa Exception || (accepted += 1)
+        # A refusal names one of a fixed set of phrases, never the body.
+        named = ours isa Union{MultipartMalformed, MultipartHeaderTooLarge} ? ours.reason in REASONS :
+                ours isa MultipartTooManyParts ? ours.cap == cap : true
+        # The answer does not depend on the split, a refusal's reason included.
+        ways = [[1:length(body)], (random_chunks(rng, length(body)) for _ in 1:10)...]
+        splits += 1 + length(ways)
+        same = all(chunks -> first(feed(body, boundary, chunks; max_parts = cap)) == ours, ways)
+        (kind == :different || !named || !same) && length(bad) < 5 &&
+            push!(bad, "$kind named=$named same=$same boundary=$(repr(boundary)) cap=$cap body=$(repr(String(copy(body))))")
+    end
+    return tally, accepted, splits, bad
+end
+
+base, base_caps = base_corpus()
+aimed = aimed_corpus()
+folded = folded_corpus()
+two_defects = 0
+for (what, corpus, caps, at_least) in (("base", base, base_caps, 500), ("aimed", aimed, zeros(Int, length(aimed)), 400),
+                                      ("folded", folded, zeros(Int, length(folded)), 300))
+    tally, accepted, splits, bad = run_corpus(corpus, caps, rng)
+    @test isempty(bad)
+    isempty(bad) || foreach(println, bad)
+    @test accepted >= at_least
+    global two_defects += tally[:two_defects]
+    println("incremental multipart, $what corpus: $(length(corpus)) bodies, $splits splits, $accepted accepted, ",
+            "$(tally[:two_defects]) naming the earlier of two defects")
+end
+# The one allowed difference is live in the corpora, and pinned by hand below.
+@test two_defects >= 1
+
+# Part 1 has no blank line, and the closing delimiter is missing. `multipart_parts` finds the
+# delimiters first; the incremental parser meets the part first. Both refuse.
+both = Vector{UInt8}("--b\r\nX: 1\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv")
+@test reference(both, "b") == MultipartMalformed("its closing boundary delimiter is missing")
+@test disagreement(both, "b") == (:two_defects, MultipartMalformed("a part has no blank line ending its headers"))
+end
+
+@testitem "Incremental multipart parser -- every two- and three-chunk cut of small bodies (#1026)" tags=[:core, :security] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using Nitro.Core.Util: MultipartMalformed, MultipartTooManyParts
+
+part(name, content) = "--b\r\nContent-Disposition:form-data;name=\"$name\"\r\n\r\n$content"
+one(content) = [("a", nothing, "text/plain", Vector{UInt8}(content))]
+midline = MultipartMalformed("a boundary delimiter is not at the start of a line")
+unfollowed = MultipartMalformed("a boundary delimiter is not followed by CRLF")
+unblanked = MultipartMalformed("a part has no blank line ending its headers")
+unclosed = MultipartMalformed("its closing boundary delimiter is missing")
+
+# At least one body for each rule of `multipart_parts` that a chunk boundary could break.
+bodies = [
+    # 1. The CRLF before a delimiter is the delimiter's; one that starts none is content.
+    ("the delimiter's CRLF", part("a", "x\r\n--b--\r\n"), 0, one("x")),
+    ("content like a delimiter", part("a", "\r\r\n\r\n--\r\n-\r\n--b--\r\n"), 0, one("\r\r\n\r\n--\r\n-")),
+    ("no content", part("a", "\r\n--b--\r\n"), 0, one("")),
+    # 2. The blank line cannot lend its CRLF to a delimiter.
+    ("a shared CRLF", part("a", "--b--\r\n"), 0, unblanked),
+    ("content that starts like a delimiter", part("a", "--x\r\n--b--\r\n"), 0, one("--x")),
+    ("an empty section sharing its CRLF", "--b\r\n\r\n--b--\r\n", 0, unblanked),
+    # 3. A delimiter inside the header section.
+    ("a delimiter in the headers", "--b\r\nX: 1\r\n--b--\r\n", 0, unblanked),
+    ("two delimiter lines in a row", "--b\r\n--b--\r\n", 0, unblanked),
+    # 4. A delimiter that is not at the start of a line.
+    ("a delimiter in a line of content", part("a", "x--b\r\n--b--\r\n"), 0, midline),
+    ("a delimiter after a bare LF", part("a", "x\n--b--\r\n"), 0, midline),
+    ("a delimiter one dash into its line", part("a", "\r\n---b--\r\n"), 0, midline),
+    ("a delimiter in a header line", "--b\r\nX--b\r\n\r\n--b--\r\n", 0, midline),
+    # 5. Transport padding.
+    ("padding", "--b \t \r\n" * part("a", "x\r\n--b-- \t\r\n")[6:end], 0, one("x")),
+    ("text after padding", part("a", "x\r\n--b \tx\r\n"), 0, unfollowed),
+    ("one closing dash", part("a", "x\r\n--b-\r\n"), 0, unfollowed),
+    # 6. The closing delimiter may end the body.
+    ("a closing delimiter at the end", part("a", "x\r\n--b--"), 0, one("x")),
+    ("a padded one", part("a", "x\r\n--b-- \t"), 0, one("x")),
+    ("a closing delimiter and a CR", part("a", "x\r\n--b--\r"), 0, unfollowed),
+    ("a delimiter at the end", part("a", "x\r\n--b"), 0, unfollowed),
+    ("content at the end", part("a", "x\r\n--"), 0, unclosed),
+    # 7. The cap counts skipped parts, which have no events.
+    ("a skipped part, at the cap", "--b\r\n\r\ns\r\n" * part("a", "x\r\n--b--\r\n"), 2, one("x")),
+    ("a skipped part, over the cap", "--b\r\n\r\ns\r\n" * part("a", "x\r\n--b--\r\n"), 1, MultipartTooManyParts(1)),
+    # 9. A preamble, an epilogue, a body with no part.
+    ("a preamble and an epilogue", "p\r\n-\r\n" * part("a", "x\r\n--b--\r\ne\r\n--b"), 0, one("x")),
+    ("a preamble with no CRLF", "\n--b--\r\n", 0, midline),
+    ("only a closing delimiter", "--b--\r\n", 0, one("")[1:0]),
+    ("no delimiter", "ab\r\n--", 0, MultipartMalformed("it has no boundary delimiter")),
+]
+cuts = Ref(0)
+for (what, body, cap, expected) in bodies
+    bytes = Vector{UInt8}(body)
+    n = length(bytes)
+    @testset "$what" begin
+        @test reference(bytes, "b"; max_parts = cap) == expected
+        # `i == 0`, `i == j` and `j == n` are the cuts with an empty chunk, and two-chunk ones.
+        wrong = [(i, j) for i in 0:n for j in i:n
+                 if first(feed(bytes, "b", (1:i, (i + 1):j, (j + 1):n); max_parts = cap)) != expected]
+        cuts[] += (n + 1) * (n + 2) ÷ 2
+        @test isempty(wrong)
+        @test first(feed(bytes, "b", chunks_of(bytes, 1); max_parts = cap)) == expected
+    end
+end
+println("incremental multipart: $(length(bodies)) small bodies, $(cuts[]) two- and three-chunk cuts")
+@test first(feed(UInt8[], "b", ())) == reference(UInt8[], "b") == MultipartMalformed("it has no boundary delimiter")
+end
+
+@testitem "Incremental multipart parser -- real clients, around the server's read buffer (#1026)" tags=[:core] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+
+# `_H1_READ_BUFFER_BYTES`, and sizes that put a chunk boundary at every distance from a delimiter.
+buffer = Nitro.Core._H1_READ_BUFFER_BYTES
+@test buffer == 16 * 1024
+for (body, boundary) in ((CURL_BODY, CURL_BOUNDARY), (CHROMIUM_BODY, CHROMIUM_BOUNDARY))
+    expected = reference(body, boundary)
+    @test expected isa Vector && length(expected) >= 5
+    for n in vcat(1:80, 128, 512, buffer)
+        first(feed(body, boundary, chunks_of(body, n))) == expected || @test (n, boundary) == "a wrong answer"
+    end
+    # The captures are smaller than the buffer, so a file part before them moves their delimiters
+    # across its edge.
+    for shift in 0:(length(boundary) + 8)
+        filler = "--$boundary\r\nContent-Disposition: form-data; name=\"pad\"; filename=\"p\"\r\n\r\n"
+        room = buffer - ncodeunits(filler) - shift
+        padded = vcat(Vector{UInt8}(filler), rand(UInt8('a'):UInt8('z'), room), Vector{UInt8}("\r\n"), body)
+        answer = first(feed(padded, boundary, chunks_of(padded, buffer)))
+        answer == reference(padded, boundary) && answer[2:end] == expected || @test shift == "a wrong answer"
+    end
+end
+end
+
+@testitem "Incremental multipart parser -- the caps, at the edge and one past it (#1026)" tags=[:core, :security] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using Nitro.Core.Util: MultipartParser, next_event!, MP_MORE, MP_PART_BEGIN, MultipartHeaderTooLarge, MultipartMalformed, MultipartTooManyParts
+
+cap = 16 * 1024
+line = "Content-Disposition: form-data; name=\"a\"\r\n"
+section(headers) = Vector{UInt8}("--b\r\n" * headers * "\r\nok\r\n--b--\r\n")
+ways(body) = (chunks_of(body, 1), chunks_of(body, 7), chunks_of(body, 1000), chunks_of(body, cap), (1:length(body),))
+answers(body; kw...) = [first(feed(body, "b", chunks; kw...)) for chunks in ways(body)]
+ok = [("a", nothing, "text/plain", Vector{UInt8}("ok"))]
+
+# 32 headers, folded or not, and 33.
+count_refusal = MultipartHeaderTooLarge("a part has more than 32 headers")
+for value in ("v", "v\r\n\tw\r\n x")
+    admitted = section(line * join("X-$i: $value\r\n" for i in 1:31))
+    refused = section(line * join("X-$i: $value\r\n" for i in 1:32))
+    @test all(==(ok), answers(admitted)) && reference(admitted, "b") == ok
+    @test all(==(count_refusal), answers(refused)) && reference(refused, "b") == count_refusal
+end
+
+# A section of exactly 16 KiB, its blank line included, and one byte more.
+bytes_refusal = MultipartHeaderTooLarge("a part's header section is over 16384 bytes")
+padded(n) = section(line * "X: " * "p"^(n - ncodeunits(line) - 7) * "\r\n")
+@test all(==(ok), answers(padded(cap))) && reference(padded(cap), "b") == ok
+@test all(==(bytes_refusal), answers(padded(cap + 1))) && reference(padded(cap + 1), "b") == bytes_refusal
+
+# A section with no blank line is over the cap only when the part is: a delimiter's CRLF is not the
+# part's, so the byte after the cap decides nothing until it is known not to start one.
+bare(n) = Vector{UInt8}("--b\r\n" * "p"^n * "\r\n--b--\r\n")
+unblanked = MultipartMalformed("a part has no blank line ending its headers")
+for (n, expected) in ((cap - 1, unblanked), (cap, unblanked), (cap + 1, bytes_refusal))
+    @test reference(bare(n), "b") == expected
+    @test all(==(expected), answers(bare(n)))
+end
+# The same with a blank line that ends at the cap plus one or two and lends its CRLF to a delimiter.
+for n in (cap - 3, cap - 2, cap - 1, cap)
+    body = Vector{UInt8}("--b\r\n" * "p"^n * "\r\n\r\n--b--\r\n")
+    @test all(==(reference(body, "b")), answers(body))
+end
+
+# The part cap, `0` for none; and part `max_parts + 1` is refused as it begins, never reported.
+three = Vector{UInt8}(join("--b\r\n$line\r\n$i\r\n" for i in 1:3) * "--b--\r\n")
+for max_parts in (0, 3)
+    @test all(a -> length(a) == 3, answers(three; max_parts))
+end
+@test all(==(MultipartTooManyParts(2)), answers(three; max_parts = 2))
+begun = 0
+p = MultipartParser("b", 2)
+@test_throws MultipartTooManyParts(2) let k = 1
+    while true
+        event = next_event!(p, three, k, length(three))
+        event.kind == MP_PART_BEGIN && (global begun += 1)
+        event.kind == MP_MORE && break
+        k = event.next
+    end
+end
+@test begun == 2
+end
+
+@testitem "Incremental multipart parser -- bounded memory, linear reads, no allocation per piece (#1026)" tags=[:core, :security] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using Nitro.Core.Util: MultipartParser, MultipartEvent, next_event!, finish!, MP_MORE, MP_FINISHED, MP_CONTENT, multipart_content
+
+# A body that counts how often its bytes are read. A chunk is a range of it, not a copy.
+struct CountedBytes <: AbstractVector{UInt8}
+    bytes::Vector{UInt8}
+    offset::Int
+    len::Int
+    reads::Base.RefValue{Int}
+end
+Base.size(c::CountedBytes) = (c.len,)
+Base.@propagate_inbounds function Base.getindex(c::CountedBytes, i::Int)
+    @boundscheck checkbounds(c, i)
+    c.reads[] += 1
+    return c.bytes[c.offset + i]
+end
+
+# The reads and content bytes of `bytes` fed in chunks of `n`.
+function count_reads(bytes, boundary, n)
+    reads = Ref(0)
+    p = MultipartParser(boundary, 0)
+    content = 0
+    for offset in 0:n:(length(bytes) - 1)
+        chunk = CountedBytes(bytes, offset, min(n, length(bytes) - offset), reads)
+        k = 1
+        while true
+            event = next_event!(p, chunk, k, length(chunk))
+            k = event.next
+            event.kind == MP_CONTENT && (content += event.hi - event.lo + 1)
+            (event.kind == MP_MORE || event.kind == MP_FINISHED) && break
+        end
+    end
+    finish!(p)
+    return reads[], content
+end
+
+file(boundary, content) = vcat(Vector{UInt8}("--$boundary\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f\"\r\n\r\n"),
+                               content, Vector{UInt8}("\r\n--$boundary--\r\n"))
+fill_to(piece, n) = Vector{UInt8}(piece)[mod1.(1:n, ncodeunits(piece))]
+
+# The scan is linear for any chunk size, which the client chooses: counted, not timed. Each body
+# byte is read at most four times, also when the content nearly matches the delimiter everywhere (its
+# prefix again and again, at a line start or not), and doubling the body doubles the reads.
+near = "-"^69 * "x"
+SIZE = 64 * 1024
+for (boundary, piece) in ((near, "-"), (near, "\r\n--" * near[1:69]), ("-"^34 * "x", "-"), ("ab"^35, "\r\n--" * "ab"^34 * "a"),
+                          ("ab"^35, "--" * "ab"^34 * "a"), ("b", "\r"), ("b", "\r\n"), ("b", "\r\n--"), ("b", "plain text "))
+    for n in (1, 2, 3, 71, 72, 73, 4096, SIZE)
+        body = file(boundary, fill_to(piece, SIZE))
+        reads, content = count_reads(body, boundary, n)
+        @test content == SIZE
+        @test reads <= 4 * length(body)
+        twice, _ = count_reads(file(boundary, fill_to(piece, 2 * SIZE)), boundary, n)
+        @test twice <= 2.1 * reads
+    end
+end
+
+# The parser holds a header section and a delimiter line at most, whatever the body's size.
+cap = 16 * 1024
+longest = Ref(0)
+watch(p) = (longest[] = max(longest[], length(p.head)); nothing)
+big = file(near, fill_to("\r\n--" * near[1:69] * "content", 8 * 1024 * 1024))
+parts, _ = feed(big, near, chunks_of(big, 4096); watch)
+@test length(parts) == 1 && length(parts[1][4]) == 8 * 1024 * 1024
+@test longest[] < 200
+# The largest section: 16 KiB of header bytes, then all of a delimiter line but its last byte.
+p = MultipartParser(near, 0)
+full = Vector{UInt8}("--$near\r\n" * "p"^cap * "\r\n--" * near[1:69])
+@test next_event!(p, full, 1, length(full)).kind == MP_MORE
+@test length(p.head) == cap + 2 + 2 + 69
+@test Base.summarysize(p) < 64 * 1024
+
+# A piece of content allocates nothing: the same body in 1 KiB chunks and in 64 KiB ones.
+function drain!(p, chunk, n)
+    pieces = 0
+    for lo in 1:n:length(chunk)
+        hi = min(length(chunk), lo + n - 1)
+        k = lo
+        while true
+            event = next_event!(p, chunk, k, hi)
+            k = event.next
+            event.kind == MP_MORE && break
+            pieces += 1
+        end
+    end
+    return pieces
+end
+header = Vector{UInt8}("--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx")
+content = fill_to("text\r\n--text\r", 256 * 1024)
+function measure(n)
+    p = MultipartParser("b", 0)
+    drain!(p, header, length(header))
+    return (@allocated drain!(p, content, n)), drain!(p, content, n)
+end
+measure(1024)
+for n in (1024, 65536)
+    allocated, pieces = measure(n)
+    @test pieces >= length(content) ÷ n
+    @test allocated == 0
+end
+
+# One concrete type out of both steps, whatever the chunk's type.
+@test isbitstype(MultipartEvent)
+for chunk in (content, view(content, 2:100), codeunits("text"))
+    @test (@inferred next_event!(MultipartParser("b", 0), chunk, 1, length(chunk))) isa MultipartEvent
+end
+p = MultipartParser("b", 0)
+next_event!(p, Vector{UInt8}("--b--"), 1, 5)
+@test (@inferred finish!(p)) isa MultipartEvent
+event = MultipartEvent(MP_CONTENT, false, 3, 1, 2)
+@test (@inferred multipart_content(p, content, event)) == b"te"
+end
+
+@testitem "Incremental multipart parser -- a refusal and the end are final (#1026)" tags=[:core] setup=[NitroCommon, MultipartFixtures] begin
+using Test
+using Nitro.Core.Util: MultipartParser, next_event!, finish!, MP_MORE, MP_FINISHED, MP_PART_BEGIN, MultipartMalformed
+
+good = Vector{UInt8}("--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--b--")
+caught(f) = try f(); nothing catch e; e end
+
+# Refused while reading, and refused by `finish!`: the same exception from both, every time.
+bad = Vector{UInt8}("--b?")
+p = MultipartParser("b", 0)
+refusal = caught(() -> next_event!(p, bad, 1, 4))
+@test refusal == MultipartMalformed("a boundary delimiter is not followed by CRLF")
+@test caught(() -> next_event!(p, good, 1, length(good))) === refusal
+@test caught(() -> next_event!(p, UInt8[], 1, 0)) === refusal
+@test caught(() -> finish!(p)) === refusal
+p = MultipartParser("b", 0)
+refusal = caught(() -> finish!(p))
+@test refusal == MultipartMalformed("it has no boundary delimiter")
+@test caught(() -> next_event!(p, good, 1, length(good))) === refusal
+
+# Finished by its closing line, with the epilogue ignored, or by `finish!`.
+p = MultipartParser("b", 0)
+closed = Vector{UInt8}("--b--\r\nepilogue\r\n--b?")
+event = next_event!(p, closed, 1, length(closed))
+@test event.kind == MP_FINISHED && event.next == length(closed) + 1
+@test next_event!(p, bad, 1, 4).kind == finish!(p).kind == next_event!(p, UInt8[], 1, 0).kind == MP_FINISHED
+p = MultipartParser("b", 0)
+@test next_event!(p, closed, 1, 5).kind == MP_MORE
+@test finish!(p).kind == MP_FINISHED
+@test next_event!(p, bad, 1, 4).kind == MP_FINISHED
+
+# An empty chunk is never the end, and changes nothing; the range is checked.
+p = MultipartParser("b", 0)
+@test next_event!(p, good, 1, 0).kind == MP_MORE
+event = next_event!(p, good, 1, length(good))
+@test event.kind == MP_PART_BEGIN && p.part.name == "a" && !p.part.has_filename
+@test_throws BoundsError next_event!(p, good, 0, 1)
+@test_throws BoundsError next_event!(p, good, 1, length(good) + 1)
+
+# A boundary the state could not be kept for: no HTTP header can carry one.
+@test_throws ArgumentError MultipartParser("a\r\nb", 0)
+@test_throws ArgumentError MultipartParser("a"^71, 0)
 end
