@@ -553,7 +553,7 @@ at once:
 | Setting | Bounds | Does not bound |
 |---|---|---|
 | `--heap-size-hint` | When the GC works hard | Live data — the GC cannot free a body a request is still holding |
-| `serve(max_body_bytes = …)` | One request's body | How many of them are held at once |
+| `serve(max_body_bytes = …)`, or `path(…; max_body_bytes = …)` for one route | One request's body | How many of them are held at once |
 | `serve(max_concurrent_requests = …)` | How many requests are held at once | The size of each — that is `max_body_bytes`, and body memory is at most the product of the two |
 
 `max_concurrent_requests` is off by default, like Go's `net/http`. Set it to a number of requests
@@ -564,6 +564,10 @@ your memory can hold at once, `max_body_bytes` each, with the hint's headroom le
 serve(app; max_body_bytes = 16 * 1024^2, max_concurrent_requests = 64)
 ```
 
+If one route takes larger bodies than the rest (`path(…; max_body_bytes = …)`), count with that
+route's cap: every request in flight can be one of those, and none has been authenticated when its
+body is read.
+
 A request that arrives with the limit already in flight is answered `503` with `Retry-After: 1`
 before its body is read, and its connection is then closed. A request holds its slot while its
 body is read, its handler runs and its response is written to the socket. That includes a streamed
@@ -573,7 +577,7 @@ slot for the whole transfer. Only a response with no length — `Res.sse` and `R
 slot back once it starts streaming, because it has no end the server controls and can stay open for
 hours.
 
-A request whose body is over `max_body_bytes` gives its slot back as soon as it is refused, so it
+A request whose body is over the `max_body_bytes` that applies to it gives its slot back as soon as it is refused, so it
 holds no slot while Nitro discards the rest of its body. Before answering `413`, Nitro
 reads and discards up to 2 MiB of the rest of that body, for at most 5 seconds. A connection
 closed with data still unread is reset, and a reset can cost the client the `413` it was sent.

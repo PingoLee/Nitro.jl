@@ -429,7 +429,7 @@ function register(ctx::App, httpmethod::String, route::Union{String,HOFRouter}, 
     _refuse_stream_route(httpmethod, Union{})
     route = Util._canonical_route(parse_route(httpmethod, route))
     func_details = parse_func_params(route, func; type_hints, options)
-    registerhandler(ctx, ctx.service.router, httpmethod, route, func, func_details)
+    registerhandler(ctx, ctx.service.router, httpmethod, route, func, func_details, options.max_body_bytes)
 end
 
 function register_internal(ctx::App, router::Types.NitroRouter, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
@@ -441,7 +441,11 @@ end
 
 # `router` is a `NitroRouter`, which carries no HTTP.jl-level middleware (#625), so
 # `register_route!` stores every leaf as-is and a `DeclaredMethodHandler` stays visible to `compose`.
-function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String, route::String, func::Function, func_details::NamedTuple)
+function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String, route::String, func::Function, func_details::NamedTuple,
+                         max_body_bytes::Nullable{Int64} = nothing)
+    # The leaf's cap (#1026), on the auto-`HEAD` too: it runs the same handler.
+    body_cap = max_body_bytes === nothing ? Types.NO_BODY_CAP : max_body_bytes
+    max_body_bytes === nothing || _warn_if_caps_off(ctx, httpmethod, route)
     method = first(methods(func))
     no_args = method.nargs == 1
 
@@ -499,7 +503,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     # would keep the plain registration.
     owns_head = router === ctx.service.router
     if owns_head && httpmethod == HEAD
-        _register_head!(ctx, router, route, handle, :explicit)
+        _register_head!(ctx, router, route, handle, :explicit, body_cap)
         return nothing
     end
 
@@ -508,19 +512,28 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     leaf = _is_declared_only(httpmethod) ? DeclaredMethodHandler(httpmethod, handle) : handle
 
     for resolved_httpmethod in resolved_methods
-        Types.register_route!(router, resolved_httpmethod, route, leaf)
+        Types.register_route!(router, resolved_httpmethod, route, leaf, body_cap)
     end
 
     # Literal `GET` only. `WEBSOCKET` also resolves to `GET` above, but a handler that upgrades the
     # connection has no meaningful `HEAD`.
     if owns_head && httpmethod == GET
-        _register_head!(ctx, router, route, DeclaredMethodHandler(GET, handle), :auto)
+        _register_head!(ctx, router, route, DeclaredMethodHandler(GET, handle), :auto, body_cap)
     elseif owns_head && httpmethod == WEBSOCKET
         # This replaces the `GET` leaf. An auto-`HEAD` left behind by an earlier `GET` at the same
         # path (Revise, a re-run `urlpatterns`) would keep serving that old handler.
         misses = Types.MissResponses(ctx.not_found, ctx.method_not_allowed)
         _register_head!(ctx, router, route, RetiredHeadHandler(router, misses), :retired)
     end
+    return nothing
+end
+
+# A server that started with no route cap never looks one up (`_route_caps`, src/core/h1conn.jl), so a
+# cap declared while it runs would be ignored without a word.
+function _warn_if_caps_off(ctx::App, httpmethod::String, route::String)::Nothing
+    isopen(ctx.service) && !ctx.service.route_caps_on[] &&
+        @warn("A route's max_body_bytes applies from the next start: no route had one when the server started",
+              method = httpmethod, route)
     return nothing
 end
 
@@ -627,7 +640,8 @@ The tree warns whenever a leaf is replaced. Replacing a leaf this table added it
 `:retired`) is expected, so it is silenced; the `GET` replacement that triggers it has already
 warned. Two explicit `HEAD` routes on one shape still warn, as before.
 """
-function _register_head!(ctx::App, router::Types.NitroRouter, route::String, handler::Function, claim::Symbol)
+function _register_head!(ctx::App, router::Types.NitroRouter, route::String, handler::Function, claim::Symbol,
+                         body_cap::Int64 = Types.NO_BODY_CAP)
     shape = _route_shape(route)
     Base.lock(ctx.service.head_routes_lock) do
         owner = get(ctx.service.head_routes, shape, nothing)
@@ -636,10 +650,10 @@ function _register_head!(ctx::App, router::Types.NitroRouter, route::String, han
         ctx.service.head_routes[shape] = claim
         if owner === :auto || owner === :retired
             Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-                Types.register_route!(router, HEAD, route, handler)
+                Types.register_route!(router, HEAD, route, handler, body_cap)
             end
         else
-            Types.register_route!(router, HEAD, route, handler)
+            Types.register_route!(router, HEAD, route, handler, body_cap)
         end
         return nothing
     end

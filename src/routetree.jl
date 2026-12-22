@@ -73,7 +73,8 @@ end
     RouteLeaf
 
 A registered route at the node its path ends on: its `method` (or `"*"`), its `variables` as
-`(segment index, name)`, its registered `path`, and its `handler`. Mutable, so a node's leaves are
+`(segment index, name)`, its registered `path`, its `handler`, and its `body_cap`: the route's own
+`max_body_bytes` (`0` for no cap), or `NO_BODY_CAP` for the server's (#1026). Mutable, so a node's leaves are
 stored as references and a lookup hands one back without boxing it: an immutable leaf would be
 stored inline in `methods` and copied into a new box on every match.
 """
@@ -82,7 +83,15 @@ mutable struct RouteLeaf
     variables::Vector{Tuple{Int, String}}
     path::String
     handler::Any
+    body_cap::Int64
 end
+
+"""
+    NO_BODY_CAP
+
+What [`RouteLeaf`](@ref)`.body_cap` holds for a route that declared no `max_body_bytes`.
+"""
+const NO_BODY_CAP = Int64(-1)
 
 """
     RouteNode
@@ -242,19 +251,20 @@ function _insert_route!(node::RouteNode, leaf::RouteLeaf, segments::Vector, i::I
 end
 
 """
-    register_route!(router::NitroRouter, method, path, handler) -> Nothing
+    register_route!(router::NitroRouter, method, path, handler, body_cap = NO_BODY_CAP) -> Nothing
 
 Add a route to `router`: requests with `method` (`"*"` for any) on a path matching `path` go to
 `handler`. Internal: an app declares its routes with `path()` and registers them with
 `urlpatterns()`/`include_routes()`, which call this through `registerhandler`.
 """
-function register_route!(r::NitroRouter, method::AbstractString, path::AbstractString, handler)
+function register_route!(r::NitroRouter, method::AbstractString, path::AbstractString, handler,
+                         body_cap::Int64 = NO_BODY_CAP)
     segments = Any[_route_segment(s) for s in split(path, '/'; keepempty = false)]
     variables = Tuple{Int, String}[]
     for (i, s) in enumerate(segments)
         s isa RouteVariable && push!(variables, (i, s.name))
     end
-    _insert_route!(r.routes, RouteLeaf(String(method), variables, String(path), handler), segments, 1)
+    _insert_route!(r.routes, RouteLeaf(String(method), variables, String(path), handler, body_cap), segments, 1)
     return nothing
 end
 
@@ -300,6 +310,29 @@ function _match_route(node::RouteNode, method::AbstractString, segments::Abstrac
         m isa RouteLeaf && return m
     end
     return anymissing ? missing : nothing
+end
+
+"""
+    _has_body_cap(node) -> Bool
+
+Whether a route at or below `node` declared its own `max_body_bytes` (#1026). Asked once per server
+start, never per request.
+"""
+function _has_body_cap(node::RouteNode)::Bool
+    for leaf in node.methods
+        leaf.body_cap != NO_BODY_CAP && return true
+    end
+    # Loops, not `any(_has_body_cap, …)`: recursion through a higher-order call is a dynamic call in
+    # a `--trim` build.
+    for child in node.exact
+        _has_body_cap(child) && return true
+    end
+    for child in node.conditional
+        _has_body_cap(child) && return true
+    end
+    wildcard, doublestar = node.wildcard, node.doublestar
+    return (wildcard !== nothing && _has_body_cap(wildcard)) ||
+           (doublestar !== nothing && _has_body_cap(doublestar))
 end
 
 @inline function _split_query_target(target::String)::String

@@ -25,18 +25,19 @@
 # `App` is a concrete struct, so carrying it by value costs no indirection.
 
 """
-    RouteOptions(cookie_names, claims_unauthorized, claims_denied)
+    RouteOptions(cookie_names, claims_unauthorized, claims_denied, max_body_bytes)
 
 The binding options a route declares through `path` (#988), carried to `register`: the
 `cookie_names` map (parameter => cookie name), and the route's own `Claims{T}` denial factories,
-`nothing` where the `App`'s apply. Internal.
+`nothing` where the `App`'s apply, and its body cap (#1026), `nothing` for the server's. Internal.
 """
 struct RouteOptions
     cookie_names::Dict{Symbol, String}
     claims_unauthorized::Nullable{Function}
     claims_denied::Nullable{Function}
+    max_body_bytes::Nullable{Int64}
 end
-RouteOptions() = RouteOptions(Dict{Symbol, String}(), nothing, nothing)
+RouteOptions() = RouteOptions(Dict{Symbol, String}(), nothing, nothing, nothing)
 
 # Carries no `App` (#31): the app context now travels on the request, so this
 # strategy is stateless and reads the same carrier every other consumer does. Returns the

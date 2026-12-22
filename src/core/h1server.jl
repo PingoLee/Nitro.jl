@@ -283,7 +283,7 @@ end
 """
     _listen_h1(pipeline, host, port; timeouts, limits, max_body_bytes, rejection_headers,
                max_concurrent_requests, max_upgraded_connections, handler_timeout_ns,
-               shutting_down, reuseaddr, backlog) -> H1Server
+               shutting_down, reuseaddr, backlog, route_caps) -> H1Server
 
 Bind `host:port` (`0` for an ephemeral port) and serve `pipeline` on it. Internal; `serve` is the
 form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl). The keywords and their defaults are `serve`'s: `H1Timeouts()`, the parser's
@@ -291,6 +291,7 @@ form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl
 no WebSocket budget, no handler deadline (`0` each), a shutdown signal that never fires,
 `reuseaddr` off on Windows, HTTP.jl's backlog of 128. `keepalive`, internal and not a `serve`
 keyword, is the TCP keepalive set on each accepted connection (`H1Options`), Go's by default.
+`route_caps` finds a route's own body cap (`_route_caps`, #1026), off by default.
 """
 function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     timeouts::H1Timeouts = H1Timeouts(), limits::HTTP1Limits = HTTP1Limits(),
@@ -300,14 +301,15 @@ function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     handler_timeout_ns::Integer = 0,
                     shutting_down::Constants.ShutdownSignal = Constants.NEVER_SHUTTING_DOWN,
                     reuseaddr::Bool = !Sys.iswindows(), backlog::Integer = 128,
-                    keepalive::NTuple{3,Int} = _H1_KEEPALIVE) where {P}
+                    keepalive::NTuple{3,Int} = _H1_KEEPALIVE,
+                    route_caps::H1RouteCaps = _NO_ROUTE_CAPS) where {P}
     max_body_bytes >= 0 || throw(ArgumentError("max_body_bytes must be >= 0 (0 = no cap)"))
     (max_concurrent_requests >= 0 && max_upgraded_connections >= 0 && handler_timeout_ns >= 0) ||
         throw(ArgumentError("max_concurrent_requests, max_upgraded_connections and " *
                             "handler_timeout_ns must be >= 0 (0 = off)"))
     opts = H1Options(timeouts, limits, Int64(max_body_bytes), rejection_headers,
                      Int64(max_concurrent_requests), Int64(max_upgraded_connections),
-                     Int64(handler_timeout_ns), shutting_down, keepalive)
+                     Int64(handler_timeout_ns), shutting_down, keepalive, route_caps)
     return _h1_start(pipeline, String(host), Int(port), opts, reuseaddr, Int(backlog))
 end
 
@@ -634,7 +636,8 @@ One accepted head, as the HTTP.jl-era `stream_handler` served it:
 2. the request slot (`max_concurrent_requests`, #298), taken BEFORE the body is read, which is what
    bounds the bodies held at once; over the cap the request is answered `503` and the connection
    closes;
-3. the body deadline, then the body, whole, under `max_body_bytes` (`413`, the slot given back
+3. the body deadline, then the body, whole, under its route's `max_body_bytes` or the server's
+   (`_h1_body_limit`, #1026; `413`, the slot given back
    first, #894), chunked included, with `100 Continue` when asked for;
 4. the request (`_transport_request`, with the peer IP and the socket for the disconnect probe),
    its admission under `max_upgraded_connections` (the state's `admission`, #376) and its eager token
@@ -660,12 +663,13 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
     end
     try
         _h1_body_deadline!(c, opts.timeouts)
+        limit = _h1_body_limit(head, opts)
         # Every refusal below gives the slot back BEFORE it writes: the answer and the lingering close
         # after it (up to `Constants.H1_LINGER_NS`, #1027) hold no body, and under HTTP.jl's server (before #1021 step 9) the slot
         # is already free when HTTP.jl writes its 400 or 408 (the HTTP.jl-era `stream_handler`'s `finally` runs
         # first), as it is before a 413's swallow (#894).
         body = try
-            _h1_read_body!(c, head, opts)
+            _h1_read_body!(c, head, opts, limit)
         catch err
             _h1_timed_out(err) || rethrow()
             adm === nothing || _release_request_slot!(adm)
@@ -675,7 +679,7 @@ function _h1_request!(s::H1Server{P}, c::H1Conn, head::HTTP1Head)::Bool where {P
         if body isa _H1Abort
             adm === nothing || _release_request_slot!(adm)
             if body.status == 413
-                _h1_reject_oversized!(c, head, opts, body.drain)
+                _h1_reject_oversized!(c, head, opts, limit, body.drain)
             else
                 _h1_write_error!(c, body.status)
             end
@@ -890,6 +894,7 @@ function _precompile_h1(::Type{P})::Bool where {P}
     ok &= precompile(_h1_conn_loop, (H1Server{P}, H1Conn))
     ok &= precompile(_h1_start, (P, String, Int, H1Options, Bool, Int))
     ok &= precompile(_h1_request!, (H1Server{P}, H1Conn, HTTP1Head))
+    ok &= precompile(_h1_route_limit, (H1RouteCaps, HTTP1Head, Int64))
     ok &= precompile(_h1_run_request!, (H1Server{P}, H1Conn, Request, _H1Request, _H1Lifecycle))
     ok &= precompile(Tuple{H1RequestTask{P, Request}})
     ok &= precompile(_h1_handle, (P, H1Conn, Request, _H1Request, H1Options, _H1Lifecycle))

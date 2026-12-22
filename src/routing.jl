@@ -88,7 +88,8 @@ end
 # ─── path() — Define a single route ──────────────────────────────────
 
 """
-    path(pattern, handler; method="GET", methods=nothing, name=nothing, middleware=nothing)
+    path(pattern, handler; method="GET", methods=nothing, name=nothing, middleware=nothing,
+         max_body_bytes=nothing)
 
 Define a single route using Django-style path syntax.
 
@@ -119,6 +120,27 @@ when the route is registered.
 [`Claims`](@ref Nitro.Core.Extractors.Claims) parameters: each a function
 `(req, reason) -> Response`. One left out falls back to the `App`'s. (A parameter default
 that carries its own, `c = Claims(T; denied = …)`, is refused at registration.)
+
+`max_body_bytes` is this route's request-body cap, in place of the one
+[`serve`](@ref Nitro.serve) applies to every route, higher or lower; `0` means no cap (#1026). `nothing`, the
+default, keeps the server's. The server picks it from the request line and headers, so a declared
+length over the cap is answered `413` before any of the body is read:
+
+```julia
+path("/exports", upload; method = "POST", max_body_bytes = 512 * 1024^2)
+```
+
+- It is chosen **before any middleware runs**, authentication included, so a higher cap lets a client
+  that has not logged in send that much, held in memory. Set `serve(max_concurrent_requests = …)`
+  with it.
+- The path the client sent decides, canonicalized and with `serve`'s `prefix` removed. Middleware
+  that rewrites `req.target` afterwards does not change the cap. A request that matches no route
+  gets the server's.
+- A `GET` route's cap covers the `HEAD` it answers. A `WEBSOCKET` route takes none: its handshake
+  has no body.
+- Whether any route has a cap is settled when the server starts. If none had, one registered while
+  it runs applies from the next start, and a warning says so.
+- `internalrequest` reads no body from a connection, so no cap applies there.
 """
 function path(pattern::String, handler::Function;
     method::String = "GET",
@@ -127,16 +149,31 @@ function path(pattern::String, handler::Function;
     middleware::Nullable{Vector} = nothing,
     cookie_names::NamedTuple = NamedTuple(),
     claims_unauthorized = nothing,
-    claims_denied = nothing)
+    claims_denied = nothing,
+    max_body_bytes = nothing)
 
     nitro_path, type_hints = convert_django_path(pattern)
     http_methods = !isnothing(methods) ? methods : [method]
+    body_cap = _route_body_cap(max_body_bytes)
+    body_cap === nothing || !any(m -> uppercase(m) == "WEBSOCKET", http_methods) || throw(ArgumentError(
+        "path(\"$pattern\"; max_body_bytes = …) is on a WEBSOCKET route, whose handshake has no body. " *
+        "`Nitro.WebSocket` caps each message it receives on its own."))
 
     return RouteDefinition(;
         pattern = nitro_path, handler, methods = http_methods, name, middleware, type_hints,
         cookie_names = _cookie_names(cookie_names),
         claims_unauthorized = _route_factory(claims_unauthorized, :claims_unauthorized),
-        claims_denied = _route_factory(claims_denied, :claims_denied))
+        claims_denied = _route_factory(claims_denied, :claims_denied), max_body_bytes = body_cap)
+end
+
+# `path(max_body_bytes = n)`, checked where the route is declared: `nothing` for the server's cap,
+# else an integer of bytes, `0` for none. A `Bool` is an `Integer` in Julia and never a size.
+_route_body_cap(::Nothing) = nothing
+function _route_body_cap(n)::Int64
+    (n isa Integer && !(n isa Bool) && 0 <= n <= typemax(Int64)) || throw(ArgumentError(
+        "`max_body_bytes` of a route must be an integer >= 0 bytes (0 = no cap) or `nothing` for the " *
+        "server's, got $(repr(n))"))
+    return Int64(n)
 end
 
 # `cookie_names = (theme = "ui-theme",)` as the map `RouteDefinition` holds. Each value must be a
@@ -212,7 +249,7 @@ function include_routes(prefix::String, routes::Vector{RouteDefinition};
         RouteDefinition(;
             pattern = join_url_path(prefix, r.pattern),
             r.handler, r.methods, r.name, middleware = _group_middleware(middleware, r.middleware),
-            r.type_hints, r.cookie_names, r.claims_unauthorized, r.claims_denied
+            r.type_hints, r.cookie_names, r.claims_unauthorized, r.claims_denied, r.max_body_bytes
         )
         for r in routes
     ]
@@ -402,7 +439,7 @@ function register_route(ctx::App, prefix::String, route_def::RouteDefinition)
     for method in route_def.methods
         core.register(ctx, method, full_path, route_def.handler; type_hints=route_def.type_hints,
                       options = core.RouteOptions(route_def.cookie_names, route_def.claims_unauthorized,
-                                                  route_def.claims_denied))
+                                                  route_def.claims_denied, route_def.max_body_bytes))
         _record_route!(ctx, core, method, full_path, route_def)
     end
 end
@@ -416,7 +453,8 @@ function _record_route!(ctx::App, core::Module, method::String, full_path::Strin
     definition = route_def.middleware === nothing ? route_def :
         RouteDefinition(; route_def.pattern, route_def.handler, route_def.methods, route_def.name,
                         middleware = copy(route_def.middleware), route_def.type_hints,
-                        route_def.cookie_names, route_def.claims_unauthorized, route_def.claims_denied)
+                        route_def.cookie_names, route_def.claims_unauthorized, route_def.claims_denied,
+                        route_def.max_body_bytes)
     table = ctx.service.route_table
     Base.lock(table.lock) do
         records = get!(Vector{RouteRecord}, table.records, shape)

@@ -161,7 +161,8 @@ is explicit introspection, not accidental disclosure.)
   can finish inside it.
 - `max_body_bytes=64*1024*1024`: ceiling on a buffered request body. A request declaring or
   sending more is answered **413** before any middleware runs, and its connection is closed.
-  Pass `nothing` to buffer without a ceiling (#17). Two limits of the check are worth knowing: it
+  Pass `nothing` to buffer without a ceiling (#17). A route's own `path(…; max_body_bytes = n)`
+  takes its place for that route (#1026). Two limits of the check are worth knowing: it
   does **not** cover WebSocket frames, which leave HTTP entirely at upgrade and are bounded by
   `Nitro.WebSocket`'s own frame cap (16 MiB); and it is a floor, not a replacement for
   `client_max_body_size` at your reverse proxy, which rejects oversized uploads before they

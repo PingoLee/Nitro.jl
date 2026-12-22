@@ -213,3 +213,273 @@ const SKIP = Int64(Core_._SWALLOW_SKIP_ABOVE_BYTES)
 end
 
 end
+
+@testitem "A route's own max_body_bytes (#1026)" tags=[:core, :network, :security] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Sockets
+
+const NC = Nitro.Core
+const T = NC.Types
+const SERVER_CAP = 256
+const BIG = 4096
+const SMALL = 16
+
+echo_length(req::Request) = Res.send(string(ncodeunits(String(copy(req.body)))))
+
+function capped_app()
+    app = App()
+    urlpatterns(app, "",
+        path("/plain", echo_length; method = "POST"),
+        path("/exports", echo_length; methods = ["POST", "PUT"], max_body_bytes = BIG),
+        path("/login", echo_length; method = "POST", max_body_bytes = SMALL),
+        path("/items/<int:id>", (req, id::Int) -> echo_length(req); method = "POST", max_body_bytes = BIG),
+        path("/any", echo_length; method = "POST", max_body_bytes = 0),
+        path("/page", echo_length; method = "GET", max_body_bytes = SMALL))
+    urlpatterns(app, "/group", include_routes("/in", [
+        path("/exports", echo_length; method = "POST", max_body_bytes = BIG)]))
+    return app
+end
+
+function with_server(f, app; kwargs...)
+    server = serve(app; host = "127.0.0.1", port = 0, async = true, show_banner = false, access_log = nothing,
+                   max_body_bytes = SERVER_CAP, kwargs...)
+    try
+        f(Int(server.port))
+    finally
+        terminate(app)
+    end
+end
+
+# One response, framed by its Content-Length (none for a HEAD). `(status, body, headers' text)`.
+function read_response(sock; head_only = false)
+    head = readuntil(sock, "\r\n\r\n")
+    n = match(r"(?i)content-length: *(\d+)", head)
+    body = head_only || n === nothing ? "" : String(read(sock, parse(Int, n[1])))
+    return parse(Int, split(head, ' ')[2]), body, head
+end
+
+declared(method, target, n; extra = "") =
+    "$method $target HTTP/1.1\r\nHost: h\r\nContent-Length: $n\r\n$extra\r\n"
+fixed(method, target, n) = declared(method, target, n) * "a"^n
+# In chunks of at most 100 bytes, so a cap is crossed partway through the body.
+function chunked(method, target, n)
+    io = IOBuffer()
+    print(io, "$method $target HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n")
+    while n > 0
+        k = min(n, 100)
+        print(io, string(k; base = 16), "\r\n", "a"^k, "\r\n")
+        n -= k
+    end
+    print(io, "0\r\n\r\n")
+    return String(take!(io))
+end
+
+function send(port, wire; kw...)
+    sock = Sockets.connect("127.0.0.1", port)
+    try
+        write(sock, wire)
+        # The request is over. Before a 413 the server discards what the client is still sending, for
+        # up to 5 s; the end of the stream ends that at once.
+        closewrite(sock)
+        return read_response(sock; kw...)
+    finally
+        close(sock)
+    end
+end
+
+@testset "each route has its cap, declared and chunked" begin
+    with_server(capped_app()) do port
+        for (method, target, cap) in [("POST", "/plain", SERVER_CAP), ("POST", "/exports", BIG), ("PUT", "/exports", BIG),
+                                      ("POST", "/login", SMALL), ("POST", "/items/7", BIG),
+                                      ("POST", "/group/in/exports", BIG),
+                                      # The spellings the pipeline matches to `/exports`.
+                                      ("POST", "/%65xports", BIG), ("POST", "/exports?x=1", BIG),
+                                      ("POST", "/exports/", BIG), ("POST", "http://h/exports", BIG)]
+            for wire in (fixed, chunked)
+                status, body, _ = send(port, wire(method, target, cap))
+                @test (method, target, status, body) == (method, target, 200, string(cap))
+                status, body, head = send(port, wire(method, target, cap + 1))
+                @test (method, target, status) == (method, target, 413)
+                @test occursin("limit of $cap bytes", body)
+                @test occursin(r"(?i)connection: *close", head)
+            end
+        end
+        # `0`: no cap, as `serve`'s.
+        for wire in (fixed, chunked)
+            @test send(port, wire("POST", "/any", 4 * BIG))[1:2] == (200, string(4 * BIG))
+        end
+    end
+end
+
+@testset "what matches no route takes the server's cap" begin
+    with_server(capped_app()) do port
+        for (method, target, answer) in [("POST", "/nowhere", 404), ("DELETE", "/exports", 405),
+                                         ("POST", "/items", 404), ("POST", "/exportsx", 404),
+                                         ("POST", "/%zz", 400), ("POST", "/a/../exports", 400),
+                                         ("POST", "//exports", 400)]
+            for wire in (fixed, chunked)
+                @test (target, send(port, wire(method, target, SERVER_CAP))[1]) == (target, answer)
+                @test (target, send(port, wire(method, target, SERVER_CAP + 1))[1]) == (target, 413)
+            end
+        end
+    end
+end
+
+@testset "under a prefix" begin
+    with_server(capped_app(); prefix = "/api") do port
+        for wire in (fixed, chunked)
+            @test send(port, wire("POST", "/api/exports", BIG))[1:2] == (200, string(BIG))
+            @test send(port, wire("POST", "/%61pi/exports", BIG))[1:2] == (200, string(BIG))
+            @test send(port, wire("POST", "/api/login", SMALL + 1))[1] == 413
+            # Outside the prefix is outside every route.
+            @test send(port, wire("POST", "/exports", SERVER_CAP + 1))[1] == 413
+            @test send(port, wire("POST", "/exports", SERVER_CAP))[1] == 404
+            @test send(port, wire("POST", "/apiexports", SERVER_CAP + 1))[1] == 413
+        end
+    end
+end
+
+@testset "100 Continue" begin
+    with_server(capped_app()) do port
+        expect = "Expect: 100-continue\r\n"
+        # Withheld: refused on the head alone, with not one byte of the body sent.
+        for (target, n) in [("/login", SMALL + 1), ("/exports", BIG + 1), ("/plain", SERVER_CAP + 1)]
+            @test send(port, declared("POST", target, n; extra = expect))[1] == 413
+        end
+        # Sent, for a body over the server's cap and under the route's.
+        sock = Sockets.connect("127.0.0.1", port)
+        try
+            write(sock, declared("POST", "/exports", BIG; extra = expect))
+            @test startswith(readuntil(sock, "\r\n\r\n"), "HTTP/1.1 100")
+            write(sock, "a"^BIG)
+            @test read_response(sock)[1:2] == (200, string(BIG))
+        finally
+            close(sock)
+        end
+    end
+end
+
+@testset "one connection, a different cap per request" begin
+    with_server(capped_app()) do port
+        for wire in (fixed, chunked)
+            sock = Sockets.connect("127.0.0.1", port)
+            try
+                for (target, n) in [("/exports", BIG), ("/login", SMALL), ("/plain", SERVER_CAP), ("/exports", BIG)]
+                    write(sock, wire("POST", target, n))
+                    @test read_response(sock)[1:2] == (200, string(n))
+                end
+                # The large cap of the request before does not carry over.
+                write(sock, wire("POST", "/login", SMALL + 1))
+                closewrite(sock)
+                @test read_response(sock)[1] == 413
+            finally
+                close(sock)
+            end
+        end
+    end
+end
+
+@testset "HEAD follows its GET" begin
+    with_server(capped_app()) do port
+        @test send(port, fixed("GET", "/page", SMALL + 1))[1] == 413
+        @test send(port, fixed("HEAD", "/page", SMALL); head_only = true)[1] == 200
+        @test send(port, fixed("HEAD", "/page", SMALL + 1); head_only = true)[1] == 413
+    end
+end
+
+@testset "the cap is the one of the target the client sent" begin
+    # Global middleware that rewrites the target runs after the body was read.
+    rewrite(handler) = req -> (req.target = "/exports"; handler(req))
+    with_server(capped_app(); middleware = [rewrite]) do port
+        @test send(port, fixed("POST", "/plain", SERVER_CAP))[1:2] == (200, string(SERVER_CAP))
+        @test send(port, fixed("POST", "/plain", SERVER_CAP + 1))[1] == 413
+    end
+end
+
+@testset "the records name the cap that applied" begin
+    logger = Test.TestLogger(min_level = Base.CoreLogging.Debug, respect_maxlog = false)
+    Base.CoreLogging.with_logger(logger) do
+        with_server(capped_app()) do port
+            send(port, fixed("POST", "/login", SMALL + 1))
+            send(port, fixed("POST", "/plain", SERVER_CAP + 1))
+        end
+    end
+    limits(text) = [r.kwargs[:limit] for r in logger.logs if startswith(string(r.message), text)]
+    @test limits("Refusing request bodies") == [SMALL, SERVER_CAP]
+    @test limits("Request body exceeds") == [SMALL, SERVER_CAP]
+end
+
+@testset "an app with no route cap looks nothing up" begin
+    app = App()
+    urlpatterns(app, "", path("/plain", echo_length; method = "POST"))
+    @test !NC._route_caps(app.service.router, nothing).on
+    @test NC._route_caps(capped_app().service.router, nothing).on
+    # Every kind of node is searched.
+    for pattern in ["/a", "/a/{id}", "/a/{n:[0-9]+}", "/a/**", "/a/*/b"]
+        router = T.nitro_router()
+        T.register_route!(router, "GET", "/plain", identity)
+        @test !T._has_body_cap(router.routes)
+        T.register_route!(router, "GET", pattern, identity, Int64(1))
+        @test T._has_body_cap(router.routes)
+    end
+
+    opts = NC.H1Options(NC.H1Timeouts(), NC.Util.HTTP1Limits(), Int64(SERVER_CAP), Pair{String,String}[])
+    wire = Vector{UInt8}(declared("POST", "/plain", 4))
+    head = NC.Util.parse_request_head!(NC.Util.HTTP1HeadScanner(), wire, 1, length(wire), opts.limits)
+    limit(head, opts) = NC._h1_body_limit(head, opts)
+    @test limit(head, opts) == SERVER_CAP
+    allocated(head, opts) = @allocated NC._h1_body_limit(head, opts)
+    allocated(head, opts)
+    @test allocated(head, opts) == 0
+end
+
+@testset "a cap declared while the server runs" begin
+    late = path("/late", echo_length; method = "POST", max_body_bytes = SMALL)
+    warning = (:warn, r"applies from the next start")
+    # No route had one at the start: the warning, and the server's cap until the next start.
+    app = App()
+    urlpatterns(app, "", path("/plain", echo_length; method = "POST"))
+    with_server(app) do port
+        @test_logs warning match_mode = :any urlpatterns(app, "", late)
+        @test send(port, fixed("POST", "/late", SMALL + 1))[1] == 200
+    end
+    with_server(port -> (@test send(port, fixed("POST", "/late", SMALL + 1))[1] == 413), app)
+    # Some route had one: it applies at once.
+    other = capped_app()
+    with_server(other) do port
+        @test_logs min_level = Base.CoreLogging.Warn urlpatterns(other, "", late)
+        @test send(port, fixed("POST", "/late", SMALL + 1))[1] == 413
+    end
+    # Before a start there is nothing to warn about.
+    @test_logs min_level = Base.CoreLogging.Warn urlpatterns(App(), "", late)
+end
+
+@testset "what path() accepts" begin
+    h(req) = Res.send("")
+    cap(n) = path("/x", h; max_body_bytes = n).max_body_bytes
+    @test cap(nothing) === nothing
+    @test cap(0) === Int64(0)
+    @test cap(UInt8(9)) === Int64(9)
+    for bad in (-1, 1.0, true, "1", big(2)^70)
+        @test_throws "max_body_bytes" cap(bad)
+        @test_throws ArgumentError cap(bad)
+    end
+    ws(ws::Nitro.WebSocket) = nothing
+    @test_throws "WEBSOCKET" path("/ws", ws; method = "WEBSOCKET", max_body_bytes = 5)
+    @test path("/ws", ws; method = "WEBSOCKET").max_body_bytes === nothing
+end
+
+@testset "describe and internalrequest" begin
+    app = capped_app()
+    routes = Dict((r.method, r.pattern) => r for r in Nitro.describe(app))
+    @test routes[("POST", "/exports")].max_body_bytes == BIG
+    @test routes[("POST", "/plain")].max_body_bytes === nothing
+    @test endswith(string(routes[("POST", "/exports")]), "(body up to $BIG bytes)")
+    @test endswith(string(routes[("POST", "/any")]), "(no body cap)")
+    # No connection, so no cap.
+    resp = internalrequest(app, Request("POST", "/login", [], "a"^(SMALL + 1)))
+    @test resp.status == 200
+end
+
+end
