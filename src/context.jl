@@ -206,6 +206,8 @@ end
     # The routes declared, for `Nitro.describe` (#1102). Nothing on the request path reads it.
     # Written by `register_route` (src/routing.jl).
     route_table         :: RouteTable               = RouteTable()
+    # Whether the running server looks up per-route body caps (#1026), set by `serve` as it starts.
+    route_caps_on       :: Base.RefValue{Bool}      = Ref(false)
     external_url        :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     prefix              :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     eager_revise        :: Base.RefValue{Nullable{EagerReviseService}} = Ref{Nullable{EagerReviseService}}(nothing)

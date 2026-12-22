@@ -229,10 +229,22 @@ This blocks the thread and causes client timeouts.
 !!! warning "Raise `max_body_bytes` first"
     `serve(app)` refuses a request body over **64 MiB** with a `413` before your handler runs, so
     a 100 MB upload is rejected by default and the pattern below never gets a chance to stage it.
-    Raise the ceiling to at least the largest file you accept — `serve(app; max_body_bytes =
-    200 * 1024 * 1024)` — or pass `max_body_bytes = nothing` when a reverse proxy already caps
-    bodies upstream. Note the whole body is still buffered in memory before staging, so the
-    ceiling you choose is also the memory a single upload can claim.
+    Raise it on the upload route alone, to at least the largest file you accept, and leave every
+    other route at the server's ceiling:
+
+    ```julia
+    path("/api/upload/single", UploadHandlers.upload_single;
+         method = "POST", max_body_bytes = 200 * 1024^2)
+    ```
+
+    `serve(app; max_body_bytes = …)` moves the ceiling of every route that sets none, and `nothing`
+    there (`0` on a route) removes it, for when a reverse proxy already caps bodies upstream. The
+    whole body is still buffered in memory before staging, so the ceiling you choose is also the
+    memory a single upload can claim.
+
+    **The ceiling applies before your authentication runs.** A client that has not logged in can
+    send a route's whole allowance, so set `max_concurrent_requests`
+    with it ([Bounding requests in flight](@ref)).
 
     The number of *parts* is capped separately: more than `serve(app; max_fields = …)` parts
     (default 1000) is a `400`. Raise it for a form that uploads more files than that at once.

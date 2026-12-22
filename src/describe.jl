@@ -57,6 +57,8 @@ One route of an app, as [`Nitro.describe`](@ref Nitro.Core.Describe.describe) re
 - `other_layers::Int`: how many more layers of route and group middleware it has. Nitro does not know
   whether one of those restricts access.
 - `head::Bool`: whether this `GET` route also answers `HEAD`.
+- `max_body_bytes::Union{Nothing, Int}`: the route's own body cap, `0` for none, or `nothing` when it
+  uses the server's.
 
 Public, not exported.
 """
@@ -68,6 +70,7 @@ struct RouteInfo
     access::Vector{AccessRule}
     other_layers::Int
     head::Bool
+    max_body_bytes::Union{Nothing, Int64}
 end
 
 function Base.show(io::IO, r::RouteInfo)
@@ -75,6 +78,8 @@ function Base.show(io::IO, r::RouteInfo)
     r.name === nothing || print(io, " (", r.name, ")")
     isempty(r.access) || print(io, " [", join(r.access, "; "), "]")
     r.other_layers == 0 || print(io, " +", r.other_layers, " other middleware")
+    cap = r.max_body_bytes
+    cap === nothing || print(io, cap == 0 ? " (no body cap)" : " (body up to $cap bytes)")
     return nothing
 end
 
@@ -146,7 +151,7 @@ function _route_info(record::RouteRecord, head::Bool)
         rules === nothing ? (other += 1) : append!(access, rules)
     end
     return RouteInfo(record.method, record.pattern, definition.name, _handler_doc(definition.handler),
-                     access, other, head)
+                     access, other, head, definition.max_body_bytes)
 end
 
 # The rules a middleware layer enforces, or `nothing` for one Nitro does not know.

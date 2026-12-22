@@ -604,7 +604,7 @@ function _serve_pipeline(ctx::App, configured_middelware::P, body_limit::Int64,
     # its `RequestScope` on the request, and must capture the signal `setupmiddleware` captured.
     start = _listener_start(configured_middelware, body_limit, request_limit,
                             upgraded_limit, security_headers, handler_timeout_ns,
-                            ctx.service.shutting_down[], host, port)
+                            ctx.service, host, port)
 
     if !Types._trimmed() && revise == :eager
         # Never overwrite a live watcher: its handle is the only way to stop it (#427). `close`
@@ -633,13 +633,19 @@ end
 # keywords `serve` takes for the socket (`_h1_timeouts`, `reuseaddr`), with a backlog of 128, HTTP.jl's.
 function _listener_start(pipeline::P, body_limit::Int64, request_limit::Int64,
                          upgraded_limit::Int64, security_headers, handler_timeout_ns::Int64,
-                         shutting_down::Constants.ShutdownSignal, host, port) where {P<:Function}
+                         service::AppContext.Service, host, port) where {P<:Function}
     rejection_headers = security_headers === nothing ? Pair{String,String}[] : security_headers.headers
-    return (kwargs) -> _listen_h1(pipeline, host, port; timeouts = _h1_timeouts(kwargs),
-                                  reuseaddr = kwargs.reuseaddr, max_body_bytes = body_limit,
-                                  max_concurrent_requests = request_limit,
-                                  max_upgraded_connections = upgraded_limit, rejection_headers,
-                                  handler_timeout_ns, shutting_down)
+    shutting_down = service.shutting_down[]
+    return function (kwargs)
+        # Here, after the start-up hooks, so a route one of them registers counts (#1026).
+        route_caps = _route_caps(service.router, service.prefix[])
+        service.route_caps_on[] = route_caps !== nothing
+        return _listen_h1(pipeline, host, port; timeouts = _h1_timeouts(kwargs),
+                          reuseaddr = kwargs.reuseaddr, max_body_bytes = body_limit,
+                          max_concurrent_requests = request_limit,
+                          max_upgraded_connections = upgraded_limit, rejection_headers,
+                          handler_timeout_ns, shutting_down, route_caps)
+    end
 end
 
 # `preprocesskwargs`' timeouts as `H1Timeouts`: each in seconds (`X`) or nanoseconds (`X_ns`), with

@@ -7,7 +7,7 @@ import ..Res
 using ..Util: join_url_path, _canonical_route
 using ..AppContext: App, Service
 using ..Constants: HTTP_METHODS
-using ..Types: NitroRouter, RouteNode, RouteLeaf, EMPTY_PARAMS, EXACT_SCAN_MAX, route_lookup,
+using ..Types: NitroRouter, RouteNode, RouteLeaf, _route_segments, _match_route, EMPTY_PARAMS, EXACT_SCAN_MAX, route_lookup,
                 _exact_child, _method_leaf_index
 using ..Types: Nullable, LifecycleMiddleware, CopyOnWriteDict, snapshot,
                 publish!, RouteResolution, _state,
@@ -53,6 +53,16 @@ function _gethandler(r::NitroRouter, req::Request)
     leaf = _exact_leaf(r.routes, req.method, req.target)
     leaf === nothing || return leaf.handler, leaf.path, EMPTY_PARAMS
     return route_lookup(r, req.method, req.target)
+end
+
+# The leaf `_gethandler` finds, without its handler or parameters: what the server's loop reads a
+# route's body cap from before the request exists (#1026). `nothing` for a miss or a wrong method.
+function _lookup_leaf(r::NitroRouter, method::String, target::String)::Union{Nothing, RouteLeaf}
+    leaf = _exact_leaf(r.routes, method, target)
+    leaf === nothing || return leaf
+    _, segments = _route_segments(target)
+    found = _match_route(r.routes, method, segments, 1)
+    return found isa RouteLeaf ? found : nothing
 end
 
 # The leaf an all-exact walk of `target` reaches for `method`, or `nothing` when the general lookup

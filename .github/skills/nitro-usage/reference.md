@@ -19,8 +19,14 @@ path(pattern::String, handler::Function;
      middleware         = nothing,        # Vector; route-scoped
      cookie_names       = (;),            # (param = "cookie-name",) for Cookie{T}/Session{T}
      claims_unauthorized = nothing,       # this route's Claims{T} factories; nothing = the App's
-     claims_denied      = nothing)
+     claims_denied      = nothing,
+     max_body_bytes     = nothing)        # this route's body cap; nothing = serve's, 0 = none
 ```
+
+`max_body_bytes` raises or lowers the request-body cap for one route (an upload), over `serve`'s 64 MiB
+default. The server picks it from the path the client sent, **before any middleware, authentication
+included**: with a large one, set `serve(max_concurrent_requests = …)` too. Refused on a `WEBSOCKET`
+route; not applied by `internalrequest`.
 
 A `cookie_names` key that names no `Cookie{T}`/`Session{T}` parameter of the handler is refused at
 registration, and so is a value that is not a valid cookie name.

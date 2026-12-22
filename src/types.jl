@@ -1887,6 +1887,9 @@ in a `Vector` and prefix them with `include_routes`.
     # place of the `App`'s (#988). `nothing` defers to the `App`.
     claims_unauthorized::Nullable{Function} = nothing
     claims_denied::Nullable{Function} = nothing
+    # `path(…; max_body_bytes = n)`: this route's body cap, in place of `serve`'s (#1026). `0` is no
+    # cap; `nothing` defers to the server's.
+    max_body_bytes::Nullable{Int64} = nothing
 end
 
 """
