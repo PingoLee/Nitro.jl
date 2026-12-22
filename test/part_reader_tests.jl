@@ -68,6 +68,9 @@ body = form(text_part("a", "text"), file_part("c", big; filename = "c.bin"), fil
             text_part("n", "abcdef"), text_part("b", "xyz"), file_part("a2", ""; filename = "empty"))
 expected = "a=-:$(bytes2hex(codeunits("text")));c=c.bin:$(Base._crc32c(big));s=f.bin:;w=f.bin:$(3MiB);n=-:abc+deftrue;" *
            "b=-:120(0x79, 0x7a)EOFError;a2=empty:;"
+# For the routes that leave the body unread: the server closes, and a client still sending a large one may
+# get a reset in place of the answer.
+small = form(text_part("a", "text"), file_part("c", "z"^1000), text_part("n", "more"))
 kind_of(answer) = (answer[1], match(r"\"kind\":\"(\w+)\"", answer[2])[1])
 
 with_server(app) do port, dir, server
@@ -87,20 +90,20 @@ with_server(app) do port, dir, server
     end
     post(target, b = body; kwargs...) = exchange(port, head_for(target, ncodeunits(b); kwargs...), b)
     @testset "leaving early closes the connection" begin
-        status, text, head = post("/early")
+        status, text, head = post("/early", form(text_part("a", "text"), file_part("c", "z"^300_000)))   # more than one read
         @test (status, text) == (200, "early") && occursin(r"(?i)connection: *close", head)
     end
     @testset "one reader of the body" begin
         @test post("/after")[2] == "ArgumentError"
-        @test post("/before")[2] == "ArgumentError,ArgumentError,ArgumentError"
+        @test post("/before", small)[2] == "ArgumentError,ArgumentError,ArgumentError"
         @test post("/plain")[2] == "ArgumentError"
-        @test post("/stale")[2] == "ArgumentErrorfalse"
+        @test post("/stale", small)[2] == "ArgumentErrorfalse"
     end
     @testset "the loop ends only on a whole, well-formed body" begin
         @test kind_of(post("/parts", file_part("s", big))) == (400, "validation")          # no closing delimiter
         @test kind_of(post("/parts", "garbage")) == (400, "validation")
         @test post("/again", file_part("s", big))[2] == "ValidationError,ValidationError"  # and says so again
-        long = form(file_part("s", "x"^(65MiB)))
+        long = form(file_part("s", "x"^(64MiB)))       # over the cap by its framing
         @test kind_of(exchange(port, head_for("/parts", "Transfer-Encoding: chunked"), chunked(long; size = MiB))) == (413, "body_too_large")
         sock = Sockets.connect("127.0.0.1", port)
         write(sock, head_for("/parts", ncodeunits(body)), body[1:2MiB])
@@ -114,7 +117,7 @@ with_server(app) do port, dir, server
         @test post("/parts", form())[1:2] == (200, "")
     end
     @testset "a part kept after the response" begin
-        @test post("/keep")[2] == "kept"
+        @test post("/keep", small)[2] == "kept"
         @test throws(() -> read(kept[])) == "BodyReadError"
     end
     @test !occursin("c.bin", post("/show", form(file_part("c", "x"; filename = "c.bin")))[2])
