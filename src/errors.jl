@@ -164,9 +164,10 @@ end
 `App(error_response = …)` renders it, and every other error the boundary converts, in the
 application's own shape instead ([`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo)).
 
-It is a refusal the application chose, so it is logged at `@debug`, with its status only. `show`,
-`showerror` and JSON print the status and whether there is a payload, never the message or the
-payload: both can hold a user's data.
+It is an answer the application chose, so its log record has the status and no backtrace: at `@debug`
+for a `4xx`, a refusal, and at `@error` for a `5xx`, a failure of the server. `show`, `showerror` and
+JSON print the status and whether there is a payload, never the message or the payload: both can hold
+a user's data.
 
 Throw it from a handler, or from code a handler calls. **A guard or a middleware returns a
 `Response` instead**: what a middleware throws is converted above the middleware chain, so the

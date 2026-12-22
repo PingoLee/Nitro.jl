@@ -160,9 +160,16 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
                 # independent guarantees cost nothing to keep separate.
                 show_errors && @debug "Request rejected (400 Bad Request)" message=error.msg
             elseif error isa ApiError
-                # A refusal the application chose (#1096): its status only. The message and the
-                # payload are written for the client and can hold a user's data.
-                show_errors && @debug "Request refused by the application" status=error.status
+                # An answer the application chose (#1096): its status only, and no backtrace. The
+                # message and the payload are written for the client and can hold a user's data.
+                # A 4xx is a refusal, at `@debug` as the others are. A 5xx says the server failed,
+                # so it is an `@error`: nothing else would record it.
+                if error.status < 500
+                    show_errors && @debug "Request refused by the application" status=error.status
+                elseif show_errors
+                    @error "Request failed: the application threw a server error" status=error.status
+                    _trimmed_request_failure("the application threw a server error", error, request)
+                end
             elseif error isa UnsupportedMediaTypeError
                 # Client input too, so the same treatment: no backtrace. `.msg` names the
                 # parameter and the type it needs, never the Content-Type the client sent (#327).

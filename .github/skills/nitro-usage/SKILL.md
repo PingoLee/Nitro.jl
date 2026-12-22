@@ -283,7 +283,8 @@ every error Nitro converts (#1096).
 
 **Stop a handler with an HTTP error by throwing `ApiError`** (#1096): `throw(ApiError(404, "no such
 order"))` answers `{"message": "no such order"}`, and `throw(ApiError(409, Dict("code" => "locked")))`
-answers that payload as JSON. Status 400 to 599. Throw it from a handler, or code a handler calls; a
+answers that payload as JSON. Status 400 to 599; a 5xx is logged at `@error`, a 4xx at `@debug`, with
+the status only. Throw it from a handler, or code a handler calls; a
 **middleware or guard returns a `Response`** instead, because what it throws is answered above the
 chain, without CORS headers or the session cookie. A `BearerAuth` validator that throws one is a 401.
 

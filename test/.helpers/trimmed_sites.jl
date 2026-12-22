@@ -111,7 +111,7 @@ const TRIMMED_FAILURE_SITES = Dict{Tuple{Symbol, String, String}, Int}(
     (:_trimmed_note, "src/routeendpoint.jl", "_request_failure_line") => 2,
     (:_request_failure_line, "src/routeendpoint.jl", "Util._trimmed_request_failure") => 1,
     # The request path's error boundary (#883), each once per (type, route).
-    (:_trimmed_request_failure, "src/utilities/misc.jl", "_run_caught") => 1,            # an ERROR: (500)
+    (:_trimmed_request_failure, "src/utilities/misc.jl", "_run_caught") => 2,            # an ERROR: (500), an ApiError 5xx
     # An `App(error_response = …)` renderer that threw, or returned no `Response` (#1096).
     (:_trimmed_request_failure, "src/utilities/misc.jl", "_render_error") => 2,
     (:_trimmed_request_failure, "src/routerhof.jl", "_not_a_response") => 1,            # a non-response

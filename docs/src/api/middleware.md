@@ -29,7 +29,7 @@ message. An `ApiError` is the exception: its message or payload is written for t
 
 | Thrown | Status | Logged |
 |---|---|---|
-| [`ApiError`](@ref) | its own, `400` to `599` | `@debug`, with its status only, never its message or payload |
+| [`ApiError`](@ref) | its own, `400` to `599` | `@debug` for a `4xx`, `@error` for a `5xx`; its status only, never its message or payload |
 | `ValidationError` | `400` | `@debug` |
 | `UnsupportedMediaTypeError` | `415` | `@debug` |
 | `RefreshTokenError` (a refused refresh token, see [Authentication](auth.md)) | `401` | `@debug`, with the refusal's `reason` only, never the token |

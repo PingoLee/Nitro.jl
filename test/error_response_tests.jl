@@ -187,6 +187,26 @@ end
     end
 end
 
+@testset "a 5xx ApiError is one @error record, with its status only" begin
+    for app in (App(), App(error_response = envelope))
+        urlpatterns(app, "", path("/down", req -> throw(ApiError(503, SECRET))),
+                    path("/broken", req -> throw(ApiError(500, Dict("password" => SECRET)))),
+                    path("/last-4xx", req -> throw(ApiError(499, SECRET))))
+        for (target, status) in (("/down", 503), ("/broken", 500))
+            resp, logs = records(() -> internalrequest(app, Request("GET", target)); level = CL.Info)
+            @test resp.status == status
+            @test only(logs).level == CL.Error
+            @test NamedTuple(only(logs).kwargs) == (; status)
+            @test !occursin(SECRET, rendered(logs))
+        end
+        _, logs = records(() -> internalrequest(app, Request("GET", "/last-4xx")); level = CL.Info)
+        @test isempty(logs)
+    end
+    # `serve(show_errors = false)` silences it, as it does an unexpected exception.
+    resp, logs = records(() -> Nitro.Core.Util.handlerequest(() -> throw(ApiError(503, SECRET)), true; show_errors = false))
+    @test resp.status == 503 && isempty(logs)
+end
+
 @testset "the original error is logged once, before the renderer runs" begin
     order = String[]
     app = App(error_response = (req, info) -> (@info("rendering"); Res.json("m" => 1, status = info.status)))
