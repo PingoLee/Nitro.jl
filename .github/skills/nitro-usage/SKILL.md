@@ -662,7 +662,9 @@ drain. A key that is not loaded is an error when it is built, so build it after 
 one, a small app's first requests took about 1.5 s; with the three public helpers, about 50 ms on
 the first and under 4 ms on the rest. Build `serve`'s keywords in one function and hand the same
 ones to the workload, since a different middleware tuple is a different server type and the
-first request compiles it again:
+first request compiles it again. `Nitro.newapp` writes this (#1099): add global middleware to its
+`server_options`, never to `main` alone. With PormG it registers the key with
+`PormG.Configuration.register_offline("db")` for the workload, which connects nothing. By hand:
 
 ```julia
 using PrecompileTools: @compile_workload
@@ -682,8 +684,9 @@ end
   `internalrequest` still leaves about 0.8 s on the first served request, for the server loop.
 - `precompile_routes` compiles a handler without calling it, so it reaches routes that need a
   database or a worker runtime; a workload installs neither.
-- Each middleware is constructed at precompile time, so it must not connect or read a secret when
-  it is built. The recipe and its rules: *Deployment → Warming your own server shape*.
+- Each middleware is constructed at precompile time, and so is each route's, so neither may connect or
+  read `ENV` when it is built. One that needs a secret takes it as an argument,
+  `server_options(jwt_secret)`: `main` passes the real one, the workload `SecretString("x"^32)`. The recipe and its rules: *Deployment → Warming your own server shape*.
 
 `current_env()` **reports**; it must never **gate**. Selecting a config file, log verbosity, seed
 data: fine. Deciding whether a cookie gets `Secure`, whether CSRF is enforced, or whether error

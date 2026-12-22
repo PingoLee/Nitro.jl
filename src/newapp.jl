@@ -23,7 +23,11 @@ Base.@kwdef struct _NewappDB
     entry_kwargs::String = ""                   # what `main.jl` passes to `main`
     entry_comment::Vector{String} = String[]    # `main.jl`'s comment lines on those
     store::String                               # the worker-store expression
-    middleware::Vector{String} = String[]       # global layers `serve` lists before `workers`
+    middleware::Vector{String} = String[]       # global layers `serve` lists before the workers
+    workload_note::Vector{String} = String[]    # the workload's comment on the database
+    workload_guard::String = ""                 # a condition the workload runs under
+    workload_setup::Vector{String} = String[]   # what `server_options` needs built first ...
+    workload_teardown::Vector{String} = String[] # ... undone in a `finally`
     deps::Vector{Pair{String,String}} = Pair{String,String}[]      # name => uuid
     sources::Vector{Pair{String,String}} = Pair{String,String}[]   # name => inline table
     compat::Vector{Pair{String,String}} = Pair{String,String}[]    # name => compat
@@ -38,15 +42,18 @@ const _NEWAPP_MEMORY =
 const _NEWAPP_JULIA_COMPAT = "^1.13"
 const _NEWAPP_NITRO_URL = "https://github.com/PingoLee/Nitro.jl.git"
 const _TEST_UUID = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+# The precompile workload's one dependency (#1099). Kept equal to Nitro's own by `test/newapp_tests.jl`.
+const _PRECOMPILETOOLS_UUID = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+const _NEWAPP_PRECOMPILETOOLS_COMPAT = "^1.3"
 
 # A module named after a dependency (or `Main`) cannot coexist with it in the generated project.
 # `SQLite`, `LibPQ` and `Postgres` are the database drivers the PormG branch may add (#785).
 const _NEWAPP_TAKEN_NAMES =
-    ("Nitro", "HTTP", "PormG", "SQLite", "LibPQ", "Postgres", "Test", "Base", "Core", "Main")
+    ("Nitro", "HTTP", "PormG", "SQLite", "LibPQ", "Postgres", "PrecompileTools", "Test", "Base", "Core", "Main")
 
 # A module's own name is bound inside it, so the generated module cannot be named after what it
 # defines or includes itself; Nitro's exports are refused separately, for the same reason.
-const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "Routes", "HealthHandlers")
+const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "server_options", "Routes", "HealthHandlers")
 
 """
     Nitro.newapp(name; path = ".", pormg = true) -> String
@@ -57,22 +64,30 @@ not exported: call it qualified, `Nitro.newapp("MyApp")`.
 
 ```
 path/
-├── Project.toml                 # Nitro (and PormG) — installed by URL
+├── Project.toml                 # Nitro (and PormG) — installed by URL — and PrecompileTools
 ├── .gitignore                   # pormg = true: excludes db/connection.yml (it holds the password)
 ├── main.jl                      # the entry point: `julia --project main.jl`, or a JuliaC build
 ├── db/                          # pormg = true only — written by PormG.setup
 ├── src/
-│   ├── MyApp.jl                 # the module and its main() boot
+│   ├── MyApp.jl                 # the module, its main() boot and its precompile workload
 │   ├── Routes.jl                # one path("/health", …)
 │   └── Handlers/HealthHandlers.jl
 └── test/runtests.jl             # one internalrequest test
 ```
 
-The module body holds only `using`, `const app = App(mod = @__MODULE__)` and `include`s.
+The module body holds only `using`, `const app = App(mod = @__MODULE__)`, `include`s, and a
+precompile workload (#1099).
 Everything that connects or starts runs in `main(; kwargs...)`, which reads `PORT` (default
 `8000`) and `API_SECRET_KEY` (at least 32 bytes) from the environment and passes `kwargs` to
 [`serve`](@ref). A module body runs at precompile time and never again, so a connection opened
 there would be gone at runtime.
+
+The workload compiles the server and the routes while the package precompiles, so the first request
+of a new process does not. It runs [`precompile_routes`](@ref Nitro.precompile_routes) and
+[`precompile_server`](@ref Nitro.precompile_server) on an `App` of its own, with the middleware
+`main` serves with: both call the generated `server_options`, which is where you add global
+middleware. It opens no socket and no connection, starts no task, and reads neither the environment
+nor `db/connection.yml`. With `pormg = true` the queries your handlers run are not compiled by it.
 
 With `pormg = true` (the default) `using PormG` must come first. The boot then loads `db/` with
 `PormG.Configuration.load_many` in the environment a set `PORMG_ENV` names, else Nitro's
@@ -192,9 +207,11 @@ end
 
 function _newapp_project(name::String, db::_NewappDB, nitro_rev::String)
     nitro = string(pkgversion(@__MODULE__))
-    deps = sort!(vcat(["Nitro" => string(Base.PkgId(@__MODULE__).uuid)], db.deps); by = first)
+    deps = sort!(vcat(["Nitro" => string(Base.PkgId(@__MODULE__).uuid),
+                       "PrecompileTools" => _PRECOMPILETOOLS_UUID], db.deps); by = first)
     sources = vcat(["Nitro" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\"}"], db.sources)
-    compat = sort!(vcat(["Nitro" => nitro], db.compat); by = first)
+    compat = sort!(vcat(["Nitro" => nitro, "PrecompileTools" => _NEWAPP_PRECOMPILETOOLS_COMPAT],
+                        db.compat); by = first)
     push!(compat, "julia" => _NEWAPP_JULIA_COMPAT)
     entries(ps) = join(("$k = $v" for (k, v) in ps), "\n")
     quoted(ps) = entries(k => "\"$v\"" for (k, v) in ps)
@@ -291,6 +308,7 @@ function _newapp_module(name::String, db::_NewappDB)
         "module $name",
         "",
         db.usings,
+        "using PrecompileTools: @compile_workload",
         "",
         "const app = App(mod = @__MODULE__)",
         "",
@@ -312,23 +330,56 @@ function _newapp_module(name::String, db::_NewappDB)
         "function main(; $(db.main_kwargs)kwargs...)",
     ])
     append!(lines, ("    " * l for l in db.boot))
-    # A `Tuple`, which `serve` folds at a type known before the first request; a `Vector` is
-    # converted at run time, so the pipeline's type and the listener's are not (#572, #744). A
-    # one-element tuple needs its trailing comma.
-    global_middleware = [db.middleware; "workers"]
-    middleware_tuple = "(" * join(global_middleware, ", ") * (length(global_middleware) == 1 ? ",)" : ")")
     append!(lines, [
-        "    workers = worker_startup(app; queues = [\"reports\"], store = $(db.store))",
         "    urlpatterns(app, \"\", Routes.urlpatterns())",
-        "    # Global middleware is a Tuple, not a Vector: a Tuple keeps the request pipeline's",
-        "    # type known before the first request.",
-        "    serve(app; port = parse(Int, get(ENV, \"PORT\", \"8000\")),",
-        "          middleware = $(middleware_tuple),",
+        "    serve(app; server_options(app, $(db.store))...,",
+        "          port = parse(Int, get(ENV, \"PORT\", \"8000\")),",
         "          secret_key = SecretString(ENV[\"API_SECRET_KEY\"]), kwargs...)",
         "end",
         "",
-        "end # module",
     ])
+    # A `Tuple`, which `serve` folds at a type known before the first request; a `Vector` is
+    # converted at run time, so the pipeline's type and the listener's are not (#572, #744). A
+    # one-element tuple needs its trailing comma.
+    layers = [db.middleware; "worker_startup(app; queues = [\"reports\"], store)"]
+    append!(lines, [
+        "# What `serve` gets besides the port and the secret, for `main` and for the workload below. Add",
+        "# global middleware here: a server's code is compiled for its exact middleware, so a stack only",
+        "# `main` had would be compiled during the first request. A Tuple, not a Vector: a Tuple keeps",
+        "# that type known before the first request.",
+        "server_options(app, store) = (;",
+    ])
+    if length(layers) == 1
+        push!(lines, "    middleware = ($(only(layers)),),")
+    else
+        append!(lines, ["    middleware = ("; ["        $l," for l in layers]; "    ),"])
+    end
+    append!(lines, [
+        ")",
+        "",
+        "# Compiles the server and the routes while the package precompiles, so the first request does",
+        "# not. It runs on an App of its own: nothing here may serve, connect, start a task or read a",
+        "# secret, since what a module body does at precompile time is gone at run time. A middleware or a",
+        "# route that needs a secret takes it as an argument, as `store` is: `main` passes the real one, and",
+        "# this block a placeholder of the same type.",
+    ])
+    append!(lines, db.workload_note)
+    body = [
+        "workload_app = App(mod = @__MODULE__)",
+        "urlpatterns(workload_app, \"\", Routes.urlpatterns())",
+        "Nitro.precompile_routes(workload_app)      # every route, none called",
+        "options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())",
+        "Nitro.precompile_server(workload_app; options...)      # binds no port",
+        "internalrequest(workload_app, Nitro.precompile_request(\"GET\", \"/health\"))",
+    ]
+    if !isempty(db.workload_setup)
+        body = [db.workload_setup; "try"; "    " .* body; "finally"; "    " .* db.workload_teardown; "end"]
+    end
+    workload = ["@compile_workload begin"; "    " .* body; "end"]
+    isempty(db.workload_guard) ||
+        (workload = ["if $(db.workload_guard)"; "    " .* workload; "end"])
+    append!(lines, workload)
+    append!(lines, ["", "end # module"])
     return join(lines, "\n") * "\n"
 end
 

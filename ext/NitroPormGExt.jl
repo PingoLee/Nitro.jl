@@ -2371,6 +2371,18 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
         # an app adds to the list. Built after `load_many`, which it needs: a key that is not
         # loaded is refused when the middleware is built.
         middleware = ["pormg_nitro_pools(keys = [\"db\"])"],
+        # `pormg_nitro_pools` refuses a key that is not loaded, and loading one reads
+        # connection.yml, so the workload registers `"db"` offline (#1099): PormG renders for such a
+        # key and refuses to connect it. The middleware's type does not depend on the key, nor on
+        # the worker store. PormG refuses the registration while an executable or a sysimage is
+        # written, where the module body can run again; `main` is compiled into those anyway.
+        workload_note = [
+            "# `\"db\"` is registered offline, a key PormG never connects; the queries your handlers run are",
+            "# not compiled here. PormG registers no key while a JuliaC executable is built, hence the `if`.",
+        ],
+        workload_guard = "Base.JLOptions().incremental != 0",
+        workload_setup = ["PormG.Configuration.register_offline(\"db\")"],
+        workload_teardown = ["PormG.Configuration.unregister_connection(\"db\")"],
         deps = ["PormG" => string(Base.PkgId(PormG).uuid); [n => drivers[n][1] for n in names]],
         sources = ["PormG" => "{url = \"$(pin.url)\", rev = \"$(pin.rev)\"}"],
         compat = ["PormG" => pin.compat; [n => drivers[n][2] for n in names]],

@@ -16,12 +16,12 @@ end
     for name in ("1x", "my-app", "Foo.jl", "", "end", "struct", "true")
         @test_throws "not a valid Julia module name" Nitro.newapp(name; path = target, pormg = false)
     end
-    for name in ("Nitro", "HTTP", "SQLite", "LibPQ", "Postgres", "Main")
+    for name in ("Nitro", "HTTP", "SQLite", "LibPQ", "Postgres", "PrecompileTools", "Main")
         @test_throws "depends on" Nitro.newapp(name; path = target, pormg = false)
     end
     # A module's own name is bound inside it: `App` would make `App(mod = …)` call the module,
     # `app`/`main` collide with what it defines, and the other two with what it includes.
-    for name in ("App", "app", "main", "Routes", "HealthHandlers", "serve")
+    for name in ("App", "app", "main", "server_options", "Routes", "HealthHandlers", "serve")
         @test_throws "uses itself" Nitro.newapp(name; path = target, pormg = false)
     end
     @test !ispath(target)
@@ -57,19 +57,31 @@ end
 
     src = read(joinpath(root, "src", "DemoApp.jl"), String)
     @test !occursin("PormG", src)
-    @test occursin("store = Nitro.Workers.InMemoryWorkerStore()", src)
-    # The module body holds only `using`, the App const and `include`s: nothing that connects
-    # or starts, because a module body runs at precompile time and never again.
+    @test occursin("serve(app; server_options(app, Nitro.Workers.InMemoryWorkerStore())...,", src)
+    # Before `main`, the module body holds only `using`, the App const and `include`s: nothing that
+    # connects or starts, because a module body runs at precompile time and never again.
     body = first(split(src, "\"\"\"\n    main"))
     @test occursin("const app = App(mod = @__MODULE__)", body)
     for call in ("serve(", "worker_startup(", "urlpatterns(", "load_many")
         @test !occursin(call, body)
     end
-    @test occursin("serve(app; port = parse(Int, get(ENV, \"PORT\", \"8000\"))", src)
+    @test occursin("port = parse(Int, get(ENV, \"PORT\", \"8000\"))", src)
     # A one-element Tuple, trailing comma included: `(workers)` would be the bare middleware.
-    @test occursin("middleware = (workers,),", src)
+    @test occursin("middleware = (worker_startup(app; queues = [\"reports\"], store),),", src)
     @test occursin("function main(; kwargs...)", src)   # no `root`: there is no db/ to find
     @test Meta.parseall(src) isa Expr   # it is Julia
+
+    # The precompile workload (#1099): on an App of its own, from the same `server_options` that
+    # `main` serves with, and with nothing in it that serves, reads the environment or connects.
+    workload = last(split(src, "@compile_workload begin"))
+    @test occursin("using PrecompileTools: @compile_workload", body)
+    @test occursin("workload_app = App(mod = @__MODULE__)", workload)
+    @test occursin("Nitro.precompile_routes(workload_app)", workload)
+    @test occursin("options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
+    @test occursin("Nitro.precompile_server(workload_app; options...)", workload)
+    for call in ("serve(", "ENV", "SecretString", "register_offline")
+        @test !occursin(call, workload)
+    end
 
     # The program (#798): the boot runs inside a `try` whose `catch` prints a value-free line,
     # because a compiled executable prints an escaping exception field by field.
@@ -88,9 +100,9 @@ end
     project = TOML.parsefile(joinpath(root, "Project.toml"))
     nitro_project = TOML.parsefile(joinpath(pkgdir(Nitro), "Project.toml"))
     @test project["name"] == "DemoApp"
-    # Nitro alone: the generated app's handlers take Nitro's own `Request`, and HTTP.jl is not a
+    # Nitro, and PrecompileTools for the workload (#1099): the generated app's handlers take Nitro's own `Request`, and HTTP.jl is not a
     # dependency of Nitro's runtime since #1049 step 6.
-    @test sort!(collect(keys(project["deps"]))) == ["Nitro"]
+    @test sort!(collect(keys(project["deps"]))) == ["Nitro", "PrecompileTools"]
     @test project["deps"]["Nitro"] == nitro_project["uuid"]
     @test !haskey(project["deps"], "HTTP") && !haskey(nitro_project["deps"], "HTTP")
     # Installed by URL, pinned to the commit of the Nitro doing the generating: this suite runs
@@ -102,6 +114,8 @@ end
     # Hard-coded (julia), it must say what Nitro's own compat says; there is no HTTP.jl to pin.
     @test !haskey(project["compat"], "HTTP")
     @test project["compat"]["julia"] == nitro_project["compat"]["julia"]
+    @test project["deps"]["PrecompileTools"] == nitro_project["deps"]["PrecompileTools"]
+    @test project["compat"]["PrecompileTools"] == nitro_project["compat"]["PrecompileTools"]
     @test project["targets"]["test"] == ["Test"]
 end
 
@@ -142,8 +156,10 @@ root = Nitro.newapp("DemoApp"; path = joinpath(mktempdir(), "demo"), pormg = fal
 checkout = pkgdir(Nitro)
 logfile = joinpath(mktempdir(), "child.log")
 
+# `--code-coverage=none` after the copied flags: under coverage, as on one CI leg, Julia does not use
+# the native code cached for Nitro's methods, so the workload's server would read as not compiled.
 function run_child(script; timeout = 900)
-    cmd = addenv(Cmd(`$(Base.julia_cmd()) --project=$root -e $script`; dir = root),
+    cmd = addenv(Cmd(`$(Base.julia_cmd()) --code-coverage=none --project=$root -e $script`; dir = root),
                  "JULIA_LOAD_PATH" => join(["@", "@stdlib"], Sys.iswindows() ? ';' : ':'),
                  "JULIA_PROJECT" => nothing)
     proc = open(logfile, "a") do log
@@ -191,7 +207,17 @@ end
     close(server)
     ENV["PORT"] = string(port)
     ENV["API_SECRET_KEY"] = "x"^32    # a placeholder: the boot requires 32 bytes
-    DemoApp.main(; host = "127.0.0.1", async = true, show_banner = false, access_log = nothing)
+
+    # The workload compiled the server `main` is about to start (#1099): the connection loop has
+    # code for exactly the pipeline type these options give, and nothing here has served yet.
+    P = typeof(Nitro.Core._pipeline_for(DemoApp.app;
+        DemoApp.server_options(DemoApp.app, Nitro.Workers.InMemoryWorkerStore())...))
+    compiled(f, S) = any(mi isa Core.MethodInstance && mi.specTypes.parameters[2] === S &&
+                         isdefined(mi, :cache) for m in methods(f) for mi in Base.specializations(m))
+    compiled(Nitro.Core._h1_conn_loop, Nitro.Core.H1Server{P}) ||
+        error("the precompile workload did not compile the connection loop `main` serves with")
+
+    DemoApp.main(; host = "127.0.0.1", async = true, show_banner = false)
     try
         # Over a raw socket: the generated app has no HTTP client (#1049 step 6).
         sock = Sockets.connect("127.0.0.1", port)
