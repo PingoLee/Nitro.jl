@@ -453,6 +453,48 @@ end
 
 ---
 
+## Warming the first request
+
+A Julia process compiles each code path the first time it runs, so without a precompile workload
+the first requests to a new server pay for it. When the application is a package, as `newapp`
+writes it, its module can carry a `PrecompileTools` workload that compiles those paths while the
+package precompiles, using three public helpers:
+
+```julia
+# src/MyApp.jl
+using PrecompileTools: @compile_workload
+
+# One set of `serve` keywords, for `main()` and for the workload: a different middleware tuple is a
+# different server type, and the first request would compile it again.
+server_options() = (; middleware = (ExtractIP(),), access_log = nothing)
+
+@compile_workload begin
+    wapp = App(mod = @__MODULE__)            # a workload-only App: nothing here serves
+    urlpatterns(wapp, "", Routes.urlpatterns())
+    Nitro.precompile_routes(wapp)                      # every handler and route chain, none called
+    Nitro.precompile_server(wapp; server_options()...) # the connection loop for that stack
+    Nitro.internalrequest(wapp, Nitro.precompile_request("GET", "/health"))
+end
+```
+
+`main()` then passes `server_options()...` to `serve`. Measured on a four-route app (a plain route,
+a path parameter, a `Json{T}` body and a route behind `BearerAuth` and a role guard; Julia 1.13,
+first request in a fresh process, medians of three):
+
+| Workload | first `/health` | first of each other route |
+|---|--:|--:|
+| none | 1.07 s | 67-257 ms |
+| only `internalrequest` of each route | 0.81 s | under 3 ms |
+| the three helpers above | 49 ms | under 4 ms |
+
+A workload that only sends requests through `internalrequest` warms the handlers but not the
+server's connection loop, which is a different type for every middleware stack: that is the 0.8 s
+left on the first request. `precompile_server` compiles it without binding a socket.
+`precompile_routes` compiles a route's handler without calling it, so it also reaches routes that
+need a database or a worker runtime, neither of which a workload should start. The recipe and its
+rules (what the workload must not do, and why the keywords must match) are in
+[Warming your own server shape](@ref) and [Warming your own routes](@ref).
+
 ## Middleware layers
 
 Nitro supports middleware at three levels: **global** (via `serve()`), **group** (via the
