@@ -1,13 +1,13 @@
 # `Nitro.install_ai_skills` (#1064): copy the skills Nitro ships under `.github/skills/` into an
 # application, with the Claude Code discovery stub for each. The shape is PormG's
 # `install_ai_skills` (same author, MIT), adapted for several skills: re-running it is the update
-# mechanism, it never deletes and never edits the application's instruction files, and it reports
-# what it found instead of acting on it. Unlike PormG's, a failure throws: a setup call that
+# mechanism, it never deletes, never overwrites a skill it did not install, and never edits the
+# application's instruction files, and it reports what it found instead of acting on it. Unlike PormG's, a failure throws: a setup call that
 # reports success after writing nothing is worse than an error.
 
 """
     Nitro.install_ai_skills(target = pwd(); io = stdout)
-        -> (; installed, written, stubs, stale, referenced_in)
+        -> (; installed, written, stubs, stale, conflicts, referenced_in)
 
 Copy the AI-assistant skills Nitro ships into the application at `target`, so a coding assistant
 working in that application (Claude Code, GitHub Copilot, Cursor, Codex, …) can read how to use
@@ -22,11 +22,21 @@ and a pointer to the full file. Claude Code then offers `/nitro-usage`, `/nitro-
 **Run it again after every Nitro upgrade**: it overwrites each shipped file with the copy from the
 version you now resolve, which is how the skills stay in step with the API.
 
+**It overwrites only a skill it installed itself.** Each skill directory it writes holds a marker
+file, `.github/skills/<name>/.nitro-installed`, and each stub carries the line
+`# Nitro.jl skill: discovery stub`. A skill of the same name the application wrote itself (a `.github/skills/<name>/`
+without the marker, or a `.claude/skills/<name>/SKILL.md` that is not Nitro's stub) is left
+untouched, both places, and reported under `conflicts`. To let Nitro manage such a skill, move the
+application's own one aside and run it again; to keep Nitro from updating a skill it installed,
+delete its marker file.
+
 It writes only those files, and reports the rest:
 
 - `installed` — the skill names copied.
 - `written` — the files copied, as `"<skill>/<file>"`.
 - `stubs` — the Claude Code stubs written, as paths.
+- `conflicts` — the skills left untouched because the application has its own skill of that name,
+  as `"<skill>"`.
 - `stale` — files already in an installed skill's directory that this Nitro version does not ship,
   as `"<skill>/<file>"`. Usually a file an older Nitro installed; possibly one you added. They are
   **left in place**: delete them if they came from Nitro, because an assistant would still read
@@ -65,9 +75,18 @@ const _AI_SKILLS_POINTER_LINE =
     "`.github/skills/nitro-usage/SKILL.md` first; before changing the Nitro dependency, follow " *
     "`.github/skills/nitro-upgrade/SKILL.md`."
 
+# What marks a skill as installed by Nitro, so a re-run updates it and never overwrites the
+# application's own skill of the same name. The skill directory's marker is a dotfile, which
+# `_skill_files` skips: it is never reported stale and never read as part of the skill.
+const _AI_SKILL_MARKER = ".nitro-installed"
+const _AI_SKILL_MARKER_TEXT =
+    "Written by Nitro.install_ai_skills(): this skill is Nitro's, and a re-run updates it.\n" *
+    "Delete this file to keep Nitro from changing this directory again.\n"
+const _AI_STUB_MARKER = "# Nitro.jl skill: discovery stub"
+
 const _AI_STUB_BODY = """
 
-# Nitro.jl skill: discovery stub
+$(_AI_STUB_MARKER)
 
 Claude Code registers skills only from this directory, so this file exists to point at the skill.
 The skill itself is **`.github/skills/{NAME}/SKILL.md`**: read that file now and follow it. This
@@ -92,6 +111,7 @@ function _install_ai_skills(src_root::String, target::String; io::IO = stdout)
     written = String[]
     stubs = String[]
     stale = String[]
+    conflicts = String[]
     for name in skills
         src = joinpath(src_root, name)
         files = _skill_files(src)
@@ -100,6 +120,12 @@ function _install_ai_skills(src_root::String, target::String; io::IO = stdout)
         link = _first_link(target, (".github", "skills", name))
         if link !== nothing
             @warn "Skipped a Nitro skill: a symbolic link is on its path" skill = name link
+            continue
+        end
+        # The application's own skill of this name is never overwritten, in either place.
+        if !_ai_skill_ours(target, name)
+            @warn "Left a skill untouched: the application has its own skill of this name" skill = name
+            push!(conflicts, name)
             continue
         end
         # Listed before copying: afterwards every shipped name is present by construction.
@@ -123,7 +149,10 @@ function _install_ai_skills(src_root::String, target::String; io::IO = stdout)
             push!(written, "$name/$f")
             copied = true
         end
-        copied && push!(installed, name)
+        if copied
+            push!(installed, name)
+            write(joinpath(dst, _AI_SKILL_MARKER), _AI_SKILL_MARKER_TEXT)
+        end
         stub = _write_ai_stub(target, name, joinpath(src, "SKILL.md"))
         stub === nothing || push!(stubs, stub)
     end
@@ -133,6 +162,11 @@ function _install_ai_skills(src_root::String, target::String; io::IO = stdout)
             isempty(installed) ? "none" : join(installed, ", "))
     isempty(stubs) || println(io, "  Claude Code discovery stubs: ", length(stubs), " in ",
                               joinpath(target, ".claude", "skills"))
+    if !isempty(conflicts)
+        println(io, "  Left untouched, because the application has its own skill of that name: ",
+                join(conflicts, ", "))
+        println(io, "    Move yours aside and run this again to install Nitro's.")
+    end
     if !isempty(stale)
         println(io, "  Not shipped by this Nitro version (left in place): ", join(stale, ", "))
         println(io, "    Delete them if an older Nitro installed them: their content is outdated.")
@@ -144,7 +178,34 @@ function _install_ai_skills(src_root::String, target::String; io::IO = stdout)
     else
         println(io, "  Referenced from: ", join(referenced_in, ", "))
     end
-    return (; installed, written, stubs, stale, referenced_in)
+    return (; installed, written, stubs, stale, conflicts, referenced_in)
+end
+
+# Whether the skill `name` in `target` is Nitro's to write: each of its two places is either absent
+# or carries Nitro's marker. A place reached through a symbolic link is judged by the link checks
+# at the write instead (they skip it with a warning), so a link never makes a skill a conflict.
+function _ai_skill_ours(target::String, name::String)::Bool
+    dir = joinpath(target, ".github", "skills", name)
+    if _first_link(target, (".github", "skills", name)) === nothing && ispath(dir)
+        isdir(dir) || return false
+        isfile(joinpath(dir, _AI_SKILL_MARKER)) || return false
+    end
+    stub = joinpath(target, ".claude", "skills", name, "SKILL.md")
+    if _first_link(target, (".claude", "skills", name, "SKILL.md")) === nothing && ispath(stub)
+        isfile(stub) || return false
+        _has_stub_marker(stub) || return false
+    end
+    return true
+end
+
+function _has_stub_marker(path::String)::Bool
+    text = try
+        read(path, String)
+    catch e
+        e isa InterruptException && rethrow()
+        return false
+    end
+    return occursin(_AI_STUB_MARKER, text)
 end
 
 # Every regular file under a skill directory, relative to it, sorted. Symbolic links (files or

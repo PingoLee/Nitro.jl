@@ -26,7 +26,8 @@ end
         dst = joinpath(target, ".github", "skills", name)
         # The whole directory, byte for byte: a skill's sibling files (nitro-usage's
         # reference.md) are copied with it, so its relative links resolve.
-        @test (name, files_under(dst)) == (name, files_under(src))
+        # Plus the marker that records the skill as Nitro's install.
+        @test (name, filter(!=(Nitro._AI_SKILL_MARKER), files_under(dst))) == (name, files_under(src))
         for f in files_under(src)
             @test (name, f, read(joinpath(dst, f))) == (name, f, read(joinpath(src, f)))
             @test "$name/$f" in r.written
@@ -98,6 +99,86 @@ end
     @test read(f) == read(joinpath(shipped_root, "add-route", "SKILL.md"))
 end
 
+@testset "never overwrites the application's own skill of the same name" begin
+    own(name) = "---\nname: $name\ndescription: our own team skill\n---\nOur conventions.\n"
+    gh(t, n) = joinpath(t, ".github", "skills", n, "SKILL.md")
+    cl(t, n) = joinpath(t, ".claude", "skills", n, "SKILL.md")
+    put(p, text) = (mkpath(dirname(p)); write(p, text))
+
+    # The app's own skill in both places, before Nitro ever installed anything.
+    target = mktempdir()
+    put(gh(target, "add-route"), own("add-route")); put(cl(target, "add-route"), own("add-route"))
+    out = IOBuffer()
+    r = @test_logs (:warn, r"own skill") match_mode = :any Nitro.install_ai_skills(target; io = out)
+    @test r.conflicts == ["add-route"]
+    @test "add-route" ∉ r.installed
+    @test !any(startswith("add-route/"), r.written)
+    @test cl(target, "add-route") ∉ r.stubs
+    @test read(gh(target, "add-route"), String) == own("add-route")
+    @test read(cl(target, "add-route"), String) == own("add-route")
+    @test !isfile(joinpath(target, ".github", "skills", "add-route", Nitro._AI_SKILL_MARKER))
+    @test occursin("Left untouched", String(take!(out)))
+    # The other skills install as usual.
+    @test sort(r.installed) == sort(filter(!=("add-route"), shipped))
+
+    # Only in `.github/skills`: the whole skill is left alone, stub included.
+    target = mktempdir()
+    put(gh(target, "deploy-checklist"), own("deploy-checklist"))
+    r = Nitro.install_ai_skills(target; io = quiet)
+    @test r.conflicts == ["deploy-checklist"]
+    @test !ispath(cl(target, "deploy-checklist"))
+    @test read(gh(target, "deploy-checklist"), String) == own("deploy-checklist")
+
+    # Only in `.claude/skills`: likewise, and no `.github` copy appears beside it.
+    target = mktempdir()
+    put(cl(target, "nitro-usage"), own("nitro-usage"))
+    r = Nitro.install_ai_skills(target; io = quiet)
+    @test r.conflicts == ["nitro-usage"]
+    @test !ispath(joinpath(target, ".github", "skills", "nitro-usage"))
+    @test read(cl(target, "nitro-usage"), String) == own("nitro-usage")
+
+    # A file in a skill directory, where nothing else is: not Nitro's, so still a conflict.
+    target = mktempdir()
+    put(joinpath(target, ".github", "skills", "add-route", "notes.md"), "ours")
+    r = Nitro.install_ai_skills(target; io = quiet)
+    @test r.conflicts == ["add-route"]
+    @test readdir(joinpath(target, ".github", "skills", "add-route")) == ["notes.md"]
+end
+
+@testset "updates a skill it installed, and stops when its marker is deleted" begin
+    target = mktempdir()
+    r = Nitro.install_ai_skills(target; io = quiet)
+    @test r.conflicts == String[]
+    for name in shipped
+        @test isfile(joinpath(target, ".github", "skills", name, Nitro._AI_SKILL_MARKER))
+        @test occursin(Nitro._AI_STUB_MARKER, read(joinpath(target, ".claude", "skills", name, "SKILL.md"), String))
+    end
+    # The marker is not part of the skill: never stale, never listed as written.
+    @test r.stale == String[]
+    @test !any(endswith(Nitro._AI_SKILL_MARKER), r.written)
+
+    # A shipped file the app edited is Nitro's: the re-run puts the shipped copy back.
+    f = joinpath(target, ".github", "skills", "add-route", "SKILL.md")
+    write(f, "edited")
+    r = Nitro.install_ai_skills(target; io = quiet)
+    @test r.conflicts == String[]
+    @test read(f) == read(joinpath(shipped_root, "add-route", "SKILL.md"))
+
+    # Deleting the marker takes the skill back: the next run leaves it alone.
+    rm(joinpath(target, ".github", "skills", "add-route", Nitro._AI_SKILL_MARKER))
+    write(f, "now ours")
+    r = Nitro.install_ai_skills(target; io = quiet)
+    @test r.conflicts == ["add-route"]
+    @test read(f, String) == "now ours"
+end
+
+@testset "the docstring names the markers the code writes" begin
+    doc = string(@doc Nitro.install_ai_skills)
+    @test occursin(Nitro._AI_SKILL_MARKER, doc)
+    @test occursin(Nitro._AI_STUB_MARKER, doc)
+    @test occursin(Nitro._AI_STUB_MARKER, Nitro._AI_STUB_BODY)
+end
+
 @testset "refusals" begin
     @test_throws "is not a directory" Nitro.install_ai_skills(joinpath(mktempdir(), "missing"); io = quiet)
     @test_throws "were not found" Nitro._install_ai_skills(joinpath(mktempdir(), "none"), mktempdir(); io = quiet)
@@ -143,7 +224,9 @@ if can_symlink
         target = mktempdir()
         owned = joinpath(mktempdir(), "owned.md")
         write(owned, "the app's file")
-        mkpath(joinpath(target, ".github", "skills", "alpha"))
+        # Installed once, so the skill is Nitro's; then one of its files becomes a link.
+        Nitro._install_ai_skills(src, target; io = quiet)
+        rm(joinpath(target, ".github", "skills", "alpha", "topic.md"))
         symlink(owned, joinpath(target, ".github", "skills", "alpha", "topic.md"))
         r = @test_logs (:warn, r"symbolic link") match_mode = :any Nitro._install_ai_skills(src, target; io = quiet)
         @test read(owned, String) == "the app's file"
