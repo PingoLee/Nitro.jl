@@ -168,11 +168,14 @@ const N = length(big)
 with_server(app) do port, dir, server
     post(target, b = body; kwargs...) = exchange(port, head_for(target, ncodeunits(b); kwargs...), b)[1:2]
     @test post("/once") == (200, "truefalsehihi")
-    @test post("/refusals") == (200, "ArgumentErrortrue,ArgumentErrortrue,ArgumentErrortrue,ArgumentErrortrue,ArgumentErrortrue,UndefRefErrorfalse")
+    # Small ones where nothing is read: the server answers and closes, and a client still sending a large
+    # body may then get a reset in place of the answer.
+    small = form(text_part("note", "hi"))
+    @test post("/refusals", small) == (200, "ArgumentErrortrue,ArgumentErrortrue,ArgumentErrortrue,ArgumentErrortrue,ArgumentErrortrue,UndefRefErrorfalse")
     @test post("/single") == (200, "$N<>")
     @test post("/every") == (200, string(N + 2))
     @test post("/form") == (200, "hi$N<>2")
-    @test occursin("a streamed body", post("/show")[2])
+    @test occursin("a streamed body", post("/show", small)[2])
     # The client picks the type, so another one is a 415 and not a 500.
     @test post("/payload", "{}"; type = "application/json")[1] == 415
     @test post("/payload", "a=1"; type = "application/x-www-form-urlencoded")[1] == 415

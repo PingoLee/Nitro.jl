@@ -283,7 +283,9 @@ path("/api/imports", ImportHandlers.submit_import;
 On such a route:
 
 - **The middleware runs first.** A request that a guard refuses is answered with its body unread, and
-  its connection is closed. A client that sent `Expect: 100-continue` never sends the body.
+  its connection is closed. A client that sent `Expect: 100-continue` never sends the body. One that
+  did not, a browser among them, may still be sending a large body when the connection closes, and see
+  a connection error in place of the `401`: check the login with a small request before a large upload.
 - **The body is read when something first asks for it**: [`multipart`](@ref), `getfiles`, `getpost`, a
   `Files{…}` or a `MultipartForm{T}` parameter. It is parsed once per request.
 - **A file over 1 MiB goes to disk.** Smaller files and text fields stay in memory, up to 8 MiB for the
