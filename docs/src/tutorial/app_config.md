@@ -12,6 +12,10 @@ Every secret on this page is a [`SecretString`](secrets.md#Keeping-Secrets-Out-o
 and is required from the environment rather than defaulted. [Managing Secrets](secrets.md) is the
 canonical page for *why*; this one shows the shape a full `AppConfig` takes.
 
+An app written by [`Nitro.newapp`](@ref) starts with the smallest version of this page: `src/Config.jl`
+holds an `AppConfig` with the environment, host and port, and `main` passes it as `context`. Grow it
+into the shape below as the app needs more.
+
 ## Recommended Shape
 
 Split the config by responsibility instead of using one large untyped dictionary.

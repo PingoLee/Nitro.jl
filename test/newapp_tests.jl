@@ -21,7 +21,8 @@ end
     end
     # A module's own name is bound inside it: `App` would make `App(mod = …)` call the module,
     # `app`/`main` collide with what it defines, and the other two with what it includes.
-    for name in ("App", "app", "main", "server_options", "Routes", "HealthHandlers", "serve")
+    for name in ("App", "app", "main", "server_options", "Routes", "HealthHandlers", "Config",
+                 "AppConfig", "load_config", "serve")
         @test_throws "uses itself" Nitro.newapp(name; path = target, pormg = false)
     end
     @test !ispath(target)
@@ -51,7 +52,7 @@ end
     root = Nitro.newapp("DemoApp"; path = joinpath(mktempdir(), "demo"), pormg = false)
     files = sort!([replace(relpath(joinpath(d, f), root), '\\' => '/')
                    for (d, _, fs) in walkdir(root) for f in fs])
-    @test files == sort!(["Project.toml", "main.jl", "src/DemoApp.jl", "src/Routes.jl",
+    @test files == sort!(["Project.toml", "main.jl", "dev.jl", "src/DemoApp.jl", "src/Config.jl", "src/Routes.jl",
                           "src/Handlers/HealthHandlers.jl", "test/runtests.jl"])
     @test !isdir(joinpath(root, "db"))
 
@@ -62,10 +63,12 @@ end
     # connects or starts, because a module body runs at precompile time and never again.
     body = first(split(src, "\"\"\"\n    main"))
     @test occursin("const app = App(mod = @__MODULE__)", body)
-    for call in ("serve(", "worker_startup(", "urlpatterns(", "load_many")
+    for call in ("serve(", "worker_startup(", "urlpatterns(", "load_many", "load_config(")
         @test !occursin(call, body)
     end
-    @test occursin("port = parse(Int, get(ENV, \"PORT\", \"8000\"))", src)
+    @test occursin("function main(; kwargs...)\n    config = load_config()", src)
+    @test occursin("host = config.host, port = config.port,", src)
+    @test occursin("context = config,", src)
     # A one-element Tuple, trailing comma included: `(workers)` would be the bare middleware.
     @test occursin("middleware = (worker_startup(app; queues = [\"reports\"], store),),", src)
     @test occursin("function main(; kwargs...)", src)   # no `root`: there is no db/ to find
@@ -79,7 +82,7 @@ end
     @test occursin("Nitro.precompile_routes(workload_app)", workload)
     @test occursin("options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
     @test occursin("Nitro.precompile_server(workload_app; options...)", workload)
-    for call in ("serve(", "ENV", "SecretString", "register_offline")
+    for call in ("serve(", "ENV", "SecretString", "register_offline", "load_config")
         @test !occursin(call, workload)
     end
 
@@ -96,6 +99,12 @@ end
     @test !occursin("APP_ROOT", entry)
     @test !occursin(r"^\s*@error"m, entry) && !occursin("showerror", entry)
     @test Meta.parseall(entry) isa Expr
+
+    # The development entry (#1100): the same `main`, Revise first, and Revise in no `[deps]`.
+    dev = read(joinpath(root, "dev.jl"), String)
+    @test occursin("using Revise      # before the app, so that Revise tracks the app's files\nusing DemoApp\n", dev)
+    @test occursin("\nDemoApp.main(; revise = :lazy)\n", dev)
+    @test Meta.parseall(dev) isa Expr && !occursin("Revise", entry) && !occursin("Revise", src)
 
     project = TOML.parsefile(joinpath(root, "Project.toml"))
     nitro_project = TOML.parsefile(joinpath(pkgdir(Nitro), "Project.toml"))
@@ -117,6 +126,39 @@ end
     @test project["deps"]["PrecompileTools"] == nitro_project["deps"]["PrecompileTools"]
     @test project["compat"]["PrecompileTools"] == nitro_project["compat"]["PrecompileTools"]
     @test project["targets"]["test"] == ["Test"]
+end
+
+@testset "the generated AppConfig (#1100)" begin
+    source = replace(Nitro._NEWAPP_CONFIG, r"^module Config$"m => "module GeneratedConfig")
+    load(text) = (m = Module(); Base.include_string(m, text); Base.invokelatest(getglobal, m, :GeneratedConfig))
+    call(f, args...) = Base.invokelatest(getglobal(f, :load_config), args...)
+    none = ("NITRO_ENV" => nothing, "GENIE_ENV" => nothing, "HOST" => nothing, "PORT" => nothing)
+    conf = load(source)
+    withenv(none...) do
+        c = call(conf)
+        @test (c.env, c.host, c.port) == ("dev", "127.0.0.1", 8000)
+        withenv("PORT" => "9001", "HOST" => "0.0.0.0", "NITRO_ENV" => "prod") do
+            c = call(conf)
+            @test (c.env, c.host, c.port) == ("prod", "0.0.0.0", 9001)
+        end
+        for bad in ("S3NT1NEL", "", "-1", "65536", "80.5")
+            err = withenv(() -> (try call(conf) catch e; e end), "PORT" => bad)
+            @test err isa ArgumentError && startswith(err.msg, "PORT must be a port number")
+            bad == "S3NT1NEL" && @test !occursin(bad, Nitro.startup_failure_text(err))
+        end
+    end
+    # The commented secret, uncommented as the template says to.
+    secret = replace(source, "using Nitro: current_env" => "using Nitro: current_env, SecretString",
+                     "#   mail_key" => "mail_key", "#   SecretString(" => "SecretString(")
+    @test count("#   ", secret) == 0
+    conf = load(secret)
+    withenv(none..., "MAIL_KEY" => "S3NT1NEL") do
+        c = call(conf)
+        @test Nitro.reveal(c.mail_key) == "S3NT1NEL"
+        @test !occursin("S3NT1NEL", string(repr(c), sprint(show, MIME"text/plain"(), c)))
+    end
+    err = withenv(() -> (try call(conf) catch e; e end), none..., "MAIL_KEY" => nothing)
+    @test err isa ArgumentError && err.msg == "MAIL_KEY must be set"
 end
 
 @testset "outside a checkout, Nitro's rev comes from the manifest that provides it" begin
@@ -148,6 +190,7 @@ end
 @testitem "newapp -- the generated app instantiates, boots and serves (#417)" tags=[:core, :slow, :network] setup=[NitroCommon] begin
 using Test
 using Nitro
+using Sockets
 
 # The rot guard: a template only stays right if something runs what it writes. Both halves run
 # in child processes, in the generated project. The child's `JULIA_LOAD_PATH` is pinned so this
@@ -217,6 +260,8 @@ end
     compiled(Nitro.Core._h1_conn_loop, Nitro.Core.H1Server{P}) ||
         error("the precompile workload did not compile the connection loop `main` serves with")
 
+    urlpatterns(DemoApp.app, "", path("/port",
+        req -> Res.send("port=" * string(getcontext(req, DemoApp.AppConfig).port)); method = "GET"))
     DemoApp.main(; host = "127.0.0.1", async = true, show_banner = false)
     try
         # Over a raw socket: the generated app has no HTTP client (#1049 step 6).
@@ -226,6 +271,10 @@ end
         head, body = split(text, "\\r\\n\\r\\n"; limit = 2)
         startswith(head, "HTTP/1.1 200") || error("GET /health answered \$(first(split(head, "\\r\\n")))")
         body == "{\\"status\\":\\"ok\\"}" || error("unexpected body: \$body")
+        # The config is the app's context, with the port this child asked for.
+        sock = Sockets.connect("127.0.0.1", port)
+        write(sock, "GET /port HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n")
+        endswith(String(read(sock)), "port=\$port") || error("the handler did not read PORT from the AppConfig")
     finally
         terminate(DemoApp.app)
     end
@@ -253,4 +302,66 @@ proc.exitcode == 1 || println(err)
 @test occursin(r"^start-up failed: KeyError \(its contents are withheld"m, err)
 @test !occursin("API_SECRET_KEY", err)
 @test !occursin("Stacktrace", err) && !occursin("fatal:", err)
+
+# A bad PORT stops the program with the variable's name, and without its value (#1100).
+badfile = joinpath(mktempdir(), "port.err")
+bad = addenv(entry, "PORT" => "S3NT1NEL", "API_SECRET_KEY" => "x"^32)
+proc = open(badfile, "w") do err
+    run(pipeline(bad; stdout = devnull, stderr = err); wait = false)
+end
+timedwait(() -> process_exited(proc), 120) === :timed_out && (kill(proc); wait(proc))
+err = read(badfile, String)
+@test proc.exitcode == 1
+@test occursin("start-up failed: ArgumentError: PORT must be a port number", err) && !occursin("S3NT1NEL", err)
+
+# `dev.jl` (#1100). Without Revise on the load path: one line that says what to do, and exit code 1.
+sep = Sys.iswindows() ? ';' : ':'
+devcmd(load_path, env...) = addenv(Cmd(`$(Base.julia_cmd()) --code-coverage=none --project=$root dev.jl`; dir = root),
+    "JULIA_LOAD_PATH" => join(load_path, sep), "JULIA_PROJECT" => nothing, env...)
+errfile = joinpath(mktempdir(), "dev.err")
+proc = open(errfile, "w") do err
+    run(pipeline(devcmd(["@", "@stdlib"]); stdout = devnull, stderr = err); wait = false)
+end
+timedwait(() -> process_exited(proc), 120) === :timed_out && (kill(proc); wait(proc))
+err = read(errfile, String)
+@test proc.exitcode == 1
+@test startswith(err, "dev.jl needs Revise.") && count('\n', err) == 1
+
+# With Revise in an environment beside the app's, as the global one is: it serves, and an edited
+# handler answers the next request.
+tools = mktempdir()
+@test run_child("""
+    using Pkg
+    Pkg.activate($(repr(tools)))
+    Pkg.add("Revise")
+    """)
+server = Sockets.listen(Sockets.localhost, 0)
+port = Int(Sockets.getsockname(server)[2])
+close(server)
+health() = try
+    sock = Sockets.connect("127.0.0.1", port)
+    write(sock, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    answer = String(read(sock)); close(sock)
+    answer
+catch
+    ""
+end
+devlog = joinpath(mktempdir(), "dev.log")
+proc = open(devlog, "w") do log
+    run(pipeline(devcmd(["@", tools, "@stdlib"], "PORT" => string(port), "HOST" => nothing,
+                        "API_SECRET_KEY" => "x"^32); stdout = log, stderr = log); wait = false)
+end
+try
+    up = timedwait(() -> process_exited(proc) || occursin("\"ok\"", health()), 180; pollint = 0.5)
+    served = up === :ok && !process_exited(proc)
+    @test served
+    handler = joinpath(root, "src", "Handlers", "HealthHandlers.jl")
+    write(handler, replace(read(handler, String), "\"ok\"" => "\"edited\""))
+    reloaded = served && timedwait(() -> occursin("\"edited\"", health()), 60; pollint = 0.5) === :ok
+    @test reloaded
+    reloaded || println(read(devlog, String))
+finally
+    kill(proc)
+    timedwait(() -> process_exited(proc), 30) === :ok || kill(proc, Base.SIGKILL)
+end
 end

@@ -66,7 +66,7 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     @test occursin("PormG.Configuration.register_offline(\"db\")", workload)
     @test occursin("PormG.Configuration.unregister_connection(\"db\")", workload)
     @test occursin("server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
-    for call in ("load_many", "pormg_nitro_worker", "ENV", "serve(")
+    for call in ("load_many", "pormg_nitro_worker", "ENV", "serve(", "load_config")
         @test !occursin(call, workload)
     end
 end
@@ -82,6 +82,12 @@ entry = read(joinpath(root, "main.jl"), String)
     @test !occursin("pkgdir(", entry) && !occursin("@__DIR__", entry)
     @test !occursin(r"^\s*@error"m, entry) && !occursin("showerror", entry)
     @test Meta.parseall(entry) isa Expr
+end
+
+@testset "dev.jl passes the same root as main.jl, under Revise (#1100)" begin
+    dev = read(joinpath(root, "dev.jl"), String)
+    @test occursin("\nMyApp.main(; root = get(ENV, \"APP_ROOT\", pwd()), revise = :lazy)\n", dev)
+    @test Meta.parseall(dev) isa Expr
 end
 
 @testset "Project.toml installs PormG by URL and the driver the adapter needs" begin
@@ -172,7 +178,8 @@ end
     # A Windows checkout may give the page CRLF line endings; the generated file has LF.
     md = replace(read(joinpath(pkgdir(Nitro), "docs", "src", "tutorial", "bigger_applications.md"),
                       String), "\r\n" => "\n")
-    for (file, content) in ("src/MyApp.jl" => src, "main.jl" => entry)
+    for file in ("src/MyApp.jl", "src/Config.jl", "main.jl", "dev.jl")
+        content = read(joinpath(root, file), String)
         # `String * Regex` quotes the string, so the file name's `.` is literal.
         m = match("<!-- newapp:$file -->\n```julia\n" * r"(.*?)```\n<!-- /newapp -->"s, md)
         @test m !== nothing
