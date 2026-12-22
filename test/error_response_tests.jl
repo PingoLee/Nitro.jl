@@ -181,8 +181,10 @@ end
 end
 
 @testset "the kinds are the documented set, and each is reached" begin
-    # The refusals are reached in the item below, which checks its own set against this one.
-    @test Set(c[3] for c in CASES) == setdiff(Set(ERROR_KINDS), (:missing_credentials, :invalid_credentials, :forbidden))
+    # The refusals are reached in the two items below, which check their own sets against this one.
+    @test Set(c[3] for c in CASES) == setdiff(Set(ERROR_KINDS),
+        (:missing_credentials, :invalid_credentials, :forbidden,
+         :csrf, :cross_origin, :rate_limited, :rate_limiter_unavailable))
     doc = string(@doc Nitro.ErrorInfo)
     @test all(k -> occursin("`:$k`", doc), ERROR_KINDS)
 end
@@ -601,6 +603,169 @@ end
     sapp = App(error_response = let s = SECRET; (req, info) -> Response(403, s) end)
     urlpatterns(sapp, "", path("/x", ran; middleware = [AUTH, GuardMiddleware(g)]))
     @test !occursin(SECRET, string(repr(sapp), repr(AUTH), repr(g), repr(Nitro.describe(sapp))))
+end
+end
+
+@testitem "App(error_response): CSRF, cross-origin and rate limit (#1096)" tags=[:core, :middleware, :security, :csrf] setup=[NitroCommon] begin
+using Test, JSON, Dates, Sockets
+using Nitro
+using Nitro: csrf_token!, setip!
+using Nitro.Core.Errors: ERROR_KINDS
+
+const LEAK = "S3NT1NEL"
+const CL = Base.CoreLogging
+const CSRF_SECRET = "csrf-renderer-secret"
+const RAN = Ref(0)
+ran(req) = (RAN[] += 1; "in")
+
+const SEEN = Nitro.ErrorInfo[]
+styled(req, info) = (push!(SEEN, info);
+    Response(info.status, ["X-Rendered" => "1"], "R|$(info.kind)|$(info.message)|$(info.payload === nothing)"))
+const FLAGS = ((;), (; catch_errors = false), (; serialize = false))
+rate_names(r) = Set(lowercase(k) for (k, _) in r.headers if startswith(lowercase(k), "x-ratelimit-") || lowercase(k) == "retry-after")
+cookies(r) = [v for (k, v) in r.headers if lowercase(k) == "set-cookie"]
+cookie(r, name) = (l = only(filter(startswith("$name="), cookies(r))); String(split(split(l, ';')[1], '='; limit = 2)[2]))
+
+function ask(app, req, mw; kw...)
+    logger = Test.TestLogger(min_level = CL.Info)
+    # Not `internalrequest`, which gives the request an address: one case has none.
+    r = CL.with_logger(() -> Nitro.Core.setupmiddleware(app; middleware = mw, kw...)(req), logger)
+    return r, logger.logs
+end
+client(ip) = (req = Request("GET", "/x"); setip!(req, ip); req)
+A, B = ip"192.0.2.1", ip"192.0.2.2"
+limiter(; kw...) = RateLimiter(; rate_limit = 1, window = Minute(1), auto_extract_ip = false, kw...)
+
+# Each case answers (middleware, refused request); the limiter's have spent the quota first.
+function spent(lf)
+    lf.middleware(req -> Response(200))(client(A))
+    return lf
+end
+const CASES = (
+    (name = "csrf", make = () -> (CSRFMiddleware(CSRF_SECRET), Request("POST", "/x")), status = 403, kind = :csrf,
+     body = "{\"error\":\"Invalid CSRF token\"}", rate = Set{String}()),
+    (name = "cross-origin", make = () -> (CrossOriginProtection(), Request("POST", "/x", ["Sec-Fetch-Site" => "cross-site"])),
+     status = 403, kind = :cross_origin, body = "{\"error\":\"Cross-origin request refused\"}", rate = Set{String}()),
+    ((name = "$strategy, over the limit", make = () -> (spent(limiter(; strategy)), client(A)), status = 429, kind = :rate_limited,
+      body = nothing, rate = Set(["x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset", "retry-after"]))
+     for strategy in (:fixed_window, :sliding_window))...,
+    ((name = "$strategy, store full", make = () -> (spent(limiter(; strategy, max_clients = 1)), client(B)), status = 503,
+      kind = :rate_limiter_unavailable, body = "Service Unavailable", rate = Set(["retry-after"]))
+     for strategy in (:fixed_window, :sliding_window))...,
+    ((name = "$strategy, no address", make = () -> (limiter(; strategy), Request("GET", "/x")), status = 503,
+      kind = :rate_limiter_unavailable, body = "Service Unavailable", rate = Set{String}())
+     for strategy in (:fixed_window, :sliding_window))...,
+)
+function app_for(f)
+    app = f === nothing ? App() : App(error_response = f)
+    urlpatterns(app, "", path("/x", ran; method = "GET"), path("/x", ran; method = "POST"))
+    return app
+end
+
+@testset "$(c.name)" for c in CASES
+    for kw in FLAGS
+        mw, req = c.make()
+        empty!(SEEN); RAN[] = 0
+        plain, _ = ask(app_for(nothing), req, [mw]; kw...)
+        @test plain.status == c.status && RAN[] == 0 && isempty(SEEN) && isempty(cookies(plain))
+        c.body === nothing ? (@test !isempty(text(plain))) : (@test text(plain) == c.body)
+        @test rate_names(plain) == c.rate
+
+        mw, req = c.make()
+        r, logs = ask(app_for(styled), req, [mw]; kw...)
+        @test r.status == c.status && RAN[] == 0 && text(r) == "R|$(c.kind)||true"
+        @test Nitro.header(r, "X-Rendered") == "1" && rate_names(r) == c.rate && isempty(cookies(r))
+        info = only(SEEN)
+        @test (info.status, info.kind, info.message, info.payload) == (c.status, c.kind, "", nothing)
+
+        # A renderer that fails still refuses, with Nitro's own answer.
+        for f in ((req, info) -> error(LEAK), (req, info) -> Dict("password" => LEAK), (req, info) -> nothing)
+            mw, req = c.make()
+            r, logs = ask(app_for(f), req, [mw]; kw...)
+            @test r.status == c.status && RAN[] == 0 && text(r) == text(plain) && rate_names(r) == c.rate
+            @test count(l -> l.level == CL.Error && get(l.kwargs, :kind, nothing) === c.kind, logs) == 1
+        end
+        # A `200` is sent as built, and the handler still does not run.
+        mw, req = c.make()
+        r, _ = ask(app_for((req, info) -> Response(200, "fine")), req, [mw]; kw...)
+        @test text(r) == "fine" && RAN[] == 0 && rate_names(r) == c.rate
+    end
+end
+
+@testset "every refusal kind is reached" begin
+    kinds = Set(c.kind for c in CASES)
+    @test kinds == Set((:csrf, :cross_origin, :rate_limited, :rate_limiter_unavailable)) && kinds ⊆ ERROR_KINDS
+end
+
+@testset "the limiter's own headers win, and fail_open renders nothing" begin
+    lying(req, info) = Response(info.status, ["Retry-After" => "999999", "x-ratelimit-remaining" => "50"], "no")
+    r, _ = ask(app_for(lying), client(A), [spent(limiter())])
+    @test r.status == 429 && Nitro.header(r, "X-RateLimit-Remaining") == "0"
+    @test 1 <= parse(Int, Nitro.header(r, "Retry-After")) <= 60
+    @test count(((k, _),) -> lowercase(k) in ("retry-after", "x-ratelimit-remaining"), r.headers) == 2
+    empty!(SEEN)
+    for (mw, req) in ((limiter(fail_open = true), Request("GET", "/x")), (spent(limiter(max_clients = 1, fail_open = true)), client(B)))
+        r, _ = ask(app_for(styled), req, [mw])
+        @test r.status == 200 && isempty(SEEN)
+    end
+end
+
+@testset "CSRF: a stale token gets the app's body and a working cookie ($name)" for (name, f) in (
+        ("styled", styled), ("public cache", (req, info) -> Response(403, ["Cache-Control" => "public, max-age=60"], "no")),
+        ("a 200", (req, info) -> Response(200, "fine")), ("throws", (req, info) -> error(LEAK)))
+    app = app_for(f)
+    urlpatterns(app, "", path("/form", req -> csrf_token!(req); method = "GET"))
+    mw = [SessionMiddleware(cookie_name = "sid", store = MemoryStore{String, Dict{String,Any}}()), CSRFMiddleware(CSRF_SECRET)]
+    first_visit = internalrequest(app, Request("GET", "/form"); middleware = mw)
+    token, tokcookie = text(first_visit), cookie(first_visit, "__Host-csrf_token")
+    post(sid, tc, t) = internalrequest(app, Request("POST", "/x",
+        ["Cookie" => "sid=$sid; __Host-csrf_token=$tc", "X-CSRF-Token" => t]); middleware = mw)
+    # The session is gone, so the genuine token is stale.
+    RAN[] = 0
+    refused = post("33333333-3333-4333-8333-333333333333", tokcookie, token)
+    @test RAN[] == 0 && length(cookies(refused)) == 2
+    @test occursin("private", Nitro.header(refused, "Cache-Control")) || occursin("no-store", Nitro.header(refused, "Cache-Control"))
+    @test !occursin("public", Nitro.header(refused, "Cache-Control"))
+    fresh = cookie(refused, "__Host-csrf_token")
+    @test post(cookie(refused, "sid"), fresh, String(split(fresh, '.')[1])).status == 200 && RAN[] == 1
+    # A blind POST, which echoes nothing, is still given no token.
+    blind = internalrequest(app, Request("POST", "/x", ["Cookie" => "__Host-csrf_token=$tokcookie"]); middleware = mw)
+    @test !any(startswith("__Host-csrf_token="), cookies(blind)) && RAN[] == 1
+end
+
+@testset "one shared const response, many refusals at once" begin
+    shared = Response(403, ["X-App" => "1"], "no")
+    app = app_for((req, info) -> shared)
+    mw = [SessionMiddleware(cookie_name = "sid", store = MemoryStore{String, Dict{String,Any}}()), CSRFMiddleware(CSRF_SECRET)]
+    urlpatterns(app, "", path("/form", req -> csrf_token!(req); method = "GET"))
+    v = internalrequest(app, Request("GET", "/form"); middleware = mw)
+    token, tc = text(v), cookie(v, "__Host-csrf_token")
+    lost = "33333333-3333-4333-8333-333333333333"
+    pipe_csrf = Nitro.Core.setupmiddleware(app; middleware = mw)
+    pipe_rate = Nitro.Core.setupmiddleware(app; middleware = [spent(limiter())])
+    tasks = map(1:200) do i
+        Threads.@spawn isodd(i) ?
+            pipe_csrf(Request("POST", "/x", ["Cookie" => "sid=$lost; __Host-csrf_token=$tc", "X-CSRF-Token" => token])) :
+            pipe_rate(client(A))
+    end
+    rs = fetch.(tasks)
+    @test all(r -> r.status == 403 && text(r) == "no", rs)
+    @test shared.headers == ["X-App" => "1"]
+    @test all(r -> length(cookies(r)) == 2 && isempty(rate_names(r)), rs[1:2:end])
+    @test all(r -> isempty(cookies(r)) && length(rate_names(r)) == 4 && length(r.headers) == 5, rs[2:2:end])
+    # No client was handed another's session or token.
+    @test allunique(cookie(r, "sid") for r in rs[1:2:end]) && allunique(cookie(r, "__Host-csrf_token") for r in rs[1:2:end])
+end
+
+@testset "a refusal without a renderer goes through at no cost" begin
+    RL = Nitro.Core.Middleware.RateLimiterMiddleware
+    app = app_for(nothing)
+    req = client(A)
+    Nitro.Core.setupmiddleware(app)(req)
+    default = Response(429, ["Retry-After" => "5"], "slow down")
+    RL._refuse(default, req, :rate_limited)
+    @test RL._refuse(default, req, :rate_limited) === default
+    @test allocs(() -> RL._refuse(default, req, :rate_limited)).count == 0
 end
 end
 

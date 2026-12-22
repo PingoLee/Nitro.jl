@@ -244,7 +244,8 @@ refusals, named as the `reason` their denial factories are called with.
 """
 const ERROR_KINDS = (:api_error, :validation, :unsupported_media_type, :authorization,
                      :refresh_token, :worker_unavailable, :worker_capacity, :internal,
-                     :missing_credentials, :invalid_credentials, :forbidden)
+                     :missing_credentials, :invalid_credentials, :forbidden,
+                     :csrf, :cross_origin, :rate_limited, :rate_limiter_unavailable)
 
 """
     Nitro.ErrorInfo
@@ -268,10 +269,14 @@ Four fields:
   | `:missing_credentials` | `BearerAuth` or `CookieAuthMiddleware` found no usable credential; a `Claims` parameter had no token | `401` |
   | `:invalid_credentials` | the validator of `BearerAuth` or `CookieAuthMiddleware` refused the credential | `401` |
   | `:forbidden` | a claim or kid guard refused the caller, or a `Claims` parameter did not bind | `403` |
+  | `:csrf` | `CSRFMiddleware` refused a request without a valid token | `403` |
+  | `:cross_origin` | `CrossOriginProtection` refused a request from another origin | `403` |
+  | `:rate_limited` | `RateLimiter`: the client is over its limit | `429` |
+  | `:rate_limiter_unavailable` | `RateLimiter` could not decide, or its client store is full | `503` |
 
-  The last three are refusals, not exceptions, and carry the same names as the `reason` a denial
-  factory (`unauthorized`, `denied`) is called with. A factory given for one place wins over the
-  renderer.
+  The last seven are refusals, not exceptions. The first three of them carry the same names as the
+  `reason` a denial factory (`unauthorized`, `denied`) is called with, and a factory given for one place
+  wins over the renderer.
 
 - `message::String`: the message of an `ApiError` or a `ValidationError`, and `""` for every other
   kind. An `AuthorizationError`'s can name a queue or task key the caller chose, and a `500`'s can

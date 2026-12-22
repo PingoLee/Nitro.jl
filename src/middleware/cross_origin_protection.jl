@@ -5,7 +5,7 @@ using ...Types: Request
 using ...Types: _parse_origin
 using ...Res: json
 using ...Core: header_name_isequal
-using ...Util: _ows_strip
+using ...Util: _ows_strip, _refused
 using ..CSRFMiddleware_: _is_safe_method
 using ..RateLimiterMiddleware: _is_exempt
 
@@ -57,6 +57,8 @@ only. It does not answer CORS preflights; that is [`Cors`](@ref Nitro.Core.Middl
   `/hooks` and `/hooks/github`, not `/hooksadmin`. Write entries in canonical percent-encoding,
   each starting with `/`.
 
+`App(error_response = …)` builds the `403` when the app has one, with `info.kind` `:cross_origin`.
+
 # Behind a reverse proxy
 
 The `Origin` fallback compares against the `Host` header, never `X-Forwarded-Host`, so the proxy
@@ -71,7 +73,10 @@ function CrossOriginProtection(; trusted_origins::AbstractVector{<:AbstractStrin
     return function (handle::Function)
         return function (req::Request)
             _allowed(req, trusted, exempt) && return handle(req)
-            return json(Dict("error" => "Cross-origin request refused"); status = 403)
+            # `App(error_response = …)` may build the body (#1096). The request is refused whatever
+            # it returns: this line never reaches `handle`.
+            return _refused(json(Dict("error" => "Cross-origin request refused"); status = 403),
+                            req, :cross_origin)
         end
     end
 end

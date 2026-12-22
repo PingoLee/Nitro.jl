@@ -79,8 +79,8 @@ validator throws as a refused token, so an `ApiError` thrown there is a `401`, n
 ### Your own error bodies
 
 `App(error_response = f)` builds the answer to every error in the table above, whether a handler, an
-extractor or a middleware threw it, and to every default refusal of the guards, the auth middleware and
-`Claims`. `f(req, info)` returns the `Response`; `info` is a
+extractor or a middleware threw it, and to every default refusal of the guards, the auth middleware,
+`Claims`, `CSRFMiddleware`, `CrossOriginProtection` and `RateLimiter`. `f(req, info)` returns the `Response`; `info` is a
 [`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo) with the status, the kind of error, and the text
 or payload meant to be shown. It never carries the exception, which can quote the request.
 
@@ -132,6 +132,12 @@ claim failed is not told.
   `claims_denied` ([Your own error contract](@ref)). Then comes `error_response`, then Nitro's default.
 - `f` decides what the refusal looks like, never whether the request is refused. The handler does not
   run even if `f` throws, returns something that is not a `Response`, or returns a `200`.
+- `CSRFMiddleware` (`:csrf`), `CrossOriginProtection` (`:cross_origin`) and `RateLimiter`
+  (`:rate_limited` for its `429`, `:rate_limiter_unavailable` for its `503`) have no factory; `f` is the
+  way to change their body. The headers they need are added after `f` returns: the fresh token cookie
+  of a CSRF `403`, and the limiter's `Retry-After` and `X-RateLimit-…`, which replace any `f` set.
+- `f` runs for **every** request the rate limiter refuses, so keep it cheap. It can run before the
+  session and the user are known.
 - A refusal is a response of the route, so it passes back out through `Cors` and `SessionMiddleware`
   as before, and it is not logged. It is rendered under `catch_errors = false` and `serialize = false`
   too, which stop only the conversion of exceptions.
@@ -141,7 +147,9 @@ claim failed is not told.
 - a `404` or `405` miss: set those with `App(not_found = …, method_not_allowed = …)`;
 - `login_required`, whose answer is a redirect. Give it a `denied` for anything else;
 - the response a guard or a middleware of your own returns. Build that one in your format yourself;
-- the refusals of `CSRFMiddleware`, `CrossOriginProtection` and `RateLimiter`.
+- a refused WebSocket handshake, whose client reads the status and not the body;
+- what the server answers before any middleware runs: a `413` for a body over the cap, and
+  `serve(max_concurrent_requests = …)`'s `503`.
 
 The authorization guards (`GuardMiddleware` and friends) are on
 [Authorization And Secrets](@ref); the session middleware is on [Cookies And Sessions API](@ref).
