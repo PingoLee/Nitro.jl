@@ -5,7 +5,7 @@ import JSON
 using ..Messages: Response
 
 export ValidationError, CookieError, AuthorizationError, StoreInterfaceError, UnsupportedMediaTypeError,
-    WorkerUnavailableError, WorkerCapacityError, ClaimPoisonedError, RefreshTokenError
+    WorkerUnavailableError, WorkerCapacityError, ClaimPoisonedError, RefreshTokenError, ApiError
 
 """
     ValidationError(msg::String)
@@ -139,6 +139,116 @@ Unexported on purpose -- reach it as `Nitro.Errors.cause_report(err)`. Adding it
 because `src/core.jl` re-exports `Errors` wholesale.
 """
 cause_report(e::ValidationError) = sprint(io -> showerror(io, e; cause = true))
+
+"""
+    ApiError(status::Integer, message::AbstractString)
+    ApiError(status::Integer, payload)
+
+Stop a handler with an HTTP error (#1096): `throw(ApiError(404, "no such order"))`. The error
+boundary answers it with `status`, which must be from 400 to 599, and this JSON body:
+
+- `ApiError(status, message)`: `{"message": message}`;
+- `ApiError(status, payload)`: `payload` as JSON, unchanged. It is serialized here, in the
+  constructor, so a payload that has no JSON form fails where it is thrown, and changing the object
+  afterwards changes nothing.
+
+```julia
+function show_order(req::Request, id::Int)
+    order = find_order(id)
+    order === nothing && throw(ApiError(404, "no such order"))
+    order.locked && throw(ApiError(409, Dict("code" => "order_locked", "order" => id)))
+    return Res.json(order)
+end
+```
+
+`App(error_response = …)` renders it, and every other error the boundary converts, in the
+application's own shape instead ([`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo)).
+
+It is an answer the application chose, so its log record has the status and no backtrace: at `@debug`
+for a `4xx`, a refusal, and at `@error` for a `5xx`, a failure of the server. `show`, `showerror` and
+JSON print the status and whether there is a payload, never the message or the payload: both can hold
+a user's data.
+
+Throw it from a handler, or from code a handler calls. **A guard or a middleware returns a
+`Response` instead**: what a middleware throws is converted above the middleware chain, so the
+answer has no CORS headers and no session cookie. A validator given to `BearerAuth` or
+`CookieAuthMiddleware` that throws one is a failed validation, a `401`, like any other exception
+there.
+"""
+struct ApiError <: Exception
+    status::Int
+    message::String
+    payload::Union{Nothing, String}     # JSON text
+
+    ApiError(status::Integer, message::AbstractString) =
+        new(_api_status(status), String(message), nothing)
+    ApiError(status::Integer, payload) = new(_api_status(status), "", JSON.json(payload))
+end
+
+function _api_status(status::Integer)::Int
+    400 <= status <= 599 || throw(ArgumentError(
+        "ApiError: status must be an HTTP error status, from 400 to 599; got $status"))
+    return Int(status)
+end
+
+function Base.show(io::IO, e::ApiError)
+    print(io, "ApiError(", e.status, e.payload === nothing ? ")" : ", payload withheld)")
+    return nothing
+end
+Base.show(io::IO, ::MIME"text/plain", e::ApiError) = show(io, e)
+Base.showerror(io::IO, e::ApiError) = show(io, e)
+# The same mask for the JSON path, as for `ValidationError` above.
+JSON.lower(e::ApiError) = (; status = e.status, has_payload = e.payload !== nothing)
+
+"""
+The kinds an [`ErrorInfo`](@ref) can carry, one per error type the boundary knows.
+"""
+const ERROR_KINDS = (:api_error, :validation, :unsupported_media_type, :authorization,
+                     :refresh_token, :worker_unavailable, :worker_capacity, :internal)
+
+"""
+    Nitro.ErrorInfo
+
+What `App(error_response = (req, info) -> Response)` is told about the error it renders (#1096).
+Four fields:
+
+- `status::Int`: the HTTP status Nitro answers this error with.
+- `kind::Symbol`: which error it is, from a closed set:
+
+  | `kind` | The error | `status` |
+  |---|---|---|
+  | `:api_error` | an [`ApiError`](@ref) | its own |
+  | `:validation` | a `ValidationError`: an extractor, a path or query parameter, a `validate` | `400` |
+  | `:unsupported_media_type` | an `UnsupportedMediaTypeError` | `415` |
+  | `:authorization` | an `AuthorizationError` | `403` |
+  | `:refresh_token` | a `RefreshTokenError` | `401` |
+  | `:worker_unavailable` | a `WorkerUnavailableError` | `503` |
+  | `:worker_capacity` | a `WorkerCapacityError` | `503`, or `429` for a per-owner quota |
+  | `:internal` | anything else | `500` |
+
+- `message::String`: the message of an `ApiError` or a `ValidationError`, and `""` for every other
+  kind. An `AuthorizationError`'s can name a queue or task key the caller chose, and a `500`'s can
+  hold anything. A `ValidationError`'s message never holds the submitted value, but it is written for
+  developers: it can name a parameter, a Julia type or a `serve` setting. Whether a client sees it is
+  the application's decision.
+- `payload::Union{Nothing, String}`: an `ApiError`'s payload as JSON text, or `nothing`. Put it in an
+  envelope without parsing it with `JSON.JSONText(info.payload)`.
+
+The exception itself, its cause and its backtrace are deliberately not here: they can quote the
+request (#72, #613). They are in the log, as before.
+
+Public, not exported.
+"""
+struct ErrorInfo
+    status::Int
+    kind::Symbol
+    message::String
+    payload::Union{Nothing, String}
+end
+
+# An `info` an application logs must not print what `ApiError`'s own `show` withholds.
+Base.show(io::IO, info::ErrorInfo) =
+    print(io, "ErrorInfo(", info.status, ", ", repr(info.kind), ")")
 
 struct CookieError <: Exception
     msg::String
@@ -420,7 +530,7 @@ Public, not exported: call it as `Nitro.startup_failure_text(e)`.
 """
 startup_failure_text(@nospecialize(e))::String = _value_free(e).text
 
-public LoggedException, startup_failure_text, AddressInUseError
+public LoggedException, startup_failure_text, AddressInUseError, ErrorInfo
 
 """
     UnsupportedMediaTypeError(msg::String)
@@ -678,7 +788,7 @@ of these sites call (a user's `validate_token`, a user's session store):
 |---|---|
 | `src/middleware/auth_middleware.jl` ×2 | the user's `validate_token` (reaches `decode_jwt` → `JSON.parse`) |
 | `src/utilities/bodyparsers.jl` ×5 | `_parse_json_bounded` — plus `URIs.queryparams`, which does NOT recurse and rides along so the parsers in one file cannot drift apart; the fifth is `json(req, T)`'s wrap into a `ValidationError` (#326). `multipart` no longer needs one: it catches only the multipart parser's own exception types, and rethrows everything else (#965) |
-| `src/utilities/misc.jl` ×4 | `parseparam`'s `_parse_json_bounded(str, T)` fall-through — reached by **any** scalar path/query parameter, since `parse(Int, str)` fails first and lands there — plus `parsebody_union`'s member loop, the same shape for `Body{T}` (#345) |
+| `src/utilities/misc.jl` ×5 | `_render_error`'s call of the app's `error_response` (#1096); `parseparam`'s `_parse_json_bounded(str, T)` fall-through — reached by **any** scalar path/query parameter, since `parse(Int, str)` fails first and lands there — plus `parsebody_union`'s member loop, the same shape for `Body{T}` (#345) |
 | `src/extractors.jl` ×8 | `safe_extract`'s `f()` (the extractor body, i.e. the parsers above), the app's session store, `Claims{T}`'s bind and the three in its refusal diagnosis (#527), and `validator_verdict`'s call of an app validator with `global_validate_identity`'s method lookup for its fault (#595) |
 | `src/middleware/csrf_middleware.jl` ×2 | `getform`/`getjson` |
 | `src/middleware/session_middleware.jl` ×2 | `_end_session!`'s delete through the app's session store, and `_validator_marker`'s call of the app's `validator` (#602) |

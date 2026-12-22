@@ -22,6 +22,10 @@
 # that mattered: HTTP.jl's `Request(…, body::String)` was another type than the one the transport
 # built, which a trimmed `RouteEndpoint` refused, half of #983's 500; the other half was
 # `getpost`/`getfiles` themselves, which a trimmed image could not call statically.)
+#
+# `/fail/…` throws an `ApiError` (#1096), in both its forms, and binds a path value that does not
+# parse. `app` answers with Nitro's own bodies; `styled_app` has an `error_response`, which the
+# image reaches through the thunk exported when that `App` was built.
 using Nitro
 const Second = Nitro.Core.Dates.Second   # Dates is not a dependency of bench/juliac either
 
@@ -119,6 +123,22 @@ const MP_GOOD = "--b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nv\r\n"
                 "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n" *
                 "Content-Type: text/plain\r\n\r\nx\r\n--b--\r\n"
 
+# ── Errors (#1096) ───────────────────────────────────────────────────────────────────────────────
+#
+# The handlers can also return, as a real one does: a handler that ALWAYS throws is inferred as
+# `Union{}`, and the call to it from `select_handler` stays unresolved in a trimmed build.
+known(req) = Nitro.hasheader(req, "X-Known")
+fail_routes() = [
+    path("/fail/message", req -> known(req) ? Res.send("order") : throw(ApiError(404, "no such order")); method = "GET"),
+    path("/fail/payload", req -> known(req) ? Res.send("order") : throw(ApiError(409, Dict("code" => "taken"))); method = "GET"),
+    path("/fail/<int:id>", (req, id::Int) -> Res.send(string(id)); method = "GET"),
+]
+urlpatterns(app, "", fail_routes())
+render_error(req, info) = Res.send(string(info.kind, "|", info.message, "|", something(info.payload, "-"));
+                                   status = info.status)
+const styled_app = App(error_response = render_error)
+urlpatterns(styled_app, "", fail_routes())
+
 struct Probe
     method::String
     target::String
@@ -148,6 +168,16 @@ const MW_ROUTES = (
     Probe("GET", "/auth/admin", 403; headers = AUTH),
     Probe("POST", "/upload", 200; headers = MP_HEADERS, send = MP_GOOD, body = "1:1"),
     Probe("POST", "/upload", 400; headers = MP_HEADERS, send = "garbage"),
+)
+const FAIL_TARGETS = (
+    Probe("GET", "/fail/message", 404; body = "{\"message\":\"no such order\"}"),
+    Probe("GET", "/fail/payload", 409; body = "{\"code\":\"taken\"}"),
+    Probe("GET", "/fail/x", 400; body = "{\"message\":\"400: Bad Request\"}"),
+)
+const STYLED_TARGETS = (
+    Probe("GET", "/fail/message", 404; body = "api_error|no such order|-"),
+    Probe("GET", "/fail/payload", 409; body = "api_error||{\"code\":\"taken\"}"),
+    Probe("GET", "/fail/x", 400),      # the message is the binder's own text
 )
 const GLOBAL_TARGETS = (
     Probe("GET", "/plaintext", 200; headers = ["Origin" => ORIGIN]),
@@ -207,6 +237,8 @@ function (@main)(args::Vector{String})::Cint
     bad = run_probes(pipeline, MW_ROUTES, "route")
     global_pipeline = Nitro.Core.setupmiddleware(app; middleware = GLOBAL_MIDDLEWARE, access_log = true)
     bad += run_probes(global_pipeline, GLOBAL_TARGETS, "global")
+    bad += run_probes(pipeline, FAIL_TARGETS, "errors")
+    bad += run_probes(Nitro.Core.setupmiddleware(styled_app), STYLED_TARGETS, "error_response")
     println(Core.stdout, bad == 0 ? "all middleware probes answered as expected" :
                                     string(bad, " middleware probe(s) answered unexpectedly"))
     return Cint(bad == 0 ? 0 : 1)

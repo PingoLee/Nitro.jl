@@ -298,12 +298,12 @@ end
              E.WorkerCapacityError(:owner, "x") => 429, E.WorkerCapacityError(:queue, "x") => 503,
              E.RefreshTokenError(:reused) => 401, ErrorException("x") => 500)
     for (e, status) in cases
-        @test U._error_response(e).status == status
-        @test String(U._error_response(e).body) == String(U.handle_error(e).body)
+        info = U._error_info(e)
+        @test info.status == status
+        @test U.handle_error(info).status == status
+        @test startswith(String(U.handle_error(info).body), "{\"message\":\"$status: ")
     end
-    @test isempty(dynamic_calls(U._error_response, (Any,)))
-    # One branch per `handle_error` method: a new method without a branch in `_error_response`
-    # would answer 500 for its type. Count them so adding one fails here first.
-    @test length(methods(U.handle_error)) == 7
+    @test isempty(dynamic_calls(U._error_info, (Any,)))
+    @test isempty(dynamic_calls(U.handle_error, (E.ErrorInfo,)))
 end
 end

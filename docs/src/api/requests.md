@@ -209,5 +209,7 @@ Context
 validate
 ValidationError
 UnsupportedMediaTypeError
+ApiError
+Nitro.Core.Errors.ErrorInfo
 extract
 ```

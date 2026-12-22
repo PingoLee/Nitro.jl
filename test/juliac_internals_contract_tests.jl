@@ -111,6 +111,31 @@ struct ContractLifecycleThunk{L} end
         @test err isa ErrorException && occursin("no code for this lifecycle middleware", err.msg)
     end
 end
+
+@testset "the error renderer's thunk, called as a trimmed image calls it (#1096)" begin
+    info = Nitro.ErrorInfo(404, :api_error, "gone", nothing)
+    req = Nitro.Request("GET", "/x")
+    through(f) = let r = T.ErrorRenderer(f), out = Ref{Any}(info)
+        GC.@preserve r req out T._renderer_thunk(typeof(f), pointer_from_objref(r),
+            pointer_from_objref(req), pointer_from_objref(out))
+        out[]
+    end
+    # The info goes in through the output cell and the result comes back in it.
+    @test through((q, i) -> (q === req, i.status, i.message)) == (true, 404, "gone")
+    # An exception is carried across, never unwound through the foreign frame.
+    failed = through((q, i) -> error("broke"))
+    @test failed isa T.EndpointFailure && failed.err isa ErrorException
+    # Nothing is exported outside a build, and a renderer with no code there is refused.
+    @test T.ErrorRenderer((q, i) -> nothing).sym == ""
+    for sym in ("", "nitro_contract_renderer_missing")
+        err = try
+            T._renderer_fptr!(T.ErrorRenderer((q, i) -> nothing, sym, C_NULL)); nothing
+        catch caught
+            caught
+        end
+        @test err isa ErrorException && occursin("no code for this app's error_response", err.msg)
+    end
+end
 end
 
 @testitem "juliac: the server handle's foreign calls" tags=[:core, :network] setup=[NitroCommon] begin

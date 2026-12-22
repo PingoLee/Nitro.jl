@@ -201,6 +201,19 @@ registration. A keyword without a default is required (400 when absent).
 - A validation message names the parameter, its type and the validator (`Module.name`), never a
   value or a source path, so returning `err.msg` is safe.
 
+### Errors a handler raises (#1096)
+
+```julia
+ApiError(status, message::AbstractString)   # body {"message": message}
+ApiError(status, payload)                   # body: payload as JSON; status 400–599 in both
+App(error_response = (req, info::Nitro.ErrorInfo) -> Response)   # renders every converted error
+```
+
+`info.status`, `info.kind` (`:api_error`, `:validation`, `:unsupported_media_type`, `:authorization`,
+`:refresh_token`, `:worker_unavailable`, `:worker_capacity`, `:internal`), `info.message` (text for
+`:api_error` and `:validation`, else `""`), `info.payload` (JSON text or `nothing`). Not called for a
+404/405 miss nor for a guard, auth, CSRF, rate-limiter or `Claims` refusal.
+
 ---
 
 ## Middleware

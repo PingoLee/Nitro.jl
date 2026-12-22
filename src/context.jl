@@ -7,12 +7,14 @@ using ..Types: AbstractH1Server
 # Unexported from `Types` on purpose: `CopyOnWriteDict` is internal plumbing for `compose`,
 # so it is named explicitly here rather than widened onto `Core`'s reexport surface.
 using ..Types: CopyOnWriteDict, RouteMiddleware, RouteChainRecord, NamedRoute, NitroRouter, nitro_router,
-    MissResponse, miss_response, LifecycleEntry
+    MissResponse, miss_response, LifecycleEntry, ErrorRenderer, call_error_renderer
 using ..Constants: SHUTDOWN_TIMEOUT_SECONDS, DEFAULT_MAX_FIELDS, AbstractApp, ShutdownSignal
 # The serve task, a shutdown and a Revise hook log what they caught as `loggable(e)`, never `e`:
 # each logs whatever reached it, and the rule holds everywhere in `src/` (#658).
-using ..Errors: loggable
-using ..Util: _locked, _check_denial_factory, _claims_function, _claims_unauthorized, _claims_forbidden
+using ..Errors: loggable, ErrorInfo
+import ..Util
+using ..Messages: AbstractRequest
+using ..Util: _locked, _check_denial_factory, _check_error_renderer, _claims_function, _claims_unauthorized, _claims_forbidden
 
 export App, EagerReviseService, Service, wait, close, isopen
 export set_extension!, get_extension, delete_extension!, has_extension
@@ -286,7 +288,8 @@ end
 
 """
     App(; mod = nothing, not_found = Response(404), method_not_allowed = Response(405),
-        claims_unauthorized = <401 Unauthorized>, claims_denied = <403 Forbidden>) -> App
+        claims_unauthorized = <401 Unauthorized>, claims_denied = <403 Forbidden>,
+        error_response = nothing) -> App
 
 A Nitro application: its own router, middleware, cookie config, lifecycle hooks and app
 context. Several can coexist in one process, each serving independently.
@@ -341,6 +344,30 @@ otherwise have to mutate that global.
   that failed. A route overrides either one with
   [`path`](@ref Nitro.Core.Routing.path)`(…; claims_unauthorized = …, claims_denied = …)`. Each is
   read when a route is registered, so set them when the `App` is built.
+- `error_response = nothing`: a function `(req, info) -> Response` that builds the answer to every
+  error Nitro converts to one: a request an extractor or a `validate` refused, an [`ApiError`](@ref Nitro.Core.Errors.ApiError),
+  and any exception a handler or a middleware lets escape. `info` is a
+  [`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo): the status, the kind of error, and the
+  text or payload that is meant to be shown. `nothing` keeps Nitro's own bodies.
+
+  ```julia
+  using Nitro, JSON
+
+  function envelope(req::Request, info)
+      details = info.payload === nothing ? nothing : JSON.JSONText(info.payload)
+      message = info.kind === :api_error ? info.message : ""
+      return Res.json((; error = (; kind = info.kind, message, details)); status = info.status)
+  end
+
+  app = App(mod = @__MODULE__, error_response = envelope)
+  ```
+
+  The error is logged before it runs, as it is without it. A renderer that throws, or returns
+  anything but a `Response`, is logged once at `@error` and Nitro's own body is sent. It is not
+  called for a response that is not an error Nitro converted: a `404` or `405` miss (`not_found`,
+  `method_not_allowed`), or the refusal of a guard, `BearerAuth`, `Claims`, `CSRFMiddleware` or
+  `RateLimiter`. It is not called under `catch_errors = false` or `serialize = false`, which convert
+  nothing.
 
 The remaining fields are internal: `service` holds the router and per-server state, and
 `app_context` carries the payload passed to `serve(context = ...)` — read that through
@@ -364,15 +391,32 @@ removed.
     # denial, through `_deny`, which checks what it returns.
     claims_unauthorized :: Function = _claims_unauthorized
     claims_denied       :: Function = _claims_forbidden
+    # What renders an error the boundary converted (#1096). Behind one concrete type, so `App` has no
+    # parameter for it; called only once a request has failed.
+    error_response      :: Union{Nothing, ErrorRenderer} = nothing
 
     function App(service, mod, app_context, not_found, method_not_allowed,
-                 claims_unauthorized = _claims_unauthorized, claims_denied = _claims_forbidden)
+                 claims_unauthorized = _claims_unauthorized, claims_denied = _claims_forbidden,
+                 error_response = nothing)
         return new(service, mod, app_context, miss_response(:not_found, not_found),
                    miss_response(:method_not_allowed, method_not_allowed),
                    _check_denial_factory(_claims_function(claims_unauthorized, :claims_unauthorized),
                                          :claims_unauthorized),
-                   _check_denial_factory(_claims_function(claims_denied, :claims_denied), :claims_denied))
+                   _check_denial_factory(_claims_function(claims_denied, :claims_denied), :claims_denied),
+                   _error_renderer(error_response))
     end
+end
+
+_error_renderer(r::Union{Nothing, ErrorRenderer}) = r
+_error_renderer(f) = ErrorRenderer(_check_error_renderer(f))
+
+# The boundary's way to the renderer of the app running `req` (declared in src/utilities/misc.jl). The
+# one method, typed on everything a scope's `app` can be, so the call is static.
+function Util._app_error_response(app::Union{AbstractApp, Nothing}, req::AbstractRequest, info::ErrorInfo)
+    app isa App || return Util.NoErrorRenderer()
+    renderer = app.error_response
+    renderer === nothing && return Util.NoErrorRenderer()
+    return call_error_renderer(renderer, req::Request, info)
 end
 
 # SECURITY: `App` is public now, so it lands in REPL auto-display, `@show`, and interpolated

@@ -22,12 +22,14 @@ untouched. The one exception is a `WEBSOCKET` handler under
 (usually `nothing`) is not an error.
 
 **A middleware that throws** is handled the same way as a handler that throws, as long as
-`catch_errors=true` (the default for both `serve()` and `internalrequest()`). Each body is
+`catch_errors=true` (the default for both `serve()` and `internalrequest()`). Unless the app has an
+[`error_response`](@ref "Your own error bodies"), each body is
 `{"message": "<status>: <reason phrase>"}`, fixed per status, and never carries the error's own
-message:
+message. An `ApiError` is the exception: its message or payload is written for the client.
 
 | Thrown | Status | Logged |
 |---|---|---|
+| [`ApiError`](@ref) | its own, `400` to `599` | `@debug` for a `4xx`, `@error` for a `5xx`; its status only, never its message or payload |
 | `ValidationError` | `400` | `@debug` |
 | `UnsupportedMediaTypeError` | `415` | `@debug` |
 | `RefreshTokenError` (a refused refresh token, see [Authentication](auth.md)) | `401` | `@debug`, with the refusal's `reason` only, never the token |
@@ -62,7 +64,50 @@ A [`Claims`](@ref) refusal is not on this list because it is not converted at al
 There is one difference: a handler's `500` still passes back out through every middleware, but a
 middleware's `500` is produced *above* the chain. It therefore carries no headers from layers the exception skipped,
 such as `Cors` or the session cookie, so a cross-origin browser client sees a CORS failure
-rather than the `500` itself.
+rather than the `500` itself. The same holds for an `ApiError`, whatever its status: **throw it from
+a handler, and return a `Response` from a middleware or a guard**.
+
+An auth validator is a third case. `BearerAuth` and `CookieAuthMiddleware` treat any exception their
+validator throws as a refused token, so an `ApiError` thrown there is a `401`, not its own status.
+
+### Your own error bodies
+
+`App(error_response = f)` builds the answer to every error in the table above, and to one a handler or
+an extractor threw. `f(req, info)` returns the `Response`; `info` is a
+[`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo) with the status, the kind of error, and the text
+or payload meant to be shown. It never carries the exception, which can quote the request.
+
+```julia
+using Nitro
+using JSON
+
+function error_envelope(req::Request, info)
+    # An `ApiError`'s text is written for the client. A `ValidationError`'s is written for
+    # developers: it can name a parameter, a Julia type or a `serve` setting.
+    message = info.kind === :api_error ? info.message : ""
+    details = info.payload === nothing ? nothing : JSON.JSONText(info.payload)   # JSON text, as is
+    return Res.json((; error = (; kind = info.kind, message, details)); status = info.status)
+end
+
+app = App(mod = @__MODULE__, error_response = error_envelope)
+
+urlpatterns(app, "",
+    path("/orders/<int:id>", (req::Request, id::Int) -> throw(ApiError(409, Dict("code" => "locked", "order" => id)))),
+)
+```
+
+`GET /orders/7` answers `409` with
+`{"error":{"kind":"api_error","message":"","details":{"code":"locked","order":7}}}`, and
+`GET /orders/x` answers `400` with
+`{"error":{"kind":"validation","message":"","details":null}}`.
+
+The error is logged first, exactly as without a renderer. If `f` throws, or returns anything but a
+`Response`, Nitro logs that once at `@error` and sends its own body for the error. `f` belongs to its
+app: a handler that calls `internalrequest(other_app, req)` gets the other app's answer.
+
+`f` is not called for a response that is not a converted error: a `404` or `405` miss (set those with
+`App(not_found = …, method_not_allowed = …)`), and the refusals of the guards, `BearerAuth`,
+`CSRFMiddleware`, `RateLimiter` and `Claims`, which have factories of their own.
 
 The authorization guards (`GuardMiddleware` and friends) are on
 [Authorization And Secrets](@ref); the session middleware is on [Cookies And Sessions API](@ref).
