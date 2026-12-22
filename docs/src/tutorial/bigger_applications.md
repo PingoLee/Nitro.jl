@@ -343,7 +343,9 @@ server_options(app, store) = (;
 
 # Compiles the server and the routes while the package precompiles, so the first request does
 # not. It runs on an App of its own: nothing here may serve, connect, start a task or read a
-# secret, since what a module body does at precompile time is gone at run time.
+# secret, since what a module body does at precompile time is gone at run time. A middleware or a
+# route that needs a secret takes it as an argument, as `store` is: `main` passes the real one, and
+# this block a placeholder of the same type.
 # `"db"` is registered offline, a key PormG never connects; the queries your handlers run are
 # not compiled here. PormG registers no key while a JuliaC executable is built, hence the `if`.
 if Base.JLOptions().incremental != 0
@@ -512,9 +514,12 @@ What to keep in mind as the app grows:
 
 - **Add global middleware in `server_options`**, never in `main` alone. A server's code is compiled
   for its exact middleware, so a stack the workload did not see is compiled during the first request.
-- **Whatever `server_options` builds is built while the package precompiles.** A middleware that opens
-  a connection or reads a secret when it is constructed does not belong there as it is: do that work
-  in its `on_startup` hook.
+- **Whatever `server_options` and `Routes.urlpatterns` build is built while the package precompiles.**
+  Neither may open a connection or read the environment. A middleware of your own connects in its
+  `on_startup` hook.
+- **Pass a secret in as an argument**, as `store` is. `BearerAuth(jwt_validator(ENV["JWT_SECRET"]))` in
+  either function fails the precompilation of the package wherever `JWT_SECRET` is not set, such as
+  the machine that builds the release. See the example below.
 - **The queries your handlers run are not warmed.** `precompile_routes` compiles a handler that reads
   the database without calling it, but the code PormG builds for a query is compiled the first time
   the query runs.
@@ -523,6 +528,30 @@ What to keep in mind as the app grows:
 - **Add a request of your own** to warm a route that needs neither the database nor a worker, such as
   one with a `Json{T}` body: [Warming your own routes](@ref) shows how. [Warming your own server
   shape](@ref) has the rules in full.
+
+`main` reads the secret, and the workload passes a placeholder of the same type. The compiled code
+depends on the types only, so it is the code the server runs. The placeholder has 32 bytes because
+`jwt_validator` refuses a shorter key:
+
+```julia
+server_options(app, store, jwt_secret) = (;
+    middleware = (
+        pormg_nitro_pools(keys = ["db"]),
+        worker_startup(app; queues = ["reports"], store),
+        BearerAuth(jwt_validator(jwt_secret)),      # `using Nitro.Auth`
+    ),
+)
+
+# in main():
+serve(app; server_options(app, pormg_nitro_worker(db_key = "db"), SecretString(ENV["JWT_SECRET"]))...,
+      port = parse(Int, get(ENV, "PORT", "8000")),
+      secret_key = SecretString(ENV["API_SECRET_KEY"]), kwargs...)
+
+# in the workload:
+options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore(), SecretString("x"^32))
+```
+
+Routes that need one take it the same way: `Routes.urlpatterns(jwt_secret)`, called in both places.
 
 ## Middleware layers
 

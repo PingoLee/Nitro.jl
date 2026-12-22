@@ -769,8 +769,10 @@ longer applies.
 `security_headers` given to one call and not the other, gives the workload a different type than
 the server has: nothing fails, and the first request pays the 1.5 seconds again. Building both
 calls from one function, as above, is what keeps them in step. Each middleware is constructed
-while your package precompiles, so it must not open a connection or read a secret when it is
-built; one that does belongs in an `on_startup` hook. `revise = :lazy` or `:eager` changes the
+while your package precompiles, so it must not open a connection or read the environment when
+it is built. A middleware of your own connects in its `on_startup` hook; one that needs a secret, such
+as `BearerAuth`, takes it as an argument of `server_options`, with a placeholder of the same type in the
+workload ([Warming the first request](@ref) has the example). `revise = :lazy` or `:eager` changes the
 type too and is not worth warming: with it the call compiles nothing and returns `false`.
 
 ### Warming your own routes

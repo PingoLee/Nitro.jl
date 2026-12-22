@@ -359,7 +359,9 @@ function _newapp_module(name::String, db::_NewappDB)
         "",
         "# Compiles the server and the routes while the package precompiles, so the first request does",
         "# not. It runs on an App of its own: nothing here may serve, connect, start a task or read a",
-        "# secret, since what a module body does at precompile time is gone at run time.",
+        "# secret, since what a module body does at precompile time is gone at run time. A middleware or a",
+        "# route that needs a secret takes it as an argument, as `store` is: `main` passes the real one, and",
+        "# this block a placeholder of the same type.",
     ])
     append!(lines, db.workload_note)
     body = [
