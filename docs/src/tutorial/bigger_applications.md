@@ -674,7 +674,8 @@ one. `setcontext!` changes that request only: the app and its other requests kee
 
 To test a route as a client reaches it, with its group and route middleware and its guards, run a
 `Request` through `internalrequest(app, req)`, as in [Internal requests](@ref) above,
-and check the response it returns.
+and check the response it returns. [Testing](testing.md) covers that, streamed responses, and a table
+that checks who may call each route.
 
 !!! note "Replacing a hand-built request scope"
     A test helper that assigned `req.state.scope = Nitro.Core.Constants.RequestScope(…)` to give a
