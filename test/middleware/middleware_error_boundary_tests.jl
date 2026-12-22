@@ -150,6 +150,38 @@ end
     @test json(r)["message"] == GENERIC_500
 end
 
+@testset "the record names the method and the route's pattern, never the path or the query (#1100)" begin
+    secret = "S3NT1NEL"
+    lapp = App(mod = @__MODULE__)
+    urlpatterns(lapp, "/api",
+        path("/items/<str:id>", (req, id::String) -> error("boom"); methods = ["GET", "POST"]),
+        path("/guarded/<str:id>", (req, id::String) -> "unreachable"; middleware = [throws_before("mw")]),
+        path("/fine", () -> "ok"))
+    record(req; kw...) = begin
+        logger = Test.TestLogger(min_level = ERROR_LEVEL)
+        r = Base.CoreLogging.with_logger(() -> internalrequest(lapp, req; kw...), logger)
+        @test r.status == 500
+        l = only(logger.logs)
+        # Everything a sink could print of it, the backtrace's frames aside.
+        shown = string(l.message, l.kwargs[:exception][1], l.kwargs[:method], l.kwargs[:route])
+        @test !occursin(secret, shown)
+        @test Set(keys(l.kwargs)) == Set([:exception, :method, :route])
+        (l.kwargs[:method], l.kwargs[:route])
+    end
+    target = "/api/items/$secret?token=$secret"
+    @test record(get_(target)) == ("GET", "/api/items/{id}")
+    @test record(Request("POST", target)) == ("POST", "/api/items/{id}")
+    # A route's own middleware runs after the match, so it names the route.
+    @test record(get_("/api/guarded/$secret?q=$secret")) == ("GET", "/api/guarded/{id}")
+    # A global middleware before routing, one on the way out, and a miss.
+    before, after = [throws_before("x")], [throws_after("x")]
+    @test record(get_(target); middleware = before) == ("GET", nothing)
+    @test record(get_("/api/fine?q=$secret"); middleware = after) == ("GET", "/api/fine")
+    @test record(get_("/$secret"); middleware = after) == ("GET", nothing)
+    # The method is the client's token: a standard one is logged, any other is not.
+    @test record(Request(secret, "/api/fine"); middleware = before) == ("other", nothing)
+end
+
 @testset "show_errors=false silences the log, not the response" begin
     pipeline = Nitro.Core.setupmiddleware(app; middleware = [throws_before("quiet boom")],
                                           show_errors = false)

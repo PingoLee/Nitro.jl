@@ -212,6 +212,21 @@ function _failure_route(req::Union{Nothing,Request})::Union{Nothing,String}
     return res === nothing ? nothing : res.route
 end
 
+"""
+    _failure_request(req) -> (; method, route)
+
+What the error boundary's `ERROR: ` record says about the request that failed (#1100). `route` is
+`_failure_route(req)`: the registered pattern, or `nothing` when no route matched or a global
+middleware threw before routing. `method` is `req`'s when it is a standard HTTP method and
+`"other"` when it is not, because the method is a token the client chooses, of any length the head
+allows. Both are `nothing` without a request.
+"""
+function Util._failure_request(req::Union{Nothing,Request})
+    req === nothing && return (; method = nothing, route = nothing)
+    method = req.method in Constants.HTTP_METHODS ? req.method : "other"
+    return (; method, route = _failure_route(req))
+end
+
 # The exported entry for chain type `C` and request type `R` (`Request`, the one there is). `@ccallable` wants C argument types,
 # so it takes three object pointers (the endpoint, the request, an output cell) and returns nothing.
 struct EndpointThunk{C,R} end

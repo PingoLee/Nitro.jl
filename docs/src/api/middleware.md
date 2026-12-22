@@ -55,6 +55,12 @@ prune that runs your own store's code can throw an error whose fields hold a ses
 gets its `showerror` text, not those fields. Every worker log line is covered too: see the
 [Workers](../tutorial/workers.md) guide.
 
+The `ERROR: ` record of a `500` also says which request failed. `method` is the request's method, or
+`"other"` when it is not a standard one. `route` is the pattern the route was registered with, as the
+router stores it (`/items/{id}` for `path("/items/<int:id>")`), never the path or the query, which
+are the client's. It is `nothing` when no route matched, and when a global middleware threw before
+the request was routed; a middleware of the route itself still names its route.
+
 A [`Claims`](@ref) refusal is not on this list because it is not converted at all: the `401` or
 `403` its denial factory built is the route's response, served under `catch_errors=false` and
 `serialize=false` too, the way a guard's `403` is.
