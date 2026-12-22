@@ -646,7 +646,7 @@ first request compiles it again:
 ```julia
 using PrecompileTools: @compile_workload
 
-server_options() = (; middleware = (ExtractIP(),), access_log = nothing)   # what `main` serves with
+server_options() = (; middleware = (ExtractIP(),), access_log = false)   # what `main` serves with
 
 @compile_workload begin
     wapp = App(mod = @__MODULE__)              # never the served `app`: nothing here may serve
