@@ -53,7 +53,8 @@ const _NEWAPP_TAKEN_NAMES =
 
 # A module's own name is bound inside it, so the generated module cannot be named after what it
 # defines or includes itself; Nitro's exports are refused separately, for the same reason.
-const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "server_options", "Routes", "HealthHandlers")
+const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "server_options", "Routes", "HealthHandlers",
+                                "Config", "AppConfig", "load_config")
 
 """
     Nitro.newapp(name; path = ".", pormg = true) -> String
@@ -67,9 +68,11 @@ path/
 ├── Project.toml                 # Nitro (and PormG) — installed by URL — and PrecompileTools
 ├── .gitignore                   # pormg = true: excludes db/connection.yml (it holds the password)
 ├── main.jl                      # the entry point: `julia --project main.jl`, or a JuliaC build
+├── dev.jl                       # the same app with hot reload: `julia --project dev.jl`
 ├── db/                          # pormg = true only — written by PormG.setup
 ├── src/
 │   ├── MyApp.jl                 # the module, its main() boot and its precompile workload
+│   ├── Config.jl                # AppConfig, read from the environment by load_config()
 │   ├── Routes.jl                # one path("/health", …)
 │   └── Handlers/HealthHandlers.jl
 └── test/runtests.jl             # one internalrequest test
@@ -77,9 +80,11 @@ path/
 
 The module body holds only `using`, `const app = App(mod = @__MODULE__)`, `include`s, and a
 precompile workload (#1099).
-Everything that connects or starts runs in `main(; kwargs...)`, which reads `PORT` (default
-`8000`) and `API_SECRET_KEY` (at least 32 bytes) from the environment and passes `kwargs` to
-[`serve`](@ref). A module body runs at precompile time and never again, so a connection opened
+Everything that connects or starts runs in `main(; kwargs...)`. It builds the app's `AppConfig` with
+`load_config()`, which reads `HOST` (default `127.0.0.1`) and `PORT` (default `8000`) from the
+environment, reads `API_SECRET_KEY` (at least 32 bytes), and passes `kwargs` to [`serve`](@ref).
+The config is the app's context, so a handler reads it with `getcontext(req, AppConfig)`. A `PORT`
+that is no port number stops the start-up with a message that names the variable. A module body runs at precompile time and never again, so a connection opened
 there would be gone at runtime.
 
 The workload compiles the server and the routes while the package precompiles, so the first request
@@ -107,6 +112,10 @@ printed field by field, secrets included, so nothing is let out raw. With `pormg
 `root = get(ENV, "APP_ROOT", pwd())`: a JuliaC executable's `pkgdir` names the temporary copy of
 the project it was built from, which is gone at run time, so set `APP_ROOT` to the folder that
 holds `db/`, or start the executable there.
+
+`dev.jl` runs the same `main`, with the same arguments, under `revise = :lazy`: edit a handler and the
+next request runs the new code. Revise is a development tool and is not in the generated `[deps]`:
+add it once to your global environment. Without it `dev.jl` says so in one line and stops.
 
 Once Nitro's files are written PormG's own interactive `PormG.setup` asks for the database and
 writes `db/connection.yml`. Answer its questions in the REPL. PormG's database drivers are weak dependencies, so the adapter you choose decides which one
@@ -196,7 +205,9 @@ function _newapp_files(name::String, db::_NewappDB, nitro_rev::String)::Vector{P
     files = [
         "Project.toml" => _newapp_project(name, db, nitro_rev),
         "main.jl" => _newapp_entry(name, db),
+        "dev.jl" => _newapp_dev(name, db),
         "src/$name.jl" => _newapp_module(name, db),
+        "src/Config.jl" => _NEWAPP_CONFIG,
         "src/Routes.jl" => _NEWAPP_ROUTES,
         "src/Handlers/HealthHandlers.jl" => _NEWAPP_HEALTH,
         "test/runtests.jl" => _newapp_test(name),
@@ -315,25 +326,30 @@ function _newapp_module(name::String, db::_NewappDB)
     ]
     isempty(db.module_body) || append!(lines, db.module_body, [""])
     append!(lines, [
+        "include(\"Config.jl\")",
+        "using .Config: AppConfig, load_config",
+        "",
         "include(\"Handlers/HealthHandlers.jl\")",
         "include(\"Routes.jl\")",
         "",
         "\"\"\"",
         "    main(; $(db.main_kwargs)kwargs...)",
         "",
-        "Boot the app and serve it. Reads `PORT` (default 8000) and `API_SECRET_KEY` (at least",
-        "32 bytes); keyword arguments go to `serve` (tests pass `async = true`).",
+        "Boot the app and serve it. `load_config` reads `HOST` and `PORT`, and `API_SECRET_KEY` must hold",
+        "at least 32 bytes; keyword arguments go to `serve` (tests pass `async = true`).",
     ])
     isempty(db.main_doc) || append!(lines, db.main_doc)
     append!(lines, [
         "\"\"\"",
         "function main(; $(db.main_kwargs)kwargs...)",
+        "    config = load_config()    # here, not in the module body, which runs only at precompile time",
     ])
     append!(lines, ("    " * l for l in db.boot))
     append!(lines, [
         "    urlpatterns(app, \"\", Routes.urlpatterns())",
         "    serve(app; server_options(app, $(db.store))...,",
-        "          port = parse(Int, get(ENV, \"PORT\", \"8000\")),",
+        "          host = config.host, port = config.port,",
+        "          context = config,    # a handler reads it with getcontext(req, AppConfig)",
         "          secret_key = SecretString(ENV[\"API_SECRET_KEY\"]), kwargs...)",
         "end",
         "",
@@ -410,6 +426,67 @@ function _newapp_entry(name::String, db::_NewappDB)
     ])
     return join(lines, "\n") * "\n"
 end
+
+# `dev.jl`: the same `main` under Revise. Revise is looked up rather than declared, so the generated
+# `[deps]` stays what production runs; the default load path adds the global environment to the app's.
+function _newapp_dev(name::String, db::_NewappDB)
+    args = join(filter!(!isempty, [db.entry_kwargs, "revise = :lazy"]), ", ")
+    return """
+        # Development: `julia --project dev.jl` serves the app with hot reload. Edit a handler, and the
+        # next request runs the new code. `main` runs once, so a new route, new middleware or a changed
+        # struct needs a restart. Production runs main.jl, which never loads Revise.
+        if Base.find_package("Revise") === nothing
+            println(stderr, "dev.jl needs Revise. Add it once to your global environment: " *
+                            "julia -e 'using Pkg; Pkg.add(\\"Revise\\")'")
+            exit(1)
+        end
+
+        using Revise      # before the app, so that Revise tracks the app's files
+        using $name
+
+        $name.main(; $args)
+        """
+end
+
+# The app's own typed configuration (docs/src/tutorial/app_config.md has the full pattern). Every value
+# comes from the environment; loading config files is #162.
+const _NEWAPP_CONFIG = """
+    module Config
+
+    using Nitro: current_env
+
+    export AppConfig, load_config
+
+    # What the app reads from its environment, once, when `main` starts.
+    struct AppConfig
+        env::String
+        host::String
+        port::Int
+        # A secret is a `SecretString`, which prints as `****`, and has no default: a missing one must
+        # stop the start-up. Import `SecretString` from Nitro as well.
+        #   mail_key::SecretString
+    end
+
+    load_config(env::AbstractString = current_env()) = AppConfig(
+        env,
+        get(ENV, "HOST", "127.0.0.1"),
+        port_number("PORT", "8000"),
+        #   SecretString(required("MAIL_KEY")),
+    )
+
+    # The errors name the variable and never its value.
+    function port_number(name, default)
+        port = tryparse(Int, get(ENV, name, default))
+        (port === nothing || !(0 <= port <= 65535)) &&
+            throw(ArgumentError("\$name must be a port number, from 0 to 65535"))
+        return port
+    end
+
+    required(name) =
+        haskey(ENV, name) ? ENV[name] : throw(ArgumentError("\$name must be set"))
+
+    end # module
+    """
 
 # `using Nitro: path, …` rather than `using Nitro`: this module defines its own `urlpatterns`.
 # Under a blanket `using Nitro` that silently shadows Nitro's, and is an error once anything in

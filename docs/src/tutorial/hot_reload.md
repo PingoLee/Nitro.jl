@@ -41,6 +41,14 @@ This does two things:
 1. `Revise` becomes available in the Julia session.
 2. Nitro's `Revise` extension loads automatically and enables the `revise` option.
 
+An app written by [`Nitro.newapp`](@ref) has this ready: `julia --project dev.jl` loads Revise, then the
+app, and calls the same `main` as `main.jl` with `revise = :lazy`. Revise is not a dependency of the
+generated app. Add it once to your global environment
+(`julia -e 'using Pkg; Pkg.add("Revise")'`), and `dev.jl` finds it there.
+
+Routes are registered once, when `main` runs. An edited handler answers the next request; a new route,
+new middleware or a changed struct needs a restart.
+
 ## Available Modes
 
 Nitro supports three values for the `revise` keyword.

@@ -63,11 +63,13 @@ myapp/
 ├── Manifest.toml           # written by the first Pkg.instantiate()
 ├── .gitignore              # excludes db/connection.yml: it holds the database password
 ├── main.jl                 # the entry point: `julia --project main.jl`, or a JuliaC build
+├── dev.jl                  # the same app with hot reload: `julia --project dev.jl`
 ├── db/
 │   ├── connection.yml      # written by PormG.setup
 │   └── models.jl           # your PormG models
 ├── src/
 │   ├── MyApp.jl            # the module and its main() boot
+│   ├── Config.jl           # AppConfig, read from the environment by load_config()
 │   ├── Routes.jl           # all path() declarations
 │   └── Handlers/
 │       └── HealthHandlers.jl
@@ -305,19 +307,23 @@ const app = App(mod = @__MODULE__)
 #   include("../db/models.jl")
 #   const appM = models
 
+include("Config.jl")
+using .Config: AppConfig, load_config
+
 include("Handlers/HealthHandlers.jl")
 include("Routes.jl")
 
 """
     main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)
 
-Boot the app and serve it. Reads `PORT` (default 8000) and `API_SECRET_KEY` (at least
-32 bytes); keyword arguments go to `serve` (tests pass `async = true`).
+Boot the app and serve it. `load_config` reads `HOST` and `PORT`, and `API_SECRET_KEY` must hold
+at least 32 bytes; keyword arguments go to `serve` (tests pass `async = true`).
 
 `root` is the folder that holds `db/`. `main.jl` passes `APP_ROOT`, else the working
 directory: in a JuliaC executable `pkgdir` names the folder it was built from.
 """
 function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)
+    config = load_config()    # here, not in the module body, which runs only at precompile time
     # PormG reads `root`/db/connection.yml in the environment `PORMG_ENV` names,
     # else `NITRO_ENV` (or `GENIE_ENV`), else "dev"
     env = something(sync_pormg_env!(), current_env())
@@ -326,7 +332,8 @@ function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)
     #   PormG.Models.set_models(models, joinpath(root, "db"))
     urlpatterns(app, "", Routes.urlpatterns())
     serve(app; server_options(app, pormg_nitro_worker(db_key = "db"))...,
-          port = parse(Int, get(ENV, "PORT", "8000")),
+          host = config.host, port = config.port,
+          context = config,    # a handler reads it with getcontext(req, AppConfig)
           secret_key = SecretString(ENV["API_SECRET_KEY"]), kwargs...)
 end
 
@@ -368,6 +375,48 @@ end # module
 ```
 <!-- /newapp -->
 
+`src/Config.jl` holds the app's typed configuration, read from the environment when `main` starts:
+
+<!-- newapp:src/Config.jl -->
+```julia
+module Config
+
+using Nitro: current_env
+
+export AppConfig, load_config
+
+# What the app reads from its environment, once, when `main` starts.
+struct AppConfig
+    env::String
+    host::String
+    port::Int
+    # A secret is a `SecretString`, which prints as `****`, and has no default: a missing one must
+    # stop the start-up. Import `SecretString` from Nitro as well.
+    #   mail_key::SecretString
+end
+
+load_config(env::AbstractString = current_env()) = AppConfig(
+    env,
+    get(ENV, "HOST", "127.0.0.1"),
+    port_number("PORT", "8000"),
+    #   SecretString(required("MAIL_KEY")),
+)
+
+# The errors name the variable and never its value.
+function port_number(name, default)
+    port = tryparse(Int, get(ENV, name, default))
+    (port === nothing || !(0 <= port <= 65535)) &&
+        throw(ArgumentError("$name must be a port number, from 0 to 65535"))
+    return port
+end
+
+required(name) =
+    haskey(ENV, name) ? ENV[name] : throw(ArgumentError("$name must be set"))
+
+end # module
+```
+<!-- /newapp -->
+
 Line by line:
 
 - `using Nitro, PormG, SQLite`: `SQLite` is the driver for the adapter in `db/connection.yml`. A
@@ -397,8 +446,12 @@ Line by line:
   stored in the database, on the same connection. See [Workers](workers.md).
 - `urlpatterns(app, "", Routes.urlpatterns())` registers the routes. The prefix comes first, and
   `""` is the root.
-- `serve(app; …)` is keyword-only. `PORT` defaults to `8000`, and `API_SECRET_KEY` must hold at
-  least 32 bytes. Keyword arguments to `main` go through to `serve`, which is how a test starts the
+- `config = load_config()` reads `HOST` (default `127.0.0.1`) and `PORT` (default `8000`). It runs in
+  `main` because a module body runs only while the package precompiles, on whichever machine does
+  that. A `PORT` that is no port number stops the start-up with a message that names the variable.
+  Add your own fields to `AppConfig`; [Application Config Example](app_config.md) shows a full one.
+- `serve(app; …)` is keyword-only. `context = config` makes the config the app's context, so a handler
+  reads it with `getcontext(req, AppConfig)`. `API_SECRET_KEY` must hold at least 32 bytes. Keyword arguments to `main` go through to `serve`, which is how a test starts the
   server with `async = true`.
 - `pormg_nitro_pools(keys = ["db"])` closes the database pools when the server stops. See
   *Closing the database pools on `terminate`* below.
@@ -470,6 +523,26 @@ function (@main)(args::Vector{String})::Cint
     end
     return Cint(0)
 end
+```
+<!-- /newapp -->
+
+`dev.jl` is the same program for development, with hot reload ([Development Hot Reload](hot_reload.md)):
+
+<!-- newapp:dev.jl -->
+```julia
+# Development: `julia --project dev.jl` serves the app with hot reload. Edit a handler, and the
+# next request runs the new code. `main` runs once, so a new route, new middleware or a changed
+# struct needs a restart. Production runs main.jl, which never loads Revise.
+if Base.find_package("Revise") === nothing
+    println(stderr, "dev.jl needs Revise. Add it once to your global environment: " *
+                    "julia -e 'using Pkg; Pkg.add(\"Revise\")'")
+    exit(1)
+end
+
+using Revise      # before the app, so that Revise tracks the app's files
+using MyApp
+
+MyApp.main(; root = get(ENV, "APP_ROOT", pwd()), revise = :lazy)
 ```
 <!-- /newapp -->
 

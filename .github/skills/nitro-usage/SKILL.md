@@ -45,8 +45,10 @@ Nitro apps follow the Django separation: route declarations in one place, handle
 
 ```
 main.jl                     # the program: `julia --project main.jl`, or the file a JuliaC build compiles
+dev.jl                      # the same main() with hot reload; needs Revise in the global environment
 src/
 ├── MyApp.jl                # the module: `const app = App(mod = @__MODULE__)` and its main()
+├── Config.jl               # AppConfig and load_config(): env variables, read inside main()
 ├── Routes.jl               # every path() declaration
 └── Handlers/
     └── ProductHandlers.jl  # handler logic, one module per domain
