@@ -16,12 +16,44 @@ const SECRET = "S3NT1NEL"
     payload["code"] = "changed"
     @test JSON.parse(e.payload)["code"] == "taken"
     @test e.message == ""
-    @test all(isconcretetype(T) || T == Union{Nothing,String} for T in fieldtypes(ApiError))
+    @test all(isconcretetype(T) || T in (Union{Nothing,String}, Union{Nothing,Headers}) for T in fieldtypes(ApiError))
 end
 
-@testset "nothing prints the message or the payload" begin
+@testset "headers: accepted, copied, checked" begin
+    given = ["Retry-After" => "30"]
+    for e in (ApiError(503, "x"; headers = given), ApiError(503, Dict("a" => 1); headers = given))
+        @test e.headers isa Headers && e.headers == ["Retry-After" => "30"]
+    end
+    e = ApiError(503, "x"; headers = given)
+    push!(given, "X-Late" => "1")
+    own = Headers(["X-A" => "1"])
+    e2 = ApiError(503, "x"; headers = own)
+    Nitro.setheader!(own, "X-A" => "2")
+    @test length(e.headers) == 1 && Nitro.header(e2.headers, "X-A") == "1"
+    @test ApiError(401, "x"; headers = "WWW-Authenticate" => "Bearer").headers == ["WWW-Authenticate" => "Bearer"]
+    # None is `nothing`, given or not: an error without headers holds no empty collection.
+    @test ApiError(404, "x").headers === ApiError(404, Dict()).headers === ApiError(404, "x"; headers = []).headers === nothing
+
+    refused(h) = try ApiError(503, "x"; headers = h); nothing catch err; err end
+    for name in ("Content-Type", "content-length", "TRANSFER-ENCODING", "Connection")
+        for form in ("x", Dict("a" => 1))
+            @test_throws ArgumentError ApiError(503, form; headers = [name => "v"])
+        end
+    end
+    for (name, value) in (("Bad Name", SECRET), ("", SECRET), ("X:Y", SECRET), ("X-é", SECRET), ("X\r\nY", SECRET),
+                          ("X-A", "$SECRET\r\nSet-Cookie: a=b"), ("X-A", "$SECRET\n"), ("X-A", "\0$SECRET"), ("X-A", "$SECRET\x7f"))
+        err = refused([name => value])
+        @test err isa ArgumentError && !occursin(SECRET, err.msg)
+    end
+    @test refused(["X-A" => "tab\there, and bytes over 0x7f: é"]) === nothing
+end
+
+@testset "nothing prints the message, the payload or a header" begin
     for (e, text) in (ApiError(404, SECRET) => "ApiError(404)",
-                      ApiError(409, Dict("k" => SECRET)) => "ApiError(409, payload withheld)")
+                      ApiError(409, Dict("k" => SECRET)) => "ApiError(409, payload withheld)",
+                      ApiError(401, SECRET; headers = ["X-$SECRET" => SECRET]) => "ApiError(401, headers withheld)",
+                      ApiError(401, Dict("k" => SECRET); headers = ["X-A" => SECRET]) =>
+                          "ApiError(401, payload withheld, headers withheld)")
         @test sprint(showerror, e) == repr(e) == string(e) == text
         @test sprint(show, MIME"text/plain"(), e) == text
         @test !occursin(SECRET, JSON.json(e))
@@ -161,6 +193,49 @@ end
     body = JSON.parse(text(internalrequest(styled, r)))
     @test body["error"]["details"]["code"] == "taken"     # nested JSON, not a string of JSON
     @test RAN[] == 0
+end
+
+@testset "an ApiError's headers" begin
+    wants = ["Retry-After" => "30", "Set-Cookie" => "a=1", "X-Both" => "error"]
+    throws(app) = urlpatterns(app, "",
+        path("/m", req -> throw(ApiError(503, "later"; headers = wants))),
+        path("/p", req -> throw(ApiError(429, Dict("code" => "slow"); headers = wants))))
+    quiet(app, t; kw...) = CL.with_logger(() -> internalrequest(app, Request("GET", t); kw...), CL.NullLogger())
+    values(r, name) = [v for (k, v) in r.headers if lowercase(k) == lowercase(name)]
+
+    bare = App(); throws(bare)
+    for (t, body) in ("/m" => "{\"message\":\"later\"}", "/p" => "{\"code\":\"slow\"}")
+        r = quiet(bare, t)
+        @test text(r) == body && values(r, "Content-Type") == ["application/json; charset=utf-8"]
+        @test values(r, "Retry-After") == ["30"] && values(r, "Set-Cookie") == ["a=1"]
+    end
+
+    # A renderer that returns one shared response: nothing accumulates on it, or reaches it.
+    shared = Response(500, ["X-Shared" => "1"], "shared")
+    sapp = App(error_response = (req, info) -> shared); throws(sapp)
+    for _ in 1:3
+        r = quiet(sapp, "/m")
+        @test values(r, "Retry-After") == ["30"] && values(r, "Set-Cookie") == ["a=1"] && text(r) == "shared"
+    end
+    @test shared.headers == ["X-Shared" => "1"]
+
+    # The renderer's own value stays, in any case; its cookie and the error's are both sent.
+    both = App(error_response = (req, info) ->
+        Response(info.status, ["x-both" => "renderer", "Set-Cookie" => "b=2"], "")); throws(both)
+    r = quiet(both, "/m")
+    @test values(r, "X-Both") == ["renderer"] && values(r, "Set-Cookie") == ["b=2", "a=1"]
+    @test values(r, "Retry-After") == ["30"]
+
+    # A renderer that fails: Nitro's body, with the headers.
+    for f in ((req, info) -> error("renderer broke"), (req, info) -> Dict("a" => 1))
+        broken = App(error_response = f); throws(broken)
+        r = quiet(broken, "/m")
+        @test r.status == 503 && text(r) == "{\"message\":\"later\"}" && values(r, "Retry-After") == ["30"]
+    end
+
+    # Thrown by a middleware: converted by the outer boundary, headers included.
+    mw = h -> (req -> throw(ApiError(401, "x"; headers = ["WWW-Authenticate" => "Bearer"])))
+    @test values(quiet(bare, "/m"; middleware = [mw]), "WWW-Authenticate") == ["Bearer"]
 end
 
 @testset "a success, a miss and a wrong method are the same with a renderer" begin
@@ -323,6 +398,7 @@ using Nitro
 app = App(mod = @__MODULE__, error_response = (req, info) ->
     Res.json((; kind = info.kind, message = info.message); status = info.status))
 urlpatterns(app, "", path("/gone", req -> throw(ApiError(410, "gone"))),
+                     path("/later", req -> throw(ApiError(503, "later"; headers = ["Retry-After" => "30"]))),
                      path("/items/<int:id>", (req, id::Int) -> "ok"))
 port = get_free_port()
 serve(app; host = "127.0.0.1", port, async = true, show_banner = false, access_log = nothing)
@@ -330,6 +406,8 @@ try
     get_(t; method = "GET") = HTTP.request(method, "http://127.0.0.1:$port$t"; status_exception = false, retry = false)
     r = get_("/gone")
     @test r.status == 410 && JSON.parse(String(r.body))["message"] == "gone"
+    r = get_("/later")
+    @test r.status == 503 && HTTP.header(r, "Retry-After") == "30"
     r = get_("/items/x")
     @test r.status == 400 && JSON.parse(String(r.body))["kind"] == "validation"
     r = get_("/gone"; method = "HEAD")

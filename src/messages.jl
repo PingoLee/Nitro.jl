@@ -616,6 +616,28 @@ end
 headercontains(m::_Message, key::AbstractString, token::AbstractString)::Bool =
     headercontains(m.headers, key, token)
 
+# ── What a header can hold ────────────────────────────────────────────────────────────────────
+# The verbs below store whatever they are given; the HTTP/1.1 writer (`_h1_build_head!`) is what
+# refuses a name that is not a token. `ApiError(…; headers)` (#1096) asks here first, so a header the
+# response could not carry fails where the error is thrown.
+
+# RFC 9110 §5.6.2: a field name is a token. HTTP.jl's `_valid_header_field_name`.
+function _valid_field_name(name::String)::Bool
+    isempty(name) && return false
+    for b in codeunits(name)
+        (0x30 <= b <= 0x39 || 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a ||
+         b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 ||
+         b == 0x2a || b == 0x2b || b == 0x2d || b == 0x2e || b == 0x5e || b == 0x5f ||
+         b == 0x60 || b == 0x7c || b == 0x7e) || return false
+    end
+    return true
+end
+
+# RFC 9110 §5.5: no control byte but HTAB. Stricter than the writer, which turns a CR or LF into a
+# space: a value with one in it was never meant to be a header value.
+_valid_field_value(value::String)::Bool =
+    all(b -> b == 0x09 || (b >= 0x20 && b != 0x7f), codeunits(value))
+
 # ── Writing ───────────────────────────────────────────────────────────────────────────────────
 
 """

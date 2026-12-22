@@ -400,13 +400,13 @@ function ErrorBoundary(catch_errors::Bool; show_errors::Bool, enabled::Bool=true
     return function(handle)
         return function(req::Request)
             enabled || return handle(req)
-            info = try
+            caught = try
                 return handle(req)
             catch e
                 e isa InterruptException && rethrow()
-                _run_caught(rethrow, catch_errors; show_errors, request = req)::Errors.ErrorInfo
+                _run_caught(rethrow, catch_errors; show_errors, request = req)::Util.CaughtError
             end
-            return _render_error(info, req, show_errors)
+            return _render_error(caught, req, show_errors)
         end
     end
 end

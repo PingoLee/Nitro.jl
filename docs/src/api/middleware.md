@@ -107,6 +107,16 @@ urlpatterns(app, "",
 `GET /orders/x` answers `400` with
 `{"error":{"kind":"validation","message":"","details":null}}`.
 
+An `ApiError` can carry the headers its answer needs, which Nitro adds after `f` returns, so `f`
+cannot lose them:
+
+```julia
+throw(ApiError(401, "sign in first"; headers = ["WWW-Authenticate" => "Bearer"]))
+```
+
+A header `f` set itself keeps `f`'s value, except `Set-Cookie`, which is added beside it. `f` is not told
+about them. They go on a copy, so `f` may return one shared `const` response.
+
 The error is logged first, exactly as without a renderer. If `f` throws, or returns anything but a
 `Response`, Nitro logs that once at `@error` and sends its own body for the error. `f` belongs to its
 app: a handler that calls `internalrequest(other_app, req)` gets the other app's answer.

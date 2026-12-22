@@ -5,6 +5,7 @@ using Dates
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthorizationError, WorkerUnavailableError,
     WorkerCapacityError, RefreshTokenError, ApiError, ErrorInfo, is_unrecoverable, loggable
 using ..Constants: request_scope
+using ..Messages: hasheader, setheader!, _eqfold
 using .BodyParsers: _parse_json_bounded
 
 export recursive_merge, parseparam, parsebody, parseparam_checked,
@@ -84,14 +85,32 @@ _fixed_error_text(status::Int)::String =
 struct NoErrorRenderer end
 function _app_error_response end
 
+# What leaves the `catch` for an error: the description a renderer is given, and the headers an
+# `ApiError` asked for, which Nitro adds itself.
+struct CaughtError
+    info::ErrorInfo
+    headers::Union{Nothing, Headers}
+end
+
+_caught(@nospecialize(error))::CaughtError =
+    CaughtError(_error_info(error), error isa ApiError ? error.headers : nothing)
+
 # The response for what `_run_caught` caught. Called after the `catch` has ended, never inside it: in
 # there `current_exceptions()` still holds the live exception, which the renderer must not see.
-#
-# A renderer that fails never costs the client its answer: it is logged once and Nitro's own body for
-# the error is sent. `is_unrecoverable` failures propagate, as from any app callback.
-@noinline function _render_error(info::ErrorInfo, request::Union{Nothing,AbstractRequest},
+@noinline function _render_error(caught::CaughtError, request::Union{Nothing,AbstractRequest},
                                  show_errors::Bool)::Response
-    request === nothing && return handle_error(info)
+    rendered = _app_rendered(caught.info, request, show_errors)
+    response = rendered === nothing ? handle_error(caught.info) : rendered
+    headers = caught.headers
+    return headers === nothing ? response : _add_error_headers(response, headers, false)
+end
+
+# What the app's `error_response` builds for `info`, or `nothing` when Nitro's own body is the
+# answer: the app has no renderer, or it failed. A failure never costs the client its answer: it is
+# logged once here. `is_unrecoverable` failures propagate, as from any app callback.
+function _app_rendered(info::ErrorInfo, request::Union{Nothing,AbstractRequest},
+                       show_errors::Bool)::Union{Nothing, Response}
+    request === nothing && return nothing
     response = try
         _app_error_response(request_scope(request).app, request, info)
     catch error
@@ -100,7 +119,7 @@ function _app_error_response end
             @error "App(error_response = …) threw; sending Nitro's own error body" status=info.status kind=info.kind exception=(loggable(error), catch_backtrace())
             _trimmed_request_failure("the error renderer failed", error, request)
         end
-        return handle_error(info)
+        return nothing
     end
     response isa Response && return response
     if !(response isa NoErrorRenderer) && show_errors
@@ -108,7 +127,25 @@ function _app_error_response end
         @error "App(error_response = …) returned a value that is not a Response; sending Nitro's own error body" status=info.status kind=info.kind type=nameof(typeof(response))
         _trimmed_request_failure("the error renderer returned a non-response", response, request)
     end
-    return handle_error(info)
+    return nothing
+end
+
+# `response` with the headers its error needs, on a copy: a renderer may return a shared `const`.
+# Added after rendering, so a renderer cannot lose them. When it set the same header itself, its
+# value stays, unless `replace`: then the value is Nitro's own state and Nitro's wins. A
+# `Set-Cookie` is always added, never replaced.
+function _add_error_headers(response::Response, headers::Headers, replace::Bool)::Response
+    out = own_response_headers(response)
+    for (name, value) in headers
+        if _eqfold(name, "Set-Cookie")
+            push!(out.headers, name => value)
+        elseif replace
+            setheader!(out, name => value)
+        elseif !hasheader(response, name)
+            push!(out.headers, name => value)
+        end
+    end
+    return out
 end
 
 # `request` is the request being answered, when the caller has one: it names the route in the line a
@@ -116,10 +153,10 @@ end
 function handlerequest(getresponse::Function, catch_errors::Bool; show_errors::Bool = true,
                        request::Union{Nothing,AbstractRequest} = nothing)
     result = _run_caught(getresponse, catch_errors; show_errors, request)
-    return result isa ErrorInfo ? _render_error(result, request, show_errors) : result
+    return result isa CaughtError ? _render_error(result, request, show_errors) : result
 end
 
-# `getresponse()`, or an `ErrorInfo` for what it threw, which is logged here. The caller renders it
+# `getresponse()`, or a `CaughtError` for what it threw, which is logged here. The caller renders it
 # once its own `catch`, if it has one, has ended.
 function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Bool = true,
                      request::Union{Nothing,AbstractRequest} = nothing)
@@ -222,7 +259,7 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
                 # in the process (#883). One line per request would let a client flood the terminal.
                 _trimmed_request_failure("a request failed", error, request)
             end
-            return _error_info(error)
+            return _caught(error)
         end
     end
 end
