@@ -12,7 +12,7 @@ using ..Util: TypeMemo, memoized, reset!
 using ..Util: multipart_parts, MultipartTooManyParts, MultipartMalformed, MultipartHeaderTooLarge
 using ...Errors: is_unrecoverable, ValidationError, SpoolFault
 using ...Constants: field_cap, json_field_cap, DEFAULT_MAX_JSON_FIELDS, body_mode, BODY_ORDINARY,
-    BODY_ON_CONNECTION, streamed_multipart
+    BODY_ON_CONNECTION, BODY_IN_MEMORY, streamed_multipart, claim_streamed_fields!
 
 export text, binary, json, formdata, multipart, FormFile
 
@@ -1311,7 +1311,9 @@ end
 """
 function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
     # Read from the connection, and parsed as it arrives (#1026).
-    body_mode(req) == BODY_ON_CONNECTION && return streamed_multipart(req)::MultipartFields
+    mode = body_mode(req)
+    mode == BODY_ON_CONNECTION && return streamed_multipart(req)::MultipartFields
+    mode == BODY_IN_MEMORY && claim_streamed_fields!(req)
 
     # The boundary is read here rather than by `HTTP.parse_multipart_form`, whose pattern accepts
     # only one spelling of the header (#345) -- see `_multipart_boundary`.

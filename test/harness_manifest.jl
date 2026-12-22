@@ -115,6 +115,7 @@ const TEST_FILES = [
     "servecontent_differential_tests.jl",
     "max_body_bytes_tests.jl",
     "stream_body_tests.jl",
+    "part_reader_tests.jl",
     "max_fields_tests.jl",
     "ergonomics_tests.jl",
     "app_tests.jl",

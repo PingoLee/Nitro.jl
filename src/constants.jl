@@ -369,4 +369,7 @@ method is in `src/core/streambody.jl`.
 """
 function streamed_multipart end
 
+"`multipart(req)` on a `BODY_IN_MEMORY` request: refused once a `Nitro.MultipartReader` was made."
+function claim_streamed_fields! end
+
 end

@@ -169,6 +169,10 @@ public precompile_request
 using .Core: test_request
 public test_request
 
+# Public, not exported (#1026): a body read part by part, for the few handlers that want no spool file.
+using .Core: MultipartReader
+public MultipartReader
+
 # Public, not exported (#662): the type of `cancel_token(req)`, named so a signature can take one
 # (`parent::Union{Nothing, Nitro.CancelToken}`). Opaque: `cancel_requested`/`cancel_reason` read it.
 using .Core: CancelToken

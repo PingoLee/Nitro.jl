@@ -116,6 +116,7 @@ mutable struct StreamedBody
     total          :: Int64      # chunked: bytes decoded
     expect         :: Bool       # a `100 Continue` is owed
     begun          :: Bool
+    taken          :: Bool       # a `MultipartReader` was made: only it reads
     ended          :: Bool       # read to its end: the connection can carry another request
     failure        :: Union{Nothing, Exception}   # thrown again by every later read
     out            :: Vector{UInt8}
@@ -126,7 +127,7 @@ end
 StreamedBody(conn::Union{Nothing, AbstractH1Conn}, dir::Union{Nothing, SpoolDir}, limits::HTTP1Limits,
              chunked::Bool, declared::Int64, limit::Int64, read_ns::Int64, expect::Bool) =
     StreamedBody(conn, dir, limits, chunked, limit, read_ns, ReentrantLock(), SpoolFile[], declared,
-                 zero(Int64), expect, false, false, nothing, UInt8[], false, false)
+                 zero(Int64), expect, false, false, false, nothing, UInt8[], false, false)
 
 Base.show(io::IO, ::StreamedBody) = print(io, "StreamedBody(…)")
 
