@@ -142,6 +142,26 @@ end
 
 Use it to find out why a test got a `500`, or to assert on the exception's type.
 
+An [`ApiError`](@ref) is an answer the handler chose, so test it as one: its status, its body and its
+headers, through `internalrequest`. With `App(error_response = …)` the body is the app's own.
+
+```julia
+function pay_order(req::Request, id::Int)
+    id == 7 && throw(ApiError(409, "already paid"; headers = ["X-Order" => string(id)]))
+    return Res.status(204)
+end
+
+@testset "paying twice is a conflict" begin
+    app = App()
+    urlpatterns(app, "", path("/orders/<int:id>/pay", pay_order; method = "POST"))
+    resp = internalrequest(app, Request("POST", "/orders/7/pay"))
+    @test resp.status == 409
+    @test Nitro.json(resp)["message"] == "already paid"
+    @test Nitro.header(resp, "X-Order") == "7"
+    @test_throws ApiError pay_order(Request("POST", "/orders/7/pay"), 7)      # the handler alone
+end
+```
+
 ## Reading a response
 
 `resp.status` is the status, `Nitro.header(resp, name)` a header (`""` when absent), and
@@ -206,6 +226,26 @@ refused(resp) = resp.status in (401, 403)
     @test !refused(resp)
 end
 ```
+
+The table only covers the routes someone wrote down. [`Nitro.describe`](@ref Nitro.Core.Describe.describe)
+lists the routes the app has, so a new one that is not in the table fails a test:
+
+```julia
+const LISTED = Set([
+    ("GET", "/api/orders/{id}"), ("DELETE", "/api/orders/{id}"), ("GET", "/api/orders/export"),
+    ("POST", "/api/orders/"),      # tested on its own, above
+])
+
+@testset "every route is in the table" begin
+    registered = Set((route.method, route.pattern) for route in Nitro.describe(app))
+    @test isempty(setdiff(registered, LISTED))       # routes nobody listed
+    @test isempty(setdiff(LISTED, registered))       # entries for a route that is gone
+end
+```
+
+A route's `access` holds what its guards and auth middleware ask for, in words, which is useful to
+print beside a missing entry. It does not show a [`Claims`](@ref) parameter: a handler that takes one
+refuses a caller too, and `describe` lists the route without that rule.
 
 A guard given to `serve(middleware = …)` instead of a route or a group is in this table only if you
 pass `global_middleware(…)`, as above.

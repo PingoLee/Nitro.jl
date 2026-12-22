@@ -769,6 +769,130 @@ end
 end
 end
 
+@testitem "App(error_response): the fixed 500s, the log fields and the docs (#1096)" tags=[:core, :middleware] setup=[NitroCommon] begin
+using Test, JSON
+using Nitro
+using Nitro.Core.Errors: ERROR_KINDS
+
+const CL = Base.CoreLogging
+const PAGE = replace(read(joinpath(pkgdir(Nitro), "docs", "src", "api", "middleware.md"), String), "\r\n" => "\n")
+struct ForeignLeaf end
+(::ForeignLeaf)(req) = Response(200, "foreign")
+
+styled(req, info) = Response(info.status, "R|$(info.kind)|$(info.message)|$(info.payload === nothing)")
+const FIXED = "{\"message\":\"500: Internal Server Error\"}"
+reroute(h) = req -> (req.method = "DELETE"; h(req))
+
+# Each answers (app, request, middleware) for one of the four answers that are no exception.
+function broken(site, f)
+    app = f === nothing ? App() : App(error_response = f)
+    mw = Function[]
+    if site === :not_a_response
+        urlpatterns(app, "", path("/x/<int:id>", (req, id::Int) -> "in"; method = "GET"))
+        push!(mw, h -> (req -> (h(req); 42)))
+    elseif site === :rerouted
+        guard = GuardMiddleware(role_required("admin"))
+        urlpatterns(app, "", path("/x/<int:id>", (req, id::Int) -> "in"; method = "GET", middleware = [reroute]),
+                             path("/x/<int:id>", (req, id::Int) -> "deleted"; method = "DELETE", middleware = [guard]))
+    elseif site === :foreign_leaf
+        Nitro.Core.Types.register_route!(app.service.router, "GET", "/x/{id}", ForeignLeaf())
+    end
+    return app, Request("GET", "/x/7?token=S3NT1NEL"), mw
+end
+function ask(app, req, mw; kw...)
+    logger = Test.TestLogger(min_level = CL.Info)
+    r = CL.with_logger(() -> internalrequest(app, req; middleware = mw, kw...), logger)
+    return r, logger.logs
+end
+
+@testset "$site is an :internal error the renderer answers" for site in (:not_a_response, :rerouted, :foreign_leaf)
+    r, plain_logs = ask(broken(site, nothing)...)
+    @test r.status == 500 && text(r) == FIXED && length(plain_logs) == 1
+    for kw in ((;), (; catch_errors = false))
+        r, logs = ask(broken(site, styled)...; kw...)
+        @test r.status == 500 && text(r) == "R|internal||true"
+        @test [l.message for l in logs] == [l.message for l in plain_logs]     # still logged, once
+    end
+    # A renderer that fails here too is called once, and Nitro's own body is sent.
+    for bad in ((req, info) -> error("broke"), (req, info) -> 42)
+        calls = Ref(0)
+        r, logs = ask(broken(site, (req, info) -> (calls[] += 1; bad(req, info)))...)
+        @test r.status == 500 && text(r) == FIXED && calls[] == 1 && length(logs) == 2
+    end
+end
+
+@testset "a chain that was never built" begin
+    # Nothing in Nitro publishes an entry without its chain, so the answer is asked for directly.
+    unbuilt = Nitro.Core.RouterHOF._unbuilt_chain
+    for (f, body) in ((nothing, "500: Internal Server Error"), (styled, "R|internal||true"))
+        app = f === nothing ? App() : App(error_response = f)
+        req = Request("GET", "/x")
+        Nitro.Core.setupmiddleware(app)(req)
+        r = @test_logs (:error, r"without its chain") unbuilt(req, "GET", "/x")
+        @test r.status == 500 && text(r) == body
+    end
+end
+
+@testset "a renderer's failure says which request it was" begin
+    for (f, handler) in (((req, info) -> error("broke"), (req, id::Int) -> throw(ApiError(409, "no"))),
+                         ((req, info) -> 42, (req, id::Int) -> throw(ApiError(409, "no"))))
+        app = App(error_response = f)
+        urlpatterns(app, "", path("/items/<int:id>", handler; method = "GET"))
+        r, logs = ask(app, Request("GET", "/items/7?token=S3NT1NEL"), Function[])
+        record = only(logs)
+        @test r.status == 409 && startswith(record.message, "App(error_response")
+        @test record.kwargs[:method] == "GET" && record.kwargs[:route] == "/items/{id}"
+        @test !occursin("S3NT1NEL", sprint(show, record.kwargs))
+    end
+    # Before routing there is no route, and a method the client made up is not repeated.
+    app = App(error_response = (req, info) -> 42)
+    r, logs = ask(app, Request("S3NT1NEL", "/items/7"), [h -> (req -> throw(ApiError(409, "no")))])
+    @test only(logs).kwargs[:route] === nothing && only(logs).kwargs[:method] == "other"
+end
+
+@testset "the table on the Middleware page has every kind, with its status" begin
+    rows = [strip.(split(l, '|')[2:end-1]) for l in split(PAGE, '\n') if startswith(l, "| ") && count('|', l) == 6]
+    documented = Dict{String, Vector{String}}()
+    for row in rows
+        startswith(row[2], "`:") && push!(get!(documented, strip(row[2], ['`', ':']), String[]), row[3])
+    end
+    @test Set(keys(documented)) == Set(string.(ERROR_KINDS))
+    for (kind, status) in (:csrf => 403, :cross_origin => 403, :rate_limited => 429, :rate_limiter_unavailable => 503,
+                           :forbidden => 403, :missing_credentials => 401, :invalid_credentials => 401, :internal => 500)
+        @test all(contains("`$status`"), documented[string(kind)])
+    end
+end
+
+@testset "the example: one envelope for every error" begin
+    section = PAGE[findfirst("#### One envelope for the whole app", PAGE)[1]:end]
+    guide = Module(:EnvelopeGuide)
+    include_string(guide, String(match(r"```julia\n(.*?)\n```"s, section)[1]), "middleware.md, one envelope")
+    validator(t) = t in ("user", "admin") ? Nitro.Principal(Dict{String,Any}("sub" => "u", "role" => t)) : nothing
+    app = Base.invokelatest(getglobal(guide, :build_app), validator)
+    go(method, target, token = nothing, body = "") = internalrequest(app, Request(method, target,
+        [(token === nothing ? () : ("Authorization" => "Bearer $token",))..., "Content-Type" => "application/json"], body))
+    @test go("GET", "/orders/7", "user").status == 200
+    @test go("GET", "/orders/quote").status == 200
+    for (resp, status, code, message) in (
+            (go("GET", "/orders/8", "user"), 404, "api_error", "no such order"),
+            (go("GET", "/orders/x", "user"), 400, "validation", nothing),
+            (go("POST", "/orders", "user", "{\"item\":1}"), 400, "validation", nothing),
+            (go("GET", "/orders/7"), 401, "missing_credentials", nothing),
+            (go("GET", "/orders/7", "nobody"), 401, "invalid_credentials", nothing),
+            (go("DELETE", "/orders/7", "user"), 403, "forbidden", nothing),
+            (go("GET", "/orders/quote"), 429, "rate_limited", nothing),
+            (go("GET", "/nowhere"), 404, "not_found", nothing),
+            (go("PUT", "/orders/7", "user"), 405, "method_not_allowed", nothing))
+        @test resp.status == status
+        body = JSON.parse(text(resp))
+        @test collect(keys(body)) == ["error"] && Set(keys(body["error"])) == Set(["code", "message", "details"])
+        @test (body["error"]["code"], body["error"]["message"]) == (code, message)
+    end
+    @test Nitro.header(go("PUT", "/orders/7", "user"), "Allow") != ""
+    @test Nitro.header(go("GET", "/orders/quote"), "Retry-After") != ""
+end
+end
+
 @testitem "App(error_response): over a socket (#1096)" tags=[:core, :network] setup=[NitroCommon] begin
 using Test, JSON
 import HTTP
