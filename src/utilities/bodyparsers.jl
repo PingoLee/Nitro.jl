@@ -162,11 +162,27 @@ function Base.mv(f::FormFile, dest::AbstractString; force::Bool = false)::String
     return target
 end
 
+# Windows refuses a rename while anything has either name open, if only for a moment: another `mv` that
+# finds the name taken, a virus scanner, an indexer. So it is tried again there, for half a second.
+function _rename(source::String, target::String)::Nothing
+    tries = Sys.iswindows() ? 50 : 1
+    while true
+        try
+            Base.Filesystem.rename(source, target)
+            return nothing
+        catch e
+            tries -= 1
+            tries > 0 && e isa Base.IOError && e.code in (Base.UV_EACCES, Base.UV_EPERM, Base.UV_EBUSY) || rethrow()
+        end
+        sleep(0.01)
+    end
+end
+
 # `rename`, or a copy when the two are on different file systems.
 function _move_file(source::String, target::String, force::Bool)::Nothing
     force || _reserve_file(target)
     try
-        Base.Filesystem.rename(source, target)
+        _rename(source, target)
         return nothing
     catch e
         force || rm(target; force = true)
@@ -191,7 +207,7 @@ function _place_file(fill::F, target::String, force::Bool, size::Integer)::Nothi
         _create_file(part)
         open(fill, part, "r+")
         filesize(part) == size || error("mv(f, dest): the file could not be written whole; is the disk full?")
-        Base.Filesystem.rename(part, target)
+        _rename(part, target)
     catch
         rm(part; force = true)
         force || rm(target; force = true)
