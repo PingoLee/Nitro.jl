@@ -5,6 +5,7 @@ using ...Types: Request
 using ...Core: getsession, getprincipal, with_session   # `getsession`: the docstrings link it
 using JSON
 using ...Types: Nullable, Principal, _is_identity, _trimmed, with_json_value, _state
+import ...Util
 using ...Util: _check_denial_factory, _deny
 
 export GuardMiddleware, login_required, role_required, permission_required,
@@ -21,6 +22,7 @@ const FORBIDDEN = Response(403, "Forbidden")
 
 # The default `denied` of the claim and kid guards.
 _forbidden(::Request, ::Symbol) = FORBIDDEN
+Util._nitro_refusal(::typeof(_forbidden)) = true     # `App(error_response = …)` may render it (#1096)
 
 """
     GuardMiddleware(guards::Function...)
@@ -58,6 +60,10 @@ kid guards) or `:login_required` (`login_required`); it follows the same rules a
 middleware's `unauthorized` (see
 [`BearerAuth`](@ref Nitro.Core.Middleware.AuthMiddleware.BearerAuth)). A factory that returns
 anything but a `Response` is an error, not an admission.
+
+Without a `denied`, `App(error_response = …)` builds the claim and kid guards' `403` when the app has
+one, with `info.kind` `:forbidden`. It is never called for `login_required`'s redirect, nor for the
+response a guard of your own returns: that response is sent as it is.
 """
 GuardMiddleware(guards::Function...) = GuardLayer(guards)
 

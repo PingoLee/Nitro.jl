@@ -263,6 +263,16 @@ it is, with or without `serve(...; catch_errors = false)` or `serialize = false`
 `403` is. It is a decision your app made, not an error, so it never propagates as an exception.
 It still passes back out through every middleware on the route, like any handler's response.
 
+#### A factory, or the app's `error_response`
+
+When every refusal should have the same shape as the app's other errors, set
+`App(error_response = f)` once and pass no factory. It builds the default refusals of `BearerAuth`,
+`CookieAuthMiddleware`, the claim and kid guards and `Claims{T}`, with the `reason` above as
+`info.kind` ([Your own error bodies](@ref)). Use a factory where one place needs a different answer: it
+wins over `error_response`. `login_required` never reaches `error_response`, because a redirect is not
+an error; give it `denied`. A guard you wrote yourself returns its own `Response`, and nothing changes
+that response afterwards.
+
 One function can serve every site:
 
 ```julia

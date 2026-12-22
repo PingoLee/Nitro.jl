@@ -283,7 +283,8 @@ end, method="POST")
 
 A failing predicate raises `ValidationError` and Nitro answers 400 — do not catch it to build your
 own response. For a custom body, set `App(error_response = (req, info) -> Response)` once: it renders
-every error Nitro converts (#1096).
+every error Nitro converts, and the default `401`/`403` of the auth middleware, the guards and
+`Claims{T}` (#1096).
 
 **Stop a handler with an HTTP error by throwing `ApiError`** (#1096): `throw(ApiError(404, "no such
 order"))` answers `{"message": "no such order"}`, and `throw(ApiError(409, Dict("code" => "locked")))`
@@ -346,7 +347,11 @@ Guards: `login_required(; redirect_url, session_key, denied)`, `role_required(ro
 `claim_required(claim, value; kind=:equals|:contains, denied)`, `kid_required(allowed; denied)`.
 `role_required` and `permission_required` are thin aliases over `claim_required`.
 
-An app with its own error shape passes a factory `(req, reason) -> Response`:
+An app with one error shape everywhere sets `App(error_response = (req, info) -> Response)` and passes no
+factory: it builds the default refusals too, with the reason below as `info.kind`. It never decides
+whether to refuse. `login_required`'s redirect and a custom guard's own response do not go through it.
+
+For one place that answers differently, a factory `(req, reason) -> Response` wins over it:
 `BearerAuth(v; unauthorized = f)` / `CookieAuthMiddleware(v; unauthorized = f)` and
 `denied = f` on every guard above. A `Claims{T}` parameter's are
 `App(; claims_unauthorized = f, claims_denied = g)` for the whole app, overridable per route with

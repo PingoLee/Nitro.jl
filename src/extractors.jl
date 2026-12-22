@@ -14,7 +14,7 @@ using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded,
     is_multipart_form_media_type, is_form_media_type
 using ..Util: TypeMemo, memoized, reset!
 using ..Reflection: struct_builder, extract_struct_info, kw_construct, kw_constructible
-using ..Util: _check_denial_factory, _deny, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
+using ..Util: _check_denial_factory, _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, is_unrecoverable
 # The Core stubs `getjson`/`getform`/`getprincipal` bind to (their bodies are in core/request.jl,
 # included later).
@@ -753,8 +753,12 @@ function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
         throw(AuthDenial(_deny(unauthorized, req, :missing_credentials)))
     end
     claims = getfield(principal, :claims)
-    instance = try
-        claims_bind(T, claims)
+    # The refusals are built after their `catch` has ended: inside it, a factory or the app's
+    # `error_response` could read the claim's value through `current_exceptions()` (#1096).
+    why = nothing
+    local instance::T, valid_instance::T
+    try
+        instance = claims_bind(T, claims)
     catch e
         is_unrecoverable(e) && rethrow()
         # `e` is dropped on purpose: a `MethodError` from the conversion holds the claim's value,
@@ -767,21 +771,24 @@ function extract(param::Param{Claims{T}}, request::LazyRequest, unauthorized::U,
             "the claims do not bind to $T"
         end
         @debug "Claims{T} refused: the token's claims do not bind" parameter = param.name type = T why
-        throw(AuthDenial(_claims_forbidden_response(denied, req, why)))
     end
-    valid_instance = try
-        try_validate(param, instance)
+    why === nothing || throw(AuthDenial(_claims_forbidden_response(denied, req, why)))
+    try
+        valid_instance = try_validate(param, instance)
     catch e
         e isa ValidationError || rethrow()
         @debug "Claims{T} refused: a validator rejected the claims" message = e.msg
-        throw(AuthDenial(_claims_forbidden_response(denied, req, "a validator rejected the claims")))
+        why = "a validator rejected the claims"
     end
+    why === nothing || throw(AuthDenial(_claims_forbidden_response(denied, req, why)))
     return Claims{T}(valid_instance)
 end
 
-# The default `denied` names the claim that failed; an app's factory is told only the reason.
+# The default `denied` names the claim that failed; an app's factory is told only the reason, and so
+# is its `error_response`.
 function _claims_forbidden_response(denied::D, req::Request, why::String) :: Response where {D}
-    denied === _claims_forbidden && return Response(403, "Forbidden: " * why)
+    denied === _claims_forbidden &&
+        return _refused(Response(403, "Forbidden: " * why), req, :forbidden)
     return _deny(denied, req, :forbidden)
 end
 

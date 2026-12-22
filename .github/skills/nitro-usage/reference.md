@@ -212,9 +212,11 @@ App(error_response = (req, info::Nitro.ErrorInfo) -> Response)   # renders every
 ```
 
 `info.status`, `info.kind` (`:api_error`, `:validation`, `:unsupported_media_type`, `:authorization`,
-`:refresh_token`, `:worker_unavailable`, `:worker_capacity`, `:internal`), `info.message` (text for
+`:refresh_token`, `:worker_unavailable`, `:worker_capacity`, `:internal`; for a default refusal `:missing_credentials`, `:invalid_credentials`,
+`:forbidden`), `info.message` (text for
 `:api_error` and `:validation`, else `""`), `info.payload` (JSON text or `nothing`). Not called for a
-404/405 miss nor for a guard, auth, CSRF, rate-limiter or `Claims` refusal.
+404/405 miss, `login_required`'s redirect, a custom guard's own response, nor a CSRF, cross-origin or
+rate-limiter refusal. A factory (`unauthorized`, `denied`, `claims_…`) wins over it.
 
 ---
 
@@ -399,7 +401,8 @@ object. A `kid` header on a single-secret token is never trusted — only keyset
 
 These are the **defaults**. Each one is replaceable per site: `unauthorized` on the auth
 middleware, `denied` on every guard, and for `Claims{T}`, `App(; claims_unauthorized,
-claims_denied)` app-wide with `path(…; claims_unauthorized, claims_denied)` per route.
+claims_denied)` app-wide with `path(…; claims_unauthorized, claims_denied)` per route. Without a factory,
+`App(error_response = …)` builds the `401`s and `403`s (not the `302`), with the reason as `info.kind`.
 
 | Default | Meaning | `reason` passed to the factory |
 |--------|---------|--------------------------------|

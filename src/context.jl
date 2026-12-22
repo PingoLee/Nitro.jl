@@ -353,7 +353,8 @@ otherwise have to mutate that global.
   read when a route is registered, so set them when the `App` is built.
 - `error_response = nothing`: a function `(req, info) -> Response` that builds the answer to every
   error Nitro converts to one: a request an extractor or a `validate` refused, an [`ApiError`](@ref Nitro.Core.Errors.ApiError),
-  and any exception a handler or a middleware lets escape. `info` is a
+  and any exception a handler or a middleware lets escape; and to every **default refusal** of a guard,
+  of `BearerAuth` and `CookieAuthMiddleware`, and of a `Claims` parameter. `info` is a
   [`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo): the status, the kind of error, and the
   text or payload that is meant to be shown. `nothing` keeps Nitro's own bodies.
 
@@ -369,12 +370,17 @@ otherwise have to mutate that global.
   app = App(mod = @__MODULE__, error_response = envelope)
   ```
 
-  The error is logged before it runs, as it is without it. A renderer that throws, or returns
-  anything but a `Response`, is logged once at `@error` and Nitro's own body is sent. It is not
-  called for a response that is not an error Nitro converted: a `404` or `405` miss (`not_found`,
-  `method_not_allowed`), or the refusal of a guard, `BearerAuth`, `Claims`, `CSRFMiddleware` or
-  `RateLimiter`. It is not called under `catch_errors = false` or `serialize = false`, which convert
-  nothing.
+  An error is logged before it runs, as it is without it. A renderer that throws, or returns
+  anything but a `Response`, is logged once at `@error` and Nitro's own answer is sent. It decides
+  what a refusal looks like, never whether the request is refused: the handler does not run, whatever
+  it returns.
+
+  A factory given for one place wins over it: a guard's `denied`, an auth middleware's
+  `unauthorized`, and `claims_unauthorized`/`claims_denied` on the route or here. It is not called for
+  a `404` or `405` miss (`not_found`, `method_not_allowed`), for `login_required`'s redirect, for a
+  response a guard or a middleware of your own returns, or for a refusal of `CSRFMiddleware`,
+  `CrossOriginProtection` or `RateLimiter`. Under `catch_errors = false` or `serialize = false` no
+  exception is converted, so it is called for refusals only.
 
 The remaining fields are internal: `service` holds the router and per-server state, and
 `app_context` carries the payload passed to `serve(context = ...)` — read that through
@@ -416,6 +422,9 @@ end
 
 _error_renderer(r::Union{Nothing, ErrorRenderer}) = r
 _error_renderer(f) = ErrorRenderer(_check_error_renderer(f))
+
+Util._has_error_renderer(app::Union{AbstractApp, Nothing})::Bool =
+    app isa App && app.error_response !== nothing
 
 # The boundary's way to the renderer of the app running `req` (declared in src/utilities/misc.jl). The
 # one method, typed on everything a scope's `app` can be, so the call is static.

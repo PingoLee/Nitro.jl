@@ -134,10 +134,18 @@ fail_routes() = [
     path("/fail/<int:id>", (req, id::Int) -> Res.send(string(id)); method = "GET"),
 ]
 urlpatterns(app, "", fail_routes())
+# A default refusal of a guard and of the auth middleware, which the renderer answers as well: the
+# `/auth` routes above are the same two without one.
+refused_routes() = include_routes("/refused", [
+    path("/guard", req -> Res.send("in"); method = "GET", middleware = [GuardMiddleware(role_required("admin"))]),
+    path("/auth", req -> Res.send("in"); method = "GET", middleware = [BearerAuth(VALIDATE)]),
+])
+urlpatterns(app, "", refused_routes())
 render_error(req, info) = Res.send(string(info.kind, "|", info.message, "|", something(info.payload, "-"));
                                    status = info.status)
 const styled_app = App(error_response = render_error)
 urlpatterns(styled_app, "", fail_routes())
+urlpatterns(styled_app, "", refused_routes())
 
 struct Probe
     method::String
@@ -175,11 +183,16 @@ const FAIL_TARGETS = (
     Probe("GET", "/fail/message", 404; body = "{\"message\":\"no such order\"}"),
     Probe("GET", "/fail/payload", 409; body = "{\"code\":\"taken\"}", retry_after = "7"),
     Probe("GET", "/fail/x", 400; body = "{\"message\":\"400: Bad Request\"}"),
+    Probe("GET", "/refused/guard", 403; body = "Forbidden"),
+    Probe("GET", "/refused/auth", 401; body = "Unauthorized: Missing or invalid Authorization header"),
 )
 const STYLED_TARGETS = (
     Probe("GET", "/fail/message", 404; body = "api_error|no such order|-"),
     Probe("GET", "/fail/payload", 409; body = "api_error||{\"code\":\"taken\"}", retry_after = "7"),
     Probe("GET", "/fail/x", 400),      # the message is the binder's own text
+    Probe("GET", "/refused/guard", 403; body = "forbidden||-"),
+    Probe("GET", "/refused/auth", 401; body = "missing_credentials||-"),
+    Probe("GET", "/refused/auth", 401; headers = ["Authorization" => "Bearer x"], body = "invalid_credentials||-"),
 )
 const GLOBAL_TARGETS = (
     Probe("GET", "/plaintext", 200; headers = ["Origin" => ORIGIN]),

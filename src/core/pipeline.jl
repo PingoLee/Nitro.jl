@@ -28,12 +28,13 @@
 # `_request_scope` is the one place an app's scope is built: here, once per pipeline, and in
 # `test_request`, which gives a request built for a handler's unit test the scope this pipeline
 # would (#1095).
-_request_scope(ctx::App, context_cell::Base.RefValue{Any})::Constants.RequestScope =
+_request_scope(ctx::App, context_cell::Base.RefValue{Any}, show_errors::Bool = true)::Constants.RequestScope =
     Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.max_json_fields,
-                           ctx.service.shutting_down[], context_cell)
+                           ctx.service.shutting_down[], context_cell, show_errors)
 
-function _app_context_seed(ctx::App, context_cell::Base.RefValue{Any} = ctx.app_context)
-    scope = _request_scope(ctx, context_cell)
+function _app_context_seed(ctx::App, context_cell::Base.RefValue{Any} = ctx.app_context;
+                           show_errors::Bool = true)
+    scope = _request_scope(ctx, context_cell, show_errors)
     return function(handler::Function)
         return function(req::Request)
             _state(req).scope = scope
@@ -450,7 +451,7 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
         security_layer |>
         access_log_middleware |>
         # `context_cell` is internal: `internalrequest(context = …)` passes a cell of its own (#31).
-        _app_context_seed(ctx, context_cell)
+        _app_context_seed(ctx, context_cell; show_errors)
 end
 
 # NOTE on STREAMING response bodies (#41). This runs the whole pipeline *minus* the socket layer,

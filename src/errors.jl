@@ -239,10 +239,12 @@ JSON.lower(e::ApiError) = (; status = e.status, has_payload = e.payload !== noth
                              has_headers = e.headers !== nothing)
 
 """
-The kinds an [`ErrorInfo`](@ref) can carry, one per error type the boundary knows.
+The kinds an [`ErrorInfo`](@ref) can carry: one per error type the boundary knows, then the default
+refusals, named as the `reason` their denial factories are called with.
 """
 const ERROR_KINDS = (:api_error, :validation, :unsupported_media_type, :authorization,
-                     :refresh_token, :worker_unavailable, :worker_capacity, :internal)
+                     :refresh_token, :worker_unavailable, :worker_capacity, :internal,
+                     :missing_credentials, :invalid_credentials, :forbidden)
 
 """
     Nitro.ErrorInfo
@@ -263,10 +265,17 @@ Four fields:
   | `:worker_unavailable` | a `WorkerUnavailableError` | `503` |
   | `:worker_capacity` | a `WorkerCapacityError` | `503`, or `429` for a per-owner quota |
   | `:internal` | anything else | `500` |
+  | `:missing_credentials` | `BearerAuth` or `CookieAuthMiddleware` found no usable credential; a `Claims` parameter had no token | `401` |
+  | `:invalid_credentials` | the validator of `BearerAuth` or `CookieAuthMiddleware` refused the credential | `401` |
+  | `:forbidden` | a claim or kid guard refused the caller, or a `Claims` parameter did not bind | `403` |
+
+  The last three are refusals, not exceptions, and carry the same names as the `reason` a denial
+  factory (`unauthorized`, `denied`) is called with. A factory given for one place wins over the
+  renderer.
 
 - `message::String`: the message of an `ApiError` or a `ValidationError`, and `""` for every other
   kind. An `AuthorizationError`'s can name a queue or task key the caller chose, and a `500`'s can
-  hold anything. A `ValidationError`'s message never holds the submitted value, but it is written for
+  hold anything. Which claim or credential a refusal was about is not told either. A `ValidationError`'s message never holds the submitted value, but it is written for
   developers: it can name a parameter, a Julia type or a `serve` setting. Whether a client sees it is
   the application's decision.
 - `payload::Union{Nothing, String}`: an `ApiError`'s payload as JSON text, or `nothing`. Put it in an
