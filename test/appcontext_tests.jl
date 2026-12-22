@@ -185,7 +185,8 @@ end
     seed_layer = _app_context_seed(app)((req::Request) -> _state(req).scope)
     a, b = seed_layer(Request("GET", "/")), seed_layer(Request("GET", "/"))
     @test a === b
-    @test a isa RequestScope && a.app === app && a.max_fields === app.service.max_fields
+    @test a isa RequestScope && a.app === app && a.max_fields === app.service.max_fields &&
+        a.max_json_fields === app.service.max_json_fields
     @test a.app_context === app.app_context
     # A second pipeline of the same app builds its own scope.
     @test _app_context_seed(app)((req::Request) -> _state(req).scope)(Request("GET", "/")) !== a

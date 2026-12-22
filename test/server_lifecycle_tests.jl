@@ -683,6 +683,7 @@ end
     # it was and no port bound, so the caller can fix the call and serve again.
     snapshot(ctx) = (ctx.service.phase[], ctx.service.server[], ctx.service.cookies[],
                      ctx.service.external_url[], ctx.service.prefix[], ctx.service.max_fields[],
+                     ctx.service.max_json_fields[],
                      ctx.service.shutdown_timeout[])
     hints = (invokelatest = "revise", queuesize = "no request queue", readtimeout = "read_timeout",
              made_up_option = "reuseaddr")

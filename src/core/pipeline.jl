@@ -29,7 +29,8 @@
 # `test_request`, which gives a request built for a handler's unit test the scope this pipeline
 # would (#1095).
 _request_scope(ctx::App, context_cell::Base.RefValue{Any})::Constants.RequestScope =
-    Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.shutting_down[], context_cell)
+    Constants.RequestScope(ctx, ctx.service.max_fields, ctx.service.max_json_fields,
+                           ctx.service.shutting_down[], context_cell)
 
 function _app_context_seed(ctx::App, context_cell::Base.RefValue{Any} = ctx.app_context)
     scope = _request_scope(ctx, context_cell)

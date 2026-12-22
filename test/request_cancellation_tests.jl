@@ -38,7 +38,7 @@ end
     # the token through the scope the pipeline stores on the request (#1073), set by hand here.
     flag = ShutdownSignal()
     req = Request("GET", "/")
-    Nitro.Core._state(req).scope = RequestScope(nothing, Ref{Int64}(0), flag)
+    Nitro.Core._state(req).scope = RequestScope(nothing, Ref{Int64}(0), Ref{Int64}(0), flag)
     @test cancel_reason(req) === :none
     # The token captured the flag on that first call: putting the default scope back changes
     # nothing it reads.

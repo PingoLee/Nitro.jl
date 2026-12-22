@@ -3,6 +3,7 @@ using ..Messages: Response
 import Base: @kwdef, wait, close, isopen
 import Base.Threads: ReentrantLock
 using ..Types
+using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Types: AbstractH1Server
 # Unexported from `Types` on purpose: `CopyOnWriteDict` is internal plumbing for `compose`,
 # so it is named explicitly here rather than widened onto `Core`'s reexport surface.
@@ -278,6 +279,8 @@ end
     # still sees it. Concrete `RefValue` so the scope can hold it without a conversion.
     # `0` means unlimited.
     max_fields            :: Base.RefValue{Int64}   = Ref{Int64}(DEFAULT_MAX_FIELDS)
+    # `serve(max_json_fields = …)` (#1101), shared with the scope the same way.
+    max_json_fields       :: Base.RefValue{Int64}   = Ref{Int64}(DEFAULT_MAX_JSON_FIELDS)
     # The never-firing `Timer` held while serving on the Julia versions `_needs_wake_guard`
     # names (#598). `nothing` everywhere else, and whenever nothing serves.
     wake_guard            :: Base.RefValue{Nullable{Timer}} = Ref{Nullable{Timer}}(nothing)

@@ -500,7 +500,7 @@ that hands a request on with a context of its own. [`Nitro.test_request`](@ref N
 
 **It changes this request only** (#1095). A request's context lives in its pipeline's scope, which
 every request of that pipeline shares, and holds the app's own context cell. `setcontext!` never
-writes that cell: it gives `req` a scope of its own, with the same app, field cap and shutdown
+writes that cell: it gives `req` a scope of its own, with the same app, field caps and shutdown
 signal and a new cell holding `ctx`. Every other request of the app, and the app itself, keep
 reading the app's context.
 
@@ -510,7 +510,8 @@ served run read the app's context (or `internalrequest`'s `context = …`), not 
 function setcontext!(req::Request, ctx)
     st = _state(req)
     old = st.scope
-    st.scope = Constants.RequestScope(old.app, old.max_fields, old.shutting_down, _context_cell(ctx))
+    st.scope = Constants.RequestScope(old.app, old.max_fields, old.max_json_fields, old.shutting_down,
+                                      _context_cell(ctx))
     return ctx
 end
 

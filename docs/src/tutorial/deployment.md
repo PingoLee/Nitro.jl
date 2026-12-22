@@ -356,7 +356,7 @@ What Nitro does about each operation:
   large upload delays every collection while it is scanned. If that is too much for your latency
   budget, lower `serve(max_body_bytes = …)` to the largest upload you need.
 - **JSON** reaches safepoints as it allocates (0.4–3.5 ms per collection in the same run). Its cost
-  is the allocation, and the default `max_fields` cap refuses a body with more than 1000 keys
+  is the allocation, and the default `max_json_fields` cap refuses a body with more than 10,000 keys
   before parsing it.
 
 Past the knee, a large body behaves like any other computing handler: the rule above applies.

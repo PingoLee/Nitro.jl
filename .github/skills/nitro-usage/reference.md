@@ -194,8 +194,9 @@ registration. A keyword without a default is required (400 when absent).
   `MultipartForm{T}` needs `multipart/form-data`, also 415. `getjson(req)` and `payload(req)`
   ignore a body that does not declare JSON (#327).
 - **Floats must be finite.** `NaN`, `inf`, `1e999` are a 400 on every path (#327).
-- **Field count is capped**: `serve(max_fields = 1000)` per source (query, form, multipart
-  parts, JSON keys) → 400 over it; `0` lifts it (#327).
+- **Field count is capped**: `serve(max_fields = 1000)` per source (query, form, multipart parts),
+  `serve(max_json_fields = 10_000)` for the object keys of a JSON document → 400 over it; `0` lifts
+  either (#327, #1101).
 - `json(req, T)` raises a `ValidationError` for a body that does not bind — a 400 in a handler
   (#326).
 - A validation message names the parameter, its type and the validator (`Module.name`), never a
