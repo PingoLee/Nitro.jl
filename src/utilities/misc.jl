@@ -21,6 +21,9 @@ export recursive_merge, parseparam, parsebody, parseparam_checked,
 # declaration, as src/core.jl's accessor stubs are.
 function _trimmed_request_failure end
 
+# `(; method, route)` for the error record of a failed request (#1100); in src/routeendpoint.jl too.
+function _failure_request end
+
 
 # What the boundary answers for the exception it caught, by a closed set of `isa` tests over the types
 # that have an answer of their own. The caught value is `Any`, so a method per type was a runtime
@@ -208,7 +211,12 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
                 # does the same for its `validator` and `session_auth_hash` hooks (#602), and for the
                 # session store with `SessionStoreFault` (#612). Never "improve" this line by logging
                 # `current_exceptions()`, a cause chain, or the original exception.
-                @error "ERROR: " exception=(loggable(error), catch_backtrace())
+                #
+                # The method and the route say which request it was (#1100). Both are Nitro's own
+                # words: a method from the closed standard set, and the pattern the route was
+                # registered with, never the target, whose path and query are the client's.
+                failed = _failure_request(request)
+                @error "ERROR: " exception=(loggable(error), catch_backtrace()) method=failed.method route=failed.route
                 # A trimmed build drops that record (#846), so it writes one value-free line of its
                 # own: the exception's type name and the route's registered pattern, once per pair
                 # in the process (#883). One line per request would let a client flood the terminal.
