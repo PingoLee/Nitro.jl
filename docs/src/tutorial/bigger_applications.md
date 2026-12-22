@@ -466,7 +466,7 @@ using PrecompileTools: @compile_workload
 
 # One set of `serve` keywords, for `main()` and for the workload: a different middleware tuple is a
 # different server type, and the first request would compile it again.
-server_options() = (; middleware = (ExtractIP(),), access_log = nothing)
+server_options() = (; middleware = (ExtractIP(),), access_log = false)
 
 @compile_workload begin
     wapp = App(mod = @__MODULE__)            # a workload-only App: nothing here serves

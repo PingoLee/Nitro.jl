@@ -79,7 +79,7 @@ A middleware closure compatible with the Nitro middleware pipeline.
 ```julia
 # Only these two endpoints get CORS, even when installed globally
 Cors(allowed_origins=["https://app.example.com"], allow_credentials=true,
-     paths=["/api/import/data", "/api/apsaude/fix"])
+     paths=["/api/import/data", "/api/reports/export"])
 
 # Prefix matching via a predicate
 Cors(paths = path -> startswith(path, "/api/"))
