@@ -503,13 +503,9 @@ _swallow_declared(declared::Int64)::Bool = declared <= _SWALLOW_SKIP_ABOVE_BYTES
 # authentication; it gives the slot back before the swallow now (#894, `_h1_request!`).
 const _SWALLOW_TIMEOUT_NS = Int64(5_000_000_000)
 
-# ...and how much to read at a time (#894). The swallow keeps nothing, but each read holds memory
-# while it waits: this scratch. At `_STREAM_CHUNK_BYTES` (and the copy HTTP.jl's reader made on every
-# read, before #1021) that was about 128 KiB per stalled refusal for up to five seconds.
-# The `max_concurrent_requests` slot bounded how many refusals did that at once until #894 gave the
-# 413's slot back before the swallow; since then only the connection count bounds them, as on a
-# server with no cap. 16 KiB is HTTP.jl's after-response drain buffer: about 16 KiB per refusal,
-# and 128 reads for a whole 2 MiB budget, which costs nothing measurable.
+# ...and how much to read at a time (#894): 16 KiB, HTTP.jl's after-response drain buffer, which is 128
+# reads for a whole 2 MiB budget. The reads go into the connection's own buffer, so a refusal waiting
+# on a slow client holds no memory of its own for them.
 const _SWALLOW_READ_BYTES = 16 * 1024
 
 # ── The WebSocket upgrade (#374, #1021 step 5) ─────────────────────────────────────────────────

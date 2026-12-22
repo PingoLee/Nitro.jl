@@ -483,3 +483,130 @@ end
 end
 
 end
+
+@testitem "A refusal does not wait for a body the client has already sent (#1026)" tags=[:core, :network, :security] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Sockets
+
+const NC = Nitro.Core
+const CAP = 16
+# The swallow before a refusal is bounded by 5 s, which is what a client waited out when it had sent
+# its whole body and kept the connection open. Half of it leaves room for a slow machine.
+const TIMEOUT_S = NC._SWALLOW_TIMEOUT_NS / 1e9
+const PROMPT_S = TIMEOUT_S / 2
+
+# Sends `parts` with a pause between them, and returns the status and how long the answer took from
+# the last byte. The connection stays open throughout, as a keep-alive client's does.
+function exchange(port, parts...)
+    sock = Sockets.connect("127.0.0.1", port)
+    try
+        for (i, part) in enumerate(parts)
+            i == 1 || sleep(0.1)
+            write(sock, part)
+        end
+        started = time()
+        head = readuntil(sock, "\r\n\r\n")
+        return parse(Int, split(head, ' ')[2]), time() - started
+    finally
+        close(sock)
+    end
+end
+
+declared(n) = "POST /in HTTP/1.1\r\nHost: x\r\nContent-Length: $n\r\n\r\n"
+const CHUNKED = "POST /in HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+chunk(n) = string(string(n, base = 16), "\r\n", "a"^n, "\r\n")
+const LAST = "0\r\n\r\n"
+
+const REQUESTS = [
+    "declared, one write"                 => (declared(17) * "a"^17,),
+    "declared, the body after the head"   => (declared(17), "a"^10, "a"^7),
+    "declared, 200 kB"                    => (declared(200_000), "a"^200_000),
+    "chunked, one write"                  => (CHUNKED * chunk(17) * LAST,),
+    "chunked, the end after the cap"      => (CHUNKED * chunk(17), chunk(5), LAST),
+    "chunked, trailers"                   => (CHUNKED * chunk(17), "0\r\nX-Sum: 1\r\n\r\n"),
+    "chunked, 200 kB"                     => (CHUNKED, chunk(200_000), LAST),
+    "chunked, malformed after the cap"    => (CHUNKED * chunk(17), "zz\r\n"),
+]
+
+# `f(port, entered, release)`: `/hold` notifies the first when it runs, and returns after the second.
+function with_server(f; kwargs...)
+    entered, release = Base.Event(), Base.Event()
+    app = App()
+    urlpatterns(app, "",
+        path("/in", req -> Res.send("ok"); methods = ["GET", "POST"]),
+        path("/hold", req -> (notify(entered); wait(release); Res.send("held")); method = "GET"))
+    server = serve(app; host = "127.0.0.1", port = 0, async = true, show_banner = false, access_log = nothing,
+                   max_body_bytes = CAP, kwargs...)
+    try
+        f(Int(server.port), entered, release)
+    finally
+        notify(release)
+        terminate(app)
+    end
+end
+
+@testset "413 over the body cap" begin
+    with_server() do port, _, _
+        for (what, parts) in REQUESTS
+            status, took = exchange(port, parts...)
+            @testset "$what" begin
+                @test status == 413
+                @test took < PROMPT_S
+            end
+        end
+    end
+end
+
+@testset "503 over max_concurrent_requests" begin
+    with_server(; max_concurrent_requests = 1) do port, entered, release
+        holder = Sockets.connect("127.0.0.1", port)
+        write(holder, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+        wait(entered)
+        for (what, parts) in vcat(REQUESTS, ["no body" => ("GET /in HTTP/1.1\r\nHost: x\r\n\r\n",)])
+            status, took = exchange(port, parts...)
+            @testset "$what" begin
+                @test status == 503
+                @test took < PROMPT_S
+            end
+        end
+        notify(release)
+        @test occursin("200", readuntil(holder, "\r\n\r\n"))
+        close(holder)
+    end
+end
+
+@testset "a client that stops sending is waited for, up to the timeout" begin
+    with_server() do port, _, _
+        stalled = [(declared(17) * "a"^10,), (CHUNKED * chunk(17),)]
+        for (status, took) in fetch.([Threads.@spawn(exchange(port, parts...)) for parts in stalled])
+            @test status == 413
+            @test TIMEOUT_S - 0.5 < took < TIMEOUT_S + 5
+        end
+    end
+end
+
+@testset "a client that never stops sending is cut off at the byte budget" begin
+    with_server() do port, _, _
+        sock = Sockets.connect("127.0.0.1", port)
+        piece = chunk(64 * 1024)
+        sent = Ref(0)
+        started = time()
+        writer = Threads.@spawn try
+            write(sock, CHUNKED)
+            while time() - started < TIMEOUT_S
+                write(sock, piece)
+                sent[] += ncodeunits(piece)
+            end
+        catch e
+            e isa Base.IOError || rethrow()
+        end
+        head = readuntil(sock, "\r\n\r\n")
+        @test occursin(" 413 ", head)
+        @test time() - started < PROMPT_S
+        close(sock)
+        wait(writer)
+        @test sent[] >= NC._MAX_SWALLOW_BYTES
+    end
+end
+end

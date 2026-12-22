@@ -579,7 +579,8 @@ hours.
 
 A request whose body is over the `max_body_bytes` that applies to it gives its slot back as soon as it is refused, so it
 holds no slot while Nitro discards the rest of its body. Before answering `413`, Nitro
-reads and discards up to 2 MiB of the rest of that body, for at most 5 seconds. A connection
+reads and discards up to 2 MiB of the rest of that body, for at most 5 seconds, and stops as soon
+as the body has ended: a client that has already sent it all is answered at once. A connection
 closed with data still unread is reset, and a reset can cost the client the `413` it was sent.
 Reading first lets a client that sends its whole body before reading the response get its
 status. After the response the server reads and discards up to 1 MiB more, for at most 500 ms, before
