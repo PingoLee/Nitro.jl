@@ -70,6 +70,7 @@ makedocs(
                 "tutorial/cookies/sessions.md"
             ],  
             "tutorial/bigger_applications.md",
+            "tutorial/testing.md",
             "tutorial/extension_points.md",
         ]
     ]

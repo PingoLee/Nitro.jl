@@ -178,7 +178,9 @@ no middleware, guard, session or route match run, so path parameters are passed 
 `context` replaces the context for that request only; `setcontext!(req, ctx)` does the same on a
 request you built, beside `setuser!`/`setsession!`/`setip!`. Never assign `req.state.scope`: it
 is internal, and its scope is shared by every request of the pipeline. To test a route with its
-middleware and guards, run a `Request` through `internalrequest(app, req)` instead.
+middleware and guards, run a `Request` through `internalrequest(app, req)` instead. It skips the
+`serve(middleware = …)` list: build that list in one function and pass it to both. A streamed body is
+read with `Nitro.body_read!`. The *Testing* page of the docs has a route-guard table to copy.
 
 ```julia
 req  = Nitro.test_request(app, "POST", "/api/products";

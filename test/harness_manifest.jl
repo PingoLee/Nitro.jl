@@ -66,6 +66,7 @@ const TEST_FILES = [
     "util_tests.jl",
     "error_response_tests.jl",
     "environment_tests.jl",
+    "testing_guide_tests.jl",
     "upgrade_guide_tests.jl",
     "newapp_tests.jl",
     "install_ai_skills_tests.jl",
