@@ -1,0 +1,450 @@
+"""
+    NitroOpenAPI
+
+An OpenAPI 3.1 description of a Nitro app, derived from what is registered on it
+([#1102](https://github.com/PingoLee/Nitro.jl/issues/1102)).
+
+- [`NitroOpenAPI.document`](@ref) returns it as plain data.
+- [`NitroOpenAPI.write`](@ref) writes it to a file as JSON.
+- [`NitroOpenAPI.report`](@ref) lists what it could not describe.
+
+It serves nothing, and it reads the app only through Nitro's public names. None of the three is exported.
+"""
+module NitroOpenAPI
+
+using Dates: Date, DateTime, Time
+using JSON: JSON
+using Nitro: Nitro, App, FormFile
+using UUIDs: UUID
+
+public document, write, report
+
+# A struct's schema is shared under `components`, one for each way the struct can bind: `source` and
+# `nested` are the arguments `Nitro.describe_fields` takes. The key stands in the document as the
+# value of `\$ref` until every schema is known, and only then gets its name.
+struct SchemaKey
+    type::Type
+    source::Symbol
+    nested::Bool
+end
+Base.:(==)(a::SchemaKey, b::SchemaKey) = a.type == b.type && a.source === b.source && a.nested == b.nested
+Base.hash(k::SchemaKey, h::UInt) = hash(k.type, hash(k.source, hash(k.nested, h)))
+
+struct Build
+    schemas::Dict{SchemaKey, Any}
+    pending::Vector{SchemaKey}
+    notes::Vector{String}
+end
+
+const Data = Dict{String, Any}
+
+# ── The document ──────────────────────────────────────────────────────────────────────────────────
+
+"""
+    NitroOpenAPI.document(app; title, version, description = nothing, servers = String[],
+                          cookie_name = nothing, responses = Dict()) -> Dict{String, Any}
+
+The OpenAPI 3.1 document of what is registered on `app`, as dictionaries, vectors, strings, numbers
+and booleans. The same app gives an equal document.
+
+- `title`, `version`: of your API, which `info` requires.
+- `description`: of your API.
+- `servers`: base URLs, with the prefix a reverse proxy adds.
+- `cookie_name`: the cookie `CookieAuthMiddleware` reads. `Nitro.describe` does not tell it, so without
+  this keyword the routes behind one say so in their text only.
+- `responses`: your own responses, by route name, each a dictionary from status to an OpenAPI Response
+  Object. Nitro does not know what a handler returns, and nothing is inferred: an operation has one generic
+  `default` response, and these are added to it. A name that no route has is an `ArgumentError`.
+
+```julia
+NitroOpenAPI.document(app; title = "Orders", version = "1.2.0", responses = Dict(
+    "order-detail" => Dict("200" => Dict("description" => "The order"),
+                           "404" => Dict("description" => "No such order"))))
+```
+
+What is derived:
+
+- **Paths, methods and parameters**, and one schema under `components` for each struct a body binds. A
+  `GET` route's own `HEAD` is left out. A `WEBSOCKET` route, a `"*"` method and a wildcard path have no
+  OpenAPI form, and are left out and reported.
+- **Security** for a bearer token, and for an auth cookie whose name is given. Every other rule, such as a
+  role or a guard of yours, is a sentence in the operation's description.
+- **Text** from the handler's docstring: its first paragraph is the summary. The docstrings of a
+  struct's fields can be read only through Julia's internals, so they are not in it.
+
+Check [`NitroOpenAPI.report`](@ref) for what could not be described. **The document names every route,
+parameter and access rule of the app**, so think before you publish it.
+"""
+document(app::App; kw...)::Data = first(_build(app; kw...))
+
+"""
+    NitroOpenAPI.report(app; kw...) -> Vector{String}
+
+What [`NitroOpenAPI.document`](@ref) leaves out or leaves open, one sentence each: a route with no OpenAPI
+form, a type with no schema, a handler that may read a body Nitro does not know about. It takes the
+keywords of `document`, except that `title` and `version` are optional.
+"""
+report(app::App; title = "", version = "", kw...)::Vector{String} = last(_build(app; title, version, kw...))
+
+"""
+    NitroOpenAPI.write(path, app; kw...) -> path
+
+Write [`NitroOpenAPI.document`](@ref) to the file `path` as JSON, with sorted keys and a final newline. The
+same app gives the same bytes, so a test can compare a committed file with a fresh one. What
+[`NitroOpenAPI.report`](@ref) lists is logged as one warning. It takes the keywords of `document`.
+"""
+function write(path::AbstractString, app::App; kw...)
+    doc, notes = _build(app; kw...)
+    text = JSON.json(_sorted(doc); pretty = 2)
+    open(io -> print(io, text, "\n"), path, "w")
+    isempty(notes) || @warn "The OpenAPI document leaves something out" path notes
+    return path
+end
+
+# JSON.jl writes a `Dict` in its own order. `JSON.Object` keeps the order it was built in.
+_sorted(x) = x
+_sorted(x::AbstractVector) = Any[_sorted(v) for v in x]
+_sorted(x::AbstractDict) = JSON.Object{String, Any}(k => _sorted(x[k]) for k in sort!(collect(keys(x))))
+
+const METHODS = ("GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE")
+
+function _build(app::App; title::AbstractString, version::AbstractString,
+                description::Union{Nothing, AbstractString} = nothing, servers = String[],
+                cookie_name::Union{Nothing, AbstractString} = nothing, responses::AbstractDict = Data())
+    b = Build(Dict{SchemaKey, Any}(), SchemaKey[], String[])
+    routes = Nitro.describe(app)
+    names = Dict{String, Int}()
+    foreach(r -> r.name === nothing || (names[r.name] = get(names, r.name, 0) + 1), routes)
+    for name in sort!(String[string(k) for k in keys(responses)])
+        haskey(names, name) || throw(ArgumentError("`responses` has \"$name\", and no route has that name"))
+    end
+
+    paths, templates, schemes = Data(), Dict{Vector{String}, String}(), Data()
+    for route in routes
+        where_ = "$(route.method) $(route.pattern)"
+        if !(route.method in METHODS)
+            push!(b.notes, "$where_: left out, OpenAPI has no operation for this method")
+            continue
+        elseif occursin('*', route.pattern)
+            push!(b.notes, "$where_: left out, OpenAPI has no wildcard path")
+            continue
+        end
+        template, renamed = _template!(templates, route.pattern)
+        operation = _operation(b, route, where_, renamed, cookie_name, schemes)
+        if route.name !== nothing
+            operation["operationId"] = names[route.name] == 1 ? route.name : "$(route.name)-$(lowercase(route.method))"
+            added = get(responses, route.name, nothing)
+            added === nothing || merge!(operation["responses"], _plain(added))
+        end
+        get!(Data, paths, template)[lowercase(route.method)] = operation
+    end
+
+    info = Data("title" => String(title), "version" => String(version))
+    description === nothing || (info["description"] = String(description))
+    doc = Data("openapi" => "3.1.0", "info" => info, "paths" => paths)
+    isempty(servers) || (doc["servers"] = Any[Data("url" => String(url)) for url in servers])
+    components = Data()
+    shared = _shared_schemas!(b)
+    isempty(shared) || (components["schemas"] = shared)
+    isempty(schemes) || (components["securitySchemes"] = schemes)
+    isempty(components) || (doc["components"] = components)
+    return _named(doc, _schema_names(b)), unique!(b.notes)
+end
+
+# The caller's own responses, copied into the document's types.
+_plain(x::AbstractDict) = Data(string(k) => _plain(v) for (k, v) in x)
+_plain(x::Union{AbstractVector, Tuple}) = Any[_plain(v) for v in x]
+_plain(x::Union{Symbol, AbstractString}) = String(x)
+_plain(x) = x
+
+# Two paths that differ only in a parameter's name are one path to OpenAPI, and two routes of
+# different methods can be declared so. The first name wins; the names of the later one are mapped to it.
+function _template!(templates::Dict{Vector{String}, String}, pattern::String)
+    # `{id:regex}` is a brace with a constraint of its own.
+    pattern = replace(pattern, r"\{([^}:]+):[^}]*\}" => s"{\1}")
+    braces = r"\{([^}]+)\}"
+    template = get!(templates, String.(split(replace(pattern, braces => "{}"), '/')), pattern)
+    renamed = Dict{String, String}(String(own[1]) => String(first_[1])
+                                   for (own, first_) in zip(eachmatch(braces, pattern), eachmatch(braces, template)))
+    return template, renamed
+end
+
+# ── One operation ─────────────────────────────────────────────────────────────────────────────────
+
+function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data)
+    operation = Data("responses" => Data("default" => Data("description" => "Not described.")))
+    summary, about = _texts(route.doc)
+    summary === nothing || (operation["summary"] = summary)
+
+    # Every rule must hold, so they are one requirement.
+    requirement, needs = Data(), String[]
+    for rule in route.access
+        if rule.kind === :authentication && rule.text == "bearer token"
+            schemes["bearer"] = Data("type" => "http", "scheme" => "bearer")
+            requirement["bearer"] = Any[]
+        elseif rule.kind === :authentication && rule.text == "auth cookie" && cookie_name !== nothing
+            schemes["cookie"] = Data("type" => "apiKey", "in" => "cookie", "name" => String(cookie_name))
+            requirement["cookie"] = Any[]
+        else
+            rule.text == "auth cookie" &&
+                push!(b.notes, "$where_: reads an auth cookie; pass `cookie_name` to describe it as security")
+            push!(needs, rule.kind === :kid ? "a token signed with the key $(rule.text)" : rule.text)
+        end
+    end
+    isempty(needs) || push!(about, "Requires: $(join(needs, "; ")).")
+    isempty(requirement) || (operation["security"] = Any[requirement])
+    isempty(about) || (operation["description"] = join(about, "\n\n"))
+
+    parameters = _parameters(b, route, where_, renamed)
+    isempty(parameters) || (operation["parameters"] = parameters)
+    body = _request_body(b, route, where_)
+    body === nothing || (operation["requestBody"] = body)
+    route.body === :unknown && route.method in ("POST", "PUT", "PATCH") &&
+        push!(b.notes, "$where_: the handler receives the request, and may read a body or a parameter that is not described")
+    return operation
+end
+
+# The docstring's first paragraph and the rest. A leading call signature, as `f(req, id)`, is dropped.
+function _texts(doc::Union{Nothing, String})
+    doc === nothing && return nothing, String[]
+    paragraphs = String[strip(p) for p in split(doc, r"\n[ \t]*\n")]
+    filter!(!isempty, paragraphs)
+    !isempty(paragraphs) && occursin(r"^[\w.!]+\([^\n]*\)( *(::|->)[^\n]*)?$", first(paragraphs)) && popfirst!(paragraphs)
+    isempty(paragraphs) && return nothing, String[]
+    return replace(popfirst!(paragraphs), r"\s*\n\s*" => " "), paragraphs
+end
+
+# OpenAPI ignores a header parameter with one of these names.
+const IGNORED_HEADERS = ("accept", "content-type", "authorization")
+
+function _parameters(b::Build, route, where_::String, renamed)
+    out, seen = Any[], Dict{Tuple{String, String}, Data}()
+    for p in route.parameters
+        p.source in (:path, :query, :header, :cookie) || continue
+        source = String(p.source)
+        entry = Data("name" => p.source === :path ? get(renamed, p.name, p.name) : p.name, "in" => source)
+        # A dictionary from an extractor takes every value sent; a plain parameter has one, as JSON text.
+        if p.type <: AbstractDict && !p.required && !p.has_default
+            if p.source !== :query
+                push!(b.notes, "$where_: `$(p.name)` takes every $source value, which OpenAPI cannot say")
+                continue
+            end
+            # Any name at all: a form-style object, exploded.
+            entry["schema"] = Data("type" => "object", "additionalProperties" => _text_schema(b, valtype(p.type), "$where_: query"))
+        elseif p.source === :header && lowercase(p.name) in IGNORED_HEADERS
+            push!(b.notes, "$where_: the header `$(p.name)` is left out, since OpenAPI ignores a parameter of that name")
+            continue
+        else
+            # A cookie may be sealed, so its text is not the type's own.
+            entry["schema"] = p.source === :cookie ? Data("type" => "string") :
+                              _text_schema(b, p.type, "$where_: $source parameter `$(p.name)`")
+        end
+        p.required && (entry["required"] = true)
+        key = (entry["name"], source)
+        if haskey(seen, key)       # two extractors that read the same name
+            p.required && (seen[key]["required"] = true)
+            continue
+        end
+        seen[key] = entry
+        push!(out, entry)
+    end
+    return out
+end
+
+function _request_body(b::Build, route, where_::String)
+    contents = Dict{String, Vector{Any}}()
+    required = false
+    for p in route.parameters
+        what = "$where_: body `$(p.name)`"
+        if p.source === :json
+            media, schema = "application/json", _json_schema(b, p.type, :json, false, what)
+        elseif p.source === :json_fragment
+            media = "application/json"
+            schema = Data("type" => "object", "required" => Any[p.name], "properties" =>
+                Data(p.name => _json_schema(b, p.type, :json_fragment, false, what)))
+        elseif p.source === :form
+            media = "application/x-www-form-urlencoded"
+            schema = p.type <: AbstractDict ?
+                Data("type" => "object", "additionalProperties" => _text_schema(b, valtype(p.type), what)) :
+                _struct_schema(b, p.type, :form, false, what)
+        elseif p.source === :multipart
+            media, schema = "multipart/form-data", _struct_schema(b, p.type, :multipart, false, what)
+        elseif p.source === :files
+            media = "multipart/form-data"
+            schema = p.type <: AbstractVector ?
+                Data("type" => "object", "description" => "Every file sent is read, whatever its field.") :
+                Data("type" => "object", "required" => Any[p.name], "properties" => Data(p.name => _file_schema()))
+        elseif p.source === :text
+            media, schema = "text/plain", _text_schema(b, p.type, what)
+        else
+            p.source === :custom && push!(b.notes, "$where_: `$(p.name)` is read by an extractor of the app, and is not described")
+            continue
+        end
+        push!(get!(() -> Any[], contents, media), schema)
+        required |= p.required
+    end
+    isempty(contents) && return nothing
+    length(contents) == 1 || push!(b.notes, "$where_: binds more than one kind of body ($(join(sort!(collect(keys(contents))), ", "))), and no request can satisfy that")
+    return Data("required" => required, "content" => Data(
+        media => Data("schema" => length(schemas) == 1 ? only(schemas) : Data("allOf" => schemas)) for (media, schemas) in contents))
+end
+
+# ── Schemas ───────────────────────────────────────────────────────────────────────────────────────
+
+_nonnull(@nospecialize(T)) = Base.typesplit(Base.typesplit(T, Nothing), Missing)
+
+# An unknown type has the schema that accepts anything, and a line in the report.
+function _open(b::Build, @nospecialize(T), what::String)
+    push!(b.notes, "$what: no schema for the type $T, so any value is described as accepted")
+    return Data()
+end
+
+_file_schema() = Data("contentMediaType" => "application/octet-stream")
+
+# A scalar, whose schema is the same wherever it is sent; `nothing` for any other type.
+function _scalar(@nospecialize(T))::Union{Nothing, Data}
+    T === String && return Data("type" => "string")
+    T === Bool && return Data("type" => "boolean")
+    T === Char && return Data("type" => "string", "minLength" => 1, "maxLength" => 1)
+    T === UUID && return Data("type" => "string", "format" => "uuid")
+    T === Date && return Data("type" => "string", "format" => "date")
+    # Not `date-time`: that format requires an offset, and `DateTime` refuses one.
+    T === DateTime && return Data("type" => "string", "pattern" => raw"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?$")
+    T === Time && return Data("type" => "string", "pattern" => raw"^\d{2}:\d{2}:\d{2}(\.\d{1,3})?$")
+    T === Int64 && return Data("type" => "integer", "format" => "int64")
+    T === Int32 && return Data("type" => "integer", "format" => "int32")
+    T === BigInt && return Data("type" => "integer")
+    T in (Int8, Int16, UInt8, UInt16, UInt32) &&
+        return Data("type" => "integer", "minimum" => Int(typemin(T)), "maximum" => Int(typemax(T)))
+    T in (UInt64, UInt128) && return Data("type" => "integer", "minimum" => 0)
+    T === Int128 && return Data("type" => "integer")
+    T === Float64 && return Data("type" => "number", "format" => "double")
+    T === Float32 && return Data("type" => "number", "format" => "float")
+    T === Float16 && return Data("type" => "number")
+    T isa DataType && T <: Enum && isconcretetype(T) &&
+        return Data("type" => "string", "enum" => Any[string(Symbol(x)) for x in instances(T)])
+    return nothing
+end
+
+# A value sent as text: a path, query, header or form value, or a text body. Nitro reads a type that is
+# not a scalar as JSON inside that text.
+function _text_schema(b::Build, @nospecialize(T), what::String)
+    T === Any && return Data("type" => "string")
+    U = _nonnull(T)
+    scalar = _scalar(U)
+    scalar === nothing || return scalar
+    (U isa DataType && (U <: AbstractVector || U <: AbstractDict || !isempty(Nitro.describe_fields(U, :json)))) ||
+        return _open(b, T, what)
+    return Data("type" => "string", "contentMediaType" => "application/json",
+                "contentSchema" => _json_schema(b, U, :json, true, what))
+end
+
+# A value inside JSON. `source` and `nested` say who binds it, as `Nitro.describe_fields` defines them.
+function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, what::String)
+    T === Any && return Data()
+    if T isa Union
+        U = _nonnull(T)
+        (U === Union{} || U isa Union) && return _open(b, T, what)
+        # Nitro's own walk of a fragment goes through a `Union`; JSON.jl's builds what is inside one.
+        inner = _json_schema(b, U, source, nested || source === :json, what)
+        return isempty(inner) ? inner : Data("anyOf" => Any[inner, Data("type" => "null")])
+    end
+    scalar = _scalar(T)
+    scalar === nothing || return scalar
+    if T isa DataType && T <: AbstractVector
+        return Data("type" => "array", "items" => _json_schema(b, eltype(T), source, true, "$what, in a list"))
+    elseif T isa DataType && T <: AbstractDict
+        keytype(T) in (String, Any) || return _open(b, T, what)
+        values = _json_schema(b, valtype(T), source, nested || source === :json, "$what, in a dictionary")
+        return Data("type" => "object", "additionalProperties" => isempty(values) ? true : values)
+    end
+    return _struct_schema(b, T, source, nested, what)
+end
+
+# A struct: a reference to its shared schema, or the schema itself for a `NamedTuple`, which has no name.
+function _struct_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, what::String)
+    source in (:json, :json_fragment) && T isa Type && T <: FormFile && return _open(b, T, what)
+    isempty(Nitro.describe_fields(T, source; nested)) && return _open(b, T, what)
+    T <: NamedTuple && return _object(b, SchemaKey(T, source, nested))
+    key = SchemaKey(T, source, nested && !_same_nested(T, source))
+    if !haskey(b.schemas, key)
+        b.schemas[key] = nothing
+        push!(b.pending, key)
+    end
+    return Data("\$ref" => key)
+end
+
+# Whether `T` binds alike inside a container and outside one, so that one schema serves both.
+function _same_nested(@nospecialize(T), source::Symbol)
+    outer, inner = Nitro.describe_fields(T, source), Nitro.describe_fields(T, source; nested = true)
+    return length(outer) == length(inner) && all(zip(outer, inner)) do (o, i)
+        o.name == i.name && o.required == i.required && (o.nested == i.nested || _scalar(_nonnull(o.type)) !== nothing)
+    end
+end
+
+function _object(b::Build, key::SchemaKey)
+    fields = Nitro.describe_fields(key.type, key.source; nested = key.nested)
+    properties = Data()
+    for f in fields
+        what = "$(key.type), field `$(f.name)`"
+        properties[f.name] =
+            key.source === :form ? _text_schema(b, f.type, what) :
+            key.source === :multipart ? _multipart_schema(b, f.type, what) :
+            _json_schema(b, f.type, key.source, f.nested || key.nested, what)
+    end
+    out = Data("type" => "object", "properties" => properties)
+    required = Any[f.name for f in fields if f.required]
+    isempty(required) || (out["required"] = required)
+    return out
+end
+
+# A multipart form binds a fixed set of types, and refuses the rest at the request.
+function _multipart_schema(b::Build, @nospecialize(T), what::String)
+    U = Base.typesplit(T, Nothing)
+    U === FormFile && return _file_schema()
+    U === Vector{FormFile} && return Data("type" => "array", "items" => _file_schema())
+    U === Vector{String} && return Data("type" => "array", "items" => Data("type" => "string"))
+    scalar = U === String || (U isa DataType && U <: Number) ? _scalar(U) : nothing
+    return scalar === nothing ? _open(b, T, what) : scalar
+end
+
+# Each struct reached so far, and the ones those reach. A struct is entered before its fields are
+# read, so one that holds itself refers to itself.
+function _shared_schemas!(b::Build)
+    out = Dict{SchemaKey, Any}()
+    while !isempty(b.pending)
+        key = popfirst!(b.pending)
+        out[key] = _object(b, key)
+    end
+    names = _schema_names(b)
+    return Data(names[key] => schema for (key, schema) in out)
+end
+
+# `Order`, or `shop.Order` for each of two types of that name. How it binds is a suffix, so that adding
+# a route does not rename a schema another route uses.
+function _schema_names(b::Build)::Dict{SchemaKey, String}
+    types = unique!(sort!([k.type for k in keys(b.schemas)]; by = string))
+    short = Dict(T => _type_name(T, false) for T in types)
+    taken = Dict{String, Int}()
+    foreach(T -> taken[short[T]] = get(taken, short[T], 0) + 1, types)
+    names = Dict(k => (taken[short[k.type]] == 1 ? short[k.type] : _type_name(k.type, true)) * _suffix(k) for k in keys(b.schemas))
+    allunique(values(names)) || error("two types of the app have the same full name, so their schemas cannot be told apart")
+    return names
+end
+
+_suffix(k::SchemaKey) = (k.source === :json ? "" : k.source === :json_fragment ? "-fragment" : "-$(k.source)") *
+                        (k.nested ? "-nested" : "")
+
+function _type_name(@nospecialize(T), qualified::Bool)
+    name = T isa Type ? string(nameof(T)) : string(T)
+    qualified && T isa Type && (name = join([filter(!=(:Main), collect(fullname(parentmodule(T)))); name], "."))
+    T isa DataType && (name = join([name; [_type_name(P, qualified) for P in T.parameters]], "_"))
+    return replace(name, r"[^A-Za-z0-9._-]" => "_")
+end
+
+# The document with each reference pointing at its schema's name.
+_named(x, names) = x
+_named(x::Vector, names) = Any[_named(v, names) for v in x]
+_named(x::Data, names) = Data(k => v isa SchemaKey ? "#/components/schemas/" * names[v] : _named(v, names) for (k, v) in x)
+
+end # module NitroOpenAPI

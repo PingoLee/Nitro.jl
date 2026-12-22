@@ -1,0 +1,293 @@
+using Test, Nitro, NitroOpenAPI
+using Dates, UUIDs
+import JSON
+import Base.CoreLogging
+
+const SU = JSON.StructUtils
+include("sample.jl")
+
+quietly(f) = CoreLogging.with_logger(f, CoreLogging.NullLogger())
+doc_of(app; kw...) = NitroOpenAPI.document(app; title = "T", version = "1", kw...)
+report_of(app; kw...) = NitroOpenAPI.report(app; kw...)
+function one(handler, pattern = "/x"; method = "POST", kw...)
+    app = App()
+    urlpatterns(app, "", path(pattern, handler; method, kw...))
+    return app
+end
+
+# ── A validator of the JSON Schema words the package writes, and an error for any other word ──
+const WORDS = Set(["type", "properties", "required", "items", "additionalProperties", "anyOf", "allOf", "enum", "format",
+                   "pattern", "minLength", "maxLength", "minimum", "maximum", "\$ref", "description",
+                   "contentMediaType", "contentSchema"])
+is_type(t, v) = t == "null" ? v === nothing : t == "boolean" ? v isa Bool : t == "string" ? v isa AbstractString :
+    t == "integer" ? v isa Integer && !(v isa Bool) : t == "number" ? v isa Real && !(v isa Bool) :
+    t == "array" ? v isa AbstractVector : t == "object" ? v isa AbstractDict : error("unknown type $t")
+function valid(s, v, doc)
+    s isa Bool && return s
+    issubset(keys(s), WORDS) || error("unknown word in $(collect(keys(s)))")
+    haskey(s, "\$ref") && return valid(doc["components"]["schemas"][last(split(s["\$ref"], '/'))], v, doc)
+    haskey(s, "type") && !is_type(s["type"], v) && return false
+    haskey(s, "anyOf") && !any(x -> valid(x, v, doc), s["anyOf"]) && return false
+    haskey(s, "allOf") && !all(x -> valid(x, v, doc), s["allOf"]) && return false
+    haskey(s, "enum") && !(v in s["enum"]) && return false
+    if v isa AbstractString
+        haskey(s, "pattern") && !occursin(Regex(s["pattern"]), v) && return false
+        get(s, "minLength", 0) <= length(v) <= get(s, "maxLength", typemax(Int)) || return false
+        get(s, "format", "") == "uuid" && tryparse(UUID, v) === nothing && return false
+        get(s, "format", "") == "date" && !occursin(r"^\d{4}-\d{2}-\d{2}$", v) && return false
+        if haskey(s, "contentSchema")
+            inner = try JSON.parse(v) catch; return false end
+            return valid(s["contentSchema"], inner, doc)
+        end
+    elseif v isa Real && !(v isa Bool)
+        get(s, "minimum", -Inf) <= v <= get(s, "maximum", Inf) || return false
+        get(s, "format", "") == "int64" && !(typemin(Int64) <= v <= typemax(Int64)) && return false
+        get(s, "format", "") == "int32" && !(typemin(Int32) <= v <= typemax(Int32)) && return false
+    elseif v isa AbstractVector
+        haskey(s, "items") && !all(x -> valid(s["items"], x, doc), v) && return false
+    elseif v isa AbstractDict
+        all(k -> haskey(v, k), get(s, "required", [])) || return false
+        known = get(s, "properties", Dict())
+        for (k, x) in v
+            valid(haskey(known, k) ? known[k] : get(s, "additionalProperties", true), x, doc) || return false
+        end
+    end
+    return true
+end
+
+@enum Color red green
+struct Leaf
+    n::Int
+end
+@kwdef struct Order
+    item::String
+    count::Int = 1
+    note::Union{String, Nothing}
+end
+@kwdef struct Cart
+    first::Order
+    rest::Vector{Order} = Order[]
+    extra::Union{Order, Nothing} = nothing
+end
+struct PlainCart
+    first::Order
+end
+struct Tree
+    kids::Vector{Tree}
+end
+SU.@tags struct Renamed
+    item_id::Int &(name = "itemId",)
+    secret::Union{String, Nothing} &(json = (ignore = true,),)
+end
+struct Page{T}
+    rows::Vector{T}
+end
+module Other
+struct Order
+    id::Int
+end
+end
+struct Odd
+    t::Tuple{Int, Int}
+end
+
+const VALUES = Any[nothing, true, 0, 1, 7, -1, 300, 3_000_000_000, 1.5, "", "a", "red", "blue", "5", "ab",
+    "2026-01-31", "2026-01-31T10:20:30", "2026-01-31T10:20:30.5", "2026-01-31T10:20:30Z", "10:20:30",
+    "0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f", [], [1, 2], ["a"], [nothing], Dict(), Dict("n" => 1), Dict("n" => "x"), Dict("a" => 1),
+    Dict("item" => "x"), Dict("item" => "x", "count" => 2, "note" => nothing), Dict("item" => "x", "count" => nothing),
+    Dict("item" => "x", "count" => 1, "unknown" => 3), Dict("first" => Dict("item" => "x")),
+    Dict("first" => Dict("item" => "x", "count" => 1), "rest" => [Dict("item" => "x")]),
+    Dict("first" => Dict("item" => "x", "count" => 1), "rest" => [Dict("item" => "x", "count" => 1)]),
+    Dict("first" => Dict("item" => "x"), "extra" => Dict("item" => "x")),
+    Dict("first" => Dict("item" => "x", "count" => 1), "extra" => Dict("item" => "x", "count" => 1)),
+    Dict("kids" => [Dict("kids" => [])]), Dict("kids" => [Dict("kid" => [])]),
+    Dict("itemId" => 1), Dict("item_id" => 1), Dict("rows" => [Dict("n" => 1)]), Dict("rows" => [Dict("m" => 1)]),
+    Dict("k" => Dict("item" => "x")), Dict("k" => Dict("item" => "x", "count" => 1)), [Dict("item" => "x")], [Dict("item" => "x", "count" => 1)]]
+
+const SCALARS = (String, Bool, Int64, Int32, Int8, UInt8, UInt16, UInt64, Int128, BigInt, Float64, Float32, Char, Date, DateTime, Time, UUID, Color)
+
+# Every value the schema accepts must bind. The other direction holds for the values in `refused`:
+# the binders take more than a schema should promise, such as "5" for an `Int`.
+@testset "a JSON body: what the schema accepts, Json{$T} binds" for T in (SCALARS..., Any, Vector{Int}, Vector{Union{Int, Nothing}},
+        Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, Tree, Renamed, Page{Leaf},
+        Vector{Order}, Dict{String, Order}, @NamedTuple{n::Int}, @NamedTuple{first::Order})
+    app = one(@eval (req, x::Json{$T}) -> "ok")
+    @test isempty(report_of(app))
+    doc = doc_of(app)
+    schema = doc["paths"]["/x"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    accepted = refused = 0
+    for v in VALUES
+        r = internalrequest(app, Request("POST", "/x", ["Content-Type" => "application/json"], JSON.json(v)))
+        ok = valid(schema, v, doc)
+        ok && r.status != 200 && @error "the schema accepts what the binder refuses" T v
+        @test !ok || r.status == 200
+        ok ? (accepted += 1) : (refused += r.status == 400)
+    end
+    @test accepted > 0
+    T in (Any, Dict{String, Any}) || @test refused > 0
+end
+
+@testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, Renamed, Dict{String, Int}, Dict{String, Order})
+    app = one(@eval (req, x::JsonFragment{$T}) -> "ok")
+    @test isempty(report_of(app))
+    doc = doc_of(app)
+    schema = doc["paths"]["/x"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    n = 0
+    for v in VALUES
+        body = Dict("x" => v)
+        r = internalrequest(app, Request("POST", "/x", ["Content-Type" => "application/json"], JSON.json(body)))
+        ok = valid(schema, body, doc)
+        @test !ok || r.status == 200
+        n += ok
+    end
+    @test n > 0 && !valid(schema, Dict(), doc)
+end
+
+@testset "a query parameter: what the schema accepts, $T binds" for T in (SCALARS..., Vector{Int}, Dict{String, Int}, Order, Union{Int, Nothing})
+    app = one(@eval (_, x::$T) -> "ok")
+    @test isempty(report_of(app))
+    doc = doc_of(app)
+    parameter = only(doc["paths"]["/x"]["post"]["parameters"])
+    @test parameter["required"] && parameter["in"] == "query"
+    n = 0
+    texts = (v isa AbstractString ? v : JSON.json(v) for v in VALUES)
+    for text in texts
+        r = internalrequest(app, Request("POST", "/x?x=" * join("%" * string(b; base = 16, pad = 2) for b in codeunits(text))))
+        # The text of a query is read as the schema's type, as a client library does.
+        s = parameter["schema"]
+        v = get(s, "type", "") in ("integer", "number", "boolean") ? (try JSON.parse(text) catch; text end) : text
+        ok = valid(s, v, doc)
+        ok && r.status != 200 && @error "the schema accepts what the binder refuses" T text
+        @test !ok || r.status == 200
+        n += ok
+    end
+    @test n > 0
+end
+
+@testset "form and multipart bodies" begin
+    f = @NamedTuple{a::Int, b::Union{String, Nothing}}
+    op = doc_of(one(@eval (req, x::Form{$f}) -> "ok"))["paths"]["/x"]["post"]["requestBody"]
+    @test op["content"]["application/x-www-form-urlencoded"]["schema"] == Dict("type" => "object", "required" => ["a"],
+        "properties" => Dict("a" => Dict("type" => "integer", "format" => "int64"), "b" => Dict("type" => "string")))
+    doc = doc_of(one((req, x::Form{Order}, y::Form{Dict{String, String}}) -> "ok"))
+    schema = doc["paths"]["/x"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"]
+    @test schema["allOf"][1] == Dict("\$ref" => "#/components/schemas/Order-form")
+    file = Dict("contentMediaType" => "application/octet-stream")
+    m = @NamedTuple{one::FormFile, many::Vector{FormFile}, tags::Vector{String}, n::Union{Int, Nothing}}
+    schema = doc_of(one(@eval (req, x::MultipartForm{$m}) -> "ok"))["paths"]["/x"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]
+    @test schema["required"] == ["one", "many", "tags"]
+    @test schema["properties"]["one"] == file && schema["properties"]["many"] == Dict("type" => "array", "items" => file)
+    body = doc_of(one((req, doc::Files{FormFile}) -> "ok"))["paths"]["/x"]["post"]["requestBody"]
+    @test body["required"] && body["content"]["multipart/form-data"]["schema"]["properties"]["doc"] == file
+    @test !doc_of(one((req, doc::Files{Vector{FormFile}}) -> "ok"))["paths"]["/x"]["post"]["requestBody"]["required"]
+    @test haskey(doc_of(one((req, x::Body{String}) -> "ok"))["paths"]["/x"]["post"]["requestBody"]["content"], "text/plain")
+end
+
+@testset "paths, methods and parameters" begin
+    app = App()
+    urlpatterns(app, "",
+        path("/a/<int:id>", (_, id::Int) -> "x"; method = "GET"),
+        path("/a/<str:key>", (_, key::String; q::Int = 1) -> "x"; method = "DELETE"),
+        path("/any", (_) -> "x"; method = "*"),
+        path("/ws", (ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET"),
+        path("/q", (_, x::Query{@NamedTuple{a::Int}}, y::Query{Dict{String, Int}}, h::Header{@NamedTuple{accept::String, token::String}}, theme::Cookie{Int}, a::Int) -> "x"))
+    doc = doc_of(app)
+    # One path to OpenAPI: two names for one segment would make the document invalid. No HEAD twin.
+    @test Set(keys(doc["paths"])) == Set(["/a/{id}", "/q"]) && Set(keys(doc["paths"]["/a/{id}"])) == Set(["get", "delete"])
+    @test [(p["name"], p["in"], get(p, "required", false)) for p in doc["paths"]["/a/{id}"]["delete"]["parameters"]] ==
+          [("id", "path", true), ("q", "query", false)]
+    @test [(p["name"], p["in"]) for p in doc["paths"]["/q"]["get"]["parameters"]] ==
+          [("a", "query"), ("y", "query"), ("token", "header"), ("theme", "cookie")]
+    notes = report_of(app)
+    @test length(notes) == 3 && any(startswith("* /any: left out"), notes) && any(startswith("WEBSOCKET /ws: left out"), notes)
+end
+
+@testset "schemas: names, recursion and what has none" begin
+    app = App()
+    urlpatterns(app, "",
+        path("/1", (_, x::Json{Order}) -> "x"; method = "POST"), path("/2", (_, x::Json{Other.Order}) -> "x"; method = "POST"),
+        path("/3", (_, x::Json{Vector{Order}}) -> "x"; method = "POST"), path("/4", (_, x::Json{Page{Leaf}}) -> "x"; method = "POST"),
+        path("/5", (_, x::Json{Tree}) -> "x"; method = "POST"), path("/6", (_, x::Json{Odd}) -> "x"; method = "POST"),
+        path("/7", (_, x::Json{Union{Int, String}}) -> "x"; method = "POST"))
+    doc = doc_of(app)
+    schemas = doc["components"]["schemas"]
+    # Two types of one name are told apart, and a `@kwdef` default does not count inside a list.
+    @test Set(keys(schemas)) == Set(["Order", "Order-nested", "Other.Order", "Page_Leaf", "Leaf", "Tree", "Odd"])
+    @test schemas["Tree"]["properties"]["kids"]["items"] == Dict("\$ref" => "#/components/schemas/Tree")
+    @test schemas["Odd"]["properties"]["t"] == Dict() && doc["paths"]["/7"]["post"]["requestBody"]["content"]["application/json"]["schema"] == Dict()
+    @test length(report_of(app)) == 2 && all(contains("no schema for the type"), report_of(app))
+end
+
+@testset "security and text" begin
+    denies = token -> nothing
+    own(req) = nothing
+    Nitro.describe_guard(::typeof(own)) = "owner of the order"
+    app = App()
+    urlpatterns(app, "",
+        path("/b", (_) -> "x"; middleware = [BearerAuth(denies), GuardMiddleware(role_required("admin"), own)]),
+        path("/c", (_) -> "x"; middleware = [CookieAuthMiddleware(denies)]),
+        path("/k", (_) -> "x"; middleware = [BearerAuth(denies; header = "X-Api-Key")]))
+    doc = doc_of(app; cookie_name = "auth")
+    @test doc["components"]["securitySchemes"] == Dict("bearer" => Dict("type" => "http", "scheme" => "bearer"),
+        "cookie" => Dict("type" => "apiKey", "in" => "cookie", "name" => "auth"))
+    @test doc["paths"]["/b"]["get"]["security"] == [Dict("bearer" => [])]
+    @test doc["paths"]["/b"]["get"]["description"] == "Requires: role is admin; owner of the order."
+    @test doc["paths"]["/c"]["get"]["security"] == [Dict("cookie" => [])] && isempty(report_of(app; cookie_name = "auth"))
+    # A token in another header is not HTTP bearer authentication.
+    @test !haskey(doc["paths"]["/k"]["get"], "security") && occursin("X-Api-Key", doc["paths"]["/k"]["get"]["description"])
+    @test !haskey(doc_of(app)["paths"]["/c"]["get"], "security") && occursin("cookie_name", only(report_of(app)))
+    op = NitroOpenAPI.document(Sample.build(); Sample.OPTIONS...)["paths"]["/api/products/{id}"]["get"]
+    @test op["summary"] == "Show one product." && op["description"] == "Discontinued products are included."
+end
+
+@testset "responses, and what a handler may read" begin
+    app = App()
+    urlpatterns(app, "", path("/x", req -> "x"; methods = ["POST", "PUT"], name = "both"))
+    r = Dict(200 => Dict(:description => "ok"))
+    doc = doc_of(app; responses = Dict("both" => r))
+    @test all(m -> doc["paths"]["/x"][m]["responses"] == Dict("default" => Dict("description" => "Not described."),
+                                                              "200" => Dict("description" => "ok")), ("post", "put"))
+    @test [doc["paths"]["/x"][m]["operationId"] for m in ("post", "put")] == ["both-post", "both-put"]
+    @test_throws ArgumentError doc_of(app; responses = Dict("nope" => r))
+    @test length(report_of(app)) == 2 && all(contains("may read a body"), report_of(app))
+end
+
+@testset "the file: stable bytes, one warning, and stale when a route changes" begin
+    dir = mktempdir()
+    a, b = joinpath(dir, "a.json"), joinpath(dir, "b.json")
+    logger = Test.TestLogger()
+    CoreLogging.with_logger(() -> Sample.write_to(a), logger)
+    @test length(logger.logs) == 1 && any(contains("WEBSOCKET /api/watch"), only(logger.logs).kwargs[:notes])
+    quietly(() -> Sample.write_to(b))
+    @test read(a) == read(b) && endswith(read(a, String), "}\n")
+    # The committed file is what the app gives now. Git may have checked it out with CRLF.
+    @test replace(read(joinpath(@__DIR__, "openapi.json"), String), "\r\n" => "\n") == read(a, String)
+    changed = Sample.build()
+    urlpatterns(changed, "", path("/new", (_) -> "x"))
+    quietly(() -> NitroOpenAPI.write(b, changed; Sample.OPTIONS...))
+    @test read(a) != read(b)
+    @test JSON.parse(read(a, String)) == NitroOpenAPI.document(Sample.build(); Sample.OPTIONS...)
+end
+
+# The parts of the OpenAPI 3.1 schema this output can break, checked by hand: every operation has
+# responses with descriptions, each `{name}` of a path has its parameter, ids are unique, and refs resolve.
+@testset "structure" begin
+    doc = NitroOpenAPI.document(Sample.build(); Sample.OPTIONS...)
+    @test doc["openapi"] == "3.1.0" && issubset(["title", "version"], keys(doc["info"]))
+    ids = String[]
+    for (template, item) in doc["paths"], (method, op) in item
+        @test startswith(template, "/") && method in ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+        @test !isempty(op["responses"]) && all(r -> haskey(r, "description"), values(op["responses"]))
+        parameters = get(op, "parameters", [])
+        @test allunique((p["name"], p["in"]) for p in parameters)
+        @test Set(p["name"] for p in parameters if p["in"] == "path") == Set(m[1] for m in eachmatch(r"\{([^}]+)\}", template))
+        @test all(p -> haskey(p, "schema") && (p["in"] != "path" || p["required"]), parameters)
+        @test all(s -> all(haskey(doc["components"]["securitySchemes"], k) for k in keys(s)), get(op, "security", []))
+        haskey(op, "operationId") && push!(ids, op["operationId"])
+    end
+    @test allunique(ids)
+    refs(x) = x isa AbstractDict ? reduce(vcat, (k == "\$ref" ? [v] : refs(v) for (k, v) in x); init = String[]) :
+              x isa AbstractVector ? reduce(vcat, map(refs, x); init = String[]) : String[]
+    @test !isempty(refs(doc)) && all(r -> haskey(doc["components"]["schemas"], last(split(r, '/'))), refs(doc))
+    @test all(contains(r"^[a-zA-Z0-9._-]+$"), keys(doc["components"]["schemas"]))
+end

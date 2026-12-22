@@ -71,6 +71,7 @@ makedocs(
             ],  
             "tutorial/bigger_applications.md",
             "tutorial/testing.md",
+            "tutorial/openapi.md",
             "tutorial/extension_points.md",
         ]
     ]

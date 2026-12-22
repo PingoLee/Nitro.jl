@@ -1,0 +1,23 @@
+name = "NitroOpenAPI"
+uuid = "da59504d-f829-4982-966c-198b79a00dae"
+authors = ["Nitro.jl Contributors"]
+version = "0.1.0"
+
+[deps]
+Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Nitro = "e5efdb2c-68ee-4494-894d-55bb80f0a340"
+UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
+
+[sources]
+Nitro = {path = "../.."}
+
+[compat]
+JSON = "1"
+julia = "1.13"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
