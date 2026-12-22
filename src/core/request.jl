@@ -143,8 +143,8 @@ fields are excluded; read those with [`getpost`](@ref).
 
 Returns an empty `Dict` for a non-multipart or unparseable body. The body is parsed once per
 request and shared with `getpost`, `payload` and the `Files`/`MultipartForm` extractors, so
-reading any of them costs one parse (#539) -- and they share the parts' bytes, so treat a
-`FormFile`'s `data` as read-only.
+reading any of them costs one parse (#539) -- and they share the files, so treat a `FormFile`'s
+`data` as read-only, and a file that one of them has `mv`d as moved for all.
 
 Note this is a *filtered view*: [`multipart(req)`](@ref) returns files and text fields
 together, so it is not a drop-in substitute.
