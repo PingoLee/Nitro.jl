@@ -217,6 +217,14 @@ App(error_response = (req, info::Nitro.ErrorInfo) -> Response)   # renders every
 
 ---
 
+## Listing the routes (#1102)
+
+`Nitro.describe(app)` returns a `Vector{Nitro.RouteInfo}`: `method`, `pattern`, `name`, `doc` (the
+handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `other_layers`, `head`.
+`serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted, so an empty
+`access` does not prove a route is public. A guard of your own says what it asks for with
+`Nitro.describe_guard(::typeof(my_guard)) = "…"`.
+
 ## Middleware
 
 Order in the pipeline is top-down: global middleware → framework defaults → router.

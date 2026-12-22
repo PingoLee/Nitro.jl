@@ -59,21 +59,30 @@ middleware's `unauthorized` (see
 [`BearerAuth`](@ref Nitro.Core.Middleware.AuthMiddleware.BearerAuth)). A factory that returns
 anything but a `Response` is an error, not an admission.
 """
-function GuardMiddleware(guards::Function...)
-	return function(handle::Function)
-		return function(req::Request)
-			# A counter, not `enumerate`: over a tuple of five or more distinct closures,
-			# `enumerate` allocates per request where the plain loop did not.
-			position = 0
-			for guard in guards
-				position += 1
-				result = guard(req)
-				result === nothing && continue
-				result isa Response && return result
-				_refuse_guard_result(position, guard, result)
-			end
-			return handle(req)
+GuardMiddleware(guards::Function...) = GuardLayer(guards)
+
+# The guards and this layer are named structs, not closures (#1102): `Nitro.describe` reads what each
+# one requires from its fields. They stay `<: Function`, which is what `GuardMiddleware`, `path` and
+# `serve` accept, and each prints its name only (`_MaskedGuard` below): a field can hold a denial
+# factory that closes over a secret.
+struct GuardLayer{G<:Tuple} <: Function
+	guards::G
+end
+
+function (layer::GuardLayer)(handle::Function)
+	# The closure captures the layer, not its guards, so that printing it is masked too.
+	return function(req::Request)
+		# A counter, not `enumerate`: over a tuple of five or more distinct closures,
+		# `enumerate` allocates per request where the plain loop did not.
+		position = 0
+		for guard in layer.guards
+			position += 1
+			result = guard(req)
+			result === nothing && continue
+			result isa Response && return result
+			_refuse_guard_result(position, guard, result)
 		end
+		return handle(req)
 	end
 end
 
@@ -230,40 +239,46 @@ A request counts as authenticated in one of two ways, and they are trusted diffe
 is usually the wrong answer; an auth middleware's own `401` already covers the anonymous case.
 """
 function login_required(; redirect_url::Nullable{String}=nothing, session_key::String="user_id", denied=nothing)
-	deny = _login_denial(redirect_url, denied)
-	return function(req::Request)
-		# Two distinct sources of "user", which must be trusted differently:
-		#
-		#   1. the request's user, set by an auth middleware (BearerAuth /
-		#      CookieAuthMiddleware / a SessionAuthMiddleware) — the request has
-		#      ALREADY been authenticated, so trust the identity as-is. It need not
-		#      contain `session_key` (a JWT-claims identity is keyed by `sub`, not
-		#      `user_id`), and it may be a struct rather than a Dict.
-		#
-		#   2. The raw `getsession(req)` dict, used only as a fallback when no middleware
-		#      set `:user`. This is NOT an authenticated identity — an anonymous
-		#      visitor accumulates session data (e.g. a cart) — so it counts as
-		#      logged in only when it carries the login marker (`session_key`).
-		#
-		# Conflating the two (admitting any non-empty dict) is the auth bypass fixed
-		# here; requiring `session_key` on source 1 would instead lock out legitimate
-		# token-authenticated users.
-		#
-		# Both sources go through `_is_identity` (src/types.jl), the predicate the auth
-		# middleware rejects with (#313). A `:user` that is set but is no identity — `false`
-		# from a predicate validator, `""`, an empty dict — is a denial, NOT a fall-through to
-		# the session: something vouched, and what it vouched for is nobody.
-		ctx_user = _state(req).user
-		if ctx_user !== nothing
-			_is_identity(ctx_user) && return nothing
-			return _deny(deny, req, :login_required)
-		end
+	return LoginGuard(session_key, _login_denial(redirect_url, denied))
+end
 
-		# Through `with_session`, as `_request_claims` reads it: the session SessionMiddleware
-		# stores is read with static calls (docs/design/juliac-trim.md §3).
-		with_session(_logged_in, req, session_key) === true && return nothing
-		return _deny(deny, req, :login_required)
+struct LoginGuard{D<:Function} <: Function
+	session_key::String
+	denied::D
+end
+
+function (guard::LoginGuard)(req::Request)
+	# Two distinct sources of "user", which must be trusted differently:
+	#
+	#   1. the request's user, set by an auth middleware (BearerAuth /
+	#      CookieAuthMiddleware / a SessionAuthMiddleware) — the request has
+	#      ALREADY been authenticated, so trust the identity as-is. It need not
+	#      contain `session_key` (a JWT-claims identity is keyed by `sub`, not
+	#      `user_id`), and it may be a struct rather than a Dict.
+	#
+	#   2. The raw `getsession(req)` dict, used only as a fallback when no middleware
+	#      set `:user`. This is NOT an authenticated identity — an anonymous
+	#      visitor accumulates session data (e.g. a cart) — so it counts as
+	#      logged in only when it carries the login marker (`session_key`).
+	#
+	# Conflating the two (admitting any non-empty dict) is the auth bypass fixed
+	# here; requiring `session_key` on source 1 would instead lock out legitimate
+	# token-authenticated users.
+	#
+	# Both sources go through `_is_identity` (src/types.jl), the predicate the auth
+	# middleware rejects with (#313). A `:user` that is set but is no identity — `false`
+	# from a predicate validator, `""`, an empty dict — is a denial, NOT a fall-through to
+	# the session: something vouched, and what it vouched for is nobody.
+	ctx_user = _state(req).user
+	if ctx_user !== nothing
+		_is_identity(ctx_user) && return nothing
+		return _deny(guard.denied, req, :login_required)
 	end
+
+	# Through `with_session`, as `_request_claims` reads it: the session SessionMiddleware
+	# stores is read with static calls (docs/design/juliac-trim.md §3).
+	with_session(_logged_in, req, guard.session_key) === true && return nothing
+	return _deny(guard.denied, req, :login_required)
 end
 
 # Does the raw session carry the login marker? At the session's concrete type (`with_session`).
@@ -300,24 +315,26 @@ aliases over this guard.
 """
 function claim_required(claim::String, value; kind::Symbol=:equals, session_key::String="user_id", denied=_forbidden)
 	_check_denial_factory(denied, :denied)
-	if kind === :equals
-		return function(req::Request)
-			claims = _request_claims(req, session_key)
-			if claims === nothing || !_with_claims(_claim_equals, claims, claim, value)
-				return _deny(denied, req, :forbidden)
-			end
-			return nothing
-		end
-	elseif kind === :contains
-		return function(req::Request)
-			claims = _request_claims(req, session_key)
-			if claims === nothing || !_with_claims(_claim_contains, claims, claim, value)
-				return _deny(denied, req, :forbidden)
-			end
-			return nothing
-		end
-	end
+	kind === :equals && return ClaimGuard(_claim_equals, claim, value, session_key, denied)
+	kind === :contains && return ClaimGuard(_claim_contains, claim, value, session_key, denied)
 	throw(ArgumentError("claim_required kind must be :equals or :contains, got $(repr(kind))"))
+end
+
+# `matches` is `_claim_equals` or `_claim_contains`, a type parameter so the call stays static.
+struct ClaimGuard{M<:Function,V,D} <: Function
+	matches::M
+	claim::String
+	value::V
+	session_key::String
+	denied::D
+end
+
+function (guard::ClaimGuard)(req::Request)
+	claims = _request_claims(req, guard.session_key)
+	if claims === nothing || !_with_claims(guard.matches, claims, guard.claim, guard.value)
+		return _deny(guard.denied, req, :forbidden)
+	end
+	return nothing
 end
 
 """
@@ -387,13 +404,30 @@ function kid_required(allowed; denied=_forbidden)
 	allowed_set = allowed isa AbstractString ? Set{String}((String(allowed),)) :
 		Set{String}(String(kid) for kid in allowed)
 	isempty(allowed_set) && throw(ArgumentError("kid_required requires at least one allowed key id"))
-	return function(req::Request)
-		kid = _request_kid(req)
-		if kid === nothing || !(kid in allowed_set)
-			return _deny(denied, req, :forbidden)
-		end
-		return nothing
-	end
+	return KidGuard(allowed_set, denied)
 end
+
+struct KidGuard{D} <: Function
+	allowed::Set{String}
+	denied::D
+end
+
+function (guard::KidGuard)(req::Request)
+	kid = _request_kid(req)
+	if kid === nothing || !(kid in guard.allowed)
+		return _deny(guard.denied, req, :forbidden)
+	end
+	return nothing
+end
+
+# SECURITY: a struct prints its fields by default, and a denial factory or a claim value the app chose
+# can hold anything. The names say which guard it is; what it requires is `Nitro.describe`'s to say.
+const _MaskedGuard = Union{GuardLayer, LoginGuard, ClaimGuard, KidGuard}
+_guard_name(::GuardLayer) = "GuardMiddleware"
+_guard_name(::LoginGuard) = "login_required"
+_guard_name(::ClaimGuard) = "claim_required"
+_guard_name(::KidGuard) = "kid_required"
+Base.show(io::IO, g::_MaskedGuard) = print(io, _guard_name(g), "(…)")
+Base.show(io::IO, ::MIME"text/plain", g::_MaskedGuard) = show(io, g)
 
 end # module GuardsMiddleware

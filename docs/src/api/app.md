@@ -78,3 +78,36 @@ Nitro.Core.Errors.AddressInUseError
 current_env
 sync_pormg_env!
 ```
+
+## Describing an App's Routes
+
+`Nitro.describe(app)` returns what is registered on an app: each route's method, pattern, name, its
+handler's docstring, and what a caller must satisfy to reach it. Use it to review who can call what,
+or to compare the routes of two versions of an app:
+
+```julia
+"Cancel an order that has not shipped."
+cancel_order(req::Request, id::Int) = Res.status(204)
+
+owns_order(req::Request) = nothing      # your own guard
+Nitro.describe_guard(::typeof(owns_order)) = "owner of the order"
+
+urlpatterns(app, "/api",
+    path("/orders/<int:id>", cancel_order; method = "DELETE",
+         middleware = [BearerAuth(validator), GuardMiddleware(role_required("clerk"), owns_order)]))
+
+route = only(Nitro.describe(app))
+route.doc                     # "Cancel an order that has not shipped."
+string.(route.access)         # ["authentication: bearer token", "claim: role is clerk", "custom: owner of the order"]
+```
+
+It reports what the routes declare, not what a request meets: middleware given to
+`serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted. To check that a
+route refuses a caller, send it a request with [`internalrequest`](@ref Nitro.internalrequest).
+
+```@docs
+Nitro.Core.Describe.describe
+Nitro.Core.Describe.RouteInfo
+Nitro.Core.Describe.AccessRule
+Nitro.Core.Describe.describe_guard
+```

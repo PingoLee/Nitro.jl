@@ -126,5 +126,6 @@ include("core/lifecycle.jl")
 include("core/parambinding.jl")
 include("core/registration.jl")
 include("core/staticfiles.jl")
+include("describe.jl"); using .Describe
 
 end # module Core

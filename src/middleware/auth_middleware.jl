@@ -135,35 +135,48 @@ function CookieAuthMiddleware(validate_token::Function; cookie_name::String = "a
     # request (#545).
     secret = _cookie_secret(secret_key)
     sealed = secret === nothing ? nothing : CookieKey(secret)
-    takes_request = _takes_request(validate_token)
-    return function (handle::Function)
-        return function(req::Request)
-            # Try to extract the authentication cookie. A `CookieError` (one that does not
-            # decrypt or verify) is no usable credential, the same as no cookie at all.
-            token = try
-                get_cookie(req, cookie_name, nothing; encrypted=sealed !== nothing, secret_key=sealed)
-            catch e
-                # No-argument `rethrow()`: it preserves the original backtrace, which
-                # `handlerequest` logs. `rethrow(e)` would reset it to this line (#254).
-                e isa CookieError || rethrow()
-                nothing
-            end
-            if isnothing(token) || isempty(token)
-                return _deny(unauthorized, req, :missing_credentials)
-            end
+    return CookieAuthLayer(validate_token, cookie_name, sealed, unauthorized, _takes_request(validate_token))
+end
 
-            # Validate or Reject incoming request. A throwing validator (e.g.
-            # `jwt_validator` on an expired token) is a 401, never a 500 — except for the
-            # three `is_unrecoverable` names, which propagate. Both halves of that contract,
-            # and why the carve-out is a deny-list, are at the top of this file (#254).
-            user_info = try
-                _validate_token(validate_token, req, token, takes_request)
-            catch e
-                is_unrecoverable(e) && rethrow()
-                nothing
-            end
-            return _handle_validated(handle, req, user_info, unauthorized)
+# Both auth middlewares are named structs, not closures (#1102), so `Nitro.describe` can say that a
+# route requires authentication, and of which kind. `<: Function` for the reason the guards are
+# (src/middleware/guards.jl), and masked for the same one: a validator closes over a signing key.
+struct CookieAuthLayer{V<:Function,K<:Union{Nothing,CookieKey},U} <: Function
+    validate_token::V
+    cookie_name::String
+    sealed::K
+    unauthorized::U
+    takes_request::Bool
+end
+
+function (layer::CookieAuthLayer)(handle::Function)
+    return function(req::Request)
+        # Try to extract the authentication cookie. A `CookieError` (one that does not
+        # decrypt or verify) is no usable credential, the same as no cookie at all.
+        sealed = layer.sealed
+        token = try
+            get_cookie(req, layer.cookie_name, nothing; encrypted=sealed !== nothing, secret_key=sealed)
+        catch e
+            # No-argument `rethrow()`: it preserves the original backtrace, which
+            # `handlerequest` logs. `rethrow(e)` would reset it to this line (#254).
+            e isa CookieError || rethrow()
+            nothing
         end
+        if isnothing(token) || isempty(token)
+            return _deny(layer.unauthorized, req, :missing_credentials)
+        end
+
+        # Validate or Reject incoming request. A throwing validator (e.g.
+        # `jwt_validator` on an expired token) is a 401, never a 500 — except for the
+        # three `is_unrecoverable` names, which propagate. Both halves of that contract,
+        # and why the carve-out is a deny-list, are at the top of this file (#254).
+        user_info = try
+            _validate_token(layer.validate_token, req, token, layer.takes_request)
+        catch e
+            is_unrecoverable(e) && rethrow()
+            nothing
+        end
+        return _handle_validated(handle, req, user_info, layer.unauthorized)
     end
 end
 
@@ -228,36 +241,52 @@ and a validator returning a plain user object clears that slot — the two slots
 describe the same principal, so a second auth layer cannot authorize against the first's.
 
 # Returns
-A plain middleware closure, `handle -> req -> resp`. Unlike `RateLimiter`, `AccessLog` and
+A plain middleware function, `handle -> req -> resp`. Unlike `RateLimiter`, `AccessLog` and
 `SessionMiddleware`, this one owns no background resource, so there is nothing to hook and it is
 not a `LifecycleMiddleware` — pass it to `serve(middleware = [...])` or `path(...)` as-is.
 """
 function BearerAuth(validate_token::Function; header::String = "Authorization", scheme::String = "Bearer", cookie_name::Nullable{String} = nothing,
                     unauthorized = _bearer_unauthorized)
     _check_denial_factory(unauthorized, :unauthorized)
-    takes_request = _takes_request(validate_token)
-    return function (handle::Function)
-        return function(req::Request)
+    return BearerLayer(validate_token, header, scheme, cookie_name, unauthorized, _takes_request(validate_token))
+end
 
-            token = _extract_token(req, header, scheme, cookie_name)
-            if token === nothing
-                return _deny(unauthorized, req, :missing_credentials)
-            end
+struct BearerLayer{V<:Function,U} <: Function
+    validate_token::V
+    header::String
+    scheme::String
+    cookie_name::Nullable{String}
+    unauthorized::U
+    takes_request::Bool
+end
 
-            # Validate or Reject incoming request. A throwing validator (e.g.
-            # `jwt_validator` on an expired token) is a 401, never a 500 — except for the
-            # three `is_unrecoverable` names, which propagate. Both halves of that contract,
-            # and why the carve-out is a deny-list, are at the top of this file (#254).
-            user_info = try
-                _validate_token(validate_token, req, token, takes_request)
-            catch e
-                is_unrecoverable(e) && rethrow()
-                nothing
-            end
-            return _handle_validated(handle, req, user_info, unauthorized)
+function (layer::BearerLayer)(handle::Function)
+    return function(req::Request)
+
+        token = _extract_token(req, layer.header, layer.scheme, layer.cookie_name)
+        if token === nothing
+            return _deny(layer.unauthorized, req, :missing_credentials)
         end
+
+        # Validate or Reject incoming request. A throwing validator (e.g.
+        # `jwt_validator` on an expired token) is a 401, never a 500 — except for the
+        # three `is_unrecoverable` names, which propagate. Both halves of that contract,
+        # and why the carve-out is a deny-list, are at the top of this file (#254).
+        user_info = try
+            _validate_token(layer.validate_token, req, token, layer.takes_request)
+        catch e
+            is_unrecoverable(e) && rethrow()
+            nothing
+        end
+        return _handle_validated(handle, req, user_info, layer.unauthorized)
     end
 end
+
+# SECURITY: the default `show` of a struct prints its fields; the validator's captures include the
+# signing key's holder and the app's own user lookup.
+Base.show(io::IO, ::BearerLayer) = print(io, "BearerAuth(…)")
+Base.show(io::IO, ::CookieAuthLayer) = print(io, "CookieAuthMiddleware(…)")
+Base.show(io::IO, ::MIME"text/plain", l::Union{BearerLayer, CookieAuthLayer}) = show(io, l)
 
 function _extract_token(req::Request, header::String, scheme::String, cookie_name::Nullable{String})
     auth_header = Messages.header(req, header, missing)
