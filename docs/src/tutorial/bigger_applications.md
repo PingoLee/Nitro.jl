@@ -296,6 +296,7 @@ generates the app and compares the file with this page, so the two cannot drift 
 module MyApp
 
 using Nitro, PormG, SQLite
+using PrecompileTools: @compile_workload
 
 const app = App(mod = @__MODULE__)
 
@@ -323,13 +324,42 @@ function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)
     PormG.Configuration.load_many(["db"]; root, env)
     # Once the models are included above, bind them to that connection:
     #   PormG.Models.set_models(models, joinpath(root, "db"))
-    workers = worker_startup(app; queues = ["reports"], store = pormg_nitro_worker(db_key = "db"))
     urlpatterns(app, "", Routes.urlpatterns())
-    # Global middleware is a Tuple, not a Vector: a Tuple keeps the request pipeline's
-    # type known before the first request.
-    serve(app; port = parse(Int, get(ENV, "PORT", "8000")),
-          middleware = (pormg_nitro_pools(keys = ["db"]), workers),
+    serve(app; server_options(app, pormg_nitro_worker(db_key = "db"))...,
+          port = parse(Int, get(ENV, "PORT", "8000")),
           secret_key = SecretString(ENV["API_SECRET_KEY"]), kwargs...)
+end
+
+# What `serve` gets besides the port and the secret, for `main` and for the workload below. Add
+# global middleware here: a server's code is compiled for its exact middleware, so a stack only
+# `main` had would be compiled during the first request. A Tuple, not a Vector: a Tuple keeps
+# that type known before the first request.
+server_options(app, store) = (;
+    middleware = (
+        pormg_nitro_pools(keys = ["db"]),
+        worker_startup(app; queues = ["reports"], store),
+    ),
+)
+
+# Compiles the server and the routes while the package precompiles, so the first request does
+# not. It runs on an App of its own: nothing here may serve, connect, start a task or read a
+# secret, since what a module body does at precompile time is gone at run time.
+# `"db"` is registered offline, a key PormG never connects; the queries your handlers run are
+# not compiled here. PormG registers no key while a JuliaC executable is built, hence the `if`.
+if Base.JLOptions().incremental != 0
+    @compile_workload begin
+        PormG.Configuration.register_offline("db")
+        try
+            workload_app = App(mod = @__MODULE__)
+            urlpatterns(workload_app, "", Routes.urlpatterns())
+            Nitro.precompile_routes(workload_app)      # every route, none called
+            options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())
+            Nitro.precompile_server(workload_app; options...)      # binds no port
+            internalrequest(workload_app, Nitro.precompile_request("GET", "/health"))
+        finally
+            PormG.Configuration.unregister_connection("db")
+        end
+    end
 end
 
 end # module
@@ -358,7 +388,10 @@ Line by line:
   first query connects. The connection key stays `"db"`.
 - `set_models(models, joinpath(root, "db"))` binds the models you included to that connection,
   once there are any. Until then the line stays commented out.
-- `worker_startup(app; …, store = pormg_nitro_worker(db_key = "db"))`: background tasks are
+- `server_options(app, store)` is what `serve` gets besides the port and the secret. `main` calls it
+  with the app it serves and the database's worker store, and the workload at the end of the file
+  calls it with an app and a store of its own. See [Warming the first request](@ref).
+- `worker_startup(app; …, store)` with `pormg_nitro_worker(db_key = "db")`: background tasks are
   stored in the database, on the same connection. See [Workers](workers.md).
 - `urlpatterns(app, "", Routes.urlpatterns())` registers the routes. The prefix comes first, and
   `""` is the root.
@@ -368,8 +401,8 @@ Line by line:
 - `pormg_nitro_pools(keys = ["db"])` closes the database pools when the server stops. See
   *Closing the database pools on `terminate`* below.
 
-Global middleware goes in `serve`'s `middleware` tuple, after `pormg_nitro_pools` and next to
-`workers`, and runs before every route, whichever handler it targets. `serve` also accepts a
+Global middleware goes in the `middleware` tuple of `server_options`, after `pormg_nitro_pools` and
+next to `worker_startup`, and runs before every route, whichever handler it targets. `serve` also accepts a
 `Vector`, but converts it at run time, so the type of the request pipeline is not known before
 the first request; a `Tuple` keeps it known. In a JuliaC executable that decides whether the
 server's listener is compiled into the image or on the first request, provided every layer has a
@@ -379,10 +412,14 @@ first request to most routes that do not touch the database took about 1.7 s wit
 and under 7 ms with the `Tuple` (`health`: 1,660 ms against 0.8 ms):
 
 ```julia
-serve(app; port = parse(Int, get(ENV, "PORT", "8000")),
-      middleware = (pormg_nitro_pools(keys = ["db"]), workers,
-                    SessionMiddleware(store = MemoryStore()), RateLimiter()),
-      secret_key = SecretString(ENV["API_SECRET_KEY"]))
+server_options(app, store) = (;
+    middleware = (
+        pormg_nitro_pools(keys = ["db"]),
+        worker_startup(app; queues = ["reports"], store),
+        SessionMiddleware(store = MemoryStore()),
+        RateLimiter(),
+    ),
+)
 ```
 
 ### Closing the database pools on `terminate`
@@ -456,44 +493,36 @@ end
 ## Warming the first request
 
 A Julia process compiles each code path the first time it runs, so without a precompile workload
-the first requests to a new server pay for it. When the application is a package, as `newapp`
-writes it, its module can carry a `PrecompileTools` workload that compiles those paths while the
-package precompiles, using three public helpers:
+the first requests to a new server pay for it. The `@compile_workload` block at the end of
+`src/MyApp.jl` compiles those paths while the package precompiles, with three public helpers:
 
-```julia
-# src/MyApp.jl
-using PrecompileTools: @compile_workload
+- `Nitro.precompile_routes` compiles every route's handler and middleware, and calls none of them.
+- `Nitro.precompile_server` compiles the server for the options `main` serves with. It binds no port.
+- `internalrequest` runs one request, `GET /health`, through the app.
 
-# One set of `serve` keywords, for `main()` and for the workload: a different middleware tuple is a
-# different server type, and the first request would compile it again.
-server_options() = (; middleware = (ExtractIP(),), access_log = false)
+First `GET /health` of a fresh process, for the app `newapp` writes (medians of three, Julia 1.13.5):
 
-@compile_workload begin
-    wapp = App(mod = @__MODULE__)            # a workload-only App: nothing here serves
-    urlpatterns(wapp, "", Routes.urlpatterns())
-    Nitro.precompile_routes(wapp)                      # every handler and route chain, none called
-    Nitro.precompile_server(wapp; server_options()...) # the connection loop for that stack
-    Nitro.internalrequest(wapp, Nitro.precompile_request("GET", "/health"))
-end
-```
-
-`main()` then passes `server_options()...` to `serve`. Measured on a four-route app (a plain route,
-a path parameter, a `Json{T}` body and a route behind `BearerAuth` and a role guard; Julia 1.13,
-first request in a fresh process, medians of three):
-
-| Workload | first `/health` | first of each other route |
+| Workload | `pormg = false` | with PormG, on SQLite |
 |---|--:|--:|
-| none | 1.07 s | 67-257 ms |
-| only `internalrequest` of each route | 0.81 s | under 3 ms |
-| the three helpers above | 49 ms | under 4 ms |
+| none | 414 ms | 428 ms |
+| the routes only, no `precompile_server` | not measured | 203 ms |
+| the generated one | 1.2 ms | 1.5 ms |
 
-A workload that only sends requests through `internalrequest` warms the handlers but not the
-server's connection loop, which is a different type for every middleware stack: that is the 0.8 s
-left on the first request. `precompile_server` compiles it without binding a socket.
-`precompile_routes` compiles a route's handler without calling it, so it also reaches routes that
-need a database or a worker runtime, neither of which a workload should start. The recipe and its
-rules (what the workload must not do, and why the keywords must match) are in
-[Warming your own server shape](@ref) and [Warming your own routes](@ref).
+What to keep in mind as the app grows:
+
+- **Add global middleware in `server_options`**, never in `main` alone. A server's code is compiled
+  for its exact middleware, so a stack the workload did not see is compiled during the first request.
+- **Whatever `server_options` builds is built while the package precompiles.** A middleware that opens
+  a connection or reads a secret when it is constructed does not belong there as it is: do that work
+  in its `on_startup` hook.
+- **The queries your handlers run are not warmed.** `precompile_routes` compiles a handler that reads
+  the database without calling it, but the code PormG builds for a query is compiled the first time
+  the query runs.
+- **Other `serve` options go in `server_options` too**, such as `access_log = false` or
+  `security_headers`: some of them change what is compiled.
+- **Add a request of your own** to warm a route that needs neither the database nor a worker, such as
+  one with a `Json{T}` body: [Warming your own routes](@ref) shows how. [Warming your own server
+  shape](@ref) has the rules in full.
 
 ## Middleware layers
 

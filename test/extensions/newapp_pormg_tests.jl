@@ -37,6 +37,7 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
 
 @testset "the boot loads and binds in main(), never in the module body" begin
     body, main = split(src, "\"\"\"\n    main"; limit = 2)
+    main, workload = split(main, "# Compiles the server and the routes"; limit = 2)
     @test occursin("using Nitro, PormG, SQLite", body)
     # PormG refuses `@import_models` against a folder no `load` has loaded, outside a REPL
     # (PormG #1226), and a precompile is never one: the models are included, and bound in main.
@@ -54,10 +55,20 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     # The default in the signature (written twice: docstring and definition) and the docstring's
     # note on JuliaC. Nothing in the body: `load_many` and `set_models` take `root`.
     @test count("pkgdir", main) == 3
-    @test occursin("store = pormg_nitro_worker(db_key = \"db\")", main)
+    @test occursin("server_options(app, pormg_nitro_worker(db_key = \"db\"))...", main)
     # The pools close on `terminate` (#810), and the layer is first: teardown is LIFO, so they
     # close after the worker runtime's hooks.
-    @test occursin("middleware = (pormg_nitro_pools(keys = [\"db\"]), workers),", main)
+    @test occursin("    middleware = (\n        pormg_nitro_pools(keys = [\"db\"]),\n" *
+                   "        worker_startup(app; queues = [\"reports\"], store),\n    ),", main)
+    # The workload (#1099) registers the key offline, so nothing connects and connection.yml is not
+    # read; it does not run while an executable is built, where PormG refuses the registration.
+    @test occursin("if Base.JLOptions().incremental != 0\n    @compile_workload begin", workload)
+    @test occursin("PormG.Configuration.register_offline(\"db\")", workload)
+    @test occursin("PormG.Configuration.unregister_connection(\"db\")", workload)
+    @test occursin("server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
+    for call in ("load_many", "pormg_nitro_worker", "ENV", "serve(")
+        @test !occursin(call, workload)
+    end
 end
 
 entry = read(joinpath(root, "main.jl"), String)
@@ -78,7 +89,7 @@ end
     nitro_project = TOML.parsefile(joinpath(pkgdir(Nitro), "Project.toml"))
     pormg_project = TOML.parsefile(joinpath(pkgdir(PormG), "Project.toml"))
     # No HTTP.jl: not a dependency of Nitro's runtime since #1049 step 6, nor of the generated app.
-    @test sort!(collect(keys(project["deps"]))) == ["Nitro", "PormG", "SQLite"]
+    @test sort!(collect(keys(project["deps"]))) == ["Nitro", "PormG", "PrecompileTools", "SQLite"]
     @test project["deps"]["PormG"] == nitro_project["weakdeps"]["PormG"]
     # Nitro's own pins, both of them, so the generated app and Nitro cannot drift apart.
     @test project["sources"]["PormG"] == nitro_project["sources"]["PormG"]
@@ -316,8 +327,18 @@ mv(joinpath(root, "db", "connection.yml"), joinpath(root, "db", "connection.yml.
     close(server)
     ENV["PORT"] = string(port)
     ENV["API_SECRET_KEY"] = "x"^32    # a placeholder: the boot requires 32 bytes
+    # The servers whose connection loop is compiled before anything is served. As in
+    # `test/newapp_tests.jl`, one must be the server `main` starts, although the workload's key was
+    # registered offline and its store was in memory (#1099).
+    precompiled_servers = Any[mi.specTypes.parameters[2] for m in methods(Nitro.Core._h1_conn_loop)
+                              for mi in Base.specializations(m)
+                              if mi isa Core.MethodInstance && isdefined(mi, :cache)]
     ShopApp.main(; root = $(repr(alt)), host = "127.0.0.1", async = true, show_banner = false,
                  access_log = nothing)
+    P = typeof(Nitro.Core._pipeline_for(App(mod = ShopApp);
+        ShopApp.server_options(App(mod = ShopApp), pormg_nitro_worker(db_key = "db"))...))
+    Nitro.Core.H1Server{P} in precompiled_servers ||
+        error("the precompile workload did not compile the connection loop `main` serves with")
     # The pool's open handles, the way `close_pool!` leaves them: every slot emptied (#810).
     pool = ShopApp.PormG.Configuration.get_settings("db").connections
     open_handles() = Base.lock(() -> count(!isnothing, pool.connections), pool.lock)

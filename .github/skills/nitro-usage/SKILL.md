@@ -641,7 +641,9 @@ drain. A key that is not loaded is an error when it is built, so build it after 
 one, a small app's first requests took about 1.5 s; with the three public helpers, about 50 ms on
 the first and under 4 ms on the rest. Build `serve`'s keywords in one function and hand the same
 ones to the workload, since a different middleware tuple is a different server type and the
-first request compiles it again:
+first request compiles it again. `Nitro.newapp` writes this (#1099): add global middleware to its
+`server_options`, never to `main` alone. With PormG it registers the key with
+`PormG.Configuration.register_offline("db")` for the workload, which connects nothing. By hand:
 
 ```julia
 using PrecompileTools: @compile_workload
