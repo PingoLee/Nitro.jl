@@ -46,7 +46,10 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     @test occursin("#   include(\"../db/models.jl\")", body)
     # The environment is named, because PormG refuses a `load` with none outside a REPL (#790):
     # a set `PORMG_ENV` first, as PormG 0.8 read it, then Nitro's.
-    @test occursin("env = something(sync_pormg_env!(), current_env())", main)
+    # The config gets the same one, so `config.env` names the block the database was read from, and it
+    # is read before anything connects.
+    @test occursin("    env = something(sync_pormg_env!(), current_env())\n    config = load_config(env)", main)
+    @test findfirst("load_config(env)", main)[1] < findfirst("load_many", main)[1]
     # `db/` is found from `root` (#798), which defaults to `pkgdir` only when nothing passes one:
     # a JuliaC executable's `pkgdir` is the temporary copy it was built from.
     @test occursin("function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)", main)

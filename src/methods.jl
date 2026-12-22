@@ -184,7 +184,8 @@ is explicit introspection, not accidental disclosure.)
   *compute* at once, not how many are open, because a request waiting on a slow body yields its
   thread. So this is the only setting that bounds the request-body memory held at once — at
   most `max_concurrent_requests × max_body_bytes`, which no GC target can reclaim because it is
-  live. A request holds its slot while its body is read, its handler runs, and its response is
+  live. Count with the largest cap a route sets, when one is higher (`path(…; max_body_bytes = n)`);
+  a route with `0` has no bound. A request holds its slot while its body is read, its handler runs, and its response is
   written to the socket — including a streamed `Res.file`, which is sent in chunks but holds its
   slot until the last one is written. A response with no length (`Res.sse`) gives the slot back
   once it starts streaming, as does a `Res.stream` response. A WebSocket holds its slot for its

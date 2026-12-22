@@ -2344,10 +2344,15 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
             "#   include(\"../db/models.jl\")",
             "#   const appM = models",
         ],
-        boot = [
-            "# PormG reads `root`/db/connection.yml in the environment `PORMG_ENV` names,",
-            "# else `NITRO_ENV` (or `GENIE_ENV`), else \"dev\"",
+        # One `env` for the config and the database: `load_config()`'s own default does not read
+        # `PORMG_ENV`, so the two would differ where only that one is set.
+        config = [
+            "# The environment `PORMG_ENV` names, else `NITRO_ENV` (or `GENIE_ENV`), else \"dev\": the",
+            "# config's, and the block PormG reads in `root`/db/connection.yml",
             "env = something(sync_pormg_env!(), current_env())",
+            "config = load_config(env)    # here, not in the module body, which runs only at precompile time",
+        ],
+        boot = [
             "PormG.Configuration.load_many([\"db\"]; root, env)",
             "# Once the models are included above, bind them to that connection:",
             "#   PormG.Models.set_models(models, joinpath(root, \"db\"))",
