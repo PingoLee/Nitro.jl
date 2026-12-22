@@ -8748,3 +8748,94 @@ end
 end
 
 end
+
+
+@testitem "Workers -- runtime_status: the runtime's load, without the store (#1100)" tags=[:core, :workers] setup=[NitroCommon] begin
+using Test
+using Nitro, Nitro.Workers
+using Nitro.Errors: WorkerUnavailableError
+
+# No store operation has a method for it, so any read of the store would throw.
+struct NoStore <: AbstractWorkerStore end
+
+wait_for(f; timeout = 10.0) = timedwait(f, timeout; pollint = 0.01)
+
+@testset "queues, limits and the scheduler, over a store that answers nothing" begin
+    app = App()
+    rt = WorkerRuntime(NoStore(); max_concurrent_runs = 7, queues = ["b" => 3, "a"])
+    Nitro.Workers.install!(app, rt)
+    # Placed by hand: `declare_queues!` checks that the store can hand claims out, and this one cannot.
+    rt.external_queues["far"] = External(on_lease_expiry = :fail)
+    s = runtime_status(app, System())
+    @test s isa RuntimeStatus && Base.isexported(Nitro.Workers, :RuntimeStatus)
+    @test s.queues == [(name = "a", concurrency = 1), (name = "b", concurrency = 3)]
+    @test s.external_queues == ["far"]
+    @test (s.max_concurrent_runs, s.counted_runs, s.active_runs, s.abandoned_runs) == (7, 0, 0, 0)
+    @test !s.cleanup_scheduler_running
+    @test runtime_status(System(); runtime = rt).queues == s.queues
+    @test all(T -> isconcretetype(T) || T === Union{Nothing, Int}, fieldtypes(RuntimeStatus))
+    @test Base.infer_return_type(runtime_status, (System,)) === RuntimeStatus
+end
+
+@testset "System() only, and a 503 without a runtime" begin
+    app = App()
+    @test_throws WorkerUnavailableError runtime_status(app, System())
+    @test_throws MethodError runtime_status(app, Owner("u"))
+end
+
+@testset "a run is in progress, then abandoned, never both -- $kind" for kind in (:async, :queued)
+    rt = WorkerRuntime(InMemoryWorkerStore(); max_concurrent_runs = 5, queues = ["q"])
+    gate = Channel{Nothing}(2)
+    options = TaskOptions(timeout = 1)
+    status() = runtime_status(System(); runtime = rt)
+    try
+        id = kind === :async ?
+            submit_task("SENTINEL-key", () -> take!(gate), Owner("SENTINEL-user"); runtime = rt, options) :
+            submit_queued_task("q", "SENTINEL-key", () -> take!(gate), Owner("SENTINEL-user"); runtime = rt, options)
+        @test wait_for(() -> status().active_runs == 1) == :ok
+        @test status().abandoned_runs == 0
+        # Only `submit_task` runs are counted by the limit while they are in progress.
+        @test status().counted_runs == (kind === :async ? 1 : 0)
+        @test wait_for(() -> get_task_status(id, System(); runtime = rt)[:status] == "FAILED") == :ok
+        @test wait_for(() -> status().active_runs == 0) == :ok
+        s = status()
+        @test s.abandoned_runs == 1 && s.counted_runs == 1
+        @test !occursin("SENTINEL", repr(s)) && !occursin("SENTINEL", Nitro.text(Res.json(s)))
+        # Only a queued run's callback counts towards holding the queues, as before.
+        @test rt.abandoned_runs[] == (kind === :async ? 0 : 1)
+        put!(gate, nothing)
+        @test wait_for(() -> status().abandoned_runs == 0 && status().counted_runs == 0) == :ok
+    finally
+        isready(gate) || put!(gate, nothing)
+        reset_runtime!(rt)
+    end
+end
+
+@testset "a waiting item is not in progress; an undeclared queue is listed" begin
+    rt = WorkerRuntime(InMemoryWorkerStore(); allow_undeclared_queues = true)
+    gate = Channel{Nothing}(2)
+    try
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            for i in 1:2
+                submit_queued_task("minted", "t$i", () -> take!(gate), Owner("u"); runtime = rt)
+            end
+        end
+        @test wait_for(() -> runtime_status(System(); runtime = rt).active_runs == 1) == :ok
+        @test runtime_status(System(); runtime = rt).queues == [(name = "minted", concurrency = 1)]
+        @test length(rt.reservations) == 2
+    finally
+        foreach(_ -> put!(gate, nothing), 1:2)
+        reset_runtime!(rt)
+    end
+end
+
+@testset "the cleanup scheduler" begin
+    rt = WorkerRuntime(InMemoryWorkerStore())
+    start_cleanup_scheduler(; runtime = rt)
+    @test runtime_status(System(); runtime = rt).cleanup_scheduler_running
+    stop_cleanup_scheduler!(rt)
+    @test !runtime_status(System(); runtime = rt).cleanup_scheduler_running
+    reset_runtime!(rt)
+end
+
+end

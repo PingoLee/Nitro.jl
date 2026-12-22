@@ -759,6 +759,35 @@ mine_pending = get_all_tasks(app, Owner("user-1"), PENDING)
     which answers the same question with authorization applied. Note `:status` is a
     `String`, not the `TaskStatus` enum.
 
+### `runtime_status`
+
+How loaded this process's worker runtime is: its queues and their concurrency, the external queues,
+the run limit and how much of it is taken, the runs in progress, the abandoned ones, and whether the
+cleanup scheduler runs. It takes `System()` only, and it **never reads the store**, so a health check
+stays cheap and still answers while the database is down:
+
+```julia
+using Nitro.Workers
+
+function health(req::Request)
+    w = runtime_status(app, System())
+    # An abandoned run is a callback still running past its deadline. Each one holds a thread, and
+    # enough of them stop the queues.
+    limit = w.max_concurrent_runs
+    stuck = limit !== nothing && w.abandoned_runs >= limit
+    return Res.json(Dict("status" => stuck ? "degraded" : "ok",
+                         "active_runs" => w.active_runs,
+                         "abandoned_runs" => w.abandoned_runs);
+                    status = stuck ? 503 : 200)
+end
+
+urlpatterns(app, "", path("/health", health))
+```
+
+The numbers hold no task id or owner, but they do say how busy the server is, so keep them out of a
+public health check if that matters to you. An app with no worker runtime installed answers `503`.
+The backlog is not in it: that is in the store, and [`get_queue_status`](@ref) reads it.
+
 ## Cancellation And Retries
 
 Tasks can be cancelled by id — again, the id the submit call returned:

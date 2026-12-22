@@ -80,7 +80,7 @@ data and the tenant, so two runtimes over one store correctly share one security
 | `active_tasks` / `active_task_infos` / `active_lock` | Process-local run handles. Keyed by task id, but each entry describes one **run**. [`shutdown!`](@ref) drains against these and keeps whatever outlives the wait (#176) |
 | `max_concurrent_runs` / `max_runs_per_owner` / `allow_undeclared_queues` | The limits above, fixed at construction |
 | `declared_queues` / `initial_queues` / `warned_queues` | The queue names a submit may use and each one's concurrency (under `queue_lock`), the constructor's declarations, which `reset_runtime!` restores, and the undeclared names already logged (bounded) |
-| `reservations` / `owner_runs` / `async_runs` / `abandoned_runs` / `reservation_lock` | One entry per live run, keyed by `run_id` and tagged `:async`, `:queued` or `:abandoned`, and the counts the limits read. `reservation_lock` is a leaf: nothing else is locked, and no store or app code runs, while it is held |
+| `reservations` / `owner_runs` / `async_runs` / `abandoned_runs` / `reservation_lock` | One entry per live run, keyed by `run_id` and tagged `:async`, `:async_abandoned`, `:queued` or `:abandoned`, and the counts the limits read. `reservation_lock` is a leaf: nothing else is locked, and no store or app code runs, while it is held |
 | `abandoned_released` | A `Threads.Condition` on `reservation_lock` that a queue processor holding an item parks on while abandoned callbacks fill the cap, notified by whatever can end that hold (#568) |
 
 `active_task_infos` is the live-`TaskInfo` cache, and it lives here for **both** backends. It was
@@ -116,7 +116,8 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
 
     # run_id => (owner, kind). `kind` is `:async` (a `submit_task` run), `:queued` (a queued
     # item, queued or executing), or `:abandoned` (a queued callback its deadline gave up on,
-    # still holding a thread).
+    # still holding a thread). `:async_abandoned` is the same for a `submit_task` run: it changes no
+    # count, since that run is in `async_runs` already, and only `runtime_status` reads it (#1100).
     reservations::Dict{UUID, Tuple{String, Symbol}}
     owner_runs::Dict{String, Int}
     async_runs::Base.RefValue{Int}       # :async + :abandoned -- what `max_concurrent_runs` admits against
@@ -424,6 +425,19 @@ function _count_abandoned!(runtime::WorkerRuntime, run_id::UUID)
         runtime.reservations[run_id] = (entry[1], :abandoned)
         runtime.async_runs[] += 1
         runtime.abandoned_runs[] += 1
+        return nothing
+    end
+    return nothing
+end
+
+# The same moment for a `submit_task` run (#1100): it holds its `async_runs` slot until the callback
+# returns whatever the tag, so only the tag changes. It must not become `:abandoned`: that count is
+# what holds the queues, and async load never does (`_abandoned_saturated`).
+function _mark_async_abandoned!(runtime::WorkerRuntime, run_id::UUID)
+    lock(runtime.reservation_lock) do
+        entry = Base.get(runtime.reservations, run_id, nothing)
+        (entry === nothing || entry[2] !== :async) && return nothing
+        runtime.reservations[run_id] = (entry[1], :async_abandoned)
         return nothing
     end
     return nothing
