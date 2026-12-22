@@ -212,6 +212,32 @@ same 401 as any other invalid credential. This matches RFC 6750: `invalid_token`
     end
     ```
 
+### The challenge on a `401`
+
+`BearerAuth`'s own `401` tells the client how to authenticate, in `WWW-Authenticate`
+([RFC 9110 §11.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.6.1),
+[RFC 6750 §3](https://www.rfc-editor.org/rfc/rfc6750#section-3)):
+
+| Refusal | Header |
+|---|---|
+| no credential | `WWW-Authenticate: Bearer` |
+| a credential the validator refused | `WWW-Authenticate: Bearer error="invalid_token"` |
+
+- With `scheme = "Token"` it is `Token` in both rows: `error` is defined for `Bearer` only.
+- With a `header` other than `Authorization` there is none, because a challenge asks the client for
+  `Authorization`. A `scheme` that is not a valid token sends none either.
+- A `401` your `App(error_response = …)` builds carries it too. If your renderer sets a
+  `WWW-Authenticate` of its own, yours stays.
+- A `401` from your own `unauthorized` factory is yours: Nitro adds nothing to it.
+
+**`CookieAuthMiddleware` and `Claims{T}` send none.** A challenge names a scheme the client can
+answer in `Authorization`, and there is no registered scheme for "send the cookie". `Claims{T}` only
+reads the token another layer verified, so it does not know which scheme that layer takes: put
+`BearerAuth` on the route and its `401` comes first, with the challenge.
+
+A script on another origin cannot read the header unless the response lists it in
+`Access-Control-Expose-Headers`. The `401` status needs no such permission.
+
 ### Your own error contract
 
 A JSON API usually has a published error shape, and its clients may only know `401`. Every
@@ -285,8 +311,9 @@ path("/import", import_batch; middleware = [
 ```
 
 Every failure on that route — no token, a forged one, an expired one, a valid token signed by
-the wrong key — is the same `401 {"error":"Unauthorized"}`. Or tell a standards-following client
-apart the way RFC 6750 §3.1 does, with an `error` attribute only when a token was actually sent:
+the wrong key — is the same `401 {"error":"Unauthorized"}`. A factory's response is sent as it is, so
+one that should carry [the challenge](#The-challenge-on-a-401) writes it, with an `error` attribute
+only when a token was actually sent (RFC 6750 §3.1):
 
 ```julia
 const BEARER_CHALLENGE = (req, reason) -> Res.json(Dict("error" => "Unauthorized"); status = 401,
