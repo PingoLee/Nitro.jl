@@ -76,7 +76,7 @@ reports it:
 | `:custom` | an extractor of your own | what it reads, which Nitro does not know |
 
 A `Path`, `Query` or `Header` of a dictionary takes any name, so it is one entry with the dictionary's
-type. [`Nitro.describe_fields`](@ref Nitro.Core.Describe.describe_fields) gives the fields of a body's `type`.
+type, neither required nor with a default. A plain parameter typed as a dictionary is always one of the two. [`Nitro.describe_fields`](@ref Nitro.Core.Describe.describe_fields) gives the fields of a body's `type`.
 
 Public, not exported.
 """
@@ -328,7 +328,8 @@ A field can be left out when the struct declares a default for it or its type ad
 - **A `@kwdef` default does not apply everywhere in a JSON body.** It does in the body's own struct and in a `@kwdef`
   struct that is directly a field of one. Inside a `Vector`, a `Dict`, a `Union` or a plain struct the JSON parser builds
   the struct, and a field with no value is refused. Pass `nested = true` for a struct reached that way: always
-  through a container or a `Union`, and otherwise when the field's own `nested` says so.
+  through a container or a `Union`, and otherwise when the field's own `nested` says so. A `:json_fragment` is walked
+  by Nitro, not by the parser: there, only a struct inside a `Vector` is nested.
 
 A type with its own `StructUtils` construction (`make`, `lift`) binds as that code decides, and Nitro cannot see it
 here. Public, not exported.

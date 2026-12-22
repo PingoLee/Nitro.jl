@@ -233,6 +233,7 @@ end
         ("c", :header, Union{Int, Missing}, false, false), ("ui-theme", :cookie, String, false, false)]
     @test rows((req, p::Path{@NamedTuple{id::Int}}) -> "x", "/x/<int:id>") == [("id", :path, Int, true, false)]
     @test rows((req, q::Query{Dict{String, Int}}) -> "x") == [("q", :query, Dict{String, Int}, false, false)]
+    @test rows((req, q::Dict{String, Int}) -> "x") == [("q", :query, Dict{String, Int}, true, false)]
     for (h, source, T, required) in (
             ((req, b::Json{Kw}) -> "x", :json, Kw, true), ((req, b::Json{Vector{Int}}) -> "x", :json, Vector{Int}, true),
             ((req, b::JsonFragment{Kw}) -> "x", :json_fragment, Kw, true), ((req, b::Form{Kw}) -> "x", :form, Kw, true),
@@ -311,5 +312,11 @@ end
     @test bind(Outer, """{"kw": {"a": 1}}""") == 200
     @test bind(Outer, """{"kw": {"a": 1}, "list": [{"a": 1}]}""") == 400
     @test bind(PlainOuter, """{"kw": {"a": 1}}""") == 400
+    # A fragment is walked by Nitro: a dictionary, a union and a plain struct keep the defaults, a list does not.
+    fragment(T, value) = post_status(JsonFragment{T}, Request("POST", "/x", ["Content-Type" => "application/json"], """{"x": $value}"""))
+    @test fragment(Dict{String, Kw}, """{"k": {"a": 1}}""") == 200
+    @test fragment(@NamedTuple{kw::Union{Kw, Nothing}}, """{"kw": {"a": 1}}""") == 200
+    @test fragment(PlainOuter, """{"kw": {"a": 1}}""") == 200
+    @test fragment(@NamedTuple{list::Vector{Kw}}, """{"list": [{"a": 1}]}""") == 400
 end
 end
