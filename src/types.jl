@@ -1910,6 +1910,35 @@ end
 Base.:(==)(a::NamedRoute, b::NamedRoute) = a.path == b.path && a.type_hints == b.type_hints
 Base.hash(r::NamedRoute, h::UInt) = hash(r.type_hints, hash(r.path, hash(:NamedRoute, h)))
 
+"""
+    RouteRecord
+
+One route the app's router holds, kept for `Nitro.describe` (#1102): the declared `method`, the full
+registered `pattern`, its `shape` (what makes two patterns one leaf of the route tree), its place in
+the registration `order`, and the `definition` it was registered from. Internal.
+"""
+struct RouteRecord
+    method::String
+    pattern::String
+    shape::String
+    order::Int
+    definition::RouteDefinition
+end
+
+"""
+    RouteTable
+
+What `Nitro.describe` reads (#1102): route shape -> the routes declared there, and how many were
+registered so far, both under `lock`. One object, so that `Service` grows by one field: an
+`internalrequest` copies its `App`. Internal.
+"""
+mutable struct RouteTable
+    const lock::ReentrantLock
+    const records::Dict{String, Vector{RouteRecord}}
+    count::Int
+end
+RouteTable() = RouteTable(ReentrantLock(), Dict{String, Vector{RouteRecord}}(), 0)
+
 RouteDefinition(pattern::String, handler::Function, methods::Vector{String}, name, middleware, type_hints) =
     RouteDefinition(; pattern, handler, methods, name, middleware, type_hints)
 

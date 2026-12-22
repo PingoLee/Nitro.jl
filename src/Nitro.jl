@@ -125,6 +125,10 @@ export  # The application handle
         # Version-scoped `upgrading/` change-log emitter (release-train rollout)
         upgrade_guide
 
+# Public, not exported (#1102): generic names, called qualified, `Nitro.describe(app)`.
+using .Core.Describe: describe, describe_guard, RouteInfo, AccessRule
+public describe, describe_guard, RouteInfo, AccessRule
+
 # Nitro's header verbs (#1049 step 5a): public, not exported, as HTTP.jl's functions of the same
 # names are: `header` and `headers` are too generic for every `using Nitro` namespace, where they
 # would collide with an application's own names. Call them qualified, `Nitro.header(req, "Accept")`. `Nitro.extensions(req)`, the application's own per-request values,

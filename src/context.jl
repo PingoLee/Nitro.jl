@@ -1,4 +1,5 @@
 module AppContext
+using ..Types: RouteTable       # what `Nitro.describe` reads (#1102)
 using ..Messages: Response
 import Base: @kwdef, wait, close, isopen
 import Base.Threads: ReentrantLock
@@ -199,6 +200,9 @@ end
     route_chains        :: CopyOnWriteDict{RouteChainRecord} = CopyOnWriteDict{RouteChainRecord}()
     route_chains_lock   :: ReentrantLock            = ReentrantLock()
     named_routes        :: Dict{String, NamedRoute} = Dict{String, NamedRoute}()
+    # The routes declared, for `Nitro.describe` (#1102). Nothing on the request path reads it.
+    # Written by `register_route` (src/routing.jl).
+    route_table         :: RouteTable               = RouteTable()
     external_url        :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     prefix              :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     eager_revise        :: Base.RefValue{Nullable{EagerReviseService}} = Ref{Nullable{EagerReviseService}}(nothing)

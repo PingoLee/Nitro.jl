@@ -33,7 +33,7 @@ import URIs
 using UUIDs: UUID
 
 using ..AppContext: App
-using ..Types: Nullable, RouteDefinition, NamedRoute
+using ..Types: Nullable, RouteDefinition, RouteRecord, NamedRoute
 using ..Util: join_url_path, parseparam, _canonical_route, _check_denial_factory, _claims_function
 using ..Cookies: _validate_cookie_name
 using ..Errors: is_unrecoverable
@@ -403,7 +403,28 @@ function register_route(ctx::App, prefix::String, route_def::RouteDefinition)
         core.register(ctx, method, full_path, route_def.handler; type_hints=route_def.type_hints,
                       options = core.RouteOptions(route_def.cookie_names, route_def.claims_unauthorized,
                                                   route_def.claims_denied))
+        _record_route!(ctx, core, method, full_path, route_def)
     end
+end
+
+# Keep the definition for `Nitro.describe` (#1102), once the router has the route. The table follows
+# the route tree's rule for which leaf a registration replaces (`_insert_route!`): the first one on
+# that shape with the same method, or with `"*"`. A `WEBSOCKET` route is a `GET` leaf there.
+function _record_route!(ctx::App, core::Module, method::String, full_path::String, route_def::RouteDefinition)
+    shape = core._route_shape(full_path)::String
+    leaf_method(m) = get(core.METHOD_ALIASES, m, m)
+    definition = route_def.middleware === nothing ? route_def :
+        RouteDefinition(; route_def.pattern, route_def.handler, route_def.methods, route_def.name,
+                        middleware = copy(route_def.middleware), route_def.type_hints,
+                        route_def.cookie_names, route_def.claims_unauthorized, route_def.claims_denied)
+    table = ctx.service.route_table
+    Base.lock(table.lock) do
+        records = get!(Vector{RouteRecord}, table.records, shape)
+        replaced = findfirst(r -> r.method == "*" || leaf_method(r.method) == leaf_method(method), records)
+        record = RouteRecord(method, full_path, shape, table.count += 1, definition)
+        replaced === nothing ? push!(records, record) : (records[replaced] = record)
+    end
+    return nothing
 end
 
 

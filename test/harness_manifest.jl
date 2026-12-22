@@ -63,6 +63,7 @@ const TEST_FILES = [
     "handler_tests.jl",
 
     # ── Core Tests ────────────────────────────────────────────────────────────
+    "describe_tests.jl",
     "util_tests.jl",
     "environment_tests.jl",
     "upgrade_guide_tests.jl",
