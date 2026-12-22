@@ -82,7 +82,7 @@ sync_pormg_env!
 ## Describing an App's Routes
 
 `Nitro.describe(app)` returns what is registered on an app: each route's method, pattern, name, its
-handler's docstring, and what a caller must satisfy to reach it. Use it to review who can call what,
+handler's docstring, what it binds from the request, and what a caller must satisfy to reach it. Use it to review who can call what,
 or to compare the routes of two versions of an app:
 
 ```julia
@@ -101,6 +101,18 @@ route.doc                     # "Cancel an order that has not shipped."
 string.(route.access)         # ["authentication: bearer token", "claim: role is clerk", "custom: owner of the order"]
 ```
 
+`parameters` has one entry for each value the handler binds: its name, where it comes from, its type and
+whether a request can leave it out. A default is reported as existing, never by its value:
+
+```julia
+string.(route.parameters)     # ["path id::Int64"]
+route.body                    # :unknown, since the handler receives the request and could read it
+```
+
+For a body, [`Nitro.describe_fields`](@ref Nitro.Core.Describe.describe_fields) gives the fields of its struct as the
+binder sees them, after a JSON rename. Name the request `_` in a handler that does not use it, and
+`body` is `:none`.
+
 It reports what the routes declare, not what a request meets: middleware given to
 `serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted. To check that a
 route refuses a caller, send it a request with [`internalrequest`](@ref Nitro.internalrequest).
@@ -108,6 +120,9 @@ route refuses a caller, send it a request with [`internalrequest`](@ref Nitro.in
 ```@docs
 Nitro.Core.Describe.describe
 Nitro.Core.Describe.RouteInfo
+Nitro.Core.Describe.ParameterInfo
+Nitro.Core.Describe.describe_fields
+Nitro.Core.Describe.FieldInfo
 Nitro.Core.Describe.AccessRule
 Nitro.Core.Describe.describe_guard
 ```

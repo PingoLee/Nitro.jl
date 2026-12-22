@@ -29,7 +29,7 @@ rules(r) = [(a.kind, a.text) for a in r.access]
 at(app, method, pattern) = only(filter(r -> r.method == method && r.pattern == pattern, Nitro.describe(app)))
 
 @testset "public, not exported" begin
-    for n in (:describe, :describe_guard, :RouteInfo, :AccessRule)
+    for n in (:describe, :describe_fields, :describe_guard, :RouteInfo, :ParameterInfo, :FieldInfo, :AccessRule)
         @test Base.ispublic(Nitro, n) && !Base.isexported(Nitro, n)
     end
     @test all(isconcretetype(T) || T in (Union{Nothing,String}, Union{Nothing,Int64}) for T in fieldtypes(Nitro.RouteInfo))
@@ -74,7 +74,7 @@ urlpatterns(app, "",
     @test at(app, "GET", "/limited").other_layers == 1
     @test !at(app, "WEBSOCKET", "/ws").head
     @test sprint(show, at(app, "GET", "/api/orders/{id}")) ==
-          "GET+HEAD /api/orders/{id} (order) [authentication: bearer token]"
+          "GET+HEAD /api/orders/{id} (order) <path id::Int64> [authentication: bearer token]"
 end
 
 @testset "a route registered again replaces the earlier one, as in the router" begin
@@ -130,5 +130,186 @@ end
     end
     @test !occursin(SECRET, repr(Nitro.describe(app)))
     @test !occursin(SECRET, sprint(show, MIME"text/plain"(), Nitro.describe(app)))
+end
+end
+
+@testitem "Nitro.describe: what a route binds from the request (#1102)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using Nitro, Nitro.Auth
+using Nitro: Context
+using Dates: Dates
+import JSON
+const SU = JSON.StructUtils
+
+const SECRET = "S3NT1NEL-default"
+struct Plain
+    a::Int
+    b::Union{Int, Nothing}
+    c::Union{Int, Missing}
+end
+@kwdef struct Kw
+    a::Int
+    b::String = SECRET
+    c::Union{Int, Nothing}
+    d::Union{Int, Missing}
+end
+SU.@tags struct Tagged
+    a::Int &(name = "a-1",)
+    b::Int &(json = (name = "b_1",),)
+    c::Union{Int, Nothing} &(ignore = true,)
+end
+SU.@defaults struct Defaulted
+    a::Int
+    b::Int = 5
+end
+@kwdef struct Outer
+    kw::Kw
+    list::Vector{Kw} = Kw[]
+end
+struct PlainOuter
+    kw::Kw
+end
+@kwdef struct Upload
+    title::String = "x"
+    note::Union{String, Nothing} = "y"
+    maybe::Union{Int, Missing}
+    file::FormFile
+end
+struct ApiClaims
+    org::Int
+end
+struct Mine{T} <: Nitro.Core.Extractor{T}
+    payload::T
+end
+
+function info(handler, pattern = "/x"; method = "POST", kw...)
+    a = App()
+    urlpatterns(a, "", path(pattern, handler; method, kw...))
+    return only(Nitro.describe(a))
+end
+row(p) = (p.name, p.source, p.type, p.required, p.has_default)
+rows(args...; kw...) = map(row, info(args...; kw...).parameters)
+fields(T, source; kw...) = [(f.name, f.required, f.has_default) for f in Nitro.describe_fields(T, source; kw...)]
+
+# The status of a route whose one parameter has type `P`. The handler is built by `eval`, since Julia
+# erases a static parameter from a closure's own signature.
+function post_status(P::Type, request)
+    a, handler = App(), Core.eval(@__MODULE__, :((req, x::$P) -> "ok"))
+    Base.invokelatest() do
+        urlpatterns(a, "", path("/x", handler; method = "POST"))
+        internalrequest(a, request).status
+    end
+end
+field_value(f) = f.type === FormFile ? nothing : f.type === String ? "s" : 7
+function bind_status(::Type{T}, source, nested, sent) where {T}
+    body = Dict{String, Any}(f.name => field_value(f) for f in sent)
+    js, form = ["Content-Type" => "application/json"], join(("$k=$v" for (k, v) in body), "&")
+    multipart = join("--B\r\nContent-Disposition: form-data; name=\"$(f.name)\"$(f.type === FormFile ? "; filename=\"f\"" : "")\r\n\r\n$(field_value(f))\r\n" for f in sent) * "--B--\r\n"
+    parameter, request =
+        source === :query ? (Query{T}, Request("POST", "/x?" * form)) :
+        source === :form ? (Form{T}, Request("POST", "/x", ["Content-Type" => "application/x-www-form-urlencoded"], form)) :
+        source === :multipart ? (MultipartForm{T}, Request("POST", "/x", ["Content-Type" => "multipart/form-data; boundary=B"], multipart)) :
+        source === :json && nested ? (Json{Vector{T}}, Request("POST", "/x", js, JSON.json([body]))) :
+        source === :json ? (Json{T}, Request("POST", "/x", js, JSON.json(body))) :
+        nested ? (JsonFragment{@NamedTuple{v::Vector{T}}}, Request("POST", "/x", js, JSON.json(Dict("x" => Dict("v" => [body]))))) :
+        (JsonFragment{T}, Request("POST", "/x", js, JSON.json(Dict("x" => body))))
+    return post_status(parameter, request)
+end
+
+@testset "scalars, from the path and the query" begin
+    h(req, id::Int, q::String, n = 5; page::Int = 1, sort::String) = "x"
+    @test rows(h, "/x/<int:id>") == [("id", :path, Int, true, false), ("q", :query, String, true, false),
+        ("n", :query, Int, false, true), ("page", :query, Int, false, true), ("sort", :query, String, true, false)]
+    # The converter's type, for a parameter with none of its own.
+    @test rows((req, id) -> "x", "/x/<int:id>") == [("id", :path, Int, true, false)]
+end
+
+@testset "extractors" begin
+    h(req, q::Query{Kw}, hd::Header{Plain}, theme::Cookie{String}, s::Session{String}, c::Context{Int}) = "x"
+    @test rows(h; cookie_names = (theme = "ui-theme",)) == [
+        ("a", :query, Int, true, false), ("b", :query, String, false, true),
+        ("c", :query, Union{Int, Nothing}, false, false), ("d", :query, Union{Int, Missing}, false, false),
+        ("a", :header, Int, true, false), ("b", :header, Union{Int, Nothing}, false, false),
+        ("c", :header, Union{Int, Missing}, false, false), ("ui-theme", :cookie, String, false, false)]
+    @test rows((req, p::Path{@NamedTuple{id::Int}}) -> "x", "/x/<int:id>") == [("id", :path, Int, true, false)]
+    @test rows((req, q::Query{Dict{String, Int}}) -> "x") == [("q", :query, Dict{String, Int}, false, false)]
+    for (h, source, T, required) in (
+            ((req, b::Json{Kw}) -> "x", :json, Kw, true), ((req, b::Json{Vector{Int}}) -> "x", :json, Vector{Int}, true),
+            ((req, b::JsonFragment{Kw}) -> "x", :json_fragment, Kw, true), ((req, b::Form{Kw}) -> "x", :form, Kw, true),
+            ((req, b::Body{String}) -> "x", :text, String, true), ((req, b::MultipartForm{Upload}) -> "x", :multipart, Upload, true),
+            ((req, b::Files{FormFile}) -> "x", :files, FormFile, true),
+            ((req, b::Files{Vector{FormFile}}) -> "x", :files, Vector{FormFile}, false))
+        r = info(h)
+        @test map(row, r.parameters) == [("b", source, T, required, false)] && r.body === :declared
+    end
+    r = info((req, m::Mine{Int}) -> "x")
+    @test map(row, r.parameters) == [("m", :custom, Int, true, false)] && r.body === :unknown
+    # The verified token is not client input.
+    r = info((req, c::Claims{ApiClaims}) -> "x"; middleware = [BearerAuth(t -> nothing)])
+    @test isempty(r.parameters)
+    @test [(a.kind, a.text) for a in r.access] ==
+          [(:authentication, "bearer token"), (:claims, "verified token claims as $ApiClaims")]
+end
+
+@testset "which body a handler can read" begin
+    @test info(() -> "x").body === :none
+    @test info((_, id::Int) -> "x", "/x/<int:id>").body === :none
+    @test info((::Request) -> "x").body === :none
+    @test info(req -> "x").body === :unknown
+    @test info((; request) -> "x").body === :unknown
+    @test info((ws::Nitro.WebSocket) -> nothing; method = "WEBSOCKET").body === :none
+    # One of two methods of the arity reads the request, so Nitro cannot say.
+    two(_, id::Int) = "x"
+    two(req, id::String) = text(req)
+    @test info(two, "/x/<id>").body === :unknown
+end
+
+@testset "a bearer layer that reads another header or scheme says so" begin
+    text_of(; kw...) = only(info(req -> "x"; middleware = [BearerAuth(t -> nothing; kw...)]).access).text
+    @test text_of(header = "authorization", scheme = "bearer") == "bearer token"
+    @test text_of(scheme = "Token") == "Token token in the Authorization header"
+    @test text_of(header = "X-Api-Key") == "Bearer token in the X-Api-Key header"
+end
+
+@testset "a default's value is in nothing that is shown" begin
+    h(req, a::String = SECRET; b::String = SECRET) = "x"
+    for r in (info(h), info((req, q::Query{Kw}) -> "x"), info((req, q::Json{Kw}) -> "x"))
+        @test !occursin(SECRET, repr(r)) && !occursin(SECRET, JSON.json(r.parameters; allownan = true))
+    end
+    @test sprint(show, info(h)) == "POST /x <query a::String?, query b::String?>"
+end
+
+@testset "describe_fields says what the binders do: $T from $source" for (T, source, nested) in (
+        (Plain, :query, false), (Kw, :query, false), (Plain, :form, false), (Kw, :form, false), (Tagged, :form, false),
+        (Plain, :json, false), (Kw, :json, false), (Tagged, :json, false), (Defaulted, :json, false),
+        (Kw, :json, true), (Plain, :json_fragment, false), (Kw, :json_fragment, false),
+        (Kw, :json_fragment, true), (Tagged, :json_fragment, true), (Upload, :multipart, false))
+    described = Nitro.describe_fields(T, source; nested)
+    status(sent) = bind_status(T, source, nested, sent)
+    @test status(described) == 200
+    @test status(filter(f -> f.required, described)) == 200
+    for f in described
+        @test status(filter(!=(f), described)) == (f.required ? 400 : 200)
+    end
+end
+
+@testset "describe_fields: names, defaults and nesting" begin
+    @test fields(Tagged, :json) == [("a-1", true, false), ("b_1", true, false)]
+    @test fields(Tagged, :query) == [("a", true, false), ("b", true, false), ("c", false, false)]
+    @test fields(Tagged, :json_fragment; nested = true) == [("a-1", true, false), ("b", true, false)]
+    @test fields(Defaulted, :json) == [("a", true, false), ("b", false, true)]
+    @test [f.nested for f in Nitro.describe_fields(Outer, :json)] == [false, false]
+    @test [f.nested for f in Nitro.describe_fields(PlainOuter, :json)] == [true]
+    @test fields(Kw, :json) == [("a", true, false), ("b", false, true), ("c", false, false), ("d", false, false)]
+    @test fields(Kw, :json; nested = true)[2] == ("b", true, false)
+    for T in (Int, String, Dict{String, Int}, Vector{Int}, FormFile, Dates.Date, Base.UUID, Any, Tuple{Int})
+        @test isempty(Nitro.describe_fields(T, :json))
+    end
+    @test_throws ArgumentError Nitro.describe_fields(Kw, :cookie)
+    # The nested rule against the real binder: the default counts directly, and not in a list or a plain struct.
+    bind(T, body) = post_status(Json{T}, Request("POST", "/x", ["Content-Type" => "application/json"], body))
+    @test bind(Outer, """{"kw": {"a": 1}}""") == 200
+    @test bind(Outer, """{"kw": {"a": 1}, "list": [{"a": 1}]}""") == 400
+    @test bind(PlainOuter, """{"kw": {"a": 1}}""") == 400
 end
 end
