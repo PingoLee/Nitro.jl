@@ -214,7 +214,7 @@ end
 
 end
 
-@testitem "A route's own max_body_bytes (#1026)" tags=[:core, :routing, :network, :security] setup=[NitroCommon] begin
+@testitem "A route's own max_body_bytes (#1026)" tags=[:core, :network, :security] setup=[NitroCommon] begin
 using Test
 using Nitro
 using Sockets
@@ -413,8 +413,8 @@ end
 @testset "an app with no route cap looks nothing up" begin
     app = App()
     urlpatterns(app, "", path("/plain", echo_length; method = "POST"))
-    @test NC._route_caps(app.service.router, nothing) === nothing
-    @test NC._route_caps(capped_app().service.router, nothing) isa NC.H1RouteCaps
+    @test !NC._route_caps(app.service.router, nothing).on
+    @test NC._route_caps(capped_app().service.router, nothing).on
     # Every kind of node is searched.
     for pattern in ["/a", "/a/{id}", "/a/{n:[0-9]+}", "/a/**", "/a/*/b"]
         router = T.nitro_router()

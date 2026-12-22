@@ -319,9 +319,17 @@ Whether a route at or below `node` declared its own `max_body_bytes` (#1026). As
 start, never per request.
 """
 function _has_body_cap(node::RouteNode)::Bool
-    any(leaf -> leaf.body_cap != NO_BODY_CAP, node.methods) && return true
-    any(_has_body_cap, node.exact) && return true
-    any(_has_body_cap, node.conditional) && return true
+    for leaf in node.methods
+        leaf.body_cap != NO_BODY_CAP && return true
+    end
+    # Loops, not `any(_has_body_cap, …)`: recursion through a higher-order call is a dynamic call in
+    # a `--trim` build.
+    for child in node.exact
+        _has_body_cap(child) && return true
+    end
+    for child in node.conditional
+        _has_body_cap(child) && return true
+    end
     wildcard, doublestar = node.wildcard, node.doublestar
     return (wildcard !== nothing && _has_body_cap(wildcard)) ||
            (doublestar !== nothing && _has_body_cap(doublestar))

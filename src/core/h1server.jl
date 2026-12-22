@@ -291,7 +291,7 @@ form that runs its lifecycle around it (`_listener_start`, src/core/lifecycle.jl
 no WebSocket budget, no handler deadline (`0` each), a shutdown signal that never fires,
 `reuseaddr` off on Windows, HTTP.jl's backlog of 128. `keepalive`, internal and not a `serve`
 keyword, is the TCP keepalive set on each accepted connection (`H1Options`), Go's by default.
-`route_caps` finds a route's own body cap (`_route_caps`, #1026), `nothing` for none.
+`route_caps` finds a route's own body cap (`_route_caps`, #1026), off by default.
 """
 function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     timeouts::H1Timeouts = H1Timeouts(), limits::HTTP1Limits = HTTP1Limits(),
@@ -302,7 +302,7 @@ function _listen_h1(pipeline::P, host::AbstractString, port::Integer;
                     shutting_down::Constants.ShutdownSignal = Constants.NEVER_SHUTTING_DOWN,
                     reuseaddr::Bool = !Sys.iswindows(), backlog::Integer = 128,
                     keepalive::NTuple{3,Int} = _H1_KEEPALIVE,
-                    route_caps::Nullable{H1RouteCaps} = nothing) where {P}
+                    route_caps::H1RouteCaps = _NO_ROUTE_CAPS) where {P}
     max_body_bytes >= 0 || throw(ArgumentError("max_body_bytes must be >= 0 (0 = no cap)"))
     (max_concurrent_requests >= 0 && max_upgraded_connections >= 0 && handler_timeout_ns >= 0) ||
         throw(ArgumentError("max_concurrent_requests, max_upgraded_connections and " *

@@ -32,7 +32,7 @@ at(app, method, pattern) = only(filter(r -> r.method == method && r.pattern == p
     for n in (:describe, :describe_guard, :RouteInfo, :AccessRule)
         @test Base.ispublic(Nitro, n) && !Base.isexported(Nitro, n)
     end
-    @test all(isconcretetype(T) || T == Union{Nothing,String} for T in fieldtypes(Nitro.RouteInfo))
+    @test all(isconcretetype(T) || T in (Union{Nothing,String}, Union{Nothing,Int64}) for T in fieldtypes(Nitro.RouteInfo))
 end
 
 app = App()

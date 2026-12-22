@@ -639,7 +639,7 @@ function _listener_start(pipeline::P, body_limit::Int64, request_limit::Int64,
     return function (kwargs)
         # Here, after the start-up hooks, so a route one of them registers counts (#1026).
         route_caps = _route_caps(service.router, service.prefix[])
-        service.route_caps_on[] = route_caps !== nothing
+        service.route_caps_on[] = route_caps.on
         return _listen_h1(pipeline, host, port; timeouts = _h1_timeouts(kwargs),
                           reuseaddr = kwargs.reuseaddr, max_body_bytes = body_limit,
                           max_concurrent_requests = request_limit,

@@ -67,25 +67,28 @@ function H1Timeouts(; read_header_ns::Integer = round(Int64, DEFAULT_READ_HEADER
 end
 
 """
-    H1RouteCaps(router, prefix)
+    H1RouteCaps(on, router, prefix)
 
 What the loop needs to find a request's route before its body is read (#1026): the app's route tree,
-and `serve`'s normalized `prefix` (`""` for none). Built only when a route has a cap (`_route_caps`).
+and `serve`'s normalized `prefix` (`""` for none). `on` says whether any route had a cap as the
+server started (`_route_caps`); when it is `false`, nothing is ever looked up. A field and not a
+`Nullable`, because a `Union` passed on as a keyword is a dynamic call in a `--trim` build.
 """
 struct H1RouteCaps
+    on::Bool
     router::Types.NitroRouter
     prefix::String
 end
 
-function _route_caps(router::Types.NitroRouter, prefix::Nullable{String})::Nullable{H1RouteCaps}
-    Types._has_body_cap(router.routes) || return nothing
-    return H1RouteCaps(router, prefix === nothing ? "" : prefix)
-end
+const _NO_ROUTE_CAPS = H1RouteCaps(false, Types.nitro_router(), "")
+
+_route_caps(router::Types.NitroRouter, prefix::Nullable{String})::H1RouteCaps =
+    H1RouteCaps(Types._has_body_cap(router.routes), router, prefix === nothing ? "" : prefix)
 
 """
     H1Options(timeouts, limits, max_body_bytes, rejection_headers,
               max_concurrent_requests = 0, max_upgraded_connections = 0, handler_timeout_ns = 0,
-              shutting_down = NEVER_SHUTTING_DOWN, keepalive = (15, 15, 9), route_caps = nothing)
+              shutting_down = NEVER_SHUTTING_DOWN, keepalive = (15, 15, 9), route_caps = _NO_ROUTE_CAPS)
 
 What one `_listen_h1` server applies to every connection: the timeouts, the parser's limits, the
 body cap (`0` = none, as `serve(max_body_bytes = nothing)`), and the headers a refusal written
@@ -100,8 +103,8 @@ Last, the TCP keepalive set on every accepted connection, as `(idle_secs, interv
 Go's 15 s / 15 s / 9 (`Constants.H1_KEEPALIVE_*`). `serve` always passes those; a test passes others
 to force `set_keepalive!` to fail (`_h1_keepalive!`).
 
-`route_caps` is where a request's route is looked up for its own body cap (#1026), `nothing` when no
-route had one as the server started.
+`route_caps` is where a request's route is looked up for its own body cap (#1026), off when no route
+had one as the server started.
 """
 struct H1Options
     timeouts::H1Timeouts
@@ -113,7 +116,7 @@ struct H1Options
     handler_timeout_ns::Int64
     shutting_down::Constants.ShutdownSignal
     keepalive::NTuple{3,Int}
-    route_caps::Nullable{H1RouteCaps}
+    route_caps::H1RouteCaps
 end
 
 const _H1_KEEPALIVE = (Constants.H1_KEEPALIVE_IDLE_S, Constants.H1_KEEPALIVE_INTERVAL_S,
@@ -124,7 +127,7 @@ H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
           max_upgraded_connections::Int64, handler_timeout_ns::Int64,
           shutting_down::Constants.ShutdownSignal) =
     H1Options(timeouts, limits, max_body_bytes, rejection_headers, max_concurrent_requests,
-              max_upgraded_connections, handler_timeout_ns, shutting_down, _H1_KEEPALIVE, nothing)
+              max_upgraded_connections, handler_timeout_ns, shutting_down, _H1_KEEPALIVE, _NO_ROUTE_CAPS)
 
 H1Options(timeouts::H1Timeouts, limits::HTTP1Limits, max_body_bytes::Int64,
           rejection_headers::Vector{Pair{String,String}}) =
@@ -409,7 +412,7 @@ const _H1_CONTINUE = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
 # no body, and an app with no route cap, take the server's without a lookup.
 @inline function _h1_body_limit(head::HTTP1Head, opts::H1Options)::Int64
     caps = opts.route_caps
-    (caps === nothing || head.framing == HTTP1_FRAMING_NONE) && return opts.max_body_bytes
+    (!caps.on || head.framing == HTTP1_FRAMING_NONE) && return opts.max_body_bytes
     return _h1_route_limit(caps, head, opts.max_body_bytes)
 end
 
