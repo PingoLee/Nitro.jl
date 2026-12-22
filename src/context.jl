@@ -379,7 +379,7 @@ otherwise have to mutate that global.
   A factory given for one place wins over it: a guard's `denied`, an auth middleware's
   `unauthorized`, and `claims_unauthorized`/`claims_denied` on the route or here. It is not called for
   a `404` or `405` miss (`not_found`, `method_not_allowed`), for `login_required`'s redirect, for a
-  response a guard or a middleware of your own returns, for a refused WebSocket handshake, or for what
+  response a guard or a middleware of your own returns, for a handshake a `WEBSOCKET` route refuses, or for what
   the server answers before any middleware runs (a `413`, `serve(max_concurrent_requests = …)`'s
   `503`). Under `catch_errors = false` or `serialize = false` no
   exception is converted, so it is called for refusals only.

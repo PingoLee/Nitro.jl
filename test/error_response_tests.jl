@@ -733,6 +733,33 @@ end
     @test !any(startswith("__Host-csrf_token="), cookies(blind)) && RAN[] == 1
 end
 
+@testset "CSRF: a renderer that rotates the session still leaves a working token" begin
+    store = MemoryStore{String, Dict{String,Any}}()
+    app = app_for((req, info) -> (Nitro.regenerate_session!(req, store); Response(403, "no")))
+    urlpatterns(app, "", path("/form", req -> csrf_token!(req); method = "GET"))
+    mw = [SessionMiddleware(cookie_name = "sid", store = store), CSRFMiddleware(CSRF_SECRET)]
+    v = internalrequest(app, Request("GET", "/form"); middleware = mw)
+    post(sid, tc, t) = internalrequest(app, Request("POST", "/x",
+        ["Cookie" => "sid=$sid; __Host-csrf_token=$tc", "X-CSRF-Token" => t]); middleware = mw)
+    RAN[] = 0
+    refused = post("33333333-3333-4333-8333-333333333333", cookie(v, "__Host-csrf_token"), text(v))
+    @test refused.status == 403 && RAN[] == 0
+    fresh = cookie(refused, "__Host-csrf_token")
+    @test post(cookie(refused, "sid"), fresh, String(split(fresh, '.')[1])).status == 200 && RAN[] == 1
+end
+
+@testset "CSRF: the token cookie is private even when the session is not written" begin
+    # No `SessionMiddleware` here to mark the response: the binding is set by hand.
+    app = app_for((req, info) -> Response(403, ["Cache-Control" => "public, max-age=60"], "no"))
+    bind = h -> (req -> (Nitro.Core._state(req).session_id = "33333333-3333-4333-8333-333333333333"; h(req)))
+    stale = Response(200)
+    token = Nitro.Core.Middleware.CSRFMiddleware_.issue_csrf_token!(stale, CSRF_SECRET; binding = "another-session")
+    req = Request("POST", "/x", ["Cookie" => "__Host-csrf_token=$(cookie(stale, "__Host-csrf_token"))", "X-CSRF-Token" => token])
+    r, _ = ask(app, req, [bind, CSRFMiddleware(CSRF_SECRET)])
+    @test length(cookies(r)) == 1
+    @test occursin("private", Nitro.header(r, "Cache-Control")) && !occursin("public", Nitro.header(r, "Cache-Control"))
+end
+
 @testset "one shared const response, many refusals at once" begin
     shared = Response(403, ["X-App" => "1"], "no")
     app = app_for((req, info) -> shared)

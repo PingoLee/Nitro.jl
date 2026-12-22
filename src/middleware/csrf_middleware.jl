@@ -662,8 +662,11 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
                               _client_echoed_own_cookie(req, cookie_value, header_name, form_field)
                     # `App(error_response = …)` may build the body. The request is refused whatever it
                     # returns, and the token cookie goes on afterwards, so it cannot lose it.
-                    rejection = _refused(json(Dict("error" => "Invalid CSRF token"); status=403),
-                                         req, :csrf)
+                    default = json(Dict("error" => "Invalid CSRF token"); status=403)
+                    rejection = _refused(default, req, :csrf)
+                    # Read again: a renderer may have rotated the session, and a token bound to the
+                    # old id would be refused on every retry.
+                    rejection === default || (binding = _binding(req))
                     # Hand a stale-but-genuine client a working token back, or a login is a
                     # lockout: `SessionMiddleware`'s `rotate_on_auth` rotates the session id
                     # AFTER this middleware has returned, so the login response cannot carry the
@@ -676,9 +679,13 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
                     # `own_response_headers` because a module-level `const` error response is an
                     # endorsed Nitro pattern, a renderer may return one, and this one must not
                     # become a shared object we mutate per request.
-                    if recover
+                    if recover && binding !== nothing
+                        rendered = rejection !== default
                         rejection = own_response_headers(rejection)
                         issue_csrf_token!(rejection, secret; binding, cookie_name, ttl, config)
+                        # A renderer can have said `Cache-Control: public`; Nitro's own body says
+                        # nothing, and `SessionMiddleware` marks it when it writes the session.
+                        rendered && _mark_private!(rejection)
                         _keep_session!(req)
                     end
                     return rejection

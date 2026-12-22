@@ -149,7 +149,7 @@ claim failed is not told.
 - `CSRFMiddleware` (`:csrf`), `CrossOriginProtection` (`:cross_origin`) and `RateLimiter`
   (`:rate_limited` for its `429`, `:rate_limiter_unavailable` for its `503`) have no factory; `f` is the
   way to change their body. The headers they need are added after `f` returns: the fresh token cookie
-  of a CSRF `403`, and the limiter's `Retry-After` and `X-RateLimit-…`, which replace any `f` set.
+  of a CSRF `403`, and the limiter's `Retry-After` and `X-RateLimit-…`, which replace any `f` set under a name Nitro sends.
 - `f` runs for **every** request the rate limiter refuses, so keep it cheap. It can run before the
   session and the user are known.
 - A refusal is a response of the route, so it passes back out through `Cors` and `SessionMiddleware`
@@ -161,7 +161,7 @@ claim failed is not told.
 - a `404` or `405` miss: set those with `App(not_found = …, method_not_allowed = …)`;
 - `login_required`, whose answer is a redirect. Give it a `denied` for anything else;
 - the response a guard or a middleware of your own returns. Build that one in your format yourself;
-- a refused WebSocket handshake, whose client reads the status and not the body;
+- a WebSocket handshake the route itself refuses (a middleware in front of it is rendered as usual), whose client reads the status and not the body;
 - what the server answers before any middleware runs: a `413` for a body over the cap, and
   `serve(max_concurrent_requests = …)`'s `503`.
 
