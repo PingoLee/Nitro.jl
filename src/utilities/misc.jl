@@ -83,6 +83,7 @@ _fixed_error_text(status::Int)::String =
 # module; the method is in src/context.jl. The app is the one in the request's scope, so a nested
 # `internalrequest(other_app, req)` renders with `other_app`'s.
 struct NoErrorRenderer end
+function _has_error_renderer end
 function _app_error_response end
 
 # What leaves the `catch` for an error: the description a renderer is given, and the headers an
@@ -128,6 +129,19 @@ function _app_rendered(info::ErrorInfo, request::Union{Nothing,AbstractRequest},
         _trimmed_request_failure("the error renderer returned a non-response", response, request)
     end
     return nothing
+end
+
+# A refusal (#1096): `default`, Nitro's own answer for it, or what the app's `error_response` builds
+# for `kind`. The app is the one running `req`, read per request, since two apps can share one guard.
+# Without a renderer it is `default` itself and nothing is allocated. It returns a `Response` whatever
+# the renderer does, so its caller refuses whatever the renderer does.
+#
+# Never call it inside a `catch`: a renderer there could read the exception (`_render_error`).
+function _refused(default::Response, req::AbstractRequest, kind::Symbol)::Response
+    scope = request_scope(req)
+    _has_error_renderer(scope.app) || return default
+    rendered = _app_rendered(ErrorInfo(default.status, kind, "", nothing), req, scope.show_errors)
+    return rendered === nothing ? default : rendered
 end
 
 # `response` with the headers its error needs, on a copy: a renderer may return a shared `const`.
@@ -679,12 +693,20 @@ _has_two_arg_method(f) =
 # server answers with a 500; the handler never runs. `GuardMiddleware` applies the same rule to
 # every guard's own result (#519). The message names the type only: the value may be whatever
 # the app put in it.
+#
+# A default factory, one of Nitro's own, answers through the app's `error_response` when it has one
+# (#1096). A factory the application passed always wins over it. Which is which is a question about
+# the factory's TYPE (`_nitro_refusal`), so it folds away at compile time.
 function _deny(f, req::AbstractRequest, reason::Symbol)::Response
     resp = f(req, reason)
-    resp isa Response && return resp
+    resp isa Response && return _nitro_refusal(f) ? _refused(resp, req, reason) : resp
     throw(ArgumentError("auth denial factory returned a $(typeof(resp)) for reason :$reason; " *
                         "it must return a `Response`"))
 end
+
+# Whether `f` is a default denial factory of Nitro's. The guards and the auth middleware add theirs.
+# `login_required`'s default is not one: a redirect is no error.
+_nitro_refusal(f) = false
 
 # The built-in denial factories of `Claims{T}` (#515's contract): 401 when there is no token
 # principal, 403 when there is one whose claims do not bind. A module-level `const` response is
@@ -703,6 +725,7 @@ _claims_function(f, keyword::Symbol) = throw(ArgumentError(
     "got a $(typeof(f))"))
 _claims_unauthorized(::AbstractRequest, ::Symbol) = CLAIMS_UNAUTHORIZED
 _claims_forbidden(::AbstractRequest, ::Symbol) = Response(403, "Forbidden")
+_nitro_refusal(::Union{typeof(_claims_unauthorized), typeof(_claims_forbidden)}) = true
 
 """
     own_response_headers(resp::Response) -> Response

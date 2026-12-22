@@ -229,7 +229,7 @@ abstract type AbstractApp end
 
 
 """
-    RequestScope(app, max_fields, max_json_fields[, shutting_down[, app_context]])
+    RequestScope(app, max_fields, max_json_fields[, shutting_down[, app_context[, show_errors]]])
 
 What a pipeline carries for every request it runs (#1073): built once per pipeline
 (`_app_context_seed`) and stored, by reference, in the request's state (`RequestState.scope`), so
@@ -255,6 +255,8 @@ it travels on the request rather than in a task-local.
   own for an `internalrequest(context = …)` (#31). `getcontext(req)` reads it. It was a field of
   the request's state, stamped on every request, until #1073 moved it here: it is per run, not per
   request, and the hot half of `RequestState` only stays in its 112-byte size class without it.
+- `show_errors` -- the pipeline's `serve(show_errors = …)`: whether a refusal logs that the app's
+  `error_response` failed (#1096), as the error boundary, which is built with the flag, does.
 
 This is axum's `State<S>`: the router holds the state, and each request takes it from there. It
 replaced a `ScopedValue`, `REQUEST_SCOPE`, bound with `@with` around every request, which built a
@@ -272,6 +274,7 @@ mutable struct RequestScope
     const max_json_fields :: Base.RefValue{Int64}
     const shutting_down :: ShutdownSignal
     const app_context   :: Base.RefValue{Any}
+    const show_errors   :: Bool
 end
 
 # The context cell of a scope that has no app context: shared, read, never written.
@@ -281,6 +284,8 @@ RequestScope(app, max_fields, max_json_fields) =
     RequestScope(app, max_fields, max_json_fields, NEVER_SHUTTING_DOWN)
 RequestScope(app, max_fields, max_json_fields, shutting_down) =
     RequestScope(app, max_fields, max_json_fields, shutting_down, NO_APP_CONTEXT_CELL)
+RequestScope(app, max_fields, max_json_fields, shutting_down, app_context) =
+    RequestScope(app, max_fields, max_json_fields, shutting_down, app_context, true)
 
 """
     DEFAULT_REQUEST_SCOPE

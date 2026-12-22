@@ -78,8 +78,9 @@ validator throws as a refused token, so an `ApiError` thrown there is a `401`, n
 
 ### Your own error bodies
 
-`App(error_response = f)` builds the answer to every error in the table above, and to one a handler or
-an extractor threw. `f(req, info)` returns the `Response`; `info` is a
+`App(error_response = f)` builds the answer to every error in the table above, whether a handler, an
+extractor or a middleware threw it, and to every default refusal of the guards, the auth middleware and
+`Claims`. `f(req, info)` returns the `Response`; `info` is a
 [`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo) with the status, the kind of error, and the text
 or payload meant to be shown. It never carries the exception, which can quote the request.
 
@@ -121,9 +122,26 @@ The error is logged first, exactly as without a renderer. If `f` throws, or retu
 `Response`, Nitro logs that once at `@error` and sends its own body for the error. `f` belongs to its
 app: a handler that calls `internalrequest(other_app, req)` gets the other app's answer.
 
-`f` is not called for a response that is not a converted error: a `404` or `405` miss (set those with
-`App(not_found = …, method_not_allowed = …)`), and the refusals of the guards, `BearerAuth`,
-`CSRFMiddleware`, `RateLimiter` and `Claims`, which have factories of their own.
+**Refusals.** `f` also builds the `401` of `BearerAuth` and `CookieAuthMiddleware`, the `403` of
+`claim_required`, `role_required`, `permission_required` and `kid_required`, and both answers of a
+`Claims{T}` parameter. `info.kind` is then the reason a denial factory is told: `:missing_credentials`,
+`:invalid_credentials` or `:forbidden`. `info.message` is `""` and `info.payload` is `nothing`; which
+claim failed is not told.
+
+- A factory given for one place wins: `unauthorized`, `denied`, `claims_unauthorized` or
+  `claims_denied` ([Your own error contract](@ref)). Then comes `error_response`, then Nitro's default.
+- `f` decides what the refusal looks like, never whether the request is refused. The handler does not
+  run even if `f` throws, returns something that is not a `Response`, or returns a `200`.
+- A refusal is a response of the route, so it passes back out through `Cors` and `SessionMiddleware`
+  as before, and it is not logged. It is rendered under `catch_errors = false` and `serialize = false`
+  too, which stop only the conversion of exceptions.
+
+`f` is not called for:
+
+- a `404` or `405` miss: set those with `App(not_found = …, method_not_allowed = …)`;
+- `login_required`, whose answer is a redirect. Give it a `denied` for anything else;
+- the response a guard or a middleware of your own returns. Build that one in your format yourself;
+- the refusals of `CSRFMiddleware`, `CrossOriginProtection` and `RateLimiter`.
 
 The authorization guards (`GuardMiddleware` and friends) are on
 [Authorization And Secrets](@ref); the session middleware is on [Cookies And Sessions API](@ref).

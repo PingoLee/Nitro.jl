@@ -511,7 +511,7 @@ function setcontext!(req::Request, ctx)
     st = _state(req)
     old = st.scope
     st.scope = Constants.RequestScope(old.app, old.max_fields, old.max_json_fields, old.shutting_down,
-                                      _context_cell(ctx))
+                                      _context_cell(ctx), old.show_errors)
     return ctx
 end
 

@@ -3,6 +3,7 @@ using ...Messages: Response
 using ...Types: Request
 
 import ...Messages
+import ...Util
 using ...Types
 using ...Types: _is_identity, _trimmed, _state
 using ...Cookies: get_cookie
@@ -25,6 +26,8 @@ _bearer_unauthorized(::Request, reason::Symbol) =
     reason === :missing_credentials ? INVALID_HEADER : EXPIRED_TOKEN
 _cookie_unauthorized(::Request, reason::Symbol) =
     reason === :missing_credentials ? MISSING_COOKIE : EXPIRED_TOKEN
+# `App(error_response = …)` may render both (#1096); `_deny` calls it with the reason as the kind.
+Util._nitro_refusal(::Union{typeof(_bearer_unauthorized), typeof(_cookie_unauthorized)}) = true
 
 # Shared post-validation dispatch for both auth middlewares — the single place the
 # validated identity is attached to the request. A value that is not an identity →
@@ -228,6 +231,9 @@ accept `(req, reason)`: a one-argument function is an `ArgumentError` when the m
 built. Build a fresh response per call or return a `const` one — never one you mutate later.
 The guards take the same factory as `denied` ([`kid_required`](@ref Nitro.Core.Middleware.GuardsMiddleware.kid_required),
 [`claim_required`](@ref Nitro.Core.Middleware.GuardsMiddleware.claim_required)).
+
+Without an `unauthorized`, `App(error_response = …)` builds the `401` when the app has one, with the
+reason as `info.kind`. `CookieAuthMiddleware` does the same.
 
 `InterruptException`, `StackOverflowError` and `OutOfMemoryError` are the exception, and
 **propagate** rather than becoming a `401` (#254): Julia reports a stack overflow as *"program

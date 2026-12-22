@@ -181,7 +181,8 @@ end
 end
 
 @testset "the kinds are the documented set, and each is reached" begin
-    @test Set(c[3] for c in CASES) == Set(ERROR_KINDS)
+    # The refusals are reached in the item below, which checks its own set against this one.
+    @test Set(c[3] for c in CASES) == setdiff(Set(ERROR_KINDS), (:missing_credentials, :invalid_credentials, :forbidden))
     doc = string(@doc Nitro.ErrorInfo)
     @test all(k -> occursin("`:$k`", doc), ERROR_KINDS)
 end
@@ -378,15 +379,228 @@ end
 end
 
 @testset "an auth validator that throws an ApiError has refused the token: 401" begin
-    called = Ref(false)
-    app = App(error_response = (req, info) -> (called[] = true; Res.send("x"; status = 500)))
+    # The renderer builds that 401 (it is a default refusal), and is told nothing of the `ApiError`.
+    seen = Nitro.ErrorInfo[]
+    app = App(error_response = (req, info) -> (push!(seen, info); Res.send("x"; status = info.status)))
     urlpatterns(app, "", path("/ok", req -> "ok"))
     mw = BearerAuth(token -> throw(ApiError(503, SECRET)))
     resp = CL.with_logger(CL.NullLogger()) do
         internalrequest(app, Request("GET", "/ok", ["Authorization" => "Bearer t"]); middleware = [mw])
     end
-    @test resp.status == 401 && !called[]
+    @test resp.status == 401
+    @test (only(seen).status, only(seen).kind, only(seen).message, only(seen).payload) == (401, :invalid_credentials, "", nothing)
     @test !occursin(SECRET, text(resp))
+end
+end
+
+@testitem "App(error_response): the default refusals (#1096)" tags=[:core, :middleware, :auth, :security] setup=[NitroCommon] begin
+using Test, JSON
+using Nitro
+using Nitro.Core.Errors: ERROR_KINDS
+
+const SECRET = "S3NT1NEL"
+const CL = Base.CoreLogging
+
+@kwdef struct TeamClaims
+    team::String
+end
+@kwdef struct VipClaims
+    sub::String
+end
+Nitro.validate(c::VipClaims) = c.sub == "vip"
+
+# The token's text decides: `ok` is a user without rights, anything else is refused, `boom` throws.
+validator(t) = t == "ok" ? Nitro.Principal(Dict{String,Any}("sub" => "u1", "role" => "user")) :
+               t == "boom" ? error(SECRET) : nothing
+bearer(t) = ["Authorization" => "Bearer $t"]
+const RAN = Ref(0)
+ran(req) = (RAN[] += 1; "in")
+
+const SEEN = Nitro.ErrorInfo[]
+styled(req, info) = (push!(SEEN, info);
+    Response(info.status, ["X-Rendered" => "1"], "R|$(info.kind)|$(info.message)|$(info.payload === nothing)"))
+factory(req, reason) = Response(418, "F|$reason")
+
+# name => (middleware for the factory keywords, handler, route options, request headers)
+guarded(g; kw...) = GuardMiddleware(g(; kw...))
+const AUTH = BearerAuth(validator)
+const CASES = (
+    (name = "bearer, none", mw = kw -> [BearerAuth(validator; kw...)], key = :unauthorized, headers = Pair{String,String}[],
+     status = 401, kind = :missing_credentials, body = "Unauthorized: Missing or invalid Authorization header"),
+    (name = "bearer, bad", mw = kw -> [BearerAuth(validator; kw...)], key = :unauthorized, headers = bearer("no"),
+     status = 401, kind = :invalid_credentials, body = "Unauthorized: Invalid or expired token"),
+    (name = "bearer, validator throws", mw = kw -> [BearerAuth(validator; kw...)], key = :unauthorized, headers = bearer("boom"),
+     status = 401, kind = :invalid_credentials, body = "Unauthorized: Invalid or expired token"),
+    (name = "cookie, none", mw = kw -> [CookieAuthMiddleware(validator; kw...)], key = :unauthorized, headers = Pair{String,String}[],
+     status = 401, kind = :missing_credentials, body = "Unauthorized: Missing or invalid authentication cookie"),
+    (name = "cookie, bad", mw = kw -> [CookieAuthMiddleware(validator; kw...)], key = :unauthorized, headers = ["Cookie" => "auth_token=no"],
+     status = 401, kind = :invalid_credentials, body = "Unauthorized: Invalid or expired token"),
+    (name = "role", mw = kw -> [AUTH, GuardMiddleware(role_required("admin"; kw...))], key = :denied, headers = bearer("ok"),
+     status = 403, kind = :forbidden, body = "Forbidden"),
+    (name = "permission", mw = kw -> [AUTH, GuardMiddleware(permission_required("edit"; kw...))], key = :denied, headers = bearer("ok"),
+     status = 403, kind = :forbidden, body = "Forbidden"),
+    (name = "kid", mw = kw -> [AUTH, GuardMiddleware(kid_required("k1"; kw...))], key = :denied, headers = bearer("ok"),
+     status = 403, kind = :forbidden, body = "Forbidden"),
+)
+const CLAIMS = (
+    (name = "claims, no token", handler = (req, c::Claims{TeamClaims}) -> ran(req), mw = nothing, key = :claims_unauthorized,
+     headers = Pair{String,String}[], status = 401, kind = :missing_credentials, body = "Unauthorized"),
+    (name = "claims, do not bind", handler = (req, c::Claims{TeamClaims}) -> ran(req), mw = [AUTH], key = :claims_denied,
+     headers = bearer("ok"), status = 403, kind = :forbidden, body = "Forbidden: "),
+    (name = "claims, refused by validate", handler = (req, c::Claims{VipClaims}) -> ran(req), mw = [AUTH], key = :claims_denied,
+     headers = bearer("ok"), status = 403, kind = :forbidden, body = "Forbidden: a validator rejected the claims"),
+)
+
+function ask(app, headers; kw...)
+    logger = Test.TestLogger(min_level = CL.Debug)
+    r = CL.with_logger(() -> internalrequest(app, Request("GET", "/x", headers); kw...), logger)
+    return r, logger.logs
+end
+rendered(logs) = join((string(l.message, " ", sprint(show, l.kwargs)) for l in logs), "\n")
+newapp(renderer; kw...) = renderer ? App(; error_response = styled, kw...) : App(; kw...)
+# Every setting of the two flags: a refusal is a response, so neither decides whether it is rendered.
+const FLAGS = ((;), (; catch_errors = false), (; serialize = false))
+
+function check(app, c, renderer, given; kw...)
+    empty!(SEEN); RAN[] = 0
+    r, logs = ask(app, c.headers; kw...)
+    @test RAN[] == 0
+    if given
+        @test r.status == 418 && text(r) == "F|$(c.kind)" && isempty(SEEN)
+    elseif renderer
+        @test r.status == c.status && text(r) == "R|$(c.kind)||true"
+        @test Nitro.header(r, "X-Rendered") == "1"
+        info = only(SEEN)
+        @test (info.status, info.kind, info.message, info.payload) == (c.status, c.kind, "", nothing)
+    else
+        @test r.status == c.status && startswith(text(r), c.body) && isempty(SEEN)
+        @test isempty(r.headers)
+    end
+    @test isempty(filter(l -> l.level >= CL.Info, logs))       # a refusal is not logged
+    @test !occursin(SECRET, string(text(r), rendered(logs), SEEN))
+end
+
+@testset "$(c.name): renderer=$renderer factory=$given" for c in CASES, renderer in (false, true), given in (false, true)
+    app = newapp(renderer)
+    mw = c.mw(given ? (; c.key => factory) : (;))
+    urlpatterns(app, "", path("/x", ran; middleware = mw))
+    foreach(kw -> check(app, c, renderer, given; kw...), FLAGS)
+end
+
+@testset "$(c.name): renderer=$renderer factory=$given" for c in CLAIMS, renderer in (false, true), given in (:no, :app, :route)
+    app = newapp(renderer; (given === :app ? (; c.key => factory) : (;))...)
+    urlpatterns(app, "", path("/x", c.handler; middleware = c.mw, (given === :route ? (; c.key => factory) : (;))...))
+    foreach(kw -> check(app, c, renderer, given !== :no; kw...), FLAGS)
+end
+
+@testset "every refusal kind is documented and reached" begin
+    kinds = Set(c.kind for c in (CASES..., CLAIMS...))
+    @test kinds == Set((:missing_credentials, :invalid_credentials, :forbidden)) && kinds ⊆ ERROR_KINDS
+end
+
+@testset "a renderer that fails never admits the request" begin
+    renderers = ("throws" => (req, info) -> error(SECRET), "a Dict" => (req, info) -> Dict("password" => SECRET),
+                 "nothing" => (req, info) -> nothing)
+    for c in (CASES..., CLAIMS...), (_, f) in renderers, kw in FLAGS
+        app = App(error_response = f)
+        urlpatterns(app, "", haskey(c, :handler) ? path("/x", c.handler; middleware = c.mw) :
+                                                   path("/x", ran; middleware = c.mw((;))))
+        RAN[] = 0
+        r, logs = ask(app, c.headers; kw...)
+        @test RAN[] == 0 && r.status == c.status && startswith(text(r), c.body)
+        mine = only(filter(l -> l.level >= CL.Info, logs))
+        @test mine.level == CL.Error && mine.kwargs[:kind] === c.kind
+        @test !haskey(mine.kwargs, :type) || !occursin(SECRET, rendered([mine]))
+    end
+    # A `200` is sent as built, and the handler still does not run.
+    for c in (CASES..., CLAIMS...)
+        app = App(error_response = (req, info) -> Response(200, "fine"))
+        urlpatterns(app, "", haskey(c, :handler) ? path("/x", c.handler; middleware = c.mw) :
+                                                   path("/x", ran; middleware = c.mw((;))))
+        RAN[] = 0
+        r, _ = ask(app, c.headers)
+        @test RAN[] == 0 && text(r) == "fine"
+    end
+end
+
+@testset "show_errors = false silences the renderer's failure, on a refusal too" begin
+    app = App(error_response = (req, info) -> error("broke"))
+    urlpatterns(app, "", path("/x", ran; middleware = [BearerAuth(validator)]))
+    for (show_errors, n) in ((true, 1), (false, 0))
+        logger = Test.TestLogger(min_level = CL.Info)
+        r = CL.with_logger(() -> Nitro.Core.setupmiddleware(app; show_errors)(Request("GET", "/x")), logger)
+        @test r.status == 401 && length(logger.logs) == n
+    end
+end
+
+@testset "one guard, two apps: the app running the request renders" begin
+    shared = [AUTH, GuardMiddleware(role_required("admin"))]
+    apps = [App(error_response = (req, info) -> Response(info.status, "one")),
+            App(error_response = (req, info) -> Response(info.status, "two")), App()]
+    for app in apps
+        urlpatterns(app, "", path("/x", ran; middleware = shared))
+    end
+    @test [text(ask(app, bearer("ok"))[1]) for app in apps] == ["one", "two", "Forbidden"]
+    outer = App(error_response = (req, info) -> Response(info.status, "outer"))
+    got = String[]
+    urlpatterns(outer, "", path("/x", req -> (push!(got, text(internalrequest(apps[2], req))); "in");
+                                middleware = [AUTH]))
+    ask(outer, bearer("ok"))
+    @test got == ["two"]
+end
+
+@testset "what never reaches the renderer" begin
+    app = App(error_response = styled)
+    urlpatterns(app, "",
+        path("/login", ran; middleware = [GuardMiddleware(login_required())]),
+        path("/login-url", ran; middleware = [GuardMiddleware(login_required(redirect_url = "/sign-in"))]),
+        path("/login-denied", ran; middleware = [GuardMiddleware(login_required(denied = factory))]),
+        path("/own", ran; middleware = [GuardMiddleware(req -> Response(403, "mine"))]))
+    empty!(SEEN)
+    go(t) = internalrequest(app, Request("GET", t))
+    @test go("/login").status == 302 && go("/login-url").status == 302
+    @test Nitro.header(go("/login-url"), "Location") == "/sign-in"
+    @test text(go("/login-denied")) == "F|login_required" && text(go("/own")) == "mine"
+    @test isempty(SEEN)
+end
+
+@testset "a rendered refusal keeps the CORS headers and the session cookie" begin
+    app = App(error_response = styled)
+    write_session = h -> (req -> (getsession(req)["n"] = 1; h(req)))
+    urlpatterns(app, "", path("/x", ran; middleware = [write_session, AUTH]))
+    mw = [Cors(allowed_origins = ["https://a.example"]), SessionMiddleware(store = MemoryStore())]
+    r = internalrequest(app, Request("GET", "/x", ["Origin" => "https://a.example"]); middleware = mw)
+    @test text(r) == "R|missing_credentials||true"
+    @test Nitro.header(r, "Access-Control-Allow-Origin") == "https://a.example"
+    @test !isempty(Nitro.header(r, "Set-Cookie"))
+end
+
+@testset "the renderer and a factory cannot read the claim through the exception stack" begin
+    depth = Int[]
+    look(r) = (push!(depth, length(current_exceptions())); r)
+    for c in CLAIMS[2:3], kw in ((; error_response = (req, info) -> look(Response(403, ""))),
+                                 (; claims_denied = (req, reason) -> look(Response(403, ""))))
+        app = App(; kw...)
+        urlpatterns(app, "", path("/x", c.handler; middleware = c.mw))
+        ask(app, c.headers)
+    end
+    @test depth == [0, 0, 0, 0]
+end
+
+@testset "a refusal without a renderer allocates nothing more, and nothing prints a renderer" begin
+    U = Nitro.Core.Util
+    app = App()
+    req = Request("GET", "/x")
+    Nitro.Core.setupmiddleware(app)(req)             # gives the request the app's scope
+    default = Response(403, "Forbidden")
+    U._refused(default, req, :forbidden)
+    @test U._refused(default, req, :forbidden) === default
+    @test allocs(() -> U._refused(default, req, :forbidden)).count == 0
+    g = role_required("admin")
+    @test allocs(() -> g(req)).count == 0
+    sapp = App(error_response = let s = SECRET; (req, info) -> Response(403, s) end)
+    urlpatterns(sapp, "", path("/x", ran; middleware = [AUTH, GuardMiddleware(g)]))
+    @test !occursin(SECRET, string(repr(sapp), repr(AUTH), repr(g), repr(Nitro.describe(sapp))))
 end
 end
 

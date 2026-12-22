@@ -536,9 +536,13 @@ end
             Core.Routing.urlpatterns(app, "", RouteDefinition[
                 path("/precompile/error/message", (req::Request) -> throw(Core.Errors.ApiError(404, "missing"))),
                 path("/precompile/error/payload", (req::Request) -> throw(Core.Errors.ApiError(409, Dict("code" => "taken"); headers = ["Retry-After" => "1"]))),
+                # A default refusal, which the renderer answers too.
+                path("/precompile/error/refused", (req::Request) -> "";
+                     middleware = [Core.Middleware.GuardMiddleware(Core.Middleware.role_required("admin"))]),
             ])
             Core.internalrequest(app, precompile_request("GET", "/precompile/error/message"))
             Core.internalrequest(app, precompile_request("GET", "/precompile/error/payload"))
+            Core.internalrequest(app, precompile_request("GET", "/precompile/error/refused"))
         end
     end
 
