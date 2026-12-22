@@ -13,7 +13,7 @@ using ...Crypto: secure_random_bytes, _empty_hmac_key, _hmac_sha256, SecretStrin
 using ...Errors: is_unrecoverable
 using ...Res: json
 using ...Core: own_response_headers, getjson, getform, with_session, header_name_isequal
-using ...Util: _mark_private!, _auth_credential, _ascii_casefold_eq, _rebuild_with_headers,
+using ...Util: _refused, _mark_private!, _auth_credential, _ascii_casefold_eq, _rebuild_with_headers,
     _cookie_on_raw_value
 
 export CSRFMiddleware, csrf_token!, issue_csrf_token!, validate_csrf_token
@@ -594,6 +594,9 @@ including after the handler rotates the session with `regenerate_session!`. A re
 from a client that echoed its own stale token gets a fresh one with the `403`, so a login that
 rotates the session cannot lock the client out.
 
+`App(error_response = …)` builds that `403` when the app has one, with `info.kind` `:csrf`. The fresh
+cookie is added to what it returns, under the same conditions.
+
 # The token in a response body
 
 What `csrf_token!` and `getcsrftoken(req)` hand a handler is the token **masked** under a
@@ -653,7 +656,17 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
             if !_is_safe_method(req.method) && !(exempt_bearer && _bearer_only(req))
                 binding === nothing && _warn_unbound()
                 if !_validate_presented(req, verified, cookie_value, header_name, form_field)
-                    rejection = json(Dict("error" => "Invalid CSRF token"); status=403)
+                    # Decided before any app code runs on this path: whether the client gets a
+                    # token back is this middleware's own question (#1096).
+                    recover = binding !== nothing &&
+                              _client_echoed_own_cookie(req, cookie_value, header_name, form_field)
+                    # `App(error_response = …)` may build the body. The request is refused whatever it
+                    # returns, and the token cookie goes on afterwards, so it cannot lose it.
+                    default = json(Dict("error" => "Invalid CSRF token"); status=403)
+                    rejection = _refused(default, req, :csrf)
+                    # Read again: a renderer may have rotated the session, and a token bound to the
+                    # old id would be refused on every retry.
+                    rejection === default || (binding = _binding(req))
                     # Hand a stale-but-genuine client a working token back, or a login is a
                     # lockout: `SessionMiddleware`'s `rotate_on_auth` rotates the session id
                     # AFTER this middleware has returned, so the login response cannot carry the
@@ -664,11 +677,15 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
                     # blind replay off this path but proves no authenticity -- see its docstring
                     # for what actually bounds the churn risk (`__Host-` and `SameSite`).
                     # `own_response_headers` because a module-level `const` error response is an
-                    # endorsed Nitro pattern, and this one must not become a shared object we
-                    # mutate per request.
-                    if binding !== nothing && _client_echoed_own_cookie(req, cookie_value, header_name, form_field)
+                    # endorsed Nitro pattern, a renderer may return one, and this one must not
+                    # become a shared object we mutate per request.
+                    if recover && binding !== nothing
+                        rendered = rejection !== default
                         rejection = own_response_headers(rejection)
                         issue_csrf_token!(rejection, secret; binding, cookie_name, ttl, config)
+                        # A renderer can have said `Cache-Control: public`; Nitro's own body says
+                        # nothing, and `SessionMiddleware` marks it when it writes the session.
+                        rendered && _mark_private!(rejection)
                         _keep_session!(req)
                     end
                     return rejection

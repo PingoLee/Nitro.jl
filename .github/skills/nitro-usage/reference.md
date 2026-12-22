@@ -213,10 +213,10 @@ App(error_response = (req, info::Nitro.ErrorInfo) -> Response)   # renders every
 
 `info.status`, `info.kind` (`:api_error`, `:validation`, `:unsupported_media_type`, `:authorization`,
 `:refresh_token`, `:worker_unavailable`, `:worker_capacity`, `:internal`; for a default refusal `:missing_credentials`, `:invalid_credentials`,
-`:forbidden`), `info.message` (text for
+`:forbidden`, `:csrf`, `:cross_origin`, `:rate_limited`, `:rate_limiter_unavailable`), `info.message` (text for
 `:api_error` and `:validation`, else `""`), `info.payload` (JSON text or `nothing`). Not called for a
-404/405 miss, `login_required`'s redirect, a custom guard's own response, nor a CSRF, cross-origin or
-rate-limiter refusal. A factory (`unauthorized`, `denied`, `claims_…`) wins over it.
+404/405 miss, `login_required`'s redirect, a custom guard's own response, a refused WebSocket
+handshake, nor what the server answers before the middleware (`413`, the request-cap `503`). A factory (`unauthorized`, `denied`, `claims_…`) wins over it.
 
 ---
 

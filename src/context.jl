@@ -354,7 +354,8 @@ otherwise have to mutate that global.
 - `error_response = nothing`: a function `(req, info) -> Response` that builds the answer to every
   error Nitro converts to one: a request an extractor or a `validate` refused, an [`ApiError`](@ref Nitro.Core.Errors.ApiError),
   and any exception a handler or a middleware lets escape; and to every **default refusal** of a guard,
-  of `BearerAuth` and `CookieAuthMiddleware`, and of a `Claims` parameter. `info` is a
+  of `BearerAuth` and `CookieAuthMiddleware`, of a `Claims` parameter, and of `CSRFMiddleware`,
+  `CrossOriginProtection` and `RateLimiter`. `info` is a
   [`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo): the status, the kind of error, and the
   text or payload that is meant to be shown. `nothing` keeps Nitro's own bodies.
 
@@ -378,8 +379,9 @@ otherwise have to mutate that global.
   A factory given for one place wins over it: a guard's `denied`, an auth middleware's
   `unauthorized`, and `claims_unauthorized`/`claims_denied` on the route or here. It is not called for
   a `404` or `405` miss (`not_found`, `method_not_allowed`), for `login_required`'s redirect, for a
-  response a guard or a middleware of your own returns, or for a refusal of `CSRFMiddleware`,
-  `CrossOriginProtection` or `RateLimiter`. Under `catch_errors = false` or `serialize = false` no
+  response a guard or a middleware of your own returns, for a handshake a `WEBSOCKET` route refuses, or for what
+  the server answers before any middleware runs (a `413`, `serve(max_concurrent_requests = …)`'s
+  `503`). Under `catch_errors = false` or `serialize = false` no
   exception is converted, so it is called for refusals only.
 
 The remaining fields are internal: `service` holds the router and per-server state, and

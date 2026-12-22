@@ -139,6 +139,10 @@ urlpatterns(app, "", fail_routes())
 refused_routes() = include_routes("/refused", [
     path("/guard", req -> Res.send("in"); method = "GET", middleware = [GuardMiddleware(role_required("admin"))]),
     path("/auth", req -> Res.send("in"); method = "GET", middleware = [BearerAuth(VALIDATE)]),
+    path("/csrf", req -> Res.send("in"); method = "POST", middleware = [CSRFMiddleware(CSRF_SECRET)]),
+    path("/coop", req -> Res.send("in"); method = "POST", middleware = [CrossOriginProtection()]),
+    path("/rate", req -> Res.send("in"); method = "GET",
+         middleware = [RateLimiter(strategy = :fixed_window, rate_limit = 1, window = Second(60))]),
 ])
 urlpatterns(app, "", refused_routes())
 render_error(req, info) = Res.send(string(info.kind, "|", info.message, "|", something(info.payload, "-"));
@@ -185,6 +189,11 @@ const FAIL_TARGETS = (
     Probe("GET", "/fail/x", 400; body = "{\"message\":\"400: Bad Request\"}"),
     Probe("GET", "/refused/guard", 403; body = "Forbidden"),
     Probe("GET", "/refused/auth", 401; body = "Unauthorized: Missing or invalid Authorization header"),
+    Probe("POST", "/refused/csrf", 403; body = "{\"error\":\"Invalid CSRF token\"}"),
+    Probe("POST", "/refused/coop", 403; headers = ["Sec-Fetch-Site" => "cross-site"],
+          body = "{\"error\":\"Cross-origin request refused\"}"),
+    Probe("GET", "/refused/rate", 200; body = "in"),
+    Probe("GET", "/refused/rate", 429),
 )
 const STYLED_TARGETS = (
     Probe("GET", "/fail/message", 404; body = "api_error|no such order|-"),
@@ -193,6 +202,10 @@ const STYLED_TARGETS = (
     Probe("GET", "/refused/guard", 403; body = "forbidden||-"),
     Probe("GET", "/refused/auth", 401; body = "missing_credentials||-"),
     Probe("GET", "/refused/auth", 401; headers = ["Authorization" => "Bearer x"], body = "invalid_credentials||-"),
+    Probe("POST", "/refused/csrf", 403; body = "csrf||-"),
+    Probe("POST", "/refused/coop", 403; headers = ["Sec-Fetch-Site" => "cross-site"], body = "cross_origin||-"),
+    Probe("GET", "/refused/rate", 200; body = "in"),
+    Probe("GET", "/refused/rate", 429; body = "rate_limited||-"),
 )
 const GLOBAL_TARGETS = (
     Probe("GET", "/plaintext", 200; headers = ["Origin" => ORIGIN]),

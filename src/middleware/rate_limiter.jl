@@ -6,6 +6,7 @@ using Dates
 using Sockets
 using ...Core: getip, header_name_isequal, own_response_headers
 using ...Errors: is_unrecoverable, loggable
+using ...Util: _refused, _add_error_headers
 
 # Import top level types module
 using ...Types 
@@ -17,6 +18,16 @@ export RateLimiter
 # Response returned when the limiter fails closed (its default). Built fresh per
 # call so callers can't mutate a shared response object's headers.
 SERVICE_UNAVAILABLE() = Response(503, "Service Unavailable")
+
+# A refusal of the limiter's: `default`, or what the app's `error_response` builds for `kind` (#1096),
+# with the headers `default` carries. Those are the limiter's own state (`Retry-After`, the rate
+# headers), so they replace any the renderer set, on a copy. Called outside the stripe's lock, at
+# most once per request: a renderer is app code, and may be slow.
+function _refuse(default::Response, req::Request, kind::Symbol)::Response
+    response = _refused(default, req, kind)
+    (response === default || isempty(default.headers)) && return response
+    return _add_error_headers(response, default.headers, true)
+end
 
 """
     RateLimiter(; strategy::Symbol = :fixed_window, kwargs...)
@@ -44,6 +55,17 @@ An admitted response and a `429` carry `X-RateLimit-Limit`, `X-RateLimit-Remaini
 `X-RateLimit-Reset` (seconds until a slot frees). If an inner layer already set one of them, the
 inner value is kept. Only a refusal carries `Retry-After`: the `429`, and the full-store `503`
 below. An admitted response has nothing to wait for, so it carries none (#560).
+
+# The body of a refusal
+
+`App(error_response = …)` builds it when the app has one: `info.kind` is `:rate_limited` for the
+`429` and `:rate_limiter_unavailable` for a `503`. The headers above are added to what it returns, and
+replace any it set under the same names. Two things to know about it here:
+
+- It runs for **every refused request**, which under a flood is most of them. Keep it cheap: no
+  database, no session store. Returning one shared `const` response is fine.
+- The limiter usually sits before the session and the authentication, so `getsession(req)` and
+  `getuser(req)` are still empty then.
 
 # Capacity
 
@@ -481,7 +503,7 @@ function _refuse_new_client(handle::Function, req::Request, fail_open::Bool,
     fail_open && return handle(req)
     resp = SERVICE_UNAVAILABLE()
     Messages.setheader!(resp, "Retry-After" => string(retry_after))
-    return resp
+    return _refuse(resp, req, :rate_limiter_unavailable)
 end
 
 # Acts on a decision -- the half of the request path that may run the downstream chain, shared
@@ -498,14 +520,15 @@ function _respond(handle::Function, req::Request, outcome::Int, remaining::Int,
     outcome == _EXEMPT && return handle(req)
     # Fail closed by default: a bug or attacker-triggered error in the limiter must not become a
     # way to bypass the limit. `fail_open = true` prefers availability instead.
-    outcome == _UNDECIDED && return fail_open ? handle(req) : SERVICE_UNAVAILABLE()
+    outcome == _UNDECIDED &&
+        return fail_open ? handle(req) : _refuse(SERVICE_UNAVAILABLE(), req, :rate_limiter_unavailable)
     outcome == _FULL && return _refuse_new_client(handle, req, fail_open, reset_time, max_clients)
     if outcome == _LIMIT
         resp = Response(429, limit_body)
         set_rate_headers!(resp, rate_limit, 0, reset_time)
         # Only a refusal says when to retry; an admitted response has nothing to wait for (#560).
         push!(resp.headers, "Retry-After" => string(reset_time))
-        return resp
+        return _refuse(resp, req, :rate_limited)
     end
     response = handle(req)
     # Only a response has headers: anything else (a raw handler value under `serialize = false`)

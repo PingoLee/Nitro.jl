@@ -283,8 +283,9 @@ end, method="POST")
 
 A failing predicate raises `ValidationError` and Nitro answers 400 — do not catch it to build your
 own response. For a custom body, set `App(error_response = (req, info) -> Response)` once: it renders
-every error Nitro converts, and the default `401`/`403` of the auth middleware, the guards and
-`Claims{T}` (#1096).
+every error Nitro converts, and the default refusals of the auth middleware, the guards,
+`Claims{T}`, `CSRFMiddleware`, `CrossOriginProtection` and `RateLimiter` (#1096). It runs for every
+rate-limited request, so keep it cheap; Nitro adds `Retry-After` and the CSRF cookie itself.
 
 **Stop a handler with an HTTP error by throwing `ApiError`** (#1096): `throw(ApiError(404, "no such
 order"))` answers `{"message": "no such order"}`, and `throw(ApiError(409, Dict("code" => "locked")))`
