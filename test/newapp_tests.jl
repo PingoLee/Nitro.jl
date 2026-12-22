@@ -156,8 +156,10 @@ root = Nitro.newapp("DemoApp"; path = joinpath(mktempdir(), "demo"), pormg = fal
 checkout = pkgdir(Nitro)
 logfile = joinpath(mktempdir(), "child.log")
 
+# `--code-coverage=none` after the copied flags: under coverage, as on one CI leg, Julia does not use
+# the native code cached for Nitro's methods, so the workload's server would read as not compiled.
 function run_child(script; timeout = 900)
-    cmd = addenv(Cmd(`$(Base.julia_cmd()) --project=$root -e $script`; dir = root),
+    cmd = addenv(Cmd(`$(Base.julia_cmd()) --code-coverage=none --project=$root -e $script`; dir = root),
                  "JULIA_LOAD_PATH" => join(["@", "@stdlib"], Sys.iswindows() ? ';' : ':'),
                  "JULIA_PROJECT" => nothing)
     proc = open(logfile, "a") do log
