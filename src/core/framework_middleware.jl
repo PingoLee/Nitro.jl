@@ -5,7 +5,7 @@
 # The access-log target helpers live in `Util` (src/utilities/misc.jl) so the structured
 # `AccessLog`, which is included before this file, can share them (#320). Imported by name so
 # they stay reachable as `Nitro.Core._log_target_path`, which the security tests pin.
-using .Util: _log_target_path, _log_escape, _check_access_log_skip
+using .Util: _log_target_path, _log_escape, _check_access_log_skip, _run_caught, _render_error
 using .Errors: loggable
 
 # A buggy hook must never cost the request, nor silently the line: warn and log anyway, the
@@ -386,10 +386,12 @@ _formatted_response(handle, req::Request) = format_response(handle(req))
 # `OutOfMemoryError` are deliberately NOT rethrown: they are failures of the request, and
 # recording them is what this layer is for.
 #
-# `handlerequest(rethrow, ...)` reuses its policy (log level, 400 vs 500, body) instead of
-# restating it. The no-argument `rethrow()` re-raises the exception being handled here with its
-# ORIGINAL backtrace, so the `catch_backtrace()` that `handlerequest` logs still points into the
-# middleware that threw, not at this layer.
+# `_run_caught(rethrow, ...)` reuses `handlerequest`'s policy (log level, 400 vs 500) instead of
+# restating it, and the answer is rendered after this `catch` has ended, so the app's
+# `error_response` cannot reach the exception through `current_exceptions()` (#1096). The
+# no-argument `rethrow()` re-raises the exception being handled here with its ORIGINAL backtrace, so
+# the `catch_backtrace()` that `_run_caught` logs still points into the middleware that threw, not at
+# this layer.
 #
 # `enabled = false` is a pass-through with no `try` at all, for a pipeline built with
 # `serialize = false` or `catch_errors = false`. Built either way so the pipeline's type does not
@@ -398,12 +400,13 @@ function ErrorBoundary(catch_errors::Bool; show_errors::Bool, enabled::Bool=true
     return function(handle)
         return function(req::Request)
             enabled || return handle(req)
-            try
+            info = try
                 return handle(req)
             catch e
                 e isa InterruptException && rethrow()
-                return handlerequest(rethrow, catch_errors; show_errors, request = req)
+                _run_caught(rethrow, catch_errors; show_errors, request = req)::Errors.ErrorInfo
             end
+            return _render_error(info, req, show_errors)
         end
     end
 end

@@ -243,10 +243,12 @@ end
 const ENDPOINT_EXPORTS = IdDict{Any,String}()
 # The same for a route-owned `LifecycleMiddleware` type (#719, `route_lifecycle_entry` below).
 const LIFECYCLE_EXPORTS = IdDict{Any,String}()
-const ENDPOINT_EXPORTS_LOCK = ReentrantLock()     # guards both tables
+# The same for an `App(error_response = …)` renderer's type (#1096, `ErrorRenderer` below).
+const RENDERER_EXPORTS = IdDict{Any,String}()
+const ENDPOINT_EXPORTS_LOCK = ReentrantLock()     # guards the three tables
 
-# The first export of either kind redefines `_trimmed()`. Called under `ENDPOINT_EXPORTS_LOCK`.
-_flip_trimmed!() = isempty(ENDPOINT_EXPORTS) && isempty(LIFECYCLE_EXPORTS) &&
+# The first export of any kind redefines `_trimmed()`. Called under `ENDPOINT_EXPORTS_LOCK`.
+_flip_trimmed!() = isempty(ENDPOINT_EXPORTS) && isempty(LIFECYCLE_EXPORTS) && isempty(RENDERER_EXPORTS) &&
     Core.eval(@__MODULE__, :(_trimmed() = true))
 
 function _export_thunk(::Type{C}, ::Type{R}, sym::String) where {C,R}
@@ -635,3 +637,86 @@ _lifecycle_direct(mw::LifecycleMiddleware, phase::Cint) =
 startup(e::LifecycleEntry) = _run_lifecycle(e, _PHASE_STARTUP)
 shutdown(e::LifecycleEntry) = _run_lifecycle(e, _PHASE_SHUTDOWN)
 stopped(e::LifecycleEntry) = _run_lifecycle(e, _PHASE_STOPPED)
+
+# ── The app's error renderer (#1096) ────────────────────────────────────────────────────────────
+
+"""
+    ErrorRenderer(f)
+
+`App(error_response = f)` behind one concrete type, as `RouteEndpoint` puts a handler: the app is
+one type whatever its renderer is, so the call out of the error boundary cannot be resolved
+statically. Under the JIT it is a direct call, `f(req, info)`. In a trimmed image it is a `ccall`
+to a thunk exported when the `App` was built, which has to be at top level there.
+"""
+mutable struct ErrorRenderer
+    const f   :: Function
+    const sym :: String                 # "" under the JIT: nothing was exported
+    @atomic fptr :: Ptr{Cvoid}          # looked up on first use, in a trimmed image only
+end
+
+# The function can close over anything, a secret included; print its type's name only.
+Base.show(io::IO, r::ErrorRenderer) = print(io, "ErrorRenderer(", nameof(typeof(r.f)), ")")
+
+ErrorRenderer(@nospecialize(f::Function)) = ErrorRenderer(f, _renderer_symbol(typeof(f)), C_NULL)
+
+# The exported entry for renderer type `F`, in `RouteEndpoint`'s calling convention. `out` brings the
+# `ErrorInfo` in and takes the result back: a third object pointer is all the convention has.
+struct RendererThunk{F} end
+
+function _renderer_thunk(::Type{F}, r::Ptr{Cvoid}, req::Ptr{Cvoid}, out::Ptr{Cvoid}) where {F}
+    renderer = unsafe_pointer_to_objref(r)::ErrorRenderer
+    cell = unsafe_pointer_to_objref(out)::Base.RefValue{Any}
+    info = cell[]::ErrorInfo
+    cell[] = try
+        (renderer.f::F)(unsafe_pointer_to_objref(req)::Request, info)
+    catch err
+        EndpointFailure(err)
+    end
+    return nothing
+end
+
+function _export_renderer_thunk(::Type{F}, sym::String) where {F}
+    # The exact signature, for `jl_extern_c` (see `_export_thunk`).
+    Core.eval(@__MODULE__, :((::RendererThunk{$F})(r::Ptr{Cvoid}, req::Ptr{Cvoid}, out::Ptr{Cvoid}) =
+                                 _renderer_thunk($F, r, req, out)))
+    Base.Experimental.entrypoint(RendererThunk{F}(), (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}))
+    Base._ccallable(sym, Cvoid, Tuple{RendererThunk{F}, Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}})
+    return nothing
+end
+
+# Behind an inference barrier for the reason `_endpoint_symbol`'s export is (#726).
+function _renderer_symbol(@nospecialize(F::Type))::String
+    Base.JLOptions().trim == 0 && return ""
+    return _export_renderer(Base.inferencebarrier(F)::Type)
+end
+
+@noinline function _export_renderer(@nospecialize(F::Type))::String
+    return lock(ENDPOINT_EXPORTS_LOCK) do
+        get!(RENDERER_EXPORTS, F) do
+            _flip_trimmed!()
+            stem = string("nitro_error_renderer_", length(RENDERER_EXPORTS) + 1)
+            _export_renderer_thunk(F, stem)
+            stem
+        end
+    end
+end
+
+function _renderer_fptr!(r::ErrorRenderer)::Ptr{Cvoid}
+    p = @atomic :acquire r.fptr
+    p == C_NULL || return p
+    p = isempty(r.sym) ? C_NULL : _image_symbol(r.sym)
+    p == C_NULL && throw(ErrorException(
+        "Nitro: no code for this app's error_response in this process. In a trimmed image, " *
+        "build the App at top level"))
+    @atomic :release r.fptr = p      # racing first calls look up the same symbol
+    return p
+end
+
+function call_error_renderer(r::ErrorRenderer, req::Request, info::ErrorInfo)
+    _trimmed() || return r.f(req, info)
+    out = Ref{Any}(info)
+    ccall(_renderer_fptr!(r), Cvoid, (Any, Any, Any), r, req, out)    # `Any` arguments are rooted for the call
+    result = out[]
+    result isa EndpointFailure && throw(result.err)
+    return result
+end

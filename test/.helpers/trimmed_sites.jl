@@ -70,6 +70,9 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
     ("src/routeendpoint.jl", "call_chain") => (:exempt,
         "the chain endpoint's ccall to an exported thunk, which only a --trim build has: " *
         "test/juliac_internals_contract_tests.jl"),
+    ("src/routeendpoint.jl", "call_error_renderer") => (:exempt,
+        "the error renderer's ccall to an exported thunk, which only a --trim build has: " *
+        "test/juliac_internals_contract_tests.jl"),
     ("src/routeendpoint.jl", "serve_lifecycle_entry") => (:exempt,
         "the lifecycle hooks' foreign calls: test/juliac_internals_contract_tests.jl"),
     ("src/routeendpoint.jl", "_run_lifecycle") => (:exempt,
@@ -108,7 +111,9 @@ const TRIMMED_FAILURE_SITES = Dict{Tuple{Symbol, String, String}, Int}(
     (:_trimmed_note, "src/routeendpoint.jl", "_request_failure_line") => 2,
     (:_request_failure_line, "src/routeendpoint.jl", "Util._trimmed_request_failure") => 1,
     # The request path's error boundary (#883), each once per (type, route).
-    (:_trimmed_request_failure, "src/utilities/misc.jl", "handlerequest") => 1,          # an ERROR: (500)
+    (:_trimmed_request_failure, "src/utilities/misc.jl", "_run_caught") => 1,            # an ERROR: (500)
+    # An `App(error_response = …)` renderer that threw, or returned no `Response` (#1096).
+    (:_trimmed_request_failure, "src/utilities/misc.jl", "_render_error") => 2,
     (:_trimmed_request_failure, "src/routerhof.jl", "_not_a_response") => 1,            # a non-response
     (:_request_failure_line, "src/core/pipeline.jl", "_route_rerouted") => 1,           # a refused reroute
     (:_request_failure_line, "src/core/pipeline.jl", "_refuse_foreign_leaf") => 1,      # a foreign leaf

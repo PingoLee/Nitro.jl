@@ -3,7 +3,8 @@ using JSON
 using Dates
 
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthorizationError, WorkerUnavailableError,
-    WorkerCapacityError, RefreshTokenError, is_unrecoverable, loggable
+    WorkerCapacityError, RefreshTokenError, ApiError, ErrorInfo, is_unrecoverable, loggable
+using ..Constants: request_scope
 using .BodyParsers: _parse_json_bounded
 
 export recursive_merge, parseparam, parsebody, parseparam_checked,
@@ -21,67 +22,104 @@ export recursive_merge, parseparam, parsebody, parseparam_checked,
 function _trimmed_request_failure end
 
 
-function handle_error(::ValidationError)
-    return Res.json(("message" => "400: Bad Request"), status = 400)
+# What the boundary answers for the exception it caught, by a closed set of `isa` tests over the types
+# that have an answer of their own. The caught value is `Any`, so a method per type was a runtime
+# dispatch on every caught exception, and a call `juliac --trim` cannot resolve
+# (docs/design/juliac-trim.md §3.2). Everything else is the generic 500. A branch added here gets its
+# kind in `Errors.ERROR_KINDS` and its row in `ErrorInfo`'s docstring.
+#
+# The result is all that leaves the `catch` (#1096): an application's renderer reads it, so only the
+# two messages written to be read carry over (see `ErrorInfo`).
+function _error_info(@nospecialize(error))::ErrorInfo
+    error isa ApiError && return ErrorInfo(error.status, :api_error, error.message, error.payload)
+    error isa ValidationError && return ErrorInfo(400, :validation, error.msg, nothing)
+    error isa UnsupportedMediaTypeError && return ErrorInfo(415, :unsupported_media_type, "", nothing)
+    # A refusal, not a fault (#323). It used to be the generic 500 plus an `@error` with a full
+    # backtrace, so every probe of someone else's task wrote a stack trace (the #18 log-flood
+    # class) while a missing task answered 404 -- the difference was the oracle.
+    error isa AuthorizationError && return ErrorInfo(403, :authorization, "", nothing)
+    # A refused refresh token (#231) is a refused CREDENTIAL, so 401 by the auth contract -- the
+    # status `BearerAuth` gives an expired token -- not the 403 a guard gives an
+    # authorized-but-denied caller. One answer for every reason: which reason it was is the app's to
+    # reveal or not, by catching the error itself.
+    error isa RefreshTokenError && return ErrorInfo(401, :refresh_token, "", nothing)
+    # The App a worker call named has no runtime installed (#322). It used to fall back to the
+    # process-wide runtime, which carries none of the app's policy; now it is refused, and "the
+    # service this route needs is not up" is a 503, not a 500.
+    error isa WorkerUnavailableError && return ErrorInfo(503, :worker_unavailable, "", nothing)
+    # A worker limit (#324). The runtime's concurrency cap and a full queue are the SERVER's
+    # capacity, so 503; a per-owner quota is THIS caller's, so 429. A full queue used to block the
+    # handler in `put!` indefinitely instead.
+    error isa WorkerCapacityError &&
+        return ErrorInfo(error.kind === :owner ? 429 : 503, :worker_capacity, "", nothing)
+    return ErrorInfo(500, :internal, "", nothing)
 end
 
-function handle_error(::UnsupportedMediaTypeError)
-    return Res.json(("message" => "415: Unsupported Media Type"), status = 415)
+# Nitro's own body for each error: fixed per status, and an `ApiError`'s as its docstring says.
+function handle_error(info::ErrorInfo)::Response
+    if info.kind === :api_error
+        payload = info.payload
+        payload === nothing && return Res.json("message" => info.message, status = info.status)
+        return Res._new_response(info.status, Res._builder_headers(
+            "Content-Type" => "application/json; charset=utf-8", Res.NO_HEADERS), payload)
+    end
+    return Res.json("message" => _fixed_error_text(info.status), status = info.status)
 end
 
-# A refusal, not a fault (#323). It used to fall to `handle_error(::Any)`: a 500 plus an `@error`
-# with a full backtrace, so every probe of someone else's task wrote a stack trace (the #18
-# log-flood class) while a missing task answered 404 -- the difference was the oracle.
-function handle_error(::AuthorizationError)
-    return Res.json(("message" => "403: Forbidden"), status = 403)
-end
+_fixed_error_text(status::Int)::String =
+    status == 400 ? "400: Bad Request" :
+    status == 401 ? "401: Unauthorized" :
+    status == 403 ? "403: Forbidden" :
+    status == 415 ? "415: Unsupported Media Type" :
+    status == 429 ? "429: Too Many Requests" :
+    status == 503 ? "503: Service Unavailable" : "500: Internal Server Error"
 
-# A refused refresh token (#231) is a refused CREDENTIAL, so 401 by the auth contract -- the
-# status `BearerAuth` gives an expired token -- not the 403 a guard gives an authorized-but-denied
-# caller. One fixed body for every reason: which reason it was is the app's to reveal or not, by
-# catching the error itself.
-function handle_error(::RefreshTokenError)
-    return Res.json(("message" => "401: Unauthorized"), status = 401)
-end
+# `App(error_response = …)` for the app whose pipeline runs `req`, called with `(req, info)`: its
+# result, or `nothing` when that app has none. Declared here because `App` is defined after this
+# module; the method is in src/context.jl. The app is the one in the request's scope, so a nested
+# `internalrequest(other_app, req)` renders with `other_app`'s.
+struct NoErrorRenderer end
+function _app_error_response end
 
-# The App a worker call named has no runtime installed (#322). It used to fall back to the
-# process-wide runtime, which carries none of the app's policy; now it is refused, and "the
-# service this route needs is not up" is a 503, not a 500.
-function handle_error(::WorkerUnavailableError)
-    return Res.json(("message" => "503: Service Unavailable"), status = 503)
-end
-
-# A worker limit (#324). The runtime's concurrency cap and a full queue are the SERVER's capacity,
-# so 503; a per-owner quota is THIS caller's, so 429. A full queue used to block the handler in
-# `put!` indefinitely instead.
-function handle_error(e::WorkerCapacityError)
-    e.kind === :owner && return Res.json(("message" => "429: Too Many Requests"), status = 429)
-    return Res.json(("message" => "503: Service Unavailable"), status = 503)
-end
-
-function handle_error(::Any)
-    return Res.json(("message" => "500: Internal Server Error"), status = 500)    
-end
-
-# The response for what `handlerequest` caught, by a closed set of `isa` tests over the types
-# that have a `handle_error` of their own. The caught value is `Any`, so `handle_error(error)`
-# was a runtime dispatch on every caught exception, and a call `juliac --trim` cannot resolve
-# (docs/design/juliac-trim.md §3.2). In each branch the value has the branch's type, so the call
-# is static; everything else is the generic 500. Add a branch here with any new method above.
-function _error_response(@nospecialize(error))
-    error isa ValidationError && return handle_error(error)
-    error isa UnsupportedMediaTypeError && return handle_error(error)
-    error isa AuthorizationError && return handle_error(error)
-    error isa RefreshTokenError && return handle_error(error)
-    error isa WorkerUnavailableError && return handle_error(error)
-    error isa WorkerCapacityError && return handle_error(error)
-    return handle_error(nothing)
+# The response for what `_run_caught` caught. Called after the `catch` has ended, never inside it: in
+# there `current_exceptions()` still holds the live exception, which the renderer must not see.
+#
+# A renderer that fails never costs the client its answer: it is logged once and Nitro's own body for
+# the error is sent. `is_unrecoverable` failures propagate, as from any app callback.
+@noinline function _render_error(info::ErrorInfo, request::Union{Nothing,AbstractRequest},
+                                 show_errors::Bool)::Response
+    request === nothing && return handle_error(info)
+    response = try
+        _app_error_response(request_scope(request).app, request, info)
+    catch error
+        is_unrecoverable(error) && rethrow()
+        if show_errors
+            @error "App(error_response = …) threw; sending Nitro's own error body" status=info.status kind=info.kind exception=(loggable(error), catch_backtrace())
+            _trimmed_request_failure("the error renderer failed", error, request)
+        end
+        return handle_error(info)
+    end
+    response isa Response && return response
+    if !(response isa NoErrorRenderer) && show_errors
+        # The type's name only: the value is whatever the application built.
+        @error "App(error_response = …) returned a value that is not a Response; sending Nitro's own error body" status=info.status kind=info.kind type=nameof(typeof(response))
+        _trimmed_request_failure("the error renderer returned a non-response", response, request)
+    end
+    return handle_error(info)
 end
 
 # `request` is the request being answered, when the caller has one: it names the route in the line a
 # trimmed build writes for an `ERROR:` (#883). It is read only in that branch.
 function handlerequest(getresponse::Function, catch_errors::Bool; show_errors::Bool = true,
                        request::Union{Nothing,AbstractRequest} = nothing)
+    result = _run_caught(getresponse, catch_errors; show_errors, request)
+    return result isa ErrorInfo ? _render_error(result, request, show_errors) : result
+end
+
+# `getresponse()`, or an `ErrorInfo` for what it threw, which is logged here. The caller renders it
+# once its own `catch`, if it has one, has ended.
+function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Bool = true,
+                     request::Union{Nothing,AbstractRequest} = nothing)
     if !catch_errors
         return getresponse()
     else
@@ -121,6 +159,10 @@ function handlerequest(getresponse::Function, catch_errors::Bool; show_errors::B
                 # by tests directly, where the renderer's safety is only transitive; two
                 # independent guarantees cost nothing to keep separate.
                 show_errors && @debug "Request rejected (400 Bad Request)" message=error.msg
+            elseif error isa ApiError
+                # A refusal the application chose (#1096): its status only. The message and the
+                # payload are written for the client and can hold a user's data.
+                show_errors && @debug "Request refused by the application" status=error.status
             elseif error isa UnsupportedMediaTypeError
                 # Client input too, so the same treatment: no backtrace. `.msg` names the
                 # parameter and the type it needs, never the Content-Type the client sent (#327).
@@ -165,7 +207,7 @@ function handlerequest(getresponse::Function, catch_errors::Bool; show_errors::B
                 # in the process (#883). One line per request would let a client flood the terminal.
                 _trimmed_request_failure("a request failed", error, request)
             end
-            return _error_response(error)
+            return _error_info(error)
         end
     end
 end
@@ -552,6 +594,15 @@ function _check_denial_factory(f, keyword::Symbol)
     hasmethod(f, Tuple{Messages._request_type(), Symbol}) && return f
     throw(ArgumentError("`$keyword` must be callable as `f(req::Request, reason::Symbol)` " *
                         "and return a `Response`"))
+end
+
+# `App(error_response = …)`, checked when the `App` is built (#1096), as the denial factories are.
+function _check_error_renderer(f)
+    f isa Function || throw(ArgumentError("`error_response` must be a function " *
+        "`(req::Request, info::Nitro.ErrorInfo) -> Response`, got a $(typeof(f))"))
+    hasmethod(f, Tuple{Messages._request_type(), ErrorInfo}) && return f
+    throw(ArgumentError("`error_response` must be callable as " *
+                        "`f(req::Request, info::Nitro.ErrorInfo)` and return a `Response`"))
 end
 
 # The app-supplied token and user validators take the request as an optional second argument:

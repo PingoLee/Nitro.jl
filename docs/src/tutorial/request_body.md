@@ -203,6 +203,17 @@ for a `Json{T}` parameter sent without a JSON `Content-Type`, a non-form type se
 or a non-multipart request to a `MultipartForm{T}` — is a `415 Unsupported Media Type` instead, raised as an
 `UnsupportedMediaTypeError` and treated the same way.
 
+To answer these in your application's own shape, do not catch them in every handler: pass
+`App(error_response = f)` once ([Your own error bodies](@ref)). For a refusal of your own, found after
+the body was bound, throw an [`ApiError`](@ref):
+
+```julia
+function rename_product(req::Request, id::Int, body::Json{Rename})
+    taken(body.payload.name) && throw(ApiError(409, "that name is taken"))
+    return Res.json(rename!(id, body.payload.name))
+end
+```
+
 The `ValidationError` behind it names the parameter and its type and **never the submitted value**,
 so it is safe to log. When a validator rejected the value, the message names it by module
 (`MyApp.validate`), never by the file it is defined in, so returning `.msg` to a client does not

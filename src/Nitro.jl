@@ -95,7 +95,7 @@ export  # The application handle
         # Extractors
         Path, Query, Header, Json, JsonFragment, Form, Body, Cookie, Session, Files, MultipartForm, Claims, FormFile, extract, validate,
         # Extractor extension surface (for app-layer custom extractors)
-        Param, LazyRequest, ValidationError, UnsupportedMediaTypeError, Nullable,
+        Param, LazyRequest, ValidationError, UnsupportedMediaTypeError, ApiError, Nullable,
         # Cookies & Security
         configcookies, get_cookie, set_cookie!, Cookies, Errors,
         regenerate_session!, rehash_session!, SecretString, reveal,
@@ -192,6 +192,11 @@ public startup_failure_text
 # other start-up names above.
 using .Core.Errors: AddressInUseError
 public AddressInUseError
+
+# Public, not exported (#1096): what `App(error_response = (req, info) -> …)` is handed. An
+# application needs the name only to type that argument.
+using .Core.Errors: ErrorInfo
+public ErrorInfo
 
 include("precompile.jl")
 end

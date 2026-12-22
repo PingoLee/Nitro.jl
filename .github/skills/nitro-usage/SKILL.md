@@ -278,7 +278,23 @@ end, method="POST")
 ```
 
 A failing predicate raises `ValidationError` and Nitro answers 400 — do not catch it to build your
-own response unless you need a custom body.
+own response. For a custom body, set `App(error_response = (req, info) -> Response)` once: it renders
+every error Nitro converts (#1096).
+
+**Stop a handler with an HTTP error by throwing `ApiError`** (#1096): `throw(ApiError(404, "no such
+order"))` answers `{"message": "no such order"}`, and `throw(ApiError(409, Dict("code" => "locked")))`
+answers that payload as JSON. Status 400 to 599. Throw it from a handler, or code a handler calls; a
+**middleware or guard returns a `Response`** instead, because what it throws is answered above the
+chain, without CORS headers or the session cookie. A `BearerAuth` validator that throws one is a 401.
+
+```julia
+function error_envelope(req::Request, info)          # info: status, kind, message, payload (JSON text or nothing)
+    details = info.payload === nothing ? nothing : JSON.JSONText(info.payload)
+    message = info.kind === :api_error ? info.message : ""   # a :validation message is for developers
+    return Res.json((; error = (; kind = info.kind, message, details)); status = info.status)
+end
+app = App(mod = @__MODULE__, error_response = error_envelope)
+```
 
 **Declare an extractor by its type, never by a default.** Since #984 a default that builds or
 configures one (`body = Json{T}()`, `theme = Cookie("ui-theme", String)`,
@@ -670,7 +686,8 @@ detail is rendered: no — those must fail closed on their own switch, because t
 variable is the thing most likely to be missing on the box that matters. Nitro ships no
 `isdev()`/`isprod()`/`istest()` for exactly this reason.
 
-Errors never leak: a throwing handler returns a generic `{"message": "500: Internal Server Error"}`.
+Errors never leak: a throwing handler returns a generic `{"message": "500: Internal Server Error"}`
+(or what `App(error_response = …)` builds, which is never given the exception).
 `serve(...; show_errors=true)` (the default) controls **server-side logging only** — turning it off
 does not harden the response, it just blinds your logs. Keep it on.
 

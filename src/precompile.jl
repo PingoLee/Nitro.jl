@@ -527,6 +527,21 @@ end
             Request("GET", "/precompile/ping"))
     end
 
+    # ── An `ApiError`, and an app's own error renderer (#1096) ────────────────────────────
+    #
+    # The two forms of the error, then the same boundary with `App(error_response = …)` set. The
+    # renderer itself is the application's and is compiled by its own workload.
+    let rctx = App(error_response = (req, info) -> Res.json("message" => info.message, status = info.status))
+        for app in (ctx, rctx)
+            Core.Routing.urlpatterns(app, "", RouteDefinition[
+                path("/precompile/error/message", (req::Request) -> throw(Core.Errors.ApiError(404, "missing"))),
+                path("/precompile/error/payload", (req::Request) -> throw(Core.Errors.ApiError(409, Dict("code" => "taken")))),
+            ])
+            Core.internalrequest(app, precompile_request("GET", "/precompile/error/message"))
+            Core.internalrequest(app, precompile_request("GET", "/precompile/error/payload"))
+        end
+    end
+
     # ── The request-body parsers (#242) ────────────────────────────────────────────────
     #
     # `formdata` and `multipart` in `src/utilities/bodyparsers.jl`: an HTML form POST and a file
