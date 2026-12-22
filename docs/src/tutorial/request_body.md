@@ -254,6 +254,20 @@ Every path gives a too-deep document the same answer it gives any other malforme
 | a path or query parameter parsed as JSON | `400 Bad Request` |
 | a JWT segment in `BearerAuth` / `CookieAuthMiddleware` | `401` |
 
+### Number of keys
+
+A JSON document may hold at most **10,000** object keys, counted over the whole document: a list of
+200 records with 6 fields each holds 1,200. A body over the cap is a `400`, refused before it is
+parsed, because a client that picks its own keys can pick ones that make the parse slow. Raise it for
+an endpoint that takes larger documents, or pass `0` for no cap:
+
+```julia
+serve(app; max_json_fields = 50_000)
+```
+
+The refusal is logged at `@debug`, and the message names the setting. Query strings, forms and
+multipart bodies have a cap of their own, `serve(max_fields = 1000)`.
+
 ---
 
 ## API Reference

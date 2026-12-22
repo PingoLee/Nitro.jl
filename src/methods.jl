@@ -167,11 +167,15 @@ is explicit introspection, not accidental disclosure.)
   `client_max_body_size` at your reverse proxy, which rejects oversized uploads before they
   reach Julia at all.
 - `max_fields=1000`: ceiling on the number of fields in one request, per source: query
-  parameters, urlencoded form fields, multipart parts, and the object keys of a JSON body (the
-  whole document). A request over it is answered **400** before those fields are hashed into a
-  `Dict` (#327). `0` means unlimited. Django's `DATA_UPLOAD_MAX_NUMBER_FIELDS`, same default.
-  It also applies to `internalrequest` against the app, and to a parser called outside any
-  request (`DEFAULT_MAX_FIELDS`).
+  parameters, urlencoded form fields, and multipart parts. A request over it is answered **400**
+  before those fields are hashed into a `Dict` (#327). `0` means unlimited. Django's
+  `DATA_UPLOAD_MAX_NUMBER_FIELDS`, same default. It also applies to `internalrequest` against the
+  app, and to a parser called outside any request (`DEFAULT_MAX_FIELDS`).
+- `max_json_fields=10_000`: the same ceiling for a JSON body: its object keys, counted over the whole
+  document, nested objects included (#1101). A body over it is answered **400** before it is parsed,
+  with a `@debug` record that names this setting. `0` means unlimited. A JSON body does not count
+  against `max_fields`, nor the other way round. JSON the application stored itself (a session, a
+  job's arguments) is not capped.
 - `max_concurrent_requests=nothing`: ceiling on how many requests this server holds at once
   (#298). `nothing` means no limit. When it is set, a request arriving with that many already in
   flight is answered **503** with `Retry-After: 1` **before its body is read**, and its

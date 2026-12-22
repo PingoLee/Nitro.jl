@@ -362,6 +362,7 @@ function _serve_with(ctx::App;
     shutdown_timeout=SHUTDOWN_TIMEOUT_SECONDS,
     max_body_bytes=missing,
     max_fields=DEFAULT_MAX_FIELDS,
+    max_json_fields=DEFAULT_MAX_JSON_FIELDS,
     max_concurrent_requests=nothing,
     max_upgraded_connections=nothing,
     handler_timeout=nothing,
@@ -453,6 +454,8 @@ function _serve_with(ctx::App;
     # the App has already been mutated.
     (max_fields isa Integer && !(max_fields isa Bool) && 0 <= max_fields <= typemax(Int64)) ||
         throw(ArgumentError("`max_fields` must be an integer >= 0 (0 means unlimited), got $(repr(max_fields))"))
+    (max_json_fields isa Integer && !(max_json_fields isa Bool) && 0 <= max_json_fields <= typemax(Int64)) ||
+        throw(ArgumentError("`max_json_fields` must be an integer >= 0 (0 means unlimited), got $(repr(max_json_fields))"))
 
     # Same reasoning again (#298). Opt-in: `nothing` is unlimited, like Go's `net/http` and like
     # every Nitro before it. A count must be a real integer >= 1 — `0` would refuse every request,
@@ -526,6 +529,7 @@ function _serve_with(ctx::App;
         # from its own `finally` (the Ctrl-C path) with no way to hand it a keyword.
         ctx.service.shutdown_timeout[] = Float64(shutdown_timeout)
         ctx.service.max_fields[] = Int64(max_fields)
+        ctx.service.max_json_fields[] = Int64(max_json_fields)
 
         if revise == :lazy || revise == :eager
             if Threads.nthreads() > 1
@@ -1329,7 +1333,7 @@ const _LISTEN_KWARGS = (:reuseaddr, _SERVER_TIMEOUT_KWARGS..., _SERVER_TIMEOUT_N
 # `precompile_server`.
 const _SERVE_OWN_KWARGS = (:host, :port, :async, :show_banner, :external_url, :prefix, :context,
                            :secret_key, :httponly, :secure, :samesite, :shutdown_timeout,
-                           :max_body_bytes, :max_fields, :max_concurrent_requests,
+                           :max_body_bytes, :max_fields, :max_json_fields, :max_concurrent_requests,
                            :max_upgraded_connections, :handler_timeout)
 
 # Refuse every keyword in `kwargs` that is not a socket keyword (#963). On the key

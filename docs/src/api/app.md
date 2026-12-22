@@ -18,6 +18,7 @@ Nitro.Core.Constants.DEFAULT_READ_HEADER_TIMEOUT_SECONDS
 Nitro.Core.Constants.DEFAULT_IDLE_TIMEOUT_SECONDS
 Nitro.Core.Constants.DEFAULT_MAX_BODY_BYTES
 Nitro.Core.Constants.DEFAULT_MAX_FIELDS
+Nitro.Core.Constants.DEFAULT_MAX_JSON_FIELDS
 ```
 
 ## The Server Handle

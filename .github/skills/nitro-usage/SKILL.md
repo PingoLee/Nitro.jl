@@ -262,7 +262,9 @@ Available extractors: `Path{T}`, `Query{T}`, `Header{T}`, `Json{T}`, `JsonFragme
 - **Never a `Symbol` from input.** `x::Symbol` or a `Symbol` field in a bound struct is refused when
   the route is declared. Use an `@enum` (binds by integer or name) or a `String` + allow-list.
 - **Floats are finite.** `NaN`/`inf`/`1e999` are a 400 everywhere.
-- **At most `max_fields` (1000) fields per source**, set with `serve(max_fields = …)`.
+- **At most `max_fields` (1000) fields per query string, form or multipart body, and at most
+  `max_json_fields` (10,000) object keys per JSON document**, nested ones included. Set both on
+  `serve`; over either is a 400 (#1101).
 - **`Session{T}` reads only a session store** as the app context (`serve(context = MemoryStore{…}())`);
   a `Dict` or config context binds no session.
 

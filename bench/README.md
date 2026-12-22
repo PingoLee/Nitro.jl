@@ -97,7 +97,7 @@ header (git SHA, Julia version, thread count, CPU model — no hostname or paths
 - `holds/*` and `passwords/*` (#588, #587) ask how long ONE call holds its `:default` thread, which
   Julia never preempts (#467): run them at `--threads=1`, and read the minimum against the ~1 ms
   the issue treats as "nothing to do". Sizes are nominal (the JSON rows are ~40 bytes each). The
-  JSON parse rows pass `max_fields = 0`, because at the default field cap (1000 keys) a 100 KB
+  JSON parse rows pass `max_fields = 0`, because at the default JSON key cap (10,000 keys) a 1 MB
   array of three-key rows is refused before it is parsed; that is the configuration an app that
   accepts such bodies runs. `file_100mib_stream_read` is the read side of the streamed write loop
   only: on a socket each 64 KiB chunk's write is where the task can give its thread up, so the

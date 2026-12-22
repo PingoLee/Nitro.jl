@@ -7514,7 +7514,7 @@ end
 
         # (c) Submitted from a handler on an app that raised its cap: the submit sees the request's
         # cap and the run, on a background task, sees none. Both paths must still complete.
-        app.service.max_fields[] = 5000
+        app.service.max_json_fields[] = 5000
         urlpatterns(app, "", path("/submit-wide", req -> begin
             ids = (submit_task(app, "wide-async", Job("wide", args), owner),
                    submit_queued_task(app, "q", "wide-queued", Job("wide", args), owner))

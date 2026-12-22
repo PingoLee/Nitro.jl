@@ -1,5 +1,6 @@
 # `serve(max_fields = …)` (#327): a cap on how many fields one request may carry, per source --
-# query parameters, urlencoded form fields, multipart parts, and a JSON body's object keys.
+# query parameters, urlencoded form fields, and multipart parts -- and `serve(max_json_fields = …)`
+# (#1101), the cap on a JSON document's object keys, which counted against `max_fields` until then.
 #
 # The byte caps bound how much a request sends, not how many keys it packs in, and every one of
 # those sources becomes a string-keyed hash table; `hash(::String)` has a fixed seed, so a client
@@ -13,11 +14,13 @@ using JSON
 using Nitro
 using Nitro: App, Form, Json, JsonFragment, MultipartForm
 using Nitro: Query
-using Nitro.Core.Constants: RequestScope, DEFAULT_MAX_FIELDS, field_cap
+using Nitro.Core.Constants: RequestScope, DEFAULT_MAX_FIELDS, DEFAULT_MAX_JSON_FIELDS,
+    field_cap, json_field_cap
 
-# A request carrying a scope with only a field cap, as a pipeline stores one on it (#1073).
-function capped(req::Request, n::Integer)
-    Nitro.Core._state(req).scope = RequestScope(nothing, Ref{Int64}(n))
+# A request carrying a scope with only its caps, as a pipeline stores one on it (#1073): `n` fields
+# and, unless told otherwise, as many JSON keys.
+function capped(req::Request, n::Integer; json::Integer = n)
+    Nitro.Core._state(req).scope = RequestScope(nothing, Ref{Int64}(n), Ref{Int64}(json))
     return req
 end
 
@@ -50,12 +53,13 @@ urlpatterns(app, "",
                 e isa ValidationError || rethrow()
                 true
             end
-            (field_cap(req), refused)
+            (json_field_cap(req), refused)
         end)
         return string(cap, ",", refused)
     end; method = "POST"),
 )
 app.service.max_fields[] = 3
+app.service.max_json_fields[] = 3
 send(r) = internalrequest(app, r)
 fields(n) = join(("k$i=$i" for i in 1:n), "&")
 jobject(n) = "{" * join(("\"k$i\":$i" for i in 1:n), ",") * "}"
@@ -147,14 +151,16 @@ end
 
 @testset "a request no pipeline ran has the default; 0 lifts it; responses are not capped" begin
     @test field_cap(Request("GET", "/")) == DEFAULT_MAX_FIELDS == 1000
-    big = Request("POST", "/", JSON_T, jobject(1001))
-    @test_throws ValidationError json(big)
+    @test json_field_cap(Request("GET", "/")) == DEFAULT_MAX_JSON_FIELDS == 10_000
+    N = DEFAULT_MAX_JSON_FIELDS + 1
+    @test length(json(Request("POST", "/", JSON_T, jobject(N - 1)))) == N - 1
+    @test_throws ValidationError json(Request("POST", "/", JSON_T, jobject(N)))
     @test length(json(capped(Request("POST", "/", JSON_T, jobject(1001)), 0))) == 1001
     # A parse with no request at all takes the default too.
-    @test_throws ValidationError Nitro.Core.Util.BodyParsers._parse_json_bounded(jobject(1001))
-    @test_throws ValidationError Nitro.Core.Extractors.json_bind(Dict{String,Int}, jobject(1001))
-    @test length(json(Response(200, jobject(1001)))) == 1001
-    @test length(json(Response(200, jobject(1001)), Dict{String,Int})) == 1001
+    @test_throws ValidationError Nitro.Core.Util.BodyParsers._parse_json_bounded(jobject(N))
+    @test_throws ValidationError Nitro.Core.Extractors.json_bind(Dict{String,Int}, jobject(N))
+    @test length(json(Response(200, jobject(N)))) == N
+    @test length(json(Response(200, jobject(N)), Dict{String,Int})) == N
     # The multipart part cap is the field cap. It was HTTP.jl's `max_parts` until #965 (refused with
     # a plain error, JuliaWeb/HTTP.jl#1453, which once read as a malformed body: 1001 parts bound as
     # no fields at all, and lifting the cap did not lift HTTP's); Nitro's own parser now refuses with
@@ -173,6 +179,49 @@ end
     @test length(multipart(capped(mp(1200), 1200))) == 1200
 end
 
+@testset "the two caps are separate (#1101)" begin
+    # One raised, the other kept: each source answers to its own, through every JSON reader.
+    app.service.max_fields[], app.service.max_json_fields[] = 2, 5
+    typed(n) = "{" * join(("\"k$i\":$i" for i in 1:n), ",") * "}"
+    for target in ("/json", "/json-typed")
+        @test send(Request("POST", target, JSON_T, typed(5))).status == 200
+        @test send(Request("POST", target, JSON_T, typed(6))).status == 400
+    end
+    @test send(Request("GET", "/query?" * fields(3))).status == 400
+    @test send(Request("POST", "/form", FORM_T, fields(3))).status == 400
+    @test send(Request("POST", "/multipart", MP_T, multipart_body(3))).status == 400
+    app.service.max_fields[], app.service.max_json_fields[] = 5, 2
+    @test send(Request("POST", "/json", JSON_T, typed(3))).status == 400
+    @test send(Request("GET", "/query?" * fields(3))).status == 200
+    # `JsonFragment{T}` and `json(req, T)` read the JSON cap too.
+    urlpatterns(app, "",
+        path("/fragment", (req, a::JsonFragment{SmallQ}) -> string(a.payload.a); method = "POST"),
+        path("/direct", req -> string(length(json(req, Dict{String,Int}))); method = "POST"))
+    @test send(Request("POST", "/fragment", JSON_T, """{"a":{"a":1}}""")).status == 200
+    @test send(Request("POST", "/fragment", JSON_T, """{"a":{"a":1},"b":2}""")).status == 400
+    @test send(Request("POST", "/direct", JSON_T, typed(2))).status == 200
+    @test send(Request("POST", "/direct", JSON_T, typed(3))).status == 400
+    # `setcontext!` gives a request a scope of its own, with both caps (#1095).
+    r = capped(Request("POST", "/", JSON_T, typed(3)), 7; json = 2)
+    setcontext!(r, 1)
+    @test (field_cap(r), json_field_cap(r)) == (7, 2)
+    app.service.max_json_fields[] = 0
+    @test send(Request("POST", "/json", JSON_T, typed(20_000))).status == 200
+    app.service.max_fields[], app.service.max_json_fields[] = 3, 3
+end
+
+@testset "the JSON refusal is one @debug record that names its own setting (#1101)" begin
+    logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
+    Base.CoreLogging.with_logger(logger) do
+        send(Request("POST", "/json", JSON_T, """{"secretkey1":1,"b":2,"c":3,"d":4}"""))
+    end
+    mine = filter(l -> occursin("Request rejected", string(l.message)), logger.logs)
+    @test length(mine) == 1 && only(mine).level == Base.CoreLogging.Debug
+    @test only(mine).kwargs[:message] == "The JSON document has more than 3 fields; raise the cap with " *
+                                         "`serve(max_json_fields = …)` (0 is unlimited)"
+    @test !any(l -> l.level >= Base.CoreLogging.Info, logger.logs)
+end
+
 @testset "max_fields = 0 on the app means unlimited" begin
     app.service.max_fields[] = 0
     @test send(Request("GET", "/query?" * fields(2000))).status == 200
@@ -182,10 +231,10 @@ end
     app.service.max_fields[] = 3
 end
 
-@testset "serve validates max_fields before starting" begin
+@testset "serve validates $key before starting" for key in (:max_fields, :max_json_fields)
     bad_app = App(mod = @__MODULE__)
     for bad in (-1, true, 1.5, "10", typemax(UInt64), big(2)^70)
-        @test_throws ArgumentError serve(bad_app; max_fields = bad, host = HOST, port = get_free_port(),
+        @test_throws "`$key` must be" serve(bad_app; (key => bad,)..., host = HOST, port = get_free_port(),
                                          async = true, show_banner = false, access_log = nothing)
         @test !isopen(bad_app.service)
     end
@@ -199,14 +248,19 @@ using Nitro
 using Nitro: App
 
 app = App(mod = @__MODULE__)
-urlpatterns(app, "", path("/q", req -> string(length(getquery(req)))))
+urlpatterns(app, "", path("/q", req -> string(length(getquery(req)))),
+                     path("/j", req -> string(length(getjson(req))); method = "POST"))
 port = get_free_port()
-serve(app; host = HOST, port = port, max_fields = 3, async = true, show_banner = false, access_log = nothing)
+serve(app; host = HOST, port = port, max_fields = 3, max_json_fields = 4, async = true, show_banner = false, access_log = nothing)
 try
     base = "http://$HOST:$port/q"
     @test HTTP.get("$base?a=1&b=2&c=3"; status_exception = false).status == 200
     @test HTTP.get("$base?a=1&b=2&c=3&d=4"; status_exception = false).status == 400
     @test app.service.max_fields[] == 3
+    post(body) = HTTP.post("http://$HOST:$port/j", ["Content-Type" => "application/json"], body;
+                           status_exception = false).status
+    @test post("""{"a":1,"b":2,"c":3,"d":4}""") == 200
+    @test post("""{"a":1,"b":2,"c":3,"d":4,"e":5}""") == 400
 finally
     terminate(app)
 end

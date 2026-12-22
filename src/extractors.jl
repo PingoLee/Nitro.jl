@@ -8,7 +8,7 @@ using Dates
 
 import ..Messages
 import ..Constants
-using ..Constants: DEFAULT_MAX_FIELDS
+using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Util: text, json, formdata, multipart, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
@@ -476,9 +476,9 @@ function extract(param::Param{Json{T}}, request::LazyRequest) :: Json{T} where {
         # Straight from the body's bytes: `textbody` would copy the whole body into a `String`
         # first, only for JSON.jl to read it back as bytes (#327). The body's type is abstract
         # here, so this is a dynamic call whatever it calls; calling the binder directly keeps
-        # it the only one (see `json_binder`). The field cap is the request's own (#327, #1073).
+        # it the only one (see `json_binder`). The key cap is the request's own (#327, #1101).
         Base.inferencebarrier(json_binder(T))(_body_view(request.request.body),
-                                              Constants.field_cap(request.request)) :: T
+                                              Constants.json_field_cap(request.request)) :: T
     end
     valid_instance = try_validate(param, instance)
     return Json{T}(valid_instance)
@@ -512,7 +512,7 @@ it uses Nitro's read style, which never interns a client string as a `Symbol` (#
 default style did so for every enum field, valid name or not.
 """
 function json_bind(::Type{T}, text::Union{AbstractString, AbstractVector{UInt8}}) :: T where {T}
-    return Base.inferencebarrier(json_binder(T))(text, DEFAULT_MAX_FIELDS) :: T
+    return Base.inferencebarrier(json_binder(T))(text, DEFAULT_MAX_JSON_FIELDS) :: T
 end
 
 # `json_bind` reaches its parse through `inferencebarrier`, and that is what keeps a type's first
@@ -528,7 +528,7 @@ end
 # faster.
 #
 # The binder takes the field cap as an argument (#1073): `Json{T}` passes its request's
-# (`field_cap(req)`), and `json_bind`, which has only the text, `DEFAULT_MAX_FIELDS`.
+# (`json_field_cap(req)`), and `json_bind`, which has only the text, `DEFAULT_MAX_JSON_FIELDS`.
 struct JsonBinder{P} end
 (::JsonBinder{P})(text, max_fields::Int64) where {P} =
     _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields)
@@ -545,10 +545,10 @@ it applies **no field cap** (`max_fields = 0`).
 
 The cap (#327) guards request bodies, whose keys a client chooses. Stored data is the app's own,
 so every read of it parses with `max_fields = 0`, as the PormG stores do. Through `json_bind` it
-would take `DEFAULT_MAX_FIELDS`, 1000, whatever the app's `serve(max_fields = …)`: `json_bind` has
-no request to read a cap from (#1073). A job's arguments are checked at submit, often inside a
+would take `DEFAULT_MAX_JSON_FIELDS` whatever the app's `serve(max_json_fields = …)`: `json_bind`
+has no request to read a cap from (#1073). A job's arguments are checked at submit, often inside a
 request, and bound when the run starts, always on a background task with no request. Stored
-arguments past 1000 keys would fail one side or the other.
+arguments past that many keys would fail one side or the other.
 """
 function stored_json_bind(::Type{T}, text::Union{AbstractString, AbstractVector{UInt8}}) :: T where {T}
     return Base.inferencebarrier(stored_json_binder(T))(text) :: T

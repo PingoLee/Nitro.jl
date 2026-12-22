@@ -16,7 +16,7 @@ export PACKAGE_DIR,
     SPECIAL_METHODS, METHOD_ALIASES, TYPE_ALIASES,
     SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_READ_HEADER_TIMEOUT_SECONDS, DEFAULT_IDLE_TIMEOUT_SECONDS,
-    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_FIELDS
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_FIELDS, DEFAULT_MAX_JSON_FIELDS
 
 # Generate a reliable path to our package directory
 const PACKAGE_DIR = @__DIR__
@@ -150,6 +150,19 @@ Override per server with `serve(max_fields = …)`; `0` means unlimited (#327).
 """
 const DEFAULT_MAX_FIELDS :: Int64 = 1000
 
+"""
+Default ceiling on the number of object keys in one JSON document: every object of it counted, at
+every level. Past it the document is refused with a `400` before it is parsed.
+
+Separate from [`DEFAULT_MAX_FIELDS`](@ref) (#1101), which is Django's figure for a form: a JSON list
+of 200 records with 6 fields each already holds 1200 keys. What bounds it from above is the same as
+there: a client that chooses keys whose hashes collide makes building the `Dict` quadratic in their
+number, and at this size that is still a fraction of a second.
+
+Override per server with `serve(max_json_fields = …)`; `0` means unlimited.
+"""
+const DEFAULT_MAX_JSON_FIELDS :: Int64 = 10_000
+
 # The per-part header cap of the multipart parser (#965): a part whose header section holds more
 # than this many headers, or more than this many bytes (the blank line that ends it included), is
 # refused with a 400. A header folded over several lines (obs-fold) counts once (#1008). Real
@@ -216,7 +229,7 @@ abstract type AbstractApp end
 
 
 """
-    RequestScope(app, max_fields[, shutting_down[, app_context]])
+    RequestScope(app, max_fields, max_json_fields[, shutting_down[, app_context]])
 
 What a pipeline carries for every request it runs (#1073): built once per pipeline
 (`_app_context_seed`) and stored, by reference, in the request's state (`RequestState.scope`), so
@@ -228,6 +241,8 @@ it travels on the request rather than in a task-local.
 - `max_fields` -- that app's own `service.max_fields` cell, shared rather than copied, so
   `serve(max_fields = …)` is seen by every pipeline already built. Every body parser and extractor
   that has the request reads it through [`field_cap`](@ref) (#327).
+- `max_json_fields` -- the same for `serve(max_json_fields = …)`, the cap on a JSON document's object
+  keys, read through [`json_field_cap`](@ref) (#1101).
 - `shutting_down` -- the [`ShutdownSignal`](@ref Nitro.Core.Messages.ShutdownSignal) `terminate`
   sets for the server run this pipeline was built in: read by `cancel_reason(req)` as `:shutdown`
   (#466), and stored in the stream `Res.sse(req)`/`Res.stream(req)` build, which is where
@@ -254,6 +269,7 @@ mutable struct RequestScope
     # `Union{…, Nothing}` spelled out: `Nullable` lives in `Types`, which loads after this.
     const app        :: Union{AbstractApp, Nothing}
     const max_fields :: Base.RefValue{Int64}
+    const max_json_fields :: Base.RefValue{Int64}
     const shutting_down :: ShutdownSignal
     const app_context   :: Base.RefValue{Any}
 end
@@ -261,18 +277,19 @@ end
 # The context cell of a scope that has no app context: shared, read, never written.
 const NO_APP_CONTEXT_CELL = Ref{Any}(missing)
 
-RequestScope(app, max_fields) = RequestScope(app, max_fields, NEVER_SHUTTING_DOWN)
-RequestScope(app, max_fields, shutting_down) =
-    RequestScope(app, max_fields, shutting_down, NO_APP_CONTEXT_CELL)
+RequestScope(app, max_fields, max_json_fields) =
+    RequestScope(app, max_fields, max_json_fields, NEVER_SHUTTING_DOWN)
+RequestScope(app, max_fields, max_json_fields, shutting_down) =
+    RequestScope(app, max_fields, max_json_fields, shutting_down, NO_APP_CONTEXT_CELL)
 
 """
     DEFAULT_REQUEST_SCOPE
 
 The scope of a request no pipeline has run -- one a test or a script built, or a parser called
-outside a request: no app, [`DEFAULT_MAX_FIELDS`](@ref), `NEVER_SHUTTING_DOWN` and no app context. Shared by
+outside a request: no app, [`DEFAULT_MAX_FIELDS`](@ref) and [`DEFAULT_MAX_JSON_FIELDS`](@ref), `NEVER_SHUTTING_DOWN` and no app context. Shared by
 every such request; nothing writes to it.
 """
-const DEFAULT_REQUEST_SCOPE = RequestScope(nothing, Ref{Int64}(DEFAULT_MAX_FIELDS))
+const DEFAULT_REQUEST_SCOPE = RequestScope(nothing, Ref{Int64}(DEFAULT_MAX_FIELDS), Ref{Int64}(DEFAULT_MAX_JSON_FIELDS))
 
 """
     request_scope(req) -> RequestScope
@@ -291,5 +308,14 @@ The field cap in force for `req` (#327): its pipeline's `serve(max_fields = …)
 with no request at all uses `DEFAULT_MAX_FIELDS`.
 """
 field_cap(req::AbstractRequest)::Int64 = request_scope(req).max_fields[]
+
+"""
+    json_field_cap(req) -> Int64
+
+The cap on the object keys of a JSON document read from `req` (#1101): its pipeline's
+`serve(max_json_fields = …)`, or [`DEFAULT_MAX_JSON_FIELDS`](@ref) for a request no pipeline has run.
+`0` means unlimited. `field_cap` is the one for a query string, a form and a multipart body.
+"""
+json_field_cap(req::AbstractRequest)::Int64 = request_scope(req).max_json_fields[]
 
 end

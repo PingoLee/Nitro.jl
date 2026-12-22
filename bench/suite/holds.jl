@@ -22,10 +22,10 @@ const _HOLDS_BP = Nitro.Core.Util.BodyParsers
 # `suite/json.jl`'s rows payload, scaled by row count. Each row serializes to ~40 bytes, so the
 # names are nominal; `HOLDS_JSON_BYTES` holds the real sizes.
 #
-# The parse rows pass `max_fields = 0`. At the default cap (`DEFAULT_MAX_FIELDS`, 1000 keys) a
-# body this shape is refused by `_check_json_depth` before it is parsed: 100 KB of three-key rows
-# is about 7,500 keys. An app that accepts such bodies has raised the cap with
-# `serve(max_fields = 0)`, which is what these rows measure. `BodyParsers.json(req)` is
+# The parse rows pass `max_fields = 0`. At the default cap (`DEFAULT_MAX_JSON_FIELDS`, 10,000
+# keys) the larger bodies of this shape are refused by `_check_json_depth` before they are parsed:
+# 1 MB of three-key rows is about 75,000 keys. An app that accepts such bodies has raised the cap with
+# `serve(max_json_fields = 0)`, which is what these rows measure. `BodyParsers.json(req)` is
 # `getjson`'s parse without its per-request cache, depth and key scan (#540) included.
 _holds_rows_json(n::Int) = JSON.json(Dict("rows" => [Dict("id" => i, "label" => "row-$i", "value" => i * 1.5)
                                                       for i in 1:n]))
