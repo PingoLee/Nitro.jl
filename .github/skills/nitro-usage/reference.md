@@ -543,6 +543,8 @@ submit_task(app, task_key, callback, owner)                   # preferred in a h
 set_queue_authorizer!(worker_store(app), f)                   # policy stays on the store
 set_queue_authorizer!(store, authorizer)                      # (queue, user_id) -> Bool
 set_watch_authorizer!(store, authorizer)                      # (task_key, watchers, user_id) -> Bool
+runtime_status(app, System())                                 # queues, runs in progress, abandoned runs; reads no store, so fit for /health
+Workers.admin_routes(app; middleware = [auth, guard])         # JSON routes over every user's tasks; mount with include_routes. An empty list throws
 pormg_nitro_worker(; db_key = "db")                           # needs `using PormG`
 pormg_nitro_pools(; keys, drain_seconds = 5.0)                # needs `using PormG`; closes the pools in `on_stopped`, after terminate's drain
 update_progress!(task_info, value)                            # NEVER assign .progress directly
