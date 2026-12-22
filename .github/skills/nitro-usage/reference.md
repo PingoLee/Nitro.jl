@@ -207,6 +207,7 @@ registration. A keyword without a default is required (400 when absent).
 ```julia
 ApiError(status, message::AbstractString)   # body {"message": message}
 ApiError(status, payload)                   # body: payload as JSON; status 400–599 in both
+ApiError(status, x; headers = ["Retry-After" => "30"])   # added after rendering; not Content-Type/-Length, Transfer-Encoding, Connection
 App(error_response = (req, info::Nitro.ErrorInfo) -> Response)   # renders every converted error
 ```
 

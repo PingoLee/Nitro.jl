@@ -2,7 +2,7 @@ module Errors
 ## In this module, we export commonly used exceptions across the package
 
 import JSON
-using ..Messages: Response
+using ..Messages: Response, Headers, mkheaders, _eqfold, _valid_field_name, _valid_field_value
 
 export ValidationError, CookieError, AuthorizationError, StoreInterfaceError, UnsupportedMediaTypeError,
     WorkerUnavailableError, WorkerCapacityError, ClaimPoisonedError, RefreshTokenError, ApiError
@@ -141,8 +141,8 @@ because `src/core.jl` re-exports `Errors` wholesale.
 cause_report(e::ValidationError) = sprint(io -> showerror(io, e; cause = true))
 
 """
-    ApiError(status::Integer, message::AbstractString)
-    ApiError(status::Integer, payload)
+    ApiError(status::Integer, message::AbstractString; headers = nothing)
+    ApiError(status::Integer, payload; headers = nothing)
 
 Stop a handler with an HTTP error (#1096): `throw(ApiError(404, "no such order"))`. The error
 boundary answers it with `status`, which must be from 400 to 599, and this JSON body:
@@ -164,10 +164,23 @@ end
 `App(error_response = …)` renders it, and every other error the boundary converts, in the
 application's own shape instead ([`Nitro.ErrorInfo`](@ref Nitro.Core.Errors.ErrorInfo)).
 
+`headers` are the headers the answer needs besides its body, as pairs or anything else a `Response`
+takes:
+
+```julia
+throw(ApiError(401, "sign in first"; headers = ["WWW-Authenticate" => "Bearer"]))
+throw(ApiError(503, "try again soon"; headers = ["Retry-After" => "30"]))
+```
+
+Nitro adds them after the body is built, so a renderer cannot lose them; a header the renderer set
+itself keeps the renderer's value, and a `Set-Cookie` is added beside any other. `Content-Type`,
+`Content-Length`, `Transfer-Encoding` and `Connection` belong to the body and the connection, so they
+are an `ArgumentError`, as is a name or a value a header cannot hold.
+
 It is an answer the application chose, so its log record has the status and no backtrace: at `@debug`
 for a `4xx`, a refusal, and at `@error` for a `5xx`, a failure of the server. `show`, `showerror` and
-JSON print the status and whether there is a payload, never the message or the payload: both can hold
-a user's data.
+JSON print the status and whether there are a payload and headers, never the message, the payload or a
+header's name or value: each can hold a user's data or a credential.
 
 Throw it from a handler, or from code a handler calls. **A guard or a middleware returns a
 `Response` instead**: what a middleware throws is converted above the middleware chain, so the
@@ -179,10 +192,33 @@ struct ApiError <: Exception
     status::Int
     message::String
     payload::Union{Nothing, String}     # JSON text
+    headers::Union{Nothing, Headers}    # `nothing` for none, so an error without them allocates none
 
-    ApiError(status::Integer, message::AbstractString) =
-        new(_api_status(status), String(message), nothing)
-    ApiError(status::Integer, payload) = new(_api_status(status), "", JSON.json(payload))
+    ApiError(status::Integer, message::AbstractString; headers = nothing) =
+        new(_api_status(status), String(message), nothing, _api_headers(headers))
+    ApiError(status::Integer, payload; headers = nothing) =
+        new(_api_status(status), "", JSON.json(payload), _api_headers(headers))
+end
+
+const _API_REFUSED_HEADERS = ("Content-Type", "Content-Length", "Transfer-Encoding", "Connection")
+
+# The error's own copy, checked. A message names the header, never its value, and not even the name
+# when that is what is wrong: it can hold anything.
+_api_headers(::Nothing) = nothing
+function _api_headers(items)::Union{Nothing, Headers}
+    headers = Headers(mkheaders(items))
+    isempty(headers) && return nothing
+    for (name, value) in headers
+        _valid_field_name(name) || throw(ArgumentError(
+            "ApiError: a header name is not valid; it must be a token such as `Retry-After`"))
+        for refused in _API_REFUSED_HEADERS
+            _eqfold(name, refused) && throw(ArgumentError(
+                "ApiError: `$refused` belongs to the response's body or connection; it cannot be set here"))
+        end
+        _valid_field_value(value) || throw(ArgumentError(
+            "ApiError: the value of header `$name` holds a control character"))
+    end
+    return headers
 end
 
 function _api_status(status::Integer)::Int
@@ -192,13 +228,15 @@ function _api_status(status::Integer)::Int
 end
 
 function Base.show(io::IO, e::ApiError)
-    print(io, "ApiError(", e.status, e.payload === nothing ? ")" : ", payload withheld)")
+    print(io, "ApiError(", e.status, e.payload === nothing ? "" : ", payload withheld",
+          e.headers === nothing ? ")" : ", headers withheld)")
     return nothing
 end
 Base.show(io::IO, ::MIME"text/plain", e::ApiError) = show(io, e)
 Base.showerror(io::IO, e::ApiError) = show(io, e)
 # The same mask for the JSON path, as for `ValidationError` above.
-JSON.lower(e::ApiError) = (; status = e.status, has_payload = e.payload !== nothing)
+JSON.lower(e::ApiError) = (; status = e.status, has_payload = e.payload !== nothing,
+                             has_headers = e.headers !== nothing)
 
 """
 The kinds an [`ErrorInfo`](@ref) can carry, one per error type the boundary knows.
@@ -788,7 +826,7 @@ of these sites call (a user's `validate_token`, a user's session store):
 |---|---|
 | `src/middleware/auth_middleware.jl` ×2 | the user's `validate_token` (reaches `decode_jwt` → `JSON.parse`) |
 | `src/utilities/bodyparsers.jl` ×5 | `_parse_json_bounded` — plus `URIs.queryparams`, which does NOT recurse and rides along so the parsers in one file cannot drift apart; the fifth is `json(req, T)`'s wrap into a `ValidationError` (#326). `multipart` no longer needs one: it catches only the multipart parser's own exception types, and rethrows everything else (#965) |
-| `src/utilities/misc.jl` ×5 | `_render_error`'s call of the app's `error_response` (#1096); `parseparam`'s `_parse_json_bounded(str, T)` fall-through — reached by **any** scalar path/query parameter, since `parse(Int, str)` fails first and lands there — plus `parsebody_union`'s member loop, the same shape for `Body{T}` (#345) |
+| `src/utilities/misc.jl` ×5 | `_app_rendered`'s call of the app's `error_response` (#1096); `parseparam`'s `_parse_json_bounded(str, T)` fall-through — reached by **any** scalar path/query parameter, since `parse(Int, str)` fails first and lands there — plus `parsebody_union`'s member loop, the same shape for `Body{T}` (#345) |
 | `src/extractors.jl` ×8 | `safe_extract`'s `f()` (the extractor body, i.e. the parsers above), the app's session store, `Claims{T}`'s bind and the three in its refusal diagnosis (#527), and `validator_verdict`'s call of an app validator with `global_validate_identity`'s method lookup for its fault (#595) |
 | `src/middleware/csrf_middleware.jl` ×2 | `getform`/`getjson` |
 | `src/middleware/session_middleware.jl` ×2 | `_end_session!`'s delete through the app's session store, and `_validator_marker`'s call of the app's `validator` (#602) |

@@ -122,17 +122,8 @@ function _h1_has_ctl(s::String)::Bool
     return false
 end
 
-# `_valid_header_field_name`: a token.
-function _h1_valid_name(name::String)::Bool
-    isempty(name) && return false
-    for b in codeunits(name)
-        (0x30 <= b <= 0x39 || 0x41 <= b <= 0x5a || 0x61 <= b <= 0x7a ||
-         b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27 ||
-         b == 0x2a || b == 0x2b || b == 0x2d || b == 0x2e || b == 0x5e || b == 0x5f ||
-         b == 0x60 || b == 0x7c || b == 0x7e) || return false
-    end
-    return true
-end
+# `_valid_header_field_name`: a token. Shared with `ApiError`'s `headers` (#1096).
+const _h1_valid_name = Messages._valid_field_name
 
 # `_normalize_header_field_value`, writing into `out`: a CR or LF becomes a space, the value is
 # trimmed of SP and HTAB, and any other control byte refuses the value (`false`, nothing written).

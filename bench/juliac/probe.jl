@@ -24,7 +24,7 @@
 # `getpost`/`getfiles` themselves, which a trimmed image could not call statically.)
 #
 # `/fail/…` throws an `ApiError` (#1096), in both its forms, and binds a path value that does not
-# parse. `app` answers with Nitro's own bodies; `styled_app` has an `error_response`, which the
+# parse; the second form carries a header (`Retry-After`). `app` answers with Nitro's own bodies; `styled_app` has an `error_response`, which the
 # image reaches through the thunk exported when that `App` was built.
 using Nitro
 const Second = Nitro.Core.Dates.Second   # Dates is not a dependency of bench/juliac either
@@ -130,7 +130,7 @@ const MP_GOOD = "--b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nv\r\n"
 known(req) = Nitro.hasheader(req, "X-Known")
 fail_routes() = [
     path("/fail/message", req -> known(req) ? Res.send("order") : throw(ApiError(404, "no such order")); method = "GET"),
-    path("/fail/payload", req -> known(req) ? Res.send("order") : throw(ApiError(409, Dict("code" => "taken"))); method = "GET"),
+    path("/fail/payload", req -> known(req) ? Res.send("order") : throw(ApiError(409, Dict("code" => "taken"); headers = ["Retry-After" => "7"])); method = "GET"),
     path("/fail/<int:id>", (req, id::Int) -> Res.send(string(id)); method = "GET"),
 ]
 urlpatterns(app, "", fail_routes())
@@ -147,9 +147,11 @@ struct Probe
     cookie_from::Int     # take the `Cookie` from this earlier probe's `Set-Cookie` (0: none)
     body::String         # the expected body, when it says something ("" = not checked)
     send::Vector{UInt8}  # the request's body (empty: none, an `EmptyBody` request)
+    retry_after::String  # the expected `Retry-After`, when it says something ("" = not checked)
 end
-Probe(method, target, expect; headers = Pair{String,String}[], cookie_from = 0, body = "", send = "") =
-    Probe(method, target, headers, expect, cookie_from, body, Vector{UInt8}(send))
+Probe(method, target, expect; headers = Pair{String,String}[], cookie_from = 0, body = "", send = "",
+      retry_after = "") =
+    Probe(method, target, headers, expect, cookie_from, body, Vector{UInt8}(send), retry_after)
 
 const AUTH = ["Authorization" => "Bearer " * TOKEN]
 const MW_ROUTES = (
@@ -171,12 +173,12 @@ const MW_ROUTES = (
 )
 const FAIL_TARGETS = (
     Probe("GET", "/fail/message", 404; body = "{\"message\":\"no such order\"}"),
-    Probe("GET", "/fail/payload", 409; body = "{\"code\":\"taken\"}"),
+    Probe("GET", "/fail/payload", 409; body = "{\"code\":\"taken\"}", retry_after = "7"),
     Probe("GET", "/fail/x", 400; body = "{\"message\":\"400: Bad Request\"}"),
 )
 const STYLED_TARGETS = (
     Probe("GET", "/fail/message", 404; body = "api_error|no such order|-"),
-    Probe("GET", "/fail/payload", 409; body = "api_error||{\"code\":\"taken\"}"),
+    Probe("GET", "/fail/payload", 409; body = "api_error||{\"code\":\"taken\"}", retry_after = "7"),
     Probe("GET", "/fail/x", 400),      # the message is the binder's own text
 )
 const GLOBAL_TARGETS = (
@@ -220,7 +222,8 @@ function run_probes(pipeline, probes, label::String)::Int
         setip!(req, PEER)
         res = pipeline(req)
         push!(cookies, cookie_of(res.headers))
-        ok = res.status == p.expect && (isempty(p.body) || body_text(res) == p.body)
+        ok = res.status == p.expect && (isempty(p.body) || body_text(res) == p.body) &&
+             (isempty(p.retry_after) || Nitro.header(res, "Retry-After") == p.retry_after)
         ok || (bad += 1)
         println(Core.stdout, label, " ", p.method, " ", p.target, " ", res.status,
                 ok ? "" : string(" (expected ", p.expect, isempty(p.body) ? "" : " with its body", ")"))

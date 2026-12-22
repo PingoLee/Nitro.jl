@@ -113,7 +113,7 @@ const TRIMMED_FAILURE_SITES = Dict{Tuple{Symbol, String, String}, Int}(
     # The request path's error boundary (#883), each once per (type, route).
     (:_trimmed_request_failure, "src/utilities/misc.jl", "_run_caught") => 2,            # an ERROR: (500), an ApiError 5xx
     # An `App(error_response = …)` renderer that threw, or returned no `Response` (#1096).
-    (:_trimmed_request_failure, "src/utilities/misc.jl", "_render_error") => 2,
+    (:_trimmed_request_failure, "src/utilities/misc.jl", "_app_rendered") => 2,
     (:_trimmed_request_failure, "src/routerhof.jl", "_not_a_response") => 1,            # a non-response
     (:_request_failure_line, "src/core/pipeline.jl", "_route_rerouted") => 1,           # a refused reroute
     (:_request_failure_line, "src/core/pipeline.jl", "_refuse_foreign_leaf") => 1,      # a foreign leaf

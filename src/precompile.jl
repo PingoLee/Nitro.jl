@@ -529,13 +529,13 @@ end
 
     # ── An `ApiError`, and an app's own error renderer (#1096) ────────────────────────────
     #
-    # The two forms of the error, then the same boundary with `App(error_response = …)` set. The
+    # The two forms of the error, the second with a header of its own, then the same boundary with `App(error_response = …)` set. The
     # renderer itself is the application's and is compiled by its own workload.
     let rctx = App(error_response = (req, info) -> Res.json("message" => info.message, status = info.status))
         for app in (ctx, rctx)
             Core.Routing.urlpatterns(app, "", RouteDefinition[
                 path("/precompile/error/message", (req::Request) -> throw(Core.Errors.ApiError(404, "missing"))),
-                path("/precompile/error/payload", (req::Request) -> throw(Core.Errors.ApiError(409, Dict("code" => "taken")))),
+                path("/precompile/error/payload", (req::Request) -> throw(Core.Errors.ApiError(409, Dict("code" => "taken"); headers = ["Retry-After" => "1"]))),
             ])
             Core.internalrequest(app, precompile_request("GET", "/precompile/error/message"))
             Core.internalrequest(app, precompile_request("GET", "/precompile/error/payload"))
