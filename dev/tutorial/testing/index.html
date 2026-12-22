@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="referrer" content="no-referrer"/><title>Testing · Nitro.jl</title><meta name="title" content="Testing · Nitro.jl"/><meta property="og:title" content="Testing · Nitro.jl"/><meta property="twitter:title" content="Testing · Nitro.jl"/><meta name="description" content="Documentation for Nitro.jl."/><meta property="og:description" content="Documentation for Nitro.jl."/><meta property="twitter:description" content="Documentation for Nitro.jl."/><script data-outdated-warner src="../../assets/warner.js"></script><link href="https://cdnjs.cloudflare.com/ajax/libs/lato-font/3.0.0/css/lato-font.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/juliamono/0.63.2/juliamono.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/fontawesome.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/solid.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/brands.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.8/katex.min.css" rel="stylesheet" type="text/css"/><script>documenterBaseURL="../.."</script><script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js" data-main="../../assets/documenter.js"></script><script src="../../search_index.js"></script><script src="../../siteinfo.js"></script><script src="../../../versions.js"></script><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-mocha.css" data-theme-name="catppuccin-mocha"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-macchiato.css" data-theme-name="catppuccin-macchiato"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-frappe.css" data-theme-name="catppuccin-frappe"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-latte.css" data-theme-name="catppuccin-latte"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-dark.css" data-theme-name="documenter-dark" data-theme-primary-dark/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-light.css" data-theme-name="documenter-light" data-theme-primary/><script src="../../assets/themeswap.js"></script></head><body><div id="documenter"><nav class="docs-sidebar"><div class="docs-package-name"><span class="docs-autofit"><a href="../../">Nitro.jl</a></span></div><button class="docs-search-query input is-rounded is-small is-clickable my-2 mx-auto py-1 px-2" id="documenter-search-query">Search docs (Ctrl + /)</button><ul class="docs-menu"><li><a class="tocitem" href="../../">Overview</a></li><li><span class="tocitem">API Reference</span><ul><li><a class="tocitem" href="../../api/app/">Application And Server</a></li><li><a class="tocitem" href="../../api/routing/">Routing API</a></li><li><a class="tocitem" href="../../api/requests/">Requests And Extractors</a></li><li><a class="tocitem" href="../../api/responses/">Responses</a></li><li><a class="tocitem" href="../../api/sessions/">Cookies And Sessions API</a></li><li><a class="tocitem" href="../../api/middleware/">Middleware API</a></li><li><a class="tocitem" href="../../api/auth/">Authorization And Secrets</a></li><li><a class="tocitem" href="../../api/workers/">Workers API</a></li><li><a class="tocitem" href="../../api/worker_store/">Worker Store Interface</a></li><li><a class="tocitem" href="../../api/internals/">Internals</a></li></ul></li><li><a class="tocitem" href="../../upgrading/">Upgrading Nitro</a></li><li><span class="tocitem">Manual</span><ul><li><a class="tocitem" href="../first_steps/">First Steps</a></li><li><a class="tocitem" href="../app_config/">Application Config Example</a></li><li><a class="tocitem" href="../hot_reload/">Development Hot Reload</a></li><li><a class="tocitem" href="../workers/">Workers</a></li><li><a class="tocitem" href="../request_types/">-</a></li><li><a class="tocitem" href="../path_parameters/">-</a></li><li><a class="tocitem" href="../query_parameters/">Query Parameters</a></li><li><a class="tocitem" href="../request_body/">-</a></li><li><a class="tocitem" href="../file_uploads/">File Uploads</a></li><li><a class="tocitem" href="../streaming/">Streaming And Server-Sent Events</a></li><li><a class="tocitem" href="../environment/">Environment</a></li><li><a class="tocitem" href="../secrets/">Managing Secrets</a></li><li><a class="tocitem" href="../reverse_proxy/">Behind a Reverse Proxy</a></li><li><a class="tocitem" href="../deployment/">Running in Production</a></li><li><a class="tocitem" href="../authentication/">Authentication</a></li><li><a class="tocitem" href="../sessions_and_auth/">Sessions and Auth</a></li><li><a class="tocitem" href="../passwords/">Password Hashing</a></li><li><input class="collapse-toggle" id="menuitem-4-18" type="checkbox"/><label class="tocitem" for="menuitem-4-18"><span class="docs-label">Cookies and Sessions</span><i class="docs-chevron"></i></label><ul class="collapsed"><li><a class="tocitem" href="../cookies/basics/">Working with Cookies</a></li><li><a class="tocitem" href="../cookies/configuration/">-</a></li><li><a class="tocitem" href="../cookies/security/">-</a></li><li><a class="tocitem" href="../cookies/sessions/">-</a></li></ul></li><li><a class="tocitem" href="../bigger_applications/">-</a></li><li class="is-active"><a class="tocitem" href>Testing</a><ul class="internal"><li><a class="tocitem" href="#A-handler-alone"><span>A handler alone</span></a></li><li><a class="tocitem" href="#A-route-in-process"><span>A route in process</span></a></li><li><a class="tocitem" href="#Reading-a-response"><span>Reading a response</span></a></li><li><a class="tocitem" href="#The-route-guard-table"><span>The route-guard table</span></a></li><li><a class="tocitem" href="#When-a-real-socket-is-worth-it"><span>When a real socket is worth it</span></a></li></ul></li><li><a class="tocitem" href="../extension_points/">Extension Points</a></li></ul></li></ul><div class="docs-version-selector field has-addons"><div class="control"><span class="docs-label button is-static is-size-7">Version</span></div><div class="docs-selector control is-expanded"><div class="select is-fullwidth is-size-7"><select id="documenter-version-selector"></select></div></div></div></nav><div class="docs-main"><header class="docs-navbar"><a class="docs-sidebar-button docs-navbar-link fa-solid fa-bars is-hidden-desktop" id="documenter-sidebar-button" href="#"></a><nav class="breadcrumb"><ul class="is-hidden-mobile"><li><a class="is-disabled">Manual</a></li><li class="is-active"><a href>Testing</a></li></ul><ul class="is-hidden-tablet"><li class="is-active"><a href>Testing</a></li></ul></nav><div class="docs-right"><a class="docs-navbar-link" href="https://github.com/PingoLee/Nitro.jl" title="View the repository on GitHub"><span class="docs-icon fa-brands"></span><span class="docs-label is-hidden-touch">GitHub</span></a><a class="docs-navbar-link" href="https://github.com/PingoLee/Nitro.jl/blob/main/docs/src/tutorial/testing.md" title="Edit source on GitHub"><span class="docs-icon fa-solid"></span></a><a class="docs-settings-button docs-navbar-link fa-solid fa-gear" id="documenter-settings-button" href="#" title="Settings"></a><a class="docs-article-toggle-button fa-solid fa-chevron-up" id="documenter-article-toggle-button" href="javascript:;" title="Collapse all docstrings"></a></div></header><article class="content" id="documenter-page"><h1 id="Testing"><a class="docs-heading-anchor" href="#Testing">Testing</a><a id="Testing-1"></a><a class="docs-heading-anchor-permalink" href="#Testing" title="Permalink"></a></h1><p>A Nitro app is tested in the same process, without a server: a handler is a function you can call, and <a href="../../api/app/#Nitro.internalrequest"><code>internalrequest</code></a> runs a request through the app&#39;s routes and hands you the response. This page builds one small app and tests it at each level:</p><table><tr><th style="text-align: right">Level</th><th style="text-align: right">Runs</th><th style="text-align: right">Use it for</th></tr><tr><td style="text-align: right"><a href="#A-handler-alone">A handler alone</a></td><td style="text-align: right">the handler</td><td style="text-align: right">what the handler does with its input</td></tr><tr><td style="text-align: right"><a href="#A-route-in-process">A route in process</a></td><td style="text-align: right">routing, extractors, route and group middleware, guards</td><td style="text-align: right">what a client gets</td></tr><tr><td style="text-align: right"><a href="#The-route-guard-table">The route-guard table</a></td><td style="text-align: right">the same, for every protected route</td><td style="text-align: right">who may call what</td></tr><tr><td style="text-align: right"><a href="#When-a-real-socket-is-worth-it">When a real socket is worth it</a></td><td style="text-align: right">the whole server</td><td style="text-align: right">what only the network shows</td></tr></table><p>The app under test, in one file here; in a project it is split as in <a href="../bigger_applications/">Bigger Applications</a>:</p><pre><code class="language-julia hljs">using Nitro, Nitro.Auth
+
+struct AppConfig
+    max_quantity::Int
+end
+
+struct NewOrder
+    item::String
+    quantity::Int
+end
+
+function show_order(req::Request, id::Int)
+    return Res.json(Dict(&quot;id&quot; =&gt; id, &quot;owner&quot; =&gt; getuser(req)[&quot;sub&quot;]))
+end
+
+function create_order(req::Request, body::Json{NewOrder})
+    order = body.payload
+    order.quantity &gt; getcontext(req, AppConfig).max_quantity &amp;&amp;
+        return Res.json(Dict(&quot;message&quot; =&gt; &quot;too many&quot;); status = 422)
+    return Res.json(Dict(&quot;item&quot; =&gt; order.item); status = 201)
+end
+
+delete_order(req::Request, id::Int) = Res.status(204)
+
+function export_orders(req::Request)
+    return Res.stream(req; headers = [&quot;Content-Type&quot; =&gt; &quot;text/plain&quot;]) do body
+        foreach(i -&gt; write(body, &quot;order $i\n&quot;), 1:3)
+    end
+end
+
+function register!(app::App, jwt_secret)
+    auth = BearerAuth(jwt_validator(jwt_secret))
+    urlpatterns(app, &quot;/api/orders&quot;,
+        path(&quot;/&lt;int:id&gt;&quot;, show_order; method = &quot;GET&quot;, middleware = [auth]),
+        path(&quot;/&quot;, create_order; method = &quot;POST&quot;, middleware = [auth]),
+        path(&quot;/export&quot;, export_orders; method = &quot;GET&quot;),
+        path(&quot;/&lt;int:id&gt;&quot;, delete_order; method = &quot;DELETE&quot;,
+             middleware = [auth, GuardMiddleware(role_required(&quot;admin&quot;))]),
+    )
+    return app
+end</code></pre><p><code>register!</code> takes the <code>App</code>, so each test can build one of its own and nothing leaks from one test to the next.</p><h2 id="A-handler-alone"><a class="docs-heading-anchor" href="#A-handler-alone">A handler alone</a><a id="A-handler-alone-1"></a><a class="docs-heading-anchor-permalink" href="#A-handler-alone" title="Permalink"></a></h2><p><a href="../../api/requests/#Nitro.Core.test_request"><code>Nitro.test_request</code></a> builds the request the app&#39;s pipeline would hand the handler. Nothing else runs: no middleware, no guard, no routing. Path parameters are therefore arguments you pass, and so is an extractor&#39;s value:</p><pre><code class="language-julia hljs">using Test
+
+const TEST_SECRET = &quot;a-secret-used-only-by-the-tests!&quot;
+app = register!(App(), TEST_SECRET)
+
+@testset &quot;handlers&quot; begin
+    req = Nitro.test_request(app, &quot;GET&quot;, &quot;/api/orders/7&quot;; user = Dict(&quot;sub&quot; =&gt; &quot;ana&quot;))
+    @test Nitro.json(show_order(req, 7))[&quot;owner&quot;] == &quot;ana&quot;
+
+    req = Nitro.test_request(app, &quot;POST&quot;, &quot;/api/orders/&quot;; context = AppConfig(10))
+    resp = create_order(req, Json(NewOrder(&quot;widget&quot;, 11)))
+    @test resp.status == 422
+end</code></pre><p><code>user</code> is what <a href="../../api/requests/#Nitro.Core.getuser"><code>getuser</code></a> returns, and nothing verifies it. <code>context</code> is what <a href="../../api/requests/#Nitro.Core.getcontext"><code>getcontext</code></a> returns, for this request only.</p><h2 id="A-route-in-process"><a class="docs-heading-anchor" href="#A-route-in-process">A route in process</a><a id="A-route-in-process-1"></a><a class="docs-heading-anchor-permalink" href="#A-route-in-process" title="Permalink"></a></h2><p><code>internalrequest(app, req)</code> runs the request as the server would after reading it: the route is matched, extractors bind, and the route&#39;s and its group&#39;s middleware and guards run. Build the request with <code>Request(method, target, headers, body)</code>:</p><pre><code class="language-julia hljs">bearer(claims) = [&quot;Authorization&quot; =&gt; &quot;Bearer &quot; * encode_jwt(claims, TEST_SECRET; expires_in = 60)]
+const JSON_TYPE = &quot;Content-Type&quot; =&gt; &quot;application/json&quot;
+
+@testset &quot;orders&quot; begin
+    ana = bearer(Dict(&quot;sub&quot; =&gt; &quot;ana&quot;))
+    resp = internalrequest(app, Request(&quot;GET&quot;, &quot;/api/orders/7&quot;, ana))
+    @test resp.status == 200
+
+    post(body) = internalrequest(app, Request(&quot;POST&quot;, &quot;/api/orders/&quot;, [ana; JSON_TYPE], body);
+                                 context = AppConfig(10))
+    @test post(&quot;&quot;&quot;{&quot;item&quot;:&quot;widget&quot;,&quot;quantity&quot;:2}&quot;&quot;&quot;).status == 201
+    @test post(&quot;&quot;&quot;{&quot;item&quot;:&quot;widget&quot;}&quot;&quot;&quot;).status == 400          # `quantity` is missing
+end</code></pre><h3 id="Global-middleware"><a class="docs-heading-anchor" href="#Global-middleware">Global middleware</a><a id="Global-middleware-1"></a><a class="docs-heading-anchor-permalink" href="#Global-middleware" title="Permalink"></a></h3><p><code>internalrequest</code> does <strong>not</strong> run the list you give to <code>serve(middleware = …)</code>; it runs the one you pass to it. Build that list in one function and use it for both, so a test meets the stack that is served:</p><pre><code class="language-julia hljs">global_middleware(store) = (SessionMiddleware(store = store), Cors(allowed_origins = [&quot;https://shop.example&quot;]))
+
+# main():  serve(app; middleware = global_middleware(store))
+request(app, req) = internalrequest(app, req; middleware = global_middleware(MemoryStore()))
+
+@testset &quot;a browser origin is answered with CORS headers&quot; begin
+    headers = [bearer(Dict(&quot;sub&quot; =&gt; &quot;ana&quot;)); &quot;Origin&quot; =&gt; &quot;https://shop.example&quot;]
+    resp = request(app, Request(&quot;GET&quot;, &quot;/api/orders/7&quot;, headers))
+    @test Nitro.header(resp, &quot;Access-Control-Allow-Origin&quot;) == &quot;https://shop.example&quot;
+end</code></pre><h3 id="When-the-handler-throws"><a class="docs-heading-anchor" href="#When-the-handler-throws">When the handler throws</a><a id="When-the-handler-throws-1"></a><a class="docs-heading-anchor-permalink" href="#When-the-handler-throws" title="Permalink"></a></h3><p>An exception becomes the response a client would get, a logged <code>500</code>. Pass <code>catch_errors = false</code> to see the exception itself, with its backtrace:</p><pre><code class="language-julia hljs">@testset &quot;a route that reads the config needs one&quot; begin
+    req() = Request(&quot;POST&quot;, &quot;/api/orders/&quot;, [bearer(Dict(&quot;sub&quot; =&gt; &quot;ana&quot;)); JSON_TYPE],
+                    &quot;&quot;&quot;{&quot;item&quot;:&quot;widget&quot;,&quot;quantity&quot;:2}&quot;&quot;&quot;)
+    @test_throws Exception internalrequest(app, req(); catch_errors = false)   # no `context` given
+end</code></pre><p>Use it to find out why a test got a <code>500</code>, or to assert on the exception&#39;s type.</p><h2 id="Reading-a-response"><a class="docs-heading-anchor" href="#Reading-a-response">Reading a response</a><a id="Reading-a-response-1"></a><a class="docs-heading-anchor-permalink" href="#Reading-a-response" title="Permalink"></a></h2><p><code>resp.status</code> is the status, <code>Nitro.header(resp, name)</code> a header (<code>&quot;&quot;</code> when absent), and <code>Nitro.text(resp)</code> and <code>Nitro.json(resp)</code> read a body that is in memory, as often as you like.</p><p>A streamed body (<code>Res.stream</code>, <code>Res.sse</code>, a large <code>Res.file</code>) is not in memory. The server would read it and close it; in a test that is your job. <a href="../../api/requests/#Nitro.Core.Messages.body_read!"><code>Nitro.body_read!</code></a> fills a buffer and returns the number of bytes, <code>0</code> at the end:</p><pre><code class="language-julia hljs">function read_body(resp)
+    out, buffer = IOBuffer(), Vector{UInt8}(undef, 8192)
+    while (n = Nitro.body_read!(resp.body, buffer)) &gt; 0
+        write(out, view(buffer, 1:n))
+    end
+    return String(take!(out))
+end
+
+close_body(resp) = Nitro.body_close!(resp.body)       # for a body you do not read
+
+@testset &quot;the export streams every order&quot; begin
+    resp = internalrequest(app, Request(&quot;GET&quot;, &quot;/api/orders/export&quot;))
+    @test read_body(resp) == &quot;order 1\norder 2\norder 3\n&quot;
+end</code></pre><h2 id="The-route-guard-table"><a class="docs-heading-anchor" href="#The-route-guard-table">The route-guard table</a><a id="The-route-guard-table-1"></a><a class="docs-heading-anchor-permalink" href="#The-route-guard-table" title="Permalink"></a></h2><p>A guard that is missing from one route is easy to write and hard to see. List each protected route once, with what each kind of caller must get, and loop over the list:</p><pre><code class="language-julia hljs">const CALLERS = (
+    anonymous = Pair{String,String}[],
+    user      = bearer(Dict(&quot;sub&quot; =&gt; &quot;ana&quot;)),
+    admin     = bearer(Dict(&quot;sub&quot; =&gt; &quot;root&quot;, &quot;role&quot; =&gt; &quot;admin&quot;)),
+)
+
+const GUARDS = [
+    # method    target              anonymous  user  admin
+    (&quot;GET&quot;,    &quot;/api/orders/7&quot;,        401,    200,   200),
+    (&quot;DELETE&quot;, &quot;/api/orders/7&quot;,        401,    403,   204),
+    (&quot;GET&quot;,    &quot;/api/orders/export&quot;,   200,    200,   200),   # public on purpose
+]
+
+@testset &quot;$method $target as $caller&quot; for (method, target, expected...) in GUARDS,
+                                          (caller, status) in zip(keys(CALLERS), expected)
+    resp = internalrequest(app, Request(method, target, CALLERS[caller]))
+    @test resp.status == status
+end</code></pre><p>When the handlers need a database the test does not have, assert only what the guards decide. A guard answers before the handler runs, so a refused caller never reaches the database, and a caller who is let through is one whose answer is neither <code>401</code> nor <code>403</code>:</p><pre><code class="language-julia hljs">refused(resp) = resp.status in (401, 403)
+
+@testset &quot;an admin passes the guards of DELETE&quot; begin
+    resp = internalrequest(app, Request(&quot;DELETE&quot;, &quot;/api/orders/7&quot;, CALLERS.admin))
+    @test !refused(resp)
+end</code></pre><p>A guard given to <code>serve(middleware = …)</code> instead of a route or a group is in this table only if you pass <code>global_middleware(…)</code>, as above.</p><h2 id="When-a-real-socket-is-worth-it"><a class="docs-heading-anchor" href="#When-a-real-socket-is-worth-it">When a real socket is worth it</a><a id="When-a-real-socket-is-worth-it-1"></a><a class="docs-heading-anchor-permalink" href="#When-a-real-socket-is-worth-it" title="Permalink"></a></h2><p>Everything above skips the network layer. Start a server in a test only for what lives there: a WebSocket, a streamed response arriving in pieces, <code>serve</code>&#39;s limits and timeouts, startup and shutdown hooks. Serve with <code>port = 0</code>, which takes a free port, and <code>async = true</code>, which returns once the server listens; the server it returns knows the port it got. Always <code>terminate</code>:</p><pre><code class="language-julia hljs">using HTTP      # an HTTP client, a dependency of the tests only
+
+@testset &quot;over a socket&quot; begin
+    served = register!(App(), TEST_SECRET)
+    server = serve(served; host = &quot;127.0.0.1&quot;, port = 0, async = true, max_body_bytes = 100,
+                   show_banner = false, access_log = nothing)
+    try
+        resp = HTTP.post(&quot;http://127.0.0.1:$(server.port)/api/orders/&quot;, [JSON_TYPE], &quot;x&quot;^200;
+                         status_exception = false)
+        @test resp.status == 413
+    finally
+        terminate(served)
+    end
+end</code></pre><p>One such test per behavior is enough. A suite that starts a server for every route is slower, and fails for reasons that have nothing to do with the route.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../bigger_applications/">« -</a><a class="docs-footer-nextpage" href="../extension_points/">Extension Points »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Tuesday 22 December 2026 14:45">Tuesday 22 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
