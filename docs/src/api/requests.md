@@ -163,6 +163,14 @@ above are built on: they re-read and re-parse on every call, take keyword argume
 accept a `Response`. Reach for the `get*` accessor in a handler and the parser when you need
 a one-off parse with options. They are not response builders; those live in [`Res`](@ref).
 
+They never consume the body: read it as often as you like. **Do not read it with
+`String(req.body)`**, which takes the byte vector and leaves it empty for every later reader; use
+`text(req)`, or `binary(req)` for a copy of the bytes. In a test, `text(resp)`, `binary(resp)` and
+`json(resp)` read a response the same way, and `isempty(resp.body)` works for every buffered body.
+A streamed body (a large `Res.file`, `Res.stream`, `Res.sse`) is a cursor instead: the readers
+refuse it with an `ArgumentError`; drain it with `Nitro.body_read!` or close it with
+`Nitro.body_close!`.
+
 ```@docs
 text
 json
