@@ -12,7 +12,7 @@ of Nitro's own hook runner no longer skips the hooks after it either: the lifecy
 **A middleware returns a `Response`.** Nitro checks that once, where the global middleware
 chain hands its result to the framework's own outer layers (the error handling, `SecurityHeaders`,
 the access log, the transport). A value that is anything else is answered with a `500`
-(`{"message": "500: Internal Server Error"}`). One `@error` record names the value's type and the
+(`{"message": "500: Internal Server Error"}`, or what the app's `error_response` builds). One `@error` record names the value's type and the
 matched route's pattern, never the value. Inside the chain nothing is checked, so under
 `serve(serialize = false)` route and global middleware still receive a handler's raw value and
 may turn it into a response. Nitro's own layers that add headers to the response (`Cors`,
@@ -27,16 +27,29 @@ untouched. The one exception is a `WEBSOCKET` handler under
 `{"message": "<status>: <reason phrase>"}`, fixed per status, and never carries the error's own
 message. An `ApiError` is the exception: its message or payload is written for the client.
 
-| Thrown | Status | Logged |
-|---|---|---|
-| [`ApiError`](@ref) | its own, `400` to `599` | `@debug` for a `4xx`, `@error` for a `5xx`; its status only, never its message or payload |
-| `ValidationError` | `400` | `@debug` |
-| `UnsupportedMediaTypeError` | `415` | `@debug` |
-| `RefreshTokenError` (a refused refresh token, see [Authentication](auth.md)) | `401` | `@debug`, with the refusal's `reason` only, never the token |
-| `AuthorizationError` | `403` | `@debug`, without the error's message, which can name a caller-chosen queue or task key |
-| `WorkerUnavailableError` (an App-first worker call on an `App` with no worker runtime installed) | `503` | `@warn`, without a backtrace |
-| `WorkerCapacityError` (a worker limit reached) | `503`, or `429` for a per-owner quota | `@debug` |
-| anything else | `500` | `@error`, with its backtrace |
+| Error | `kind` | Status | Logged | What can replace the response |
+|---|---|---|---|---|
+| [`ApiError`](@ref) | `:api_error` | its own, `400` to `599` | `@debug` for a `4xx`, `@error` for a `5xx`; its status only, never its message or payload | `error_response` |
+| `ValidationError` | `:validation` | `400` | `@debug` | `error_response` |
+| `UnsupportedMediaTypeError` | `:unsupported_media_type` | `415` | `@debug` | `error_response` |
+| `RefreshTokenError` (a refused refresh token, see [Authentication](auth.md)) | `:refresh_token` | `401` | `@debug`, with the refusal's `reason` only, never the token | `error_response` |
+| `AuthorizationError` | `:authorization` | `403` | `@debug`, without the error's message, which can name a caller-chosen queue or task key | `error_response` |
+| `WorkerUnavailableError` (an App-first worker call on an `App` with no worker runtime installed) | `:worker_unavailable` | `503` | `@warn`, without a backtrace | `error_response` |
+| `WorkerCapacityError` (a worker limit reached) | `:worker_capacity` | `503`, or `429` for a per-owner quota | `@debug` | `error_response` |
+| any other exception | `:internal` | `500` | `@error`, with its backtrace | `error_response` |
+| a middleware that returned something else than a `Response`; a request a route's middleware sent to a route with other middleware; a handler not registered with `path` | `:internal` | `500` | `@error`, with the route | `error_response` |
+| no usable credential: `BearerAuth`, `CookieAuthMiddleware`, `Claims{T}` | `:missing_credentials` | `401` | no | `unauthorized` or `claims_unauthorized`, then `error_response` |
+| the validator refused the credential, or threw | `:invalid_credentials` | `401` | no | `unauthorized`, then `error_response` |
+| a claim or kid guard, or a `Claims{T}` that did not bind | `:forbidden` | `403` | no; `Claims{T}`, `@debug` | `denied` or `claims_denied`, then `error_response` |
+| `CSRFMiddleware` | `:csrf` | `403` | no | `error_response` |
+| `CrossOriginProtection` | `:cross_origin` | `403` | no | `error_response` |
+| `RateLimiter`, over the limit | `:rate_limited` | `429` | no | `error_response` |
+| `RateLimiter`, no address, a full client store, or a failure of its own | `:rate_limiter_unavailable` | `503` | `@warn` once per process for the first two, `@error` for the last | `error_response` |
+| no route matched | none | `404` | no | `App(not_found = …)` |
+| the route exists for other methods | none | `405` | no | `App(method_not_allowed = …)` |
+| `login_required` | none | `302` | no | its `denied` |
+| a target the server cannot read as a path; a refused WebSocket handshake | none | `400`; `400`, `403`, `426` or `503` | see [Deployment](../tutorial/deployment.md) | nothing |
+| before any middleware: a body over `max_body_bytes`; `max_concurrent_requests` reached | none | `413`; `503` | see [Deployment](../tutorial/deployment.md) | nothing |
 
 The access log records the status either way. An `InterruptException` is not converted; it
 propagates.
@@ -119,7 +132,8 @@ A header `f` set itself keeps `f`'s value, except `Set-Cookie`, which is added b
 about them. They go on a copy, so `f` may return one shared `const` response.
 
 The error is logged first, exactly as without a renderer. If `f` throws, or returns anything but a
-`Response`, Nitro logs that once at `@error` and sends its own body for the error. `f` belongs to its
+`Response`, Nitro logs that once at `@error`, with the request's method and route pattern, and sends its
+own body for the error. `f` belongs to its
 app: a handler that calls `internalrequest(other_app, req)` gets the other app's answer.
 
 **Refusals.** `f` also builds the `401` of `BearerAuth` and `CookieAuthMiddleware`, the `403` of
@@ -150,6 +164,57 @@ claim failed is not told.
 - a WebSocket handshake the route itself refuses (a middleware in front of it is rendered as usual), whose client reads the status and not the body;
 - what the server answers before any middleware runs: a `413` for a body over the cap, and
   `serve(max_concurrent_requests = …)`'s `503`.
+
+#### One envelope for the whole app
+
+Three settings cover every error an app's own code and middleware can answer with: `error_response`,
+and the two misses. Here the same function builds all three:
+
+```julia
+using Nitro
+using JSON, Dates
+
+# The one place that knows the format.
+envelope(status, code, message = nothing, details = nothing) =
+    Res.json((; error = (; code, message, details)); status)
+
+function app_error(req::Request, info)
+    message = info.kind === :api_error && info.message != "" ? info.message : nothing
+    details = info.payload === nothing ? nothing : JSON.JSONText(info.payload)
+    return envelope(info.status, info.kind, message, details)
+end
+
+const NOT_FOUND          = envelope(404, :not_found)              # one value, shared by every miss
+const METHOD_NOT_ALLOWED = envelope(405, :method_not_allowed)     # Nitro adds `Allow` on a copy
+
+struct NewOrder
+    item::String
+    quantity::Int
+end
+
+show_order(req::Request, id::Int) =
+    id == 7 ? Res.json((; id)) : throw(ApiError(404, "no such order"))
+
+create_order(req::Request, body::Json{NewOrder}) = Res.json((; item = body.payload.item); status = 201)
+
+function build_app(validator)
+    app = App(mod = @__MODULE__, error_response = app_error,
+              not_found = NOT_FOUND, method_not_allowed = METHOD_NOT_ALLOWED)
+    auth = BearerAuth(validator)
+    urlpatterns(app, "/orders",
+        path("/<int:id>", show_order; method = "GET", middleware = [auth]),
+        path("/", create_order; method = "POST", middleware = [auth]),
+        path("/<int:id>", (req, id::Int) -> Res.status(204); method = "DELETE",
+             middleware = [auth, GuardMiddleware(role_required("admin"))]),
+        path("/quote", req -> Res.json((; price = 10)); method = "GET",
+             middleware = [RateLimiter(rate_limit = 1, window = Minute(1))]),
+    )
+    return app
+end
+```
+
+Every refusal now has one shape: `{"error":{"code":…,"message":…,"details":…}}`. No guard, no
+middleware and no handler had to be told about it.
 
 The authorization guards (`GuardMiddleware` and friends) are on
 [Authorization And Secrets](@ref); the session middleware is on [Cookies And Sessions API](@ref).

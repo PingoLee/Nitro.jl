@@ -152,7 +152,7 @@ function _route_rerouted(r::Types.NitroRouter, misses::Types.MissResponses, req:
     # A trimmed build drops the record (#883): one line per route, named by `res.route`, the
     # registered pattern whose chain ran, which is where the rewriting middleware is declared.
     Types._request_failure_line("refused a rerouted request", :different_route_middleware, res.route)
-    return Res.json(("message" => "500: Internal Server Error"), status = 500)
+    return Util._refused(Res.json(("message" => "500: Internal Server Error"), status = 500), req, :internal)
 end
 
 """
@@ -247,7 +247,7 @@ end
     # A trimmed build drops the record (#883): one line per route. `route` is the leaf's stored
     # path from `_gethandler` (`leaf.path`), never the request's target.
     Types._request_failure_line("refused a route handler not registered through path()", :unregistered_leaf, route)
-    return Res.json(("message" => "500: Internal Server Error"), status = 500)
+    return Util._refused(Res.json(("message" => "500: Internal Server Error"), status = 500), req, :internal)
 end
 
 """

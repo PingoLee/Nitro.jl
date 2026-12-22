@@ -4,7 +4,7 @@ using ..Types: Request
 
 import ..Res
 
-using ..Util: join_url_path, _canonical_route
+using ..Util: join_url_path, _canonical_route, _refused
 using ..AppContext: App, Service
 using ..Constants: HTTP_METHODS
 using ..Types: NitroRouter, RouteNode, RouteLeaf, EMPTY_PARAMS, EXACT_SCAN_MAX, route_lookup,
@@ -566,7 +566,7 @@ function compose(service::Service, globalmiddleware::Tuple)
                 _state(req).route_resolution =
                     RouteResolution(router, req.method, req.target, leafhandler, path,
                                     params, mw_method, custom_snap, pipeline)
-                strategy === nothing && return _unbuilt_chain(mw_method, path)
+                strategy === nothing && return _unbuilt_chain(req, mw_method, path)
 
                 # Warmup only: once per route per registration generation. The publish decides
                 # how much later requests look up again, never whether they are served a stale chain —
@@ -669,9 +669,9 @@ function _recorded_chain(chains::CopyOnWriteDict{RouteChainRecord},
     return rec !== nothing && rec.entry === entry ? rec.endpoint : nothing
 end
 
-@noinline function _unbuilt_chain(mw_method::String, path::String)
+@noinline function _unbuilt_chain(req::Request, mw_method::String, path::String)
     @error "Route middleware was published without its chain; refusing the request. Register route middleware through path()/urlpatterns(), which build it." route = path method = mw_method
-    return Response(500, "500: Internal Server Error")
+    return _refused(Response(500, "500: Internal Server Error"), req, :internal)
 end
 
 # `first(layers)(…(last(layers)(handler)))`: the first element outermost, as `foldlayers` orders
@@ -716,6 +716,9 @@ end
 # line, once per (type, route) (#883): the value's type name, and the pattern `_failure_route`
 # reads (the router's `route`, else the stash `compose` wrote before a route chain ran, else none:
 # a global layer before `compose`, or a request that missed every route).
+#
+# The app's `error_response` may build the body (#1096). That cannot come back here: a renderer that
+# returns something else is answered by `_refused` with the body below.
 @noinline function _not_a_response(@nospecialize(value), req::Request)::Response
     # A WebSocket took the connection: nothing is written after its handshake, so its handler's
     # return value is not a missing response (#1021 step 9; `serve` read the started stream before).
@@ -724,7 +727,7 @@ end
            "middleware returns a response, and under `serialize = false` so does every handler.",
            type = typeof(value), route = _state(req).route)
     _trimmed_request_failure("a middleware returned a non-response", value, req)
-    return Res.json(("message" => "500: Internal Server Error"), status = 500)
+    return _refused(Res.json(("message" => "500: Internal Server Error"), status = 500), req, :internal)
 end
 
 

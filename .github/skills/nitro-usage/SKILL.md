@@ -286,6 +286,8 @@ own response. For a custom body, set `App(error_response = (req, info) -> Respon
 every error Nitro converts, and the default refusals of the auth middleware, the guards,
 `Claims{T}`, `CSRFMiddleware`, `CrossOriginProtection` and `RateLimiter` (#1096). It runs for every
 rate-limited request, so keep it cheap; Nitro adds `Retry-After` and the CSRF cookie itself.
+A 404/405 miss is not one of them: for one envelope everywhere, set `not_found` and
+`method_not_allowed` too.
 
 **Stop a handler with an HTTP error by throwing `ApiError`** (#1096): `throw(ApiError(404, "no such
 order"))` answers `{"message": "no such order"}`, and `throw(ApiError(409, Dict("code" => "locked")))`

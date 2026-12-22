@@ -117,7 +117,8 @@ function _app_rendered(info::ErrorInfo, request::Union{Nothing,AbstractRequest},
     catch error
         is_unrecoverable(error) && rethrow()
         if show_errors
-            @error "App(error_response = …) threw; sending Nitro's own error body" status=info.status kind=info.kind exception=(loggable(error), catch_backtrace())
+            failed = _failure_request(request)
+            @error "App(error_response = …) threw; sending Nitro's own error body" status=info.status kind=info.kind method=failed.method route=failed.route exception=(loggable(error), catch_backtrace())
             _trimmed_request_failure("the error renderer failed", error, request)
         end
         return nothing
@@ -125,7 +126,8 @@ function _app_rendered(info::ErrorInfo, request::Union{Nothing,AbstractRequest},
     response isa Response && return response
     if !(response isa NoErrorRenderer) && show_errors
         # The type's name only: the value is whatever the application built.
-        @error "App(error_response = …) returned a value that is not a Response; sending Nitro's own error body" status=info.status kind=info.kind type=nameof(typeof(response))
+        failed = _failure_request(request)
+        @error "App(error_response = …) returned a value that is not a Response; sending Nitro's own error body" status=info.status kind=info.kind method=failed.method route=failed.route type=nameof(typeof(response))
         _trimmed_request_failure("the error renderer returned a non-response", response, request)
     end
     return nothing
