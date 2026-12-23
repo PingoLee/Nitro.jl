@@ -363,9 +363,13 @@ statement is recognized, not run. (The alternative, catching that error from the
 way `kw_construct` does, works too; it is not used here because it cannot tell the route a keyword
 is required until a request has already been dispatched to it.)
 """
-function required_keywords(f::Function)::Vector{Symbol}
+required_keywords(f::Function)::Vector{Symbol} = _required_keywords(typeof(f))
+# The same of a type's keyword constructor, as `@kwdef` defines it (#1102).
+required_keywords(::Type{T}) where {T} = _required_keywords(Type{T})
+
+function _required_keywords(@nospecialize(F::Type))::Vector{Symbol}
     out = Symbol[]
-    for km in methods(Core.kwcall, Tuple{NamedTuple, typeof(f), Vararg{Any}})
+    for km in methods(Core.kwcall, Tuple{NamedTuple, F, Vararg{Any}})
         for s in Base.uncompressed_ast(km).code
             (s isa Expr && s.head === :call && length(s.args) == 2) || continue
             c = s.args[1]

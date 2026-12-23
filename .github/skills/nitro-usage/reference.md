@@ -241,7 +241,10 @@ handshake, nor what the server answers before the middleware (`413`, the request
 ## Listing the routes (#1102)
 
 `Nitro.describe(app)` returns a `Vector{Nitro.RouteInfo}`: `method`, `pattern`, `name`, `doc` (the
-handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `other_layers`, `head`.
+handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `other_layers`, `head`,
+`max_body_bytes`, `stream_body`,
+`parameters` (`Nitro.ParameterInfo`: `name`, `source`, `type`, `required`, `has_default`) and `body`
+(`:declared`, `:none`, `:unknown`). `Nitro.describe_fields(T, source)` gives the fields of a body's struct.
 `serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted, so an empty
 `access` does not prove a route is public. A guard of your own says what it asks for with
 `Nitro.describe_guard(::typeof(my_guard)) = "…"`.
