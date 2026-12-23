@@ -204,7 +204,10 @@ try
         kill(pA, Base.SIGKILL)
         wait(pA)
         @test rec(s1).status == RUNNING && rec(s2).status == RUNNING     # nothing knows yet
-        sleep(LEASE + 1)
+        # A record reads back in whole seconds and the sweep compares the stored milliseconds, so a
+        # lease has surely expired one second after the instant read here.
+        @test waitfor(() -> all(id -> rec(id).lease_expires_at + Second(1) < now(UTC), (s1, s2)),
+                      "both leases to expire"; timeout = 20)
         tally = _requeue_expired_tick!(runtime)
         @test tally.requeued == 1 && tally.failed == 1
         @test rec(s1).status == PENDING && rec(s1).attempt == 1          # :requeue
@@ -280,6 +283,14 @@ try
         end
     end
 
+    # The refused consumer of the last scenario but one. It claims nothing, so it loads beside
+    # consumer D, which holds no run and no lease either.
+    refused_out = IOBuffer()
+    refused = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --code-coverage=none --threads=1,1 --startup-file=no
+                                        --project=$(Base.active_project()) $child $dbspec $outdir refused $LEASE`);
+                           stdout = refused_out, stderr = refused_out); wait = false)
+    push!(children, (refused, refused_out))
+
     # A REPL's Ctrl-C is an `InterruptException` delivered to thread 1's task, which the park
     # holds outside the scheduler (#677). It must still arrive there, and drain.
     Sys.iswindows() || @testset "an interrupt reaches the parked consumer, which drains" begin
@@ -303,15 +314,11 @@ try
     @testset "a consumer with one interactive thread refuses to start" begin
         # The heartbeat would share thread 1 with the main task, and a SIGTERM runs the drain on
         # top of whatever thread 1 is doing (#636). With none, it would share the jobs' threads.
-        out = IOBuffer()
-        cmd = `$(Base.julia_cmd()) --code-coverage=none --threads=1,1 --startup-file=no
-               --project=$(Base.active_project()) $child $dbspec $outdir refused $LEASE`
-        p = run(pipeline(ignorestatus(cmd); stdout = out, stderr = out); wait = false)
-        @test waitfor(() -> !process_running(p), "the refused consumer to exit")
-        process_running(p) && kill(p, Base.SIGKILL)
-        wait(p)
-        @test p.exitcode != 0
-        @test occursin("julia -t k,2", String(take!(out)))
+        @test waitfor(() -> !process_running(refused), "the refused consumer to exit")
+        process_running(refused) && kill(refused, Base.SIGKILL)
+        wait(refused)
+        @test refused.exitcode != 0
+        @test occursin("julia -t k,2", String(take!(refused_out)))
         @test !isfile(joinpath(outdir, "refused.returned"))
     end
 
