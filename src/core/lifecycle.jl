@@ -140,14 +140,13 @@ function _print_version_parts(io::IO, sep::Char, @nospecialize(parts::Tuple{Vara
     return nothing
 end
 
-# Parsed once, here. A format string passed to `Dates.format` at run time was parsed on every call,
+# Parsed once, here. A format string passed to `Dates.format` at run time is parsed on every call,
 # into a `DateFormat` whose type a trimmed build cannot know.
 const _BANNER_TIME_FORMAT = dateformat"yyyy-mm-dd HH:MM:SS"
 
 function serverwelcome(external_url::String, prefix::Nullable{String};
                        gc_target::Nullable{UInt64} = _gc_target_bytes())
-    # Built whole, then written once, in colour exactly when the stream asks for it: the bytes are
-    # the ones the `printstyled` calls on `stdout` used to write.
+    # Built whole, then written once, in colour exactly when the stream asks for it.
     banner = _with_stdout(out -> _render_banner(external_url, prefix, gc_target,
                                                 _stdout_color(out)))
     _with_stdout(out -> print(out, banner))
@@ -159,7 +158,7 @@ function _render_banner(external_url::String, prefix::Nullable{String},
     io = IOBuffer()
     server_url = Util.join_url_path(external_url, prefix)
     curr_time = Dates.format(now(), _BANNER_TIME_FORMAT)
-    # Renamed: `current_env` is now a function in this module (#55).
+    # Not named `current_env`: that is a function in this module (#55).
     env = current_env()
 
     # Read at CALL time, never folded into a `const` (#240). `const v = pkgversion(...)` is
@@ -167,8 +166,7 @@ function _render_banner(external_url::String, prefix::Nullable{String},
     # field as a staleness input for the cache -- so the const survives a release bump and the
     # banner freezes at whatever version the cache was built from. Measured: bumping a package
     # 0.4.0 -> 0.5.0 -> 0.6.0 left the const reading 0.4.0 while a call-time read tracked, both
-    # as the active project and as a dependency. That is the exact defect class of the
-    # `1.10.0` literal this replaces, just with a longer fuse.
+    # as the active project and as a dependency.
     version = Base.pkgversion(@__MODULE__)
     title = sprint() do s
         print(s, " Nitro ")
@@ -193,8 +191,8 @@ function _render_banner(external_url::String, prefix::Nullable{String},
     _print_styled(io, ")", color, _LIGHT_BLACK)
     println(io, "\n$curr_time")
     # ALWAYS printed, including the defaulted case. A prod box that forgot `NITRO_ENV` must
-    # SEE that it is running as `dev` -- hiding the line when nobody set one reproduces exactly
-    # the silent-wrong-environment failure this became functional to prevent (#55).
+    # SEE that it is running as `dev` -- hiding the line when nobody set one would make a wrong
+    # environment silent (#55).
     println(io, "Environment: $env")
 
     if !isnothing(prefix)
@@ -243,7 +241,7 @@ function _spool_root(dir)::String
 end
 
 # The pipeline `serve(ctx; kwargs...)` builds with `revise = :none`: what Nitro's own loop serves, and
-# what `precompile_server(app; …)` and Nitro's workload compile the loop for (#1021 step 7), so the
+# what `precompile_server(app; …)` and Nitro's workload compile the loop for, so the
 # type compiled is the one `serve` builds (test/precompilation_test.jl asserts it). Only the keywords
 # that reach the pipeline's TYPE are read; every other `serve` keyword (`host`, `port`, `secret_key`,
 # the timeouts) is accepted and ignored, so one `NamedTuple` can be splatted into both calls. A keyword
@@ -342,9 +340,8 @@ _serve_cookies(current::CookieConfig, secret_key, httponly, secure, samesite)::C
 # Documented on the public `Nitro.serve` (src/methods.jl), which is the binding users call and
 # the one `docs/` renders. A docstring here is a second copy Documenter counts as missing (#186).
 #
-# Since #1021 step 9 `serve` runs Nitro's own HTTP/1.1 server (`_listen_h1`, src/core/h1server.jl),
-# in place of HTTP.jl's `HTTP.listen!`: replaced outright, with no keyword that selects either (#967).
-# Returns the running `H1Server` with `async = true`.
+# `serve` runs Nitro's own HTTP/1.1 server (`_listen_h1`, src/core/h1server.jl), the only one there
+# is. Returns the running `H1Server` with `async = true`.
 serve(ctx::App; kwargs...)::Union{Types.AbstractH1Server, Nothing} = _serve_with(ctx; kwargs...)
 
 # `serve`'s body.
@@ -391,20 +388,19 @@ function _serve_with(ctx::App;
     # the first server's in-flight requests.
     #
     # On the PHASE, not on `isopen` alone (#812): `terminate` closes the listener when its drain
-    # starts, and a `serve` admitted from then on ran while the old run's `on_stopped` hooks were
-    # still to come, so they released what the new run had just started using. This is the
+    # starts, and a `serve` admitted from then on would run while the previous run's `on_stopped`
+    # hooks are still to come, and they would release what the new run just started using. This is the
     # read-only half; the claim itself is the compare-and-swap below, after validation.
     AppContext._idle(ctx.service) && !isopen(ctx.service) || throw(_not_idle_error(ctx))
 
     # Before any mutation (#963): `kwargs` holds only what `serve` does not name, and of that only
-    # the allowlist (`reuseaddr` and the timeouts) reaches the listener. A keyword off it used to ride
-    # through to HTTP.jl's `listen!`, so every HTTP.jl minor could widen `serve`'s surface. On the key
-    # names alone, which are part of the type, so the check folds away for a valid call. `handler`
-    # (removed at #1021 step 9) and `allow_h2c` (#1037) get refusals of their own, which say why.
+    # the allowlist (`reuseaddr` and the timeouts) reaches the listener. On the key names alone, which
+    # are part of the type, so the check folds away for a valid call. `handler` and `allow_h2c`
+    # (#1037) get refusals of their own, which say why.
     _refuse_unforwarded(kwargs)
 
     # Before any mutation (#401): the hook runs on every logged request, so a wrong shape -- a
-    # non-function, or the old pre-handler `req -> Bool` -- is refused at the call that has it.
+    # non-function, or a one-argument `req -> Bool` -- is refused at the call that has it.
     access_log_skip === nothing || access_log_skip isa Function ||
         throw(ArgumentError("`access_log_skip` must be a `(req, resp) -> Bool` function or " *
                             "`nothing`, got $(repr(access_log_skip))"))
@@ -421,7 +417,7 @@ function _serve_with(ctx::App;
     _refuse_foreign_leaves(ctx.service.router)
 
     # `:$revise`, not `repr(revise)` (#571): `repr` of a `Symbol` goes through Base's
-    # `show_unquoted` on an `Any`, which pulled the whole `show` machinery into every compiled
+    # `show_unquoted` on an `Any`, which pulls the whole `show` machinery into every compiled
     # `serve` -- 310 of the 408 errors in the first `juliac --trim` build. Interpolating the
     # `Symbol` only `print`s its name.
     if revise ∉ (:none, :lazy, :eager)
@@ -448,9 +444,8 @@ function _serve_with(ctx::App;
     #
     # The default is `missing`, NOT `DEFAULT_MAX_BODY_BYTES`, so that "the caller said nothing" and
     # "the caller asked for the default value" stay distinguishable. (`context=missing` above is
-    # the same idea.) `nothing` means no cap; internally the limit travels as `0`, the convention the
-    # bundled fork's own `max_body_bytes` uses, which keeps the hot-path check a plain integer
-    # comparison rather than a branch on `Union{Nothing, Int64}` (nitro-core §7).
+    # the same idea.) `nothing` means no cap; internally the limit travels as `0`, which keeps the
+    # hot-path check a plain integer comparison rather than a branch on `Union{Nothing, Int64}` (nitro-core §7).
     if !ismissing(max_body_bytes)
         max_body_bytes === nothing || max_body_bytes >= 0 ||
             throw(ArgumentError("`max_body_bytes` must be >= 0 bytes or `nothing`, got $max_body_bytes"))
@@ -468,8 +463,8 @@ function _serve_with(ctx::App;
     (max_json_fields isa Integer && !(max_json_fields isa Bool) && 0 <= max_json_fields <= typemax(Int64)) ||
         throw(ArgumentError("`max_json_fields` must be an integer >= 0 (0 means unlimited), got $(repr(max_json_fields))"))
 
-    # Same reasoning again (#298). Opt-in: `nothing` is unlimited, like Go's `net/http` and like
-    # every Nitro before it. A count must be a real integer >= 1 — `0` would refuse every request,
+    # Same reasoning again (#298). Opt-in: `nothing` is unlimited, like Go's `net/http`. A count
+    # must be a real integer >= 1 — `0` would refuse every request,
     # which is never what a caller meant, and `true` would silently mean 1.
     if max_concurrent_requests !== nothing
         (max_concurrent_requests isa Integer && !(max_concurrent_requests isa Bool) &&
@@ -506,9 +501,8 @@ function _serve_with(ctx::App;
     # than only in `serverwelcome`. The banner is the sole other caller and `startserver` runs
     # it only `if show_banner` -- so any caller passing `show_banner=false` (embedded servers,
     # most async starts, much of this suite) would never validate `NITRO_ENV` at all, and a
-    # typo would silently do nothing. That is the precise bug #55 exists to close, so the
-    # check belongs at the point the process commits to being a server, not in its console
-    # output.
+    # typo would silently do nothing (#55). The check belongs at the point the process commits to
+    # being a server, not in its console output.
     current_env()
 
     # Built BEFORE any mutation: `CookieConfig` validates the key (#307, #309 -- a non-string or
@@ -557,10 +551,8 @@ function _serve_with(ctx::App;
 
         # Lifecycle registration lives HERE — once per server — not in `setupmiddleware`, which
         # `internalrequest` also calls, per request (#68). `startup.` runs only in `startserver`,
-        # so a middleware registered from the request path got an `on_shutdown` at `terminate`
-        # with no paired `on_startup` — deterministic, needing no race at all — and additionally
-        # wrote to an unsynchronized `Set` that `startup.`/`shutdown.` broadcast over, which a
-        # concurrent `internalrequest` could overlap.
+        # so a middleware registered from the request path would get an `on_shutdown` at `terminate`
+        # with no paired `on_startup`.
         #
         # SERVE-owned (#82): this list belongs to this server run, so `terminate` clears it. Route
         # middleware registers itself as route-owned at `urlpatterns()` time instead, and survives.
@@ -573,10 +565,10 @@ function _serve_with(ctx::App;
         # misconfiguration, and the banner already reports the thread count.
 
         # One `setupmiddleware` call per branch, each handing its pipeline to `_serve_pipeline`
-        # (#572). Prepending `ReviseHandler()` to `middleware` and building once made the list's type
-        # a `Union` of the two, and a keyword call over a `Union` is one `juliac --trim` cannot
-        # resolve, so the production path lost its typed pipeline to a dev-only option. Split like
-        # this, the `revise = :none` branch is concrete all the way to the listener.
+        # (#572). Do not prepend `ReviseHandler()` to `middleware` and build once: the list's type is
+        # then a `Union` of the two, and a keyword call over a `Union` is one `juliac --trim` cannot
+        # resolve, so the production path would lose its typed pipeline to a dev-only option. Split
+        # like this, the `revise = :none` branch is concrete all the way to the listener.
         pipeline_kwargs = (; serialize, catch_errors, show_errors, access_log, access_log_query,
                            access_log_skip, security_headers)
         # `Types._trimmed()` first: Revise was refused above in a trimmed image, so the branch below is
@@ -606,7 +598,7 @@ end
 #
 # `P` is a type parameter, not `::Function`, because Julia does not specialize a method on a
 # `Function` argument it only passes on and never calls: this one would be compiled for
-# `::Function` alone, and the call into `_listener_start` would be dynamic again.
+# `::Function` alone, and the call into `_listener_start` would be dynamic.
 function _serve_pipeline(ctx::App, configured_middelware::P, body_limit::Int64,
                          request_limit::Int64, upgraded_limit::Int64, security_headers,
                          handler_timeout_ns::Int64, spool_root::String, revise::Symbol, host, port, show_banner, async,
@@ -631,18 +623,18 @@ function _serve_pipeline(ctx::App, configured_middelware::P, body_limit::Int64,
     # logged; that costs one accurate line about the process, which is harmless.
     _warn_if_no_gc_target(current_env(), _gc_target_bytes())
 
-    # No close of the eager-Revise watcher here any more (#834). A start that never got its listener
-    # up (an address in use, a cancel) returns no handle to `terminate`, so its watcher must stop
-    # with it (#427), and `_abandon_start!`/`_unwind_start!` now close it before they hand the
-    # App back to `IDLE`. Closing it here, after that, could close the watcher a racing `serve` had
+    # Do not close the eager-Revise watcher here when the start fails (#834). A start that never got
+    # its listener up (an address in use, a cancel) returns no handle to `terminate`, so its watcher
+    # must stop with it (#427), and `_abandon_start!`/`_unwind_start!` close it before they hand the
+    # App back to `IDLE`. Closing it here, after that, could close the watcher a racing `serve` has
     # just started. A run that served is stopped by `terminate`, whose `close` closes it.
     return startserver(ctx; host, port, show_banner, async, kwargs, claim, start)
 end
 
 # The listener's start: a closure `startserver` calls with `preprocesskwargs`' `NamedTuple`, once the
-# start-up hooks have run. Built here, before them, as the listener always was, so a type error in
-# the chain shows before any hook. Nitro's loop (`_listen_h1`) takes the validated limits, and the
-# keywords `serve` takes for the socket (`_h1_timeouts`, `reuseaddr`), with a backlog of 128, HTTP.jl's.
+# start-up hooks have run. Built here, before them, so a type error in the chain shows before any
+# hook. Nitro's loop (`_listen_h1`) takes the validated limits, and the keywords `serve` takes for
+# the socket (`_h1_timeouts`, `reuseaddr`), with a backlog of 128.
 function _listener_start(pipeline::P, body_limit::Int64, request_limit::Int64,
                          upgraded_limit::Int64, security_headers, handler_timeout_ns::Int64,
                          service::AppContext.Service, host, port,
@@ -663,10 +655,9 @@ function _listener_start(pipeline::P, body_limit::Int64, request_limit::Int64,
 end
 
 # `preprocesskwargs`' timeouts as `H1Timeouts`: each in seconds (`X`) or nanoseconds (`X_ns`), with
-# `serve`'s defaults already merged in (15 s head, 120 s idle), `0` or `nothing` for none. Converted
-# as HTTP.jl converted them (`_timeout_ns_from_seconds`: `round(Int128, s * 1e9)`), after
-# `_validate_server_timeouts` refused anything HTTP.jl would have. On the key NAMES, which are part of
-# the type, so every branch folds.
+# `serve`'s defaults already merged in (15 s head, 120 s idle), `0` or `nothing` for none. Seconds
+# are converted as `round(Int128, s * 1e9)`, which `_validate_server_timeouts` has checked fits. On
+# the key NAMES, which are part of the type, so every branch folds.
 function _h1_timeouts(kw::NamedTuple)::H1Timeouts
     return H1Timeouts(_h1_timeout_ns(kw, Val(:read_header_timeout), Val(:read_header_timeout_ns)),
                       _h1_timeout_ns(kw, Val(:read_timeout), Val(:read_timeout_ns)),
@@ -689,22 +680,21 @@ function _h1_seconds_ns(seconds::Real)::Int64
     return Int64(round(Int128, s * 1.0e9))
 end
 
-# The `revise=:eager` watcher (#372). It used to be a bare `@async` loop, and each part of the
-# spawn below answers one way that failed:
+# The `revise=:eager` watcher (#372). Not a bare `@async` loop, for two reasons:
 #
 #   * `Threads.@spawn :default`, not `@async`. With `exit_on_sigint(false)` -- every REPL -- Julia
 #     throws SIGINT into whichever task parked LAST on thread 1, and an `@async` task started from
 #     `serve` is pinned there. This one re-parks after every revision, so the first Ctrl-C after a
-#     file save killed the watcher instead of stopping `serve`; the second landed in the dead task
-#     and aborted the process ("fatal: error thrown and no exception handler available"). Under
+#     file save would kill the watcher instead of stopping `serve`; the second would land in the dead
+#     task and abort the process ("fatal: error thrown and no exception handler available"). Under
 #     the default layout (since 1.12) thread 1 is the interactive thread, which the `:default` pool
 #     never runs on, so the watcher cannot take a press at all. Running `revise()` off thread 1 is
-#     not new: `revise=:lazy` already calls it from `Threads.@spawn`ed request tasks, and Revise
+#     safe: `revise=:lazy` calls it from `Threads.@spawn`ed request tasks too, and Revise
 #     serializes it behind its own `ReentrantLock`. The only thing ever thrown into this task is
 #     `close`'s `ReviseWaitCancelled` (#427), and only while it is parked in the hooks' own wait
 #     (see `_cancel_revision_wait`, ext/NitroReviseExt.jl), so it may migrate freely.
-#   * `errormonitor`, because nothing waits on this task. A throw used to be stored in the `Task`
-#     and never seen, and eager revision stopped without a word.
+#   * `errormonitor`, because nothing waits on this task. A throw would otherwise be stored in the
+#     `Task` and never seen, and eager revision would stop without a word.
 #
 # The hooks are read ONCE, here, and the loop and the service share them, so `close` cancels the
 # wait the task is actually parked in, even if the hooks are re-registered in the meantime.
@@ -858,7 +848,7 @@ end
 # press reaches the task parked on thread 1, which would be the wait below and not the hook.
 # Outside one a press ends the process the way a SIGTERM does, unless the script has turned that
 # off with `Base.exit_on_sigint(false)`. Then the press reaches the wait below, which defers it
-# until the hooks return, so it no longer aborts a hook that hangs; a SIGTERM still ends the process.
+# until the hooks return, so it does not abort a hook that hangs; a SIGTERM still ends the process.
 #
 # The hooks are not stopped by the exit. While thread 1 runs the `atexit` hooks (PormG's closes
 # its pools), the broadcast goes on running on its own thread, and a hook mid-query can log the
@@ -896,9 +886,8 @@ function _startup_broadcast(route_lf, serve_lf)::Nullable{InterruptException}
     # A Ctrl-C on this wait AND a throw out of the broadcast (a failed hook runner, #892, or
     # something structural): the interrupt wins, as `_raise_runner_failure` decides inside the
     # broadcast, and `startserver` unwinds either way. The throw is logged, not dropped. A
-    # structural one (a throwing logger, `_lifecycle_fptr!`'s refusal) never wrote a line of its
-    # own, and `serve` used to raise it; a trimmed build drops the record (#846), so the line
-    # beside it is all that is left there.
+    # structural one (a throwing logger, `_lifecycle_fptr!`'s refusal) has written no line of its
+    # own; a trimmed build drops the record (#846), so the line beside it is all that is left there.
     @error "Nitro: the startup broadcast failed; the interrupt is raised instead" exception=loggable(result)
     Types._trimmed_failure("the startup broadcast", result)
     return interrupt
@@ -994,10 +983,10 @@ function _teardown!(context::App, route_lf, serve_lf,
     #
     # `route_lifecycle` is deliberately NOT emptied. Those entries were declared once, at
     # `urlpatterns()` time, and nothing re-adds them — routes are not re-registered on a
-    # second `serve()`. Emptying them is what made every route-level `on_startup` silently
-    # skipped for the rest of the process's life, which for a route-level `RateLimiter`
-    # meant its bucket-pruning task never restarted while the store kept growing. They are
-    # cleared only by replacing the context (`resetstate()`, src/methods.jl).
+    # second `serve()`. Emptying them would silently skip every route-level `on_startup` for the
+    # rest of the process's life, which for a route-level `RateLimiter` means its bucket-pruning
+    # task never restarts while the store keeps growing. They are cleared only by replacing the
+    # context (`resetstate()`, src/methods.jl).
     lock(() -> empty!(context.service.serve_lifecycle), context.service.lifecycle_lock)
     # Do NOT "symmetrize" this by also emptying `custommiddleware`: that table is route
     # *registration* state, not cache state. test/original_tests.jl re-serves after a
@@ -1006,10 +995,10 @@ function _teardown!(context::App, route_lf, serve_lf,
     # next `serve()` builds a new pipeline and starts cold, while requests still in flight
     # here finish against the old one untouched.
     context.service.external_url[] = nothing
-    # Post-drain (#161), in the `finally`: the listener is closed and no request is served any
-    # more, so this is where a hook releases what a request could still have been using — a
-    # pool closed in `on_shutdown` was cut from under the drain, and reopened by the next
-    # request it served. A `finally` so that a `close` that throws something other than an
+    # Post-drain (#161), in the `finally`: the listener is closed and no request is being served,
+    # so this is where a hook releases what a request could still have been using — a
+    # pool closed in `on_shutdown` is cut from under the drain, and reopened by the next
+    # request it serves. A `finally` so that a `close` that throws something other than an
     # interrupt still releases them, and so no safepoint lies between the close and the hooks.
     # Over the caller's snapshot, in the same LIFO order: `serve_lifecycle` is empty by now, and
     # the snapshot is exactly the set this run started. The inner `try` is the shutdown
@@ -1045,8 +1034,8 @@ terminate(context::App; timeout::Nullable{Real} = nothing) =
 #   what this waits for. Spring's `close()` waits out a `refresh()` in progress the same way; Go's
 #   `Shutdown` before `Serve` makes `Serve` return `ErrServerClosed` — here `serve` returns `nothing`.
 # - CANCELLING or STOPPING: another call is already doing it; wait for it to finish. Returning at
-#   once, as #812 did, let a caller that then followed `serve`'s own advice ("wait for `terminate`
-#   to return") be refused as still stopping.
+#   once would let a caller that then follows `serve`'s own advice ("wait for `terminate` to
+#   return") be refused as still stopping.
 #
 # Every wait is skipped inside a lifecycle hook (`IN_LIFECYCLE_HOOK`), where the run being waited
 # for is the one running the hook. A failed compare-and-swap means the run moved on between the
@@ -1159,8 +1148,8 @@ function startserver(ctx::App; host, port, show_banner=false, async=false, kwarg
     end
     # The startup hooks run FIRST, and the listener opens only once they have all returned
     # (#799). A port that answers is then an app that is ready: its worker runtime installed, its
-    # janitors running, what its hooks compile compiled. Opening it first, as `serve` used to, let
-    # a TCP probe, a proxy's upstream check or a client in while the app was still initialising.
+    # janitors running, what its hooks compile compiled. Opening it first would let
+    # a TCP probe, a proxy's upstream check or a client in while the app is still initialising.
     # The lineage agrees: Spring finishes bean initialisation before the embedded server accepts a
     # connection, and Django runs every `AppConfig.ready()` before it serves.
     #
@@ -1180,9 +1169,8 @@ function startserver(ctx::App; host, port, show_banner=false, async=false, kwarg
     catch e
         # Something structural (a throwing logger, an async failure, or a failed hook runner, which
         # `_startup_hooks` raises only once every startup hook has run, #892): `startup` catches
-        # whatever a hook throws, so reaching this line means the broadcast itself broke. It used to strand
-        # the open listener, on purpose, as the loud signal; with no listener yet, the hooks that
-        # ran are unwound and the error is raised as it was, with one exception: if a hook runner
+        # whatever a hook throws, so reaching this line means the broadcast itself broke. The hooks
+        # that ran are unwound and the error is raised as it was, with one exception: if a hook runner
         # also fails during the unwind, `_teardown!` throws that failure out of the unwind, and it
         # replaces this one, so `serve` raises the second. When this one was a runner failure too,
         # both were logged where they happened (`_run_lifecycle`), so neither is lost.
@@ -1221,7 +1209,7 @@ function startserver(ctx::App; host, port, show_banner=false, async=false, kwarg
     # instead, and the start is dropped here exactly as it would have been before the bind.
     #
     # Guarded, because building the handle allocates and so is a safepoint: an interrupt landing
-    # there left the hooks started and the listener open, with no teardown (#834). Until the swap
+    # there would leave the hooks started and the listener open, with no teardown (#834). Until the swap
     # succeeds this call still owns the start, so whatever happens in the block, it closes the
     # listener and unwinds the hooks itself.
     serving = try
@@ -1288,7 +1276,7 @@ end
 
 # The socket keywords `serve` hands its listener, as a `NamedTuple` (`_listener_start` reads them
 # through `_h1_timeouts` and `reuseaddr`). `serve`'s `kwargs...` already have a concrete type, and a
-# `NamedTuple` keeps it: a `Dict{Symbol,Any}` made a call `juliac --trim` cannot resolve
+# `NamedTuple` keeps it: a `Dict{Symbol,Any}` makes a call `juliac --trim` cannot resolve
 # (docs/design/juliac-trim.md §3). Only the allowlist gets here (`_LISTEN_KWARGS`, #963): `serve`
 # refuses anything else at the call, and this function refuses it again. Each step below is a
 # function of the key NAMES alone, which are part of the type, so inference folds every branch, the
@@ -1300,15 +1288,15 @@ function preprocesskwargs(kwargs::Base.Pairs)
     # you bind over sockets in TIME_WAIT, which is load-bearing for restarting onto a port you
     # just shut down. On Windows it lets a second process bind a port another process is
     # *actively listening on*, with indeterminate delivery between the two — which is why
-    # Microsoft had to add SO_EXCLUSIVEADDRUSE. HTTP.jl defaulted it to `true` everywhere, so on
-    # Windows an orphaned Nitro process turns "port already taken" from a loud bind failure into
-    # a silent split-brain where some requests are answered by the corpse, out of *its* router.
+    # Microsoft had to add SO_EXCLUSIVEADDRUSE. Do not default it to `true` everywhere: on
+    # Windows an orphaned Nitro process then turns "port already taken" from a loud bind failure
+    # into a silent split-brain where some requests are answered by the corpse, out of *its* router.
     # Merged in FIRST, so an explicit `serve(reuseaddr = …)` overrides it.
     kw = merge((reuseaddr = !Sys.iswindows(),), kw)
-    # HTTP.jl disabled every server timeout by default, which left a half-sent head or a silent
-    # connection holding its socket forever (#316). Nitro defaults the two that cannot cut a
-    # legitimate stream; `read_timeout` and `write_timeout` stay opt-in. The values, and why
-    # they are what they are, are on the constants (src/constants.jl).
+    # With no timeout, a half-sent head or a silent connection holds its socket forever (#316).
+    # Nitro defaults the two that cannot cut a legitimate stream; `read_timeout` and `write_timeout`
+    # stay opt-in. The values, and why they are what they are, are on the constants
+    # (src/constants.jl).
     #
     # Written only when NEITHER spelling is present: each timeout comes in seconds (`X`) or
     # nanoseconds (`X_ns`), and both is refused, so defaulting `X` next to a caller's `X_ns` would
@@ -1321,8 +1309,7 @@ function preprocesskwargs(kwargs::Base.Pairs)
     # Nitro speaks HTTP/1.1 only (#375): a connection that opens with the cleartext HTTP/2 (h2c)
     # preface is refused by Nitro's parser at the request line, and the connection closed. No
     # browser speaks h2c, and `serve` binds plaintext only, so HTTP/2 belongs at the TLS-terminating
-    # proxy. (HTTP.jl's `allow_h2c` and `invokelatest`, which this function used to set, went with
-    # HTTP.jl's server at #1021 step 9; `serve` refuses both by name, #1037.)
+    # proxy.
     return kw
 end
 
@@ -1334,16 +1321,13 @@ end
     return merge(NamedTuple{(name,)}((default,)), kw)
 end
 
-# The server timeouts `serve` takes, in their seconds spelling (#316), the names HTTP.jl's `listen!`
-# gave them. HTTP.jl's deprecated `readtimeout` alias is not one of them: `serve` refuses it in
-# favor of `read_timeout` (#963).
+# The server timeouts `serve` takes, in their seconds spelling (#316). HTTP.jl's `readtimeout` alias
+# is not one of them: `serve` refuses it in favor of `read_timeout` (#963).
 const _SERVER_TIMEOUT_KWARGS = (:read_header_timeout, :read_timeout, :idle_timeout, :write_timeout)
 const _SERVER_TIMEOUT_NS_KWARGS = (:read_header_timeout_ns, :read_timeout_ns, :idle_timeout_ns,
                                    :write_timeout_ns)
 
-# The socket keywords `serve` takes for its listener (#963), and nothing else. They were forwarded to
-# HTTP.jl's `listen!` until #1021 step 9, and keep their names and meanings on Nitro's loop
-# (`_h1_timeouts`).
+# The socket keywords `serve` takes for its listener (#963), and nothing else.
 const _LISTEN_KWARGS = (:reuseaddr, _SERVER_TIMEOUT_KWARGS..., _SERVER_TIMEOUT_NS_KWARGS...)
 
 # `serve`'s own keywords that do not shape the server's type, which `precompile_server` accepts and
@@ -1367,18 +1351,18 @@ const _SERVE_OWN_KWARGS = (:host, :port, :async, :show_banner, :external_url, :p
 end
 
 # The refusal's text, out of line so the check above stays a folded branch. It names the keyword
-# and lists every forwarded one, so the message is the whole answer; three keywords that used to be
-# accepted get a pointer to what replaces them. `String(name)` only, never `repr`: `show` on a
+# and lists every forwarded one, so the message is the whole answer; three keywords carried over from
+# HTTP.jl's server get a hint of their own. `String(name)` only, never `repr`: `show` on a
 # value pulls Base's printing machinery into a trimmed image (#571).
 @noinline function _unforwarded_error(name::Symbol)::ArgumentError
-    # `handler` gets a refusal of its own (#1021 step 9): it took HTTP.jl's stream handler, which
-    # cannot run on Nitro's loop, and the message says what covers what it was used for.
+    # `handler` gets a refusal of its own: an HTTP.jl stream handler cannot run on Nitro's loop, and
+    # the message says what to use instead.
     name === :handler && return ArgumentError(
         "`serve` no longer takes `handler` (#1021 step 9): Nitro serves through its own HTTP/1.1 " *
         "loop, and an HTTP.jl stream handler cannot run on it. Use `middleware` to wrap requests, " *
         "`Res.stream` for a streamed body, and a `WEBSOCKET` route for a raw connection.")
-    # `allow_h2c` too (#1037): it was HTTP.jl's keyword, and Nitro's loop never speaks h2c, whatever
-    # the value. Refused rather than ignored, so an app that passes it learns why.
+    # `allow_h2c` too (#1037): Nitro's loop never speaks h2c, whatever the value. Refused rather than
+    # ignored, so an app that passes it learns why.
     name === :allow_h2c && return ArgumentError(
         "`serve` no longer takes `allow_h2c` (#1037): Nitro's server speaks HTTP/1.1 only, and a " *
         "client that opens with the h2c preface is answered `505`, whatever the keyword says. " *
@@ -1399,15 +1383,13 @@ end
                          "are " * forwarded * "." * hint)
 end
 
-# Refuse a timeout at the `serve` call that contains it, before the App is mutated. Each rule below
-# mirrors one of HTTP.jl's (`_timeout_ns_from_seconds`, `_resolve_server_timeouts`), which `serve`
-# forwarded its timeouts to until #1021 step 9, so the calls that were valid still are. Seconds may be any finite real `>= 0` that fits in
-# `Int64` nanoseconds, or `nothing`; `Inf` is refused rather than read as "never", because
-# `0`/`nothing` is how HTTP.jl spells never.
+# Refuse a timeout at the `serve` call that contains it, before the App is mutated. Seconds may be
+# any finite real `>= 0` that fits in `Int64` nanoseconds, or `nothing`; `Inf` is refused rather than
+# read as "never", because never is spelled `0` or `nothing`.
 function _validate_server_timeouts(kwargs)
     for (name, value) in pairs(kwargs)
         if name in _SERVER_TIMEOUT_KWARGS
-            # Compared in Float64, as HTTP.jl converts it: `Float64(value) * 1e9` must stay below
+            # Compared in Float64, as `_h1_seconds_ns` converts it: `Float64(value) * 1e9` must stay below
             # 2^63 to round into `Int64` nanoseconds. Rounding first would throw `InexactError`
             # rather than this `ArgumentError` for a value near 1e30, or a `BigFloat` past Float64.
             value === nothing ||
@@ -1421,8 +1403,8 @@ function _validate_server_timeouts(kwargs)
                     "(`0` disables it), got $(repr(value))"))
         end
     end
-    # One timeout, two spellings: HTTP.jl throws when both carry a value. "Carries a value" is
-    # HTTP.jl's own test — a seconds form that is not `nothing`, an `_ns` form that is not `0`.
+    # One timeout, two spellings: refused when both carry a value, which is a seconds form that is
+    # not `nothing`, or an `_ns` form that is not `0`.
     given(name) = get(kwargs, name, nothing) !== nothing
     given_ns(name) = get(kwargs, name, 0) != 0
     for name in (:read_header_timeout, :read_timeout, :idle_timeout, :write_timeout)

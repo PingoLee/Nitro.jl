@@ -13,8 +13,8 @@ using .Errors: loggable
 #
 # An interrupt is not a buggy hook, so it propagates (#649) -- but only the interrupt, unlike
 # `_skips`. This layer sits OUTSIDE the error boundary (`setupmiddleware`), so a rethrown stack
-# overflow or out-of-memory would reach HTTP.jl as the bodyless, unlogged 500 the boundary exists
-# to replace. Here the warning is the only record of it, so it stays one (`is_unrecoverable`).
+# overflow or out-of-memory would replace a response that is already built with the server loop's
+# bodyless 500. The hook's failure is recorded by the warning here instead (`is_unrecoverable`).
 function _console_skips(skip, req, resp)::Bool
     skip === nothing && return false
     try
@@ -30,10 +30,8 @@ using .Util: _is_canonical_path, _canonical_path
 """
     AccessLogMiddleware(; log_query::Bool=false)
 
-Logs one line per request once the response status is known, mirroring the old
-HTTP.jl v1 `access_log` default (`\$time_iso8601 - \$remote_addr:\$remote_port - "\$request" \$status`).
-HTTP.jl v2 removed the `logfmt`/`access_log` server kwargs, so request logging now
-lives in the middleware chain.
+Logs one line per request once the response status is known: the local time, the client's address,
+the request's method and target, and the status (`time - address - "METHOD target" status`).
 
 Security: by default only the request **path** is logged, not the query string.
 Query strings routinely carry secrets (password-reset tokens, API keys, OAuth
@@ -90,15 +88,15 @@ function _console_ip_text(req::Request)::String
 end
 
 # `Dates.format(ts, "yyyy-mm-ddTHH:MM:SS")`, byte for byte, without the format-string machinery
-# (#443). That call cost ~6.7 µs per request on its own, against ~0.3 µs for this, out of a
+# (#443). That call costs ~6.7 µs per request on its own, against ~0.3 µs for this, out of a
 # console line that is otherwise almost entirely the logger. Years outside 0:9999 (never a wall
 # clock) take the `Dates.format` path, so the two cannot disagree.
 #
-# The line stays on the request task deliberately. A writer task looked like the fix and measured
-# worse (bench/socket/, `-t 8`, `/plaintext`): ~21k rps with one writer and ~24.5k with four,
-# against ~30.5k in place and ~43k with no log. Each line is ~20 µs of CPU inside `ConsoleLogger`
-# wherever it runs, so a queue only adds a handoff, and one writer serializes all of it. Do not
-# move it off-task without re-measuring; the cost is documented on `serve`'s `access_log`.
+# The line stays on the request task deliberately. A writer task measured worse (bench/socket/,
+# `-t 8`, `/plaintext`): ~21k rps with one writer and ~24.5k with four, against ~30.5k in place and
+# ~43k with no log. Each line is ~20 µs of CPU inside `ConsoleLogger` wherever it runs, so a queue
+# only adds a handoff, and one writer serializes all of it. Do not move it off-task without
+# re-measuring; the cost is documented on `serve`'s `access_log`.
 function _iso_seconds(ts::DateTime)::String
     y, mo, d = yearmonthday(ts)
     0 <= y <= 9999 || return Dates.format(ts, "yyyy-mm-ddTHH:MM:SS")
@@ -116,7 +114,7 @@ end
 # The console line's local-time stamp, formatted once per wall-clock second (#701). `Dates.now()`
 # is glibc `localtime_r`, which takes a process-wide lock: `now()` alone measured ~70 ns per call
 # with one task and ~750 ns with four calling it at once (#561, #701), so every request thread
-# queued on it once per line. The whole stamp, `_iso_seconds(now())`, was ~820 ns at four tasks;
+# would queue on it once per line. The whole stamp, `_iso_seconds(now())`, is ~820 ns at four tasks;
 # cached it is ~30 ns at one or four, worth ~2% of `/plaintext` throughput with
 # `access_log = true` at `-t 4` (bench/socket/, #701).
 #
@@ -165,8 +163,7 @@ query or fragment. Its escapes are canonicalized the same way (#351), so `/caf%c
 `/caf%C3%A9` name one prefix, and `/%61pi` is `/api`. A
 shape that could never match a well-formed target is an `ArgumentError` here rather than a
 server that answers 404 to everything. Trailing slashes are dropped, the same tolerance
-`urlpatterns` gives its prefixes. Any `AbstractString` is accepted; `serve` used to drop a
-`SubString` silently, which left every route unprefixed.
+`urlpatterns` gives its prefixes. Any `AbstractString` is accepted.
 """
 function _normalize_prefix(prefix)::Nullable{String}
     prefix === nothing && return nothing
@@ -197,9 +194,9 @@ end
 `ncodeunits(prefix)` and `prefix` comes from `_normalize_prefix`.
 
 The prefix is a whole number of path segments (#315). `/api` covers `/api`, `/api/…` and
-`/api?…`. It does not cover `/apiadmin/…`: a bare `startswith` turned that into `admin/…`, which
-HTTP.jl's router resolves to `/admin/…`, so any control keyed on the URL (a global
-`startswith(req.target, "/admin")` gate, a proxy `location /api/admin/` rule) was bypassed. The
+`/api?…`. It does not cover `/apiadmin/…`: a bare `startswith` would turn that into `admin/…`, which
+the router resolves to `/admin/…`, so any control keyed on the URL (a global
+`startswith(req.target, "/admin")` gate, a proxy `location /api/admin/` rule) would be bypassed. The
 result always keeps its leading `/`. `n` is a byte count and the byte after the prefix is ASCII
 whenever it is accepted, so slicing at `n + 1` is always on a character boundary.
 """
@@ -218,19 +215,19 @@ end
 The request-target as the router will match it, in origin-form (`/path?query`), or `nothing`
 when the path holds an empty segment (`//`) and the request must be refused (#341).
 
-HTTP.jl's router does not match on `req.target` as written. It splits the path with
+The router does not match on `req.target` as written. It splits the path with
 `keepempty = false`, so `//admin/users` and `/admin//users` both reach `/admin/users`, and it
 routes an absolute-form target (`http://h/admin/users`) by the path after the authority. Global
 middleware runs before the route is chosen (#291), so a gate testing
-`startswith(req.target, "/admin")` saw none of those as `/admin`. This makes the two agree:
+`startswith(req.target, "/admin")` would see none of those as `/admin`. This makes the two agree:
 
 - `*` (`OPTIONS *`) is returned as is.
 - Origin-form is returned as the **same object** when it is well-formed, the common case.
 - Absolute-form loses its scheme and authority, as RFC 9112 §3.2.2 has an origin server do. The
   authority ends at the first `/`, `?` or `#` and is never parsed, so a malformed one
-  (`http://h:abc/x`) cannot throw (#326). An empty path becomes `/`. The router finds the path
-  by the first `/` after `://` instead, which put `http://h?x=/admin` and `http://h#/admin` on
-  `/admin`. Now the first routes to `/`, and the second keeps its fragment in the path, where
+  (`http://h:abc/x`) cannot throw (#326). An empty path becomes `/`. The router alone would find
+  the path by the first `/` after `://`, which puts `http://h?x=/admin` and `http://h#/admin` on
+  `/admin`. Here the first routes to `/`, and the second keeps its fragment in the path, where
   the canonical form below escapes it (`/%23/admin`), and it matches no route.
 - Anything else, including `""`, gets the leading `/` the router assumes. Over the wire that is
   only `CONNECT`'s authority-form (`host:443`); `internalrequest` can deliver any string.
@@ -245,13 +242,12 @@ percent-decoded and re-encoded, so `/%66iles/%70rivate`, `/files/priv%61te` and 
 all become `/files/private`, and `caf%c3%a9` and a raw `café` both become `caf%C3%A9`. The query
 is left as sent. Two more shapes are refused:
 
-- a malformed escape (`%ZZ`, a trailing `%`) throws `ValidationError`. Every decoder downstream
-  already answered those with that 400, so refusing them here changes nothing but where it
-  happens, and the body is the same JSON error;
+- a malformed escape (`%ZZ`, a trailing `%`) throws `ValidationError`, the `400` and JSON error
+  every decoder downstream gives it;
 - a dot segment, raw or encoded (`/./x`, `/a/%2E%2E/b`). Clients resolve those before sending.
 
-Without this, a static mount or a `{var}` param decoded the path only after global middleware
-had run, so a gate testing `startswith(req.target, "/files/private/")` let
+Without this, a static mount or a `{var}` param would decode the path only after global middleware
+had run, so a gate testing `startswith(req.target, "/files/private/")` would let
 `/files/%70rivate/secret.txt` through to `private/secret.txt`.
 
 The result always starts with `/`, has no empty segment before its last `/`, and has no dot
@@ -311,8 +307,8 @@ end
 # every miss; the loop's write never mutates what it sends (nitro-core §4, #628).
 #
 # The `MissResponses` value, not the bare response, because a closure's field takes the runtime
-# type of what it captures: the response alone made the layer's type depend on which of the three
-# `MissResponse` bodies the app's 404 has. `MissResponses`' fields are the declared union (#572).
+# type of what it captures: the response alone would make the layer's type depend on which of the
+# three `MissResponse` bodies the app's 404 has. `MissResponses`' fields are the declared union (#572).
 #
 # `prefix = nothing` is a pass-through, so the pipeline has this layer, and one type, with or
 # without `serve(prefix = …)` (#572).
@@ -349,10 +345,10 @@ function (s::Types.Serializer)(req::Request)
 end
 
 # Over the router terminal, the leaf formats its own result (`Types.FormattedLeaf`), where the
-# handler's return type is known; `format_response` on the `Any` the terminal hands back was a
+# handler's return type is known; `format_response` on the `Any` the terminal hands back would be a
 # runtime dispatch per request, and a call `juliac --trim` rejects (docs/design/juliac-trim.md
 # §3.2). What the terminal returns is then a response whatever the route. A serializer over any
-# other handler formats here, as before.
+# other handler formats here.
 _formatted_response(e::Types.RouterEntry, req::Request)::Response =
     _dispatch_resolved(e.router, e.misses, req, Val(true))
 _formatted_response(handle, req::Request) = format_response(handle(req))
@@ -368,9 +364,9 @@ _formatted_response(handle, req::Request) = format_response(handle(req))
 # rest on its way out. This layer therefore only ever sees what escapes middleware; a handler's
 # exception has already become a response, which is also why nothing is logged twice.
 #
-# Before this, such an exception left HTTP.jl's `stream_handler` unhandled and it answered with a
-# bodyless 500 and no Nitro log line at all -- the path #254 made reachable from `BearerAuth` and
-# `CookieAuthMiddleware` by letting `StackOverflowError`/`OutOfMemoryError` through them. This is
+# Without this layer such an exception would reach the server loop (`_h1_handle`), which answers a
+# bodyless 500 with no access-log line; `BearerAuth` and `CookieAuthMiddleware` let
+# `StackOverflowError`/`OutOfMemoryError` through on purpose (#254). This is
 # Plug's `Plug.ErrorHandler` shape: the boundary sits at the top of the pipeline, not next to the
 # router.
 #
@@ -380,10 +376,8 @@ _formatted_response(handle, req::Request) = format_response(handle(req))
 #
 # `InterruptException` is rethrown BEFORE `handlerequest` sees it. `handlerequest` turns every
 # exception into a response, interrupts included (it only skips logging them), so without this the
-# boundary would absorb a Ctrl-C landing in middleware as a silent 500. That is the exact "no-op
-# Ctrl-C" #254 removed from `BearerAuth` and `CookieAuthMiddleware`. Before this layer existed an
-# interrupt out of middleware propagated, and it still does. `StackOverflowError` and
-# `OutOfMemoryError` are deliberately NOT rethrown: they are failures of the request, and
+# boundary would absorb a Ctrl-C landing in middleware as a silent 500 (#254). `StackOverflowError`
+# and `OutOfMemoryError` are deliberately NOT rethrown: they are failures of the request, and
 # recording them is what this layer is for.
 #
 # `_run_caught(rethrow, ...)` reuses `handlerequest`'s policy (log level, 400 vs 500) instead of

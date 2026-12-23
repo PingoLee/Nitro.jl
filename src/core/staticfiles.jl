@@ -5,11 +5,9 @@
 # ── Why one prefix handler and not a route per file (#221) ──────────────────────
 #
 # A mount registers exactly TWO routes — `/<prefix>/**` and the bare `/<prefix>` — and resolves
-# the request against a table built at mount time. It used to register one literal route per
-# enumerated file, which is what every one of #101, #94, #121 and part of #95 came out of: the
-# router compared path segments byte for byte and never percent-decoded (true until HTTP 2.14,
-# #868), so the registered route and the request a conforming client sends were two independent
-# strings that had to be made to agree. They no longer are.
+# the request against a table built at mount time. Do not register one literal route per enumerated
+# file: the registered route and the request a conforming client sends are then two independent
+# strings that have to be made to agree, which is what #101, #94, #121 and part of #95 came out of.
 #
 # Every comparable framework already does it this way — Go `net/http.FileServer`, Express
 # `serve-static`/`send`, Phoenix `Plug.Static`, Django `static.serve`, nginx. All of them mount one
@@ -39,13 +37,13 @@
 # `bare` stays CONDITIONAL on the mount actually being able to answer it — i.e. on a mount-root
 # `index.html` having been enumerated. Registering it unconditionally would have a mount claim
 # `/static` even when it has nothing to serve there, replacing an application route at that exact
-# path (HTTP.jl's `register!` warns and the later registration wins). Under per-file registration
-# the bare route appeared only when `mountfolder` emitted one, and that is preserved here.
+# path (`register_route!` warns and the later registration wins).
+#
 # Registered for ANY method (`"*"`), not for `GET` alone — and the handler decides.
 #
-# Registering `GET` only made HTTP.jl answer **405** for every other method under the prefix,
-# because the catch-all matched the path while its leaf carried one method. At a ROOT mount that
-# covered the whole application: `POST /api/anything` became a 405 where it had been a 404.
+# Registering `GET` only would make the router answer **405** for every other method under the
+# prefix, because the catch-all matches the path while its leaf carries one method. At a ROOT mount
+# that covers the whole application: `POST /api/anything` would be a 405 instead of a 404.
 #
 # **No comparable framework claims a request it cannot serve.** Express's `serve-static` calls
 # `next()` for non-GET/HEAD by default (`fallthrough !== false`) and only 405s when that is switched
@@ -69,7 +67,7 @@ _is_mount_method(method::AbstractString) = method == GET || method == HEAD
 # through the app's own `not_found` and `method_not_allowed` (#625), so a custom response and
 # `Allow` behave as they do for an app route (#281, #284).
 #
-# A miss is not always a 404. The catch-all is a `"*"` leaf, and HTTP.jl falls through to it
+# A miss is not always a 404. The catch-all is a `"*"` leaf, and the router falls through to it
 # whenever the exact node lacks the request's method: under a ROOT mount, `PUT /api/items` on a
 # GET-only route lands here. When the router serves the path under another method, that is a 405.
 # `_allowed_methods` skips `"*"` leaves, so the mount itself never counts as serving the path.
@@ -104,10 +102,8 @@ end
 # Fill the mount table, warning when two enumerated files claim one key.
 #
 # An `index.html` contributes TWO keys naming the same file — its own and its parent directory —
-# so a directory literally named `index.html` collides with the file beside it (#94's shape, moved
-# from the route space into the key space). Under per-file registration HTTP.jl announced this
-# itself with `replacing existing registered route`; one catch-all silences that, so say it here.
-# Last write wins either way, which is the behaviour that registration had.
+# so a directory literally named `index.html` collides with the file beside it (#94). The router
+# sees one catch-all, so it cannot warn about the collision; say it here. Last write wins.
 function _table_insert!(files::Dict{String,String}, key::String, filepath::String)
     prior = get(files, key, nothing)
     if prior !== nothing && prior != filepath
@@ -136,12 +132,12 @@ const MOUNT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 
 # How a mount decides where a file's bytes come from.
 #
-# `:eager`  — read at mount time and hold for the process lifetime. The historical behaviour, and
-#             still the default: a dev server should serve its bundle from RAM.
+# `:eager`  — read at mount time and hold for the process lifetime. The default: a dev server
+#             should serve its bundle from RAM.
 # `:lazy`   — read on first request into a size-bounded LRU. Memory tracks the WORKING SET rather
-#             than the folder, which is what #41 asked for: mounting a large media directory no
-#             longer costs its full size at startup just in case.
-# `:none`   — read per request, never held. What `dynamicfiles` has always done.
+#             than the folder (#41): mounting a large media directory does not cost its full size at
+#             startup just in case.
+# `:none`   — read per request, never held. The default of `dynamicfiles`.
 #
 # Files over `stream_threshold` are streamed regardless of policy — there is no cache policy under
 # which buffering a 2 GB file per concurrent request is the right answer.
@@ -187,8 +183,8 @@ end
 
 # A cached body together with the validators that describe **it**.
 #
-# Caching bytes alone is what made a re-reading mount emit a stale `ETag` — the tag has to travel
-# with the representation it identifies, or a client is told two different bodies are the same one.
+# Do not cache bytes alone: the tag has to travel with the representation it identifies, or a client
+# is told two different bodies are the same one.
 struct CachedBody
     bytes::Vector{UInt8}
     etag::Nullable{String}
@@ -240,7 +236,7 @@ end
 
 function MountedFile(path::String, policy::MountPolicy; loadfile)
     # `loadfile` decides the body, so its result cannot be streamed from disk and its size is not
-    # the file's size. Such a mount keeps the old read-it-all behaviour.
+    # the file's size. Such a mount reads every file whole.
     streamed = isnothing(loadfile) && policy.stream_threshold > 0 &&
                filesize(path) > policy.stream_threshold
     if streamed && policy.etag === :strong
@@ -280,10 +276,9 @@ end
 # Reads a re-reading mount's file and derives its validators FROM THAT READ, so the tag always
 # describes the bytes it travels with. `:lazy` caches the result; `:none` uses it once.
 #
-# A named function rather than a `get!` do-block: the block assigned `body`, `t` and `m`, names
-# the enclosing `_serve_mounted` also bound for `:none`. That boxed all three for the whole
-# function, so the `:none` branch (`dynamicfiles`) read its body and validators as `Any` on every
-# request (#364).
+# A named function rather than a `do` block in `_serve_mounted` (#364): a block that assigns names
+# the enclosing function also binds for `:none` boxes them for the whole function, and the `:none`
+# branch (`dynamicfiles`) then reads its body and validators as `Any` on every request.
 function _read_with_validators(path::String, policy::MountPolicy, loadfile)::CachedBody
     body = _read_mount(path, loadfile)
     tag, modtime = Res.file_validators(path; etag = policy.etag, bytes = body)
@@ -292,14 +287,14 @@ end
 
 # Build the response for one mounted file, for THIS request.
 #
-# A response can no longer be prebuilt and handed out unchanged: whether it is a 200, a 304 or a
+# A response cannot be prebuilt and handed out unchanged: whether it is a 200, a 304 or a
 # 206 depends on the request's `If-None-Match` / `If-Modified-Since` / `Range`. `Res._servecontent`
-# decides that: HTTP.jl's `servecontent`, ported (#1049 step 3, src/core/filebody.jl) and held to it
-# by a differential test, since weak-versus-strong tag comparison and the order the preconditions
+# (src/core/filebody.jl) decides that. It is a port of HTTP.jl's `servecontent`, held to it by a
+# differential test, since weak-versus-strong tag comparison and the order the preconditions
 # are evaluated in are both easy to get plausibly wrong.
 #
 # No `name` is passed (#549): it is read only to infer a `Content-Type` when none is given, and
-# `mf.content_type` always is, so the `basename` it used to take cost 13 allocations per hit for
+# `mf.content_type` always is, so a `basename` here would cost 13 allocations per hit for
 # nothing. `extra` becomes the response's own headers; it is built per request, never shared.
 function _serve_mounted(req::Request, mf::MountedFile, policy::MountPolicy, cache,
                         headers::Vector, loadfile, cache_control)
@@ -383,7 +378,7 @@ function staticfiles(
     nprefix  = length(segments)
     # Capture the app's OWN miss responses rather than hardcoding them. The `**` route *matches*
     # every unmatched path under the prefix, so a miss never reaches the pipeline's miss path on
-    # its own — and an app that set `App(not_found = …)` would have had it silently disabled
+    # its own — and an app that set `App(not_found = …)` would have it silently disabled
     # under the mount.
     misses = Types.MissResponses(ctx.not_found, ctx.method_not_allowed)
 
@@ -427,19 +422,17 @@ function spafiles(
     end
     mounted = mountfolder(folder, mountdir, addroute; include_hidden, allow_symlink_escape)
 
-    # Ask the mount what it enumerated rather than probing the filesystem again. The old form
-    # (`isfile(joinpath(folder, "index.html"))`, which follows symlinks) reached straight past the
-    # enumeration rules: a refused `index.html` was still served here on *every* unmatched path
-    # under the mount, which is a strictly larger hole than the single route it was denied.
+    # Ask the mount what it enumerated; do not probe the filesystem again (#102).
+    # `isfile(joinpath(folder, "index.html"))` follows symlinks, straight past the enumeration rules:
+    # a refused `index.html` would still be served here on *every* unmatched path under the mount,
+    # which is a strictly larger hole than the single route it was denied.
     #
     # Ask it by FILE, not by key. A key does not identify what produced it: an `index.html`
     # contributes both its own key and its parent directory's, so `"index.html"` is the key of
     # `<folder>/index.html` and equally the *bare* key of `<folder>/index.html/index.html`. Matching
     # the name picks up the second shape and points the fallback at a nested file the mount root
-    # never meant to serve — which is how this gate previously needed an `isfile` conjunct bolted on
-    # to stay correct (#94). Matching the filepath makes it correct by construction, because a
-    # *directory* is never a `mountable_files` result, and it drops a `stat` that followed symlinks
-    # straight back past the enumeration rules this gate exists to respect (#102).
+    # never meant to serve (#94). Matching the filepath is correct by construction, because a
+    # *directory* is never a `mountable_files` result.
     #
     # `mountable_files` returns `joinpath(root, rel)` verbatim — contractual, see its docstring — so
     # this comparison is exact and needs no filesystem call of its own.
@@ -462,10 +455,9 @@ function spafiles(
         end
     else
         # Bind the index's `MountedFile` outside the closure. The history fallback is an SPA
-        # server's hottest path — every deep link and client-route refresh lands on it — and it used
-        # to re-`read` index.html from disk per request while the directly-mounted `/index.html`
-        # came from a captured snapshot (#40). It now shares the same snapshot, the same validators,
-        # and therefore the same 304 behaviour as the direct route: a client that has the shell
+        # server's hottest path — every deep link and client-route refresh lands on it — so do not
+        # re-`read` index.html per request (#40). It has the same snapshot and the same validators as
+        # the direct route, and therefore the same 304 behaviour: a client that has the shell
         # cached revalidates a deep link with a 304 instead of refetching it.
         index_path = last(mounted[index_idx])
         index_mf   = MountedFile(index_path, policy; loadfile = loadfile)
@@ -481,8 +473,8 @@ function spafiles(
             #
             # A GET miss still gets the shell even where an app route answers the path under
             # another method (#284): `POST /login` beside a `/login` client route is an ordinary
-            # SPA, and a 405 there would break its navigation. Only the non-GET miss, which was
-            # a 404, becomes the router's 405.
+            # SPA, and a 405 there would break its navigation. Only the non-GET miss gets the
+            # router's 405.
             _is_mount_method(req.method) ||
                 return mf === nothing ? _mount_miss(router, misses, req) :
                                         _mount_method_not_allowed(router, misses, req)
@@ -514,10 +506,9 @@ function dynamicfiles(
 )
     # `staticfiles` with `cache = :none` as the default: the CONTENT is re-read per request, which is
     # the whole point of this mount, and therefore so are the VALIDATORS, computed from that read in
-    # `_serve_mounted`. Freezing them at mount time is what made a changed file answer `304` under
-    # its old tag, pinning a client to content that no longer exists.
+    # `_serve_mounted` (see `MountedFile` for why they are not frozen at mount time).
     #
-    # That is not the per-request work §6 removed. §6 is about re-checking *containment* —
+    # That is not the per-request work §6 rules out. §6 is about re-checking *containment* —
     # `realpath`, symlink re-resolution — to detect a file swapped after startup. Which files exist
     # is still decided once, at mount time, and no mount ever re-`stat`s to *discover* a change.
     # Serving a directory whose contents an attacker can change is out of scope for this layer — see

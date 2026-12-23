@@ -2,8 +2,8 @@
 # Per-request caches and the exported `get*` accessor surface.
 # Included into `module Core` by src/core.jl — not a submodule; see the hub for why.
 
-# Every accessor below reads or writes a field of the request's `RequestState` (#1049 step 5a;
-# src/requeststate.jl), where it used to read a key of HTTP.jl's request context.
+# Every accessor below reads or writes a field of the request's `RequestState`
+# (src/requeststate.jl).
 
 
 function merge_request_input!(merged::Dict{String,Any}, source)
@@ -17,11 +17,9 @@ end
 
 # `getparams(req)` is `nothing` until the router populates it, and `merge_request_input!` above
 # silently skips a non-`AbstractDict` source — so a merge performed before the router ran
-# produces an input map with the path params missing, and caching that unconditionally hands
-# every later reader the truncated version. A middleware calling the public `payload(req)`, or
-# a guard reading `payload(req)["tenant"]`, was enough to do it.
-#
-# That fails *silently* with wrong data rather than loudly, which is the worse shape, so the
+# produces an input map with the path params missing, and caching that unconditionally would hand
+# every later reader the truncated version, silently. A middleware calling the public
+# `payload(req)`, or a guard reading `payload(req)["tenant"]`, is enough to do it. So the
 # cached merge is invalidated exactly once: if the value was built while path params were
 # absent and they have since appeared, it is rebuilt and then pinned. `pathparams` solves the
 # same transient-state problem by refusing to cache the `nothing` (see `src/types.jl`); this
@@ -61,7 +59,7 @@ end
 
 Returns the path parameters for the request, **percent-decoded exactly once**.
 
-HTTP.jl's router hands over raw, still-encoded segments; the single decode happens in
+The router hands over raw, still-encoded segments; the single decode happens in
 `Types.pathparams`, which every path-parameter consumer goes through — this accessor, scalar
 handler parameters, and the `Path{T}` extractor. They therefore all observe the same value.
 Query parameters ([`getquery`](@ref)) are decoded once by `URIs.queryparams` for the same
@@ -74,9 +72,7 @@ run yet. Treat it as read-only; pass values down a request through
 [`Nitro.extensions`](@ref Nitro.Core.Types.extensions) instead. When no value needed decoding it
 is the router's own map, so a mutation shows there too (#558).
 
-This matches [`getjson`](@ref) and [`getform`](@ref), which have always been memoized this
-way. It used to return a fresh `Dict` per call, which meant a handler with N path parameters
-re-decoded the whole table N times.
+[`getjson`](@ref) and [`getform`](@ref) are memoized the same way.
 
 A malformed escape (`/x/%ZZ`, a trailing `%`) or a sequence decoding to invalid UTF-8 raises
 `ValidationError`, which the error handler reports as `400 Bad Request` — not a `500`.
@@ -163,8 +159,8 @@ function getfiles(req::Request)::Dict{String, Union{FormFile, Vector{FormFile}}}
     # Its own vectors, not the parse's (#539): the `Files`/`MultipartForm` extractors read that
     # parse too, so a `push!` here must not show up in a parameter bound after it.
     # A loop, not a filtered generator (#983): a generator's filter does not narrow the value in
-    # its mapped expression, so `setindex!` was a call on a `Union` with `String` in it. The JIT
-    # dispatched it at run time; a `juliac --trim` image had not compiled it, and answered 500.
+    # its mapped expression, so `setindex!` would be a call on a `Union` with `String` in it. The
+    # JIT dispatches it at run time; a `juliac --trim` image has not compiled it, and answers 500.
     files = Dict{String, Union{FormFile, Vector{FormFile}}}()
     for (k, v) in parsed
         if v isa FormFile
@@ -211,9 +207,8 @@ function getpost(req::Request)::Dict{String, Union{String, Vector{String}}}
 end
 
 # `queryparams(::Request)`, beside URIs.jl's `queryparams(::AbstractString)` / `(::URI)`: a
-# request's query as a `Dict`, the per-request cache `getquery` reads. (HTTP.jl's `Response` linked
-# the request that produced it, so a `queryparams(::Response)` read that request's query; Nitro's
-# `Response` carries no request, since #1049 step 5b, and has no such method.)
+# request's query as a `Dict`, the per-request cache `getquery` reads. No method for a `Response`,
+# which carries no request.
 URIs.queryparams(req::Request) = Types.queryvars(req)
 
 """
@@ -304,7 +299,7 @@ guards (`login_required`, `role_required`, …) read. For a custom authenticatio
 built-in `BearerAuth` and `CookieAuthMiddleware` set the same slot themselves. `nothing` clears it.
 
 The guards treat whatever is set here as vouched for: set it only after verifying the caller.
-It leaves the verified token claims alone ([`getprincipal`](@ref)), as a direct write did.
+It leaves the verified token claims alone ([`getprincipal`](@ref)).
 """
 setuser!(req::Request, user) = (_state(req).user = user)
 
@@ -361,9 +356,8 @@ such a request (#404).
 """
 getip(req::Request)::Union{IPv4, IPv6, Nothing} = _peek_ip(req)
 
-# The request's `ip` and `peer_ip` (#1009). Both fields are typed `Union{Nothing, IPv4, IPv6}`
-# (#1049 step 5a), so there is no foreign value left to read as `nothing` or to refuse (#1001):
-# `setip!` takes nothing else, and nothing else writes them. The readers that run after the
+# The request's `ip` and `peer_ip` (#1009). Both fields are typed `Union{Nothing, IPv4, IPv6}`, so a
+# read never meets a foreign value (#1001). The readers that run after the
 # response is built (the console access line, `AccessLog`'s capture) call these directly.
 @inline _peek_ip(req::Request)::Union{IPv4, IPv6, Nothing} = _state(req).ip
 
@@ -460,13 +454,11 @@ Use [`getcontext(req, T)`](@ref) when you want the value statically typed as `T`
     The server's app context is stored as `Ref{Any}` and can be reassigned after route
     registration by `serve(context = ...)`, so its payload type is genuinely unknown
     when a route is registered and this accessor can only return `Any`. Every field
-    access on the result is therefore a dynamic `getfield`, once per request — the one
-    remaining `Any` on the parameter-binding path after #37.
+    access on the result is therefore a dynamic `getfield`, once per request.
 
-    `internalrequest(context = ...)` no longer reassigns that `Ref` — it stamps the
-    override onto the request instead, because writing the process-shared cell raced
-    the multithreaded `serve` pipeline (#31). It is not a source of type instability
-    here either way: the carrier is `Ref{Any}` regardless of who set it.
+    `internalrequest(context = ...)` never writes that `Ref`: it gives its own pipeline
+    a separate `Ref{Any}` holding the override, because writing the shared one would
+    race the multithreaded `serve` pipeline (#31).
 
     In a handler or middleware that runs per request, reach for
     `getcontext(req, AppConfig)` instead: the `::T` assertion is a function barrier,
@@ -491,9 +483,8 @@ end
 # THIS IS THE SINGLE SOURCE OF TRUTH for which app context a request sees (#31): the context cell
 # of the pipeline running it (`RequestScope.app_context`, #1073). That is the app's own cell, which
 # only `serve`'s startup writes, before any request of the run, or a cell `internalrequest(context
-# = …)` made for that one call. `internalrequest` used to swap the APP's cell mid-flight, so a
-# concurrent request got another caller's tenant config; it never writes the app's cell now. A
-# request no pipeline has run reads `missing`.
+# = …)` made for that one call. Never write the app's cell per call: a concurrent request would get
+# another caller's tenant config. A request no pipeline has run reads `missing`.
 request_app_context(req::Request) = _state(req).scope.app_context[]
 
 """
@@ -590,10 +581,10 @@ Base.show(io::IO, ::MIME"text/plain", token::CancelToken) = show(io, token)
 # The request's token, in its state's `cancel` field, created on first use. `internalrequest`
 # clears a finished run's token from a reused request by setting the field back to `nothing`.
 #
-# The peer is the request's `_H1Peer`, which the loop (#1021 step 3) puts in the state's `peer`
+# The peer is the request's `_H1Peer`, which the loop puts in the state's `peer`
 # field on every request: the connection's Reseau socket, for the disconnect probe behind a lazily
 # created token, the request's end, so a token created after the response reads `:completed`, and
-# the connection a WebSocket upgrade takes (#1021 step 5). A request the loop has already answered
+# the connection a WebSocket upgrade takes. A request the loop has already answered
 # has `ended` set in that peer, so its token is born `:completed` (`_ended`), with nothing written
 # here to say so.
 function _cancel_state(req::Request)::CancelToken
@@ -619,8 +610,7 @@ end
 #
 # A WebSocket is NOT over at its `101`: the handler then runs for the socket's whole life, and the
 # loop marks its peer ended only once `_h1_handle` returns. A WebSocket request ends when
-# `_upgrade_websocket!` returns, which sets `ended`. (Under HTTP.jl's server, until #1021 step 9,
-# the stream's `write_closed` was set at the 101, which is why this used to need care.)
+# `_upgrade_websocket!` returns, which sets the token's own `ended`.
 function _ended(state::CancelToken)::Bool
     (@atomic state.ended) && return true
     peer = state.peer
@@ -642,7 +632,7 @@ _disarm_deadline!(state::CancelToken)::UInt64 = @atomicswap state.deadline_ns = 
 # Once the request has ended nothing new settles, so a cause is reported only if it came before
 # the response, which is what makes the token's `:completed` exact. The end gate re-reads the
 # reason rather than answering `:none`: a cause the handler settled between this call's first load
-# and the end is ordered before the stream's `write_closed` release, so the acquire in `_ended`
+# and the end is ordered before the peer's `ended` release, so the acquire in `_ended`
 # makes it visible here, and a token never reads `:completed` and then a cause. One window is left:
 # a check that passed the gate just before the end can settle `:shutdown` just after it.
 #
