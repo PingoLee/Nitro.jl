@@ -231,11 +231,6 @@ global middleware  →  group middleware (outer group first)  →  route middlew
 So a guard placed on a *group* runs before an auth layer placed on one of its *routes*.
 Authenticate at the same level as the guard, or at an outer one.
 
-!!! note "Route lists ran bottom-up before #312"
-    Before that fix, only the global list ran top-down. A per-route list ran in reverse,
-    so `[BearerAuth(v), GuardMiddleware(...)]` checked its guards before authenticating. If you
-    reversed a list to work around that, put it back in the order you mean.
-
 !!! note "The global list can be a `Tuple`"
     `serve(app; middleware = (A, B))` runs exactly like `[A, B]`. The difference is the type: a
     `Tuple` keeps each middleware's own type, so the type of the whole request pipeline is known

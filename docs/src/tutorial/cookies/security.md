@@ -131,8 +131,7 @@ whether TLS terminated upstream, so enable it only when you know it did.
     returned is a bug, even though it appears to work. That response may be a shared module-level
     `const` — Nitro's auth rejections are exactly that — and Nitro serves every request on its own
     thread, so mutating it in place both leaks headers across requests and races. Build a new
-    response with `add_response_headers` instead, which is what `SecurityHeaders` does. This page
-    used to show the mutating version.
+    response with `add_response_headers` instead, which is what `SecurityHeaders` does.
 
 If TLS terminates at a load balancer or reverse proxy, prefer setting HSTS there so every
 response is covered consistently — and if you set it in both places, keep the two values in

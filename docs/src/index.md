@@ -1,7 +1,7 @@
 # Nitro.jl
 
 Nitro is a Julia web framework with its own HTTP/1.1 server, on Reseau's sockets. It does not
-depend on HTTP.jl (#1049); an application that calls an HTTP client adds one itself.
+depend on HTTP.jl; an application that calls an HTTP client adds one itself.
 
 The public API documented here is:
 

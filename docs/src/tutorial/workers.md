@@ -597,7 +597,7 @@ the wait.
     `drain_timeout` **plus** `serve(shutdown_timeout = …)`, 15 seconds with both defaults. Size
     them together against your container's stop grace period.
 
-    Ctrl-C during that window no longer abandons the teardown: the remaining shutdown hooks still
+    Ctrl-C during that window does not abandon the teardown: the remaining shutdown hooks still
     run, the drain escalates straight to a force-close, and `terminate()` rethrows the interrupt
     once the listener is actually closed.
 
@@ -610,8 +610,7 @@ Two things worth knowing:
   saves it.
 - **A queue's unstarted backlog is abandoned, not executed.** Closing the channel stops
   new submissions; the teardown also stops the processor taking work, and records every task still
-  queued as `CANCELLED` with `"Cancelled by worker shutdown"`. It used to let the processor work
-  through the buffer, so a teardown could *start* jobs that got neither the token nor the wait.
+  queued as `CANCELLED` with `"Cancelled by worker shutdown"`. A teardown never *starts* a job, which would get neither the token nor the wait.
   Resubmit them when the process comes back — they have a terminal status, so a re-submit under
   the same key builds a fresh run rather than joining a ghost.
 
@@ -847,8 +846,7 @@ cancel_task(app, task_id, Owner("user-1"))
     end, Owner("user-1"))
     ```
 
-    Nitro used to throw an `InterruptException` into the worker task as well. That was
-    removed: `schedule(t, exc; error=true)` does not check whether `t` is running, and
+    Nitro never throws an exception into the worker task: `schedule(t, exc; error=true)` does not check whether `t` is running, and
     injecting into a task executing on another thread aborts the whole process in
     `jl_finish_task`. Java withdrew `Thread.stop()` and .NET withdrew `Thread.Abort()` for
     the same reason; Go, Sidekiq and River have always been cooperative. A framework that
@@ -865,9 +863,9 @@ cancel_task(app, task_id, Owner("user-1"))
     ```
 
     **A callback owns every resource it acquired, unconditionally.** Nothing reaches the
-    Julia task any more, so a `try`/`finally` runs when the callback *returns* — and a
+    Julia task from outside, so a `try`/`finally` runs when the callback *returns* — and a
     callback that never polls never returns, so its `finally` never runs. This matters most
-    for child processes, which were never reachable even under the old model:
+    for child processes, which nothing reaches either:
 
     ```julia
     submit_task(app, "convert", task_info -> begin
@@ -894,9 +892,8 @@ cancel_task(app, task_id, Owner("user-1"))
 
 ### Why a cancellation happened
 
-Several different things set that token, and the record used to be unable to tell them apart — so a
-rolling restart and a person clicking *cancel* both read as `CANCELLED`, and the stored message
-named a user on an event no user caused. `cancel_reason(task_info)` reports which one it was:
+Several different things set that token, a rolling restart as well as a person clicking *cancel*, and
+each run they stop reads as `CANCELLED`. `cancel_reason(task_info)` reports which one it was:
 
 | `cancel_reason` | Who asked | What the record says |
 |---|---|---|
@@ -1073,8 +1070,8 @@ item) with a `WorkerCapacityError` ([#324](https://github.com/PingoLee/Nitro.jl/
 | One owner's live runs, queued or executing, on both paths | `max_runs_per_owner = nothing` (off) | `:owner`, a `429` |
 | Queue names | only those declared through `queues` | `AuthorizationError`, a `403` |
 
-A full queue used to **block** the submitting request in `put!` with no timeout, so one owner who
-filled it hung every other user's request. It now refuses at once, and the client can retry.
+A full queue refuses at once and never blocks the submitting request, so one owner who fills it
+cannot hang every other user's request. The client can retry.
 
 A run counts against the cap until its callback **actually returns**. That includes a callback
 abandoned by `TaskOptions(timeout=…)`, because the deadline ends the wait, not the work, and the
@@ -1595,7 +1592,7 @@ To protect databases from stuck `RUNNING` tasks when a server or worker process 
 
 The sweep is process-local: it asks whether *this* runtime holds a live handle for the task. Since
 the teardown drain (see *Teardown drains, within a bound*, above) keeps
-the handle of a run it could not finish, restarting a **reused** runtime no longer marks such a run
+the handle of a run it could not finish, restarting a **reused** runtime does not mark such a run
 `FAILED`. A restart that builds a *new* runtime still sweeps it, because handles never cross
 runtimes — which is also why a genuine crash is still recovered.
 

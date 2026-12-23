@@ -6,7 +6,7 @@ that `serve()` and `terminate()` run, so the middleware can own a background tas
 pool for as long as the server is up. `serve()`, `path()` and `urlpatterns()` take either form; only code composing
 a chain by hand needs the `.middleware` field. The type is not exported, so construct one as
 `Nitro.LifecycleMiddleware(...)`. A hook that throws is logged and the rest still run. A failure
-of Nitro's own hook runner no longer skips the hooks after it either: the lifecycle finishes, and
+of Nitro's own hook runner does not skip the hooks after it either: the lifecycle finishes, and
 `serve()` or `terminate()` raises the failure then.
 
 **A middleware returns a `Response`.** Nitro checks that once, where the global middleware
@@ -61,8 +61,8 @@ propagates.
 `Nitro.Errors.LoggedException` and not the exception that was thrown. It has two fields: `type`,
 the original's type name (`:MethodError`), and `text`, what `showerror` printed for it. Its `show`
 prints the same `text`, without colour. So a JSON or structured log sink records exactly what the console shows,
-and never the arguments of a `MethodError` or the value in a `TypeError`. Those used to reach any
-sink that `show`ed the record: a request's query string, a parsed body, a token. Every other log
+and never the arguments of a `MethodError` or the value in a `TypeError`. Those can hold
+a request's query string, a parsed body or a token. Every other log
 line Nitro writes with an exception carries the same type. On a request's path, that means the
 warnings that `AccessLog` and `access_log_skip` log when a hook or the sink throws, a failed
 [`Res.sse`](@ref) producer, a failed streamed response body, and a rate limiter whose decision

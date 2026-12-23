@@ -18,10 +18,8 @@ upstream need that turned off: Caddy's `versions h2c` transport option, an Envoy
 HTTP/2 protocol options, Cloud Run's "end-to-end HTTP/2".
 
 h2c is refused rather than served because Nitro's own server speaks HTTP/1.1 only: its parser
-refuses any other version at the request line. Before Nitro had its own server (#1021), HTTP.jl's
-HTTP/2 server sat under it and was not safe for Nitro's request handling: a `413` or `503` refusal
-on an HTTP/2 stream could not bound its wait for a body that never arrives, and so could hold a
-`max_concurrent_requests` slot forever ([#375](https://github.com/PingoLee/Nitro.jl/issues/375)).
+refuses any other version at the request line. A client that
+needs HTTP/2 gets it from the proxy ([#375](https://github.com/PingoLee/Nitro.jl/issues/375)).
 
 ## Threads
 
@@ -829,8 +827,7 @@ end
 `precompile_request` builds the request with the function the transport uses, so it is exactly
 what a socket delivers: its body adopted as bytes (no body is the one shared empty vector), and no
 trailers. Since `Request` is one concrete type, `Request("POST", "/items", headers, body)` compiles
-the same code; with HTTP.jl's `Request`, a `String` body made another type, which the workload
-compiled for nothing.
+the same code.
 
 A route whose first request needs a database connection stays out of that loop: the workload
 runs while your package precompiles, where no connection should be opened. Such a route can still

@@ -51,7 +51,7 @@ from an endpoint that calls `csrf_token!` instead; see
 A mounted file over `stream_threshold` (8 MiB by default), a `Res.file(req, path)` of a file over
 8 MiB, and any `Res.file(req, path; stream = true)`, is sent in chunks from an open handle rather than buffered in memory. Peak memory
 stops scaling with file size — but the handle stays open for as long as the transfer takes, so a
-slow client now costs a **file descriptor** where it used to cost RAM.
+slow client costs a **file descriptor**, not RAM.
 
 Keep nginx's default `proxy_buffering on` for these routes. nginx drains Nitro at LAN speed, Nitro
 closes the handle immediately, and nginx feeds the slow client from its own buffers. Without
@@ -110,21 +110,9 @@ every socket in the process shares, on the thread that reads every connection at
   routes served 5–17% fewer requests per second than before, at a lower p99. The remedy is the
   pool's size, or a bound on requests in flight: see [Sizing the database pool](@ref).
 
-The history, for a server before #1068: each re-arm took Reseau 1.6's one poller lock, which every
-socket wait in the process went through, so with several threads busy the timeouts cost 13% even
-on a route making 20 database queries
-([#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6976393933)). Reseau 1.7, the
-version Nitro pins, gave the deadlines' time heap a lock of its own
-([JuliaServices/Reseau.jl#238](https://github.com/JuliaServices/Reseau.jl/pull/238)), which removed
-that cost. A route that does no work still paid about 10% at `--threads=8,1`, because of the three
-changes per request on the interactive thread
-([#782](https://github.com/PingoLee/Nitro.jl/issues/782#issuecomment-6988371464),
-[#947](https://github.com/PingoLee/Nitro.jl/issues/947#issuecomment-7439328796)). #1068 removed
-that cost.
-
 The defaults stay on, because they are what stops a client that never finishes its request head
-or never closes an idle connection. Setting both to 0 no longer gains anything measurable on the
-server. It only leaves those clients to whatever is in front of Nitro, so make that trade only
+or never closes an idle connection. Setting both to 0 gains nothing measurable on the
+server ([#1068](https://github.com/PingoLee/Nitro.jl/issues/1068)). It only leaves those clients to whatever is in front of Nitro, so make that trade only
 when the proxy enforces its own header and idle timeouts on every client connection.
 
 The other half of capacity is the process itself: how many threads it starts with, and how much
@@ -598,7 +586,7 @@ location / {
 }
 ```
 
-Strip the forwarding headers you do *not* use as well. Nitro no longer depends on that — it reads
+Strip the forwarding headers you do *not* use as well. Nitro does not depend on that — it reads
 one header and one only — but downstream tooling that parses your logs generally does.
 
 ### How `X-Forwarded-For` is resolved

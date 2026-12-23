@@ -119,7 +119,7 @@ on purpose.
 
 A handler takes `req::Request` first, then path parameters in declaration order, typed to match
 the converter. `Request` and `Response` are Nitro's own types (`Nitro.Request`, `Nitro.Response`;
-not HTTP.jl's since #1049), and a handler typed `HTTP.Request` is refused at registration. When an
+not HTTP.jl's), and a handler typed `HTTP.Request` is refused at registration. When an
 app also uses HTTP.jl's client, write `import HTTP` rather than `using HTTP`: both packages export
 `Cookie` and `Form` bound to different things, so `using Nitro, HTTP` leaves those names ambiguous,
 and `import HTTP` keeps every HTTP.jl call qualified (`HTTP.get(…)`).
@@ -136,7 +136,7 @@ end
 end
 ```
 
-Read the request through these exported **functions** — the request has no `context` (#1049 step 5b),
+Read the request through these exported **functions** — the request has no `context`,
 and Nitro's own per-request values are a typed state behind them:
 
 | Accessor | Gives you |
@@ -308,7 +308,7 @@ end
 app = App(mod = @__MODULE__, error_response = error_envelope)
 ```
 
-**Declare an extractor by its type, never by a default.** Since #984 a default that builds or
+**Declare an extractor by its type, never by a default.** A default that builds or
 configures one (`body = Json{T}()`, `theme = Cookie("ui-theme", String)`,
 `c = Claims(T; denied = f)`) is refused at registration. Their homes: the type,
 `path(…; cookie_names = (theme = "ui-theme",))`, and `App(; claims_unauthorized, claims_denied)` /
@@ -484,7 +484,7 @@ canonicalized, so `"static"`, `"/static"` and `"static/"` name the same mount.
 **Mounts do not serve everything in the folder.** Hidden entries (any path component starting with
 `.`, relative to the folder — so `.env` and all of `.git/`), symlinks resolving outside the folder,
 filenames the router reads as patterns (`*`/`**` shadow sibling URLs; a `{`/`}` name is parsed as a
-path parameter and used to throw at registration, taking `serve()` down with it), and non-regular
+path parameter), and non-regular
 files are refused; the mount logs what it skipped at startup. All of this is evaluated **once, at
 mount time** — `dynamicfiles` re-reads file *contents* per request, not the rules. **Do not mount a
 directory untrusted users can write to** (an uploads folder): put it behind a reverse proxy, or serve
@@ -726,7 +726,7 @@ query parameter with no default is **required**: omitting it is a 400, not `noth
 | `serveparallel()` | `serve()` — already multithreaded via `Threads.@spawn` |
 | `html(...)` / `js(...)` / `css(...)` / `xml(...)` / `text(...)` / `binary(...)` | `Res.html(...)` / `Res.send(...; content_type=...)` — the bare names are request parsers |
 | Unescaped interpolation into `Res.html()` or `Res.send(...; content_type=...)` | Escape first; or return JSON and render client-side |
-| `req.context[:session]`, `req.context[:user] = u`, `req.context[:k] = v` (no `context` since #1049) | `getsession(req)` (likewise `getuser`, `getip`, `getparams`), `setuser!(req, u)`, `Nitro.extensions(req)[:k] = v` |
+| `req.context[:session]`, `req.context[:user] = u`, `req.context[:k] = v` (there is no `context`) | `getsession(req)` (likewise `getuser`, `getip`, `getparams`), `setuser!(req, u)`, `Nitro.extensions(req)[:k] = v` |
 | `using Nitro, HTTP` | `using Nitro` and `import HTTP`, with HTTP.jl's calls qualified (#1060) |
 | Reaching into `getjson(req)["field"]` for a typed body | `Json{T}` extractor + `validate` |
 | Reading `getprincipal(req)["claim"]` (an `Any`) for typed token claims | `Claims{T}` extractor — verified claims only, `401` without a token, `403` when they do not bind |

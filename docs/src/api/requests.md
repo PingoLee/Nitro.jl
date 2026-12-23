@@ -2,7 +2,7 @@
 
 ## The Message Types
 
-`Request`, `Response` and `Headers` are Nitro's own types (#1049), each one concrete type. A
+`Request`, `Response` and `Headers` are Nitro's own types, each one concrete type. A
 handler takes a `Request` and returns a `Response`, usually built with `Res`; a middleware gets a
 `Response` back from the layer inside it and returns a new one, never the same one changed.
 HTTP.jl's types of the same names are not Nitro's: a handler typed `HTTP.Request` is refused at
@@ -52,8 +52,8 @@ changes that request only, or builds the whole request as the app's pipeline wou
 `Nitro.test_request(app, method, target; headers, body, context, user)` (public, not exported).
 See [Testing a handler](@ref) in *Bigger Applications*.
 
-Each accessor reads a field of the request's state, one typed value per request (#1049).
-`Nitro.Request` is Nitro's own type and has no `context` (HTTP.jl's metadata `Dict`): keep your own
+Each accessor reads a field of the request's state, one typed value per request.
+`Nitro.Request` has no `context` dictionary: keep your own
 per-request values in `Nitro.extensions(req)`, and attach an identity with `setuser!`.
 
 `queryparams`, also exported, is URIs.jl's `queryparams` (the same function HTTP.jl re-exports):

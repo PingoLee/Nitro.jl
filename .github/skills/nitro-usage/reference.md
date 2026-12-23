@@ -70,7 +70,7 @@ Exactly five. An unknown name throws at `path()` time.
 
 ## The request object
 
-Exported accessor **functions** over the request — `Nitro.Request` has no `context` (#1049 step 5b),
+Exported accessor **functions** over the request — `Nitro.Request` has no `context`,
 so these are the only way to Nitro's per-request values. The param and body accessors (`getparams`,
 `getquery`, `getjson`, `getform`, `getpost`, `getfiles`, `payload`) parse once per request and
 cache, returning a live handle — treat it as read-only. `getsession`, `getsessionid`, `getuser`,
@@ -98,14 +98,13 @@ exported, answering as HTTP.jl's functions of the same names.
 | `setsession!(req, v)` / `setip!(req, v)` | — | The two writers. `v` is a `Dict{String,Any}` / an `IPv4` or `IPv6`, nothing else (a `MethodError`): write `Dict{String,Any}("user_id" => id)`, and parse an address first |
 
 **There are no `req.<property>` shorthands.** `req.params`, `req.json`, `req.session` and the rest
-were removed in #151 — a same-signature `Base.getproperty(::Request, ::Symbol)` replaced
-HTTP.jl's own method process-wide, which is type piracy on a foreign type. `req.<prop>` now raises
+are not fields: `req.<prop>` raises
 `FieldError`.
 
 The request's fields: `req.method`, `req.target`, `req.headers` (a `Nitro.Headers`; read one with
 `Nitro.header(req, name)`), `req.body` (the bytes: read text with `text(req)`, since
 `String(req.body)` takes the vector and empties it), `req.host`, `req.proto_major`/`proto_minor`
-and `req.close`. HTTP.jl's derived `req.version` and its `req.context` are not there. Pass values
+and `req.close`. There is no `req.version` and no `req.context`. Pass values
 down a request through `Nitro.extensions(req)`.
 
 ---
@@ -150,7 +149,7 @@ from the body when it writes the response.
 
 `text(req)`, `json(req)`, `json(req, T)`, `binary(req)`, `formdata(req)`, `multipart(req)`, and the
 `Response` forms of each. These bare names are **parsers only** — response building lives in
-`Res` (#28), so there is no longer a same-name builder to disambiguate against.
+`Res`.
 
 They differ from the `get*` accessors above in that they **re-parse on every call**, accept keyword
 arguments, and also take a `Response`. In a handler reach for `getjson(req)` / `getform(req)`;
@@ -358,7 +357,7 @@ SessionMiddleware(; store,                           # REQUIRED -- no default (#
 # background janitor that starts on serve() and stops on terminate(). A middleware list
 # accepts it as-is; only hand-composition needs `.middleware`:
 #     SessionMiddleware(store=store).middleware(handler)
-# `prune_probability` was REMOVED -- pruning no longer runs on the request path.
+# Pruning never runs on the request path; there is no `prune_probability`.
 # `prune_interval` must be a fixed-length Period; Month/Quarter/Year are an ArgumentError.
 # Default cookie_name follows the attributes: secure + path "/" + no domain => __Host-nitro_session;
 # secure with a domain or another path => __Secure-nitro_session; secure=false => nitro_session.
@@ -601,9 +600,9 @@ get_cookie(app, req, "cart", "")                           # "" when absent OR w
 - **A cookie that does not open reads as the default** (`nothing` for `Cookie{T}`), logged at
   `@debug` with the name only. Encrypting with no key at all is still a `CookieError`.
 - **Which app:** `get_cookie(req, …)` and `set_cookie!(req, res, …)` without `app` use the `App`
-  whose pipeline is running `req` (#308; it travels on the request since #1073, so a task handed
-  `req` reads the same app), and the global app for a request no pipeline has run.
-  `set_cookie!(res, …)`, with neither an app nor a request, is gone. A key set on the global app
+  whose pipeline is running `req` (it travels on the request, so a task handed `req` reads the same
+  app), and the global app for a request no pipeline has run.
+  `set_cookie!(res, …)`, with neither an app nor a request, does not exist. A key set on the global app
   does not reach an explicit `App`; `serve(app)` warns once when that is the setup.
 - **Parsing:** cookie names match **exactly**; the first occurrence wins; a request's `Set-Cookie`
   is ignored (only a `Response` is read from `Set-Cookie`). `Domain` must be `[A-Za-z0-9.-]`.
