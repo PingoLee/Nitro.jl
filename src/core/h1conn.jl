@@ -633,7 +633,7 @@ end
 function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::Response,
                              drain::Bool)::Nothing
     if drain && _swallow_declared(head.content_length)
-        _h1_swallow!(c, _MAX_SWALLOW_BYTES)
+        _h1_swallow!(c, head, opts.limits, _MAX_SWALLOW_BYTES)
     end
     resp.close = true
     try
@@ -646,23 +646,66 @@ function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::
     return nothing
 end
 
-# `_swallow_request_body!` over the connection: at most `budget` bytes, within
-# `_SWALLOW_TIMEOUT_NS`, and a peer that leaves while being swallowed is the expected case.
-function _h1_swallow!(c::H1Conn, budget::Int)::Nothing
+# Discard what is left of a refused request's body: at most `budget` bytes, within
+# `_SWALLOW_TIMEOUT_NS`, and never past the body's end. A client that has sent its whole body and waits
+# for the answer sends nothing more, so a read past the end would hold the refusal for the whole
+# timeout (#1026). A peer that leaves while being swallowed is the expected case.
+function _h1_swallow!(c::H1Conn, head::HTTP1Head, limits::HTTP1Limits, budget::Int)::Nothing
     # Bounded by its own exact deadline below, so out of the sweep.
     _h1_set_swept!(c, Int64(0))
     try
         _H1_TCP.set_read_deadline!(c.tcp, Int64(time_ns()) + _SWALLOW_TIMEOUT_NS)
-        spent = max(0, c.hi - c.lo + 1)
-        c.lo = c.hi + 1
-        scratch = Vector{UInt8}(undef, min(budget, _SWALLOW_READ_BYTES))
-        while spent < budget
-            n = readbytes!(c.tcp, scratch, min(length(scratch), budget - spent); all = false)
-            n == 0 && break
-            spent += n
+        if head.framing == HTTP1_FRAMING_CHUNKED
+            _h1_swallow_chunked!(c, limits, budget)
+        elseif head.framing == HTTP1_FRAMING_LENGTH
+            # Refused before any of the body was read, so all of it is still to come.
+            _h1_swallow_length!(c, Int(min(head.content_length, Int64(budget))))
         end
     catch err
         err isa InterruptException && rethrow()
     end
     return nothing
+end
+
+# Discard `left` bytes, the buffered ones first. Bytes past them stay buffered: the lingering close
+# discards those.
+function _h1_swallow_length!(c::H1Conn, left::Int)::Nothing
+    take = min(left, max(0, c.hi - c.lo + 1))
+    c.lo += take
+    left -= take
+    while left > 0
+        # The buffer is empty here, so it is the scratch space.
+        n = _h1_swallow_read!(c, left)
+        n == 0 && break
+        left -= n
+    end
+    return nothing
+end
+
+# Go on with the connection's decoder, which stands where the refusal left it (at the start for a
+# refusal made before the body was read), until it has read the last chunk. A small body has often
+# been read whole by the time the cap refuses it. `budget` counts bytes on the wire.
+function _h1_swallow_chunked!(c::H1Conn, limits::HTTP1Limits, budget::Int)::Nothing
+    d = c.decoder
+    out = UInt8[]
+    left = budget
+    while !chunked_done(d)
+        if c.lo > c.hi
+            left > 0 || break
+            n = _h1_swallow_read!(c, left)
+            n == 0 && break
+            c.lo, c.hi = 1, n
+        end
+        r = decode_chunked!(d, c.buf, c.lo, c.hi, out, limits)
+        r isa HTTP1Refused && break     # malformed: where it ends is unknown
+        c.lo += r
+        left -= r
+        empty!(out)
+    end
+    return nothing
+end
+
+@inline function _h1_swallow_read!(c::H1Conn, left::Int)::Int
+    want = min(length(c.buf), _SWALLOW_READ_BYTES, left)
+    return readbytes!(c.tcp, view(c.buf, 1:want), want; all = false)
 end
