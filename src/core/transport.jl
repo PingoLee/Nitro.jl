@@ -522,7 +522,7 @@ end
 
 # The scheme the Origin is compared against, as HTTP.jl's `server_secure`: a trusted proxy's report,
 # else the transport's. Nitro's loop serves plain TCP only, so the transport's is always `false`.
-function _ws_secure(req::Request, transport)::Bool
+function _ws_secure(req::Request)::Bool
     forwarded = _state(req).forwarded_proto
     forwarded === nothing || return forwarded == "https"
     return false
@@ -680,16 +680,12 @@ and an `internalrequest`, which has no socket, a 501. A refused handshake return
 `Response` whose status was already sent, so the access log records it; a full budget returns
 a 503 that is written normally. Errors raised by `f` rethrow, except a normal close.
 """
-function _upgrade_websocket!(f::Function, req::Request)
+function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
     # FIRST, before the connection is looked up or a slot taken: a request that is not an upgrade
     # is answered without touching either.
     _ws_is_upgrade(req) || return _not_an_upgrade(req)
     transport = _ws_transport(req)
     transport === nothing && return Handlers._no_raw_stream("WEBSOCKET")
-    return _upgrade_websocket!(f, req, transport)
-end
-
-function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
     # Present only under `max_upgraded_connections`. Past this check, `adm !== nothing` means this
     # socket holds a slot of that budget.
     st = _state(req)
@@ -699,7 +695,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
     end
     try
         head = _ws_head_request(transport)
-        secure = _ws_secure(req, transport)
+        secure = _ws_secure(req)
         # The cross-origin pages a `WebSocketOrigins` layer admits (#382) — the one closest to the
         # route, since each layer replaces the key — consulted only after same-origin said no, so an
         # app without the middleware does exactly what it did.
@@ -707,7 +703,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
         origin_allowed = _origin_allowed_default(head, secure) ||
             (listed !== nothing && Types._origin_listed(listed, Messages.header(head, "Origin", "")))
         status, bytes = _ws_handshake(head, origin_allowed)
-        tcp = _ws_commit!(transport, status, bytes)
+        tcp = _ws_commit!(transport, bytes)
         # The connection is the WebSocket's now: what the handler returns reaches no client.
         st.ws_taken = true
         if status != 101
@@ -738,7 +734,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
             _release_request_slot!(adm)
         # The handler's deadline bounds the handshake, not the session (#661): a WebSocket's handler
         # is the socket's loop, so the deadline is disarmed here.
-        _ws_disarm_deadline!(req, transport)
+        _ws_disarm_deadline!(req)
         ws = WebSockets.WebSocket(tcp)
         WebSockets._start!(ws, buffered)
         WebSockets._run_handler!(f, ws)
