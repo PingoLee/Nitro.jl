@@ -214,7 +214,7 @@ through `using Nitro`. Add it here.
 | `src/exts.jl` | Partial definitions every package extension fills in (`pormg_nitro_worker`, `protobuf`, `mustache`, …) |
 | `src/newapp.jl`, `src/aiskills.jl`, `src/upgrading.jl` | Developer tools: `Nitro.newapp` (the project scaffold), `Nitro.install_ai_skills` (never through a symbolic link, never deleting) and `upgrade_guide` |
 | `src/precompile.jl` | `PrecompileTools` workload: keep in sync when the hot path changes |
-| `lib/NitroOpenAPI/` | A separate package that builds an OpenAPI 3.1 document from `Nitro.describe`. It uses only Nitro's public names: a rule it lacks belongs in `src/describe.jl`. What `Res.json` writes for a type is its own `written.jl` |
+| `lib/NitroOpenAPI/` | A separate package that builds an OpenAPI 3.1 document from `Nitro.describe`. It uses only Nitro's public names: a rule it lacks belongs in `src/describe.jl`. What `Res.json` writes for a type is its own `written.jl`, whose schemas `mismatches.jl` compares a test's response with |
 | `ext/` | Weak extensions (PormG, Revise, Mustache, OteraEngine, ProtoBuf, TimeZones). The **only** place a weak dependency may be imported |
 | `test/` | `@testitem` suite, run by Nitro's own runner (`test/runner/`). A new test file is added to `TEST_FILES` in `test/harness_manifest.jl`. A task under `errormonitor` still running after the last item fails the run |
 | `docs/src/`, `docs/design/` | User documentation (Documenter), and design records: accepted rationale and open proposals |

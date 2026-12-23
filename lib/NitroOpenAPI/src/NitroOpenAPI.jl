@@ -7,8 +7,9 @@ An OpenAPI 3.1 description of a Nitro app, derived from what is registered on it
 - [`NitroOpenAPI.document`](@ref) returns it as plain data.
 - [`NitroOpenAPI.write`](@ref) writes it to a file as JSON.
 - [`NitroOpenAPI.report`](@ref) lists what it could not describe.
+- [`NitroOpenAPI.response_mismatches`](@ref) compares a response with what its route declares, in a test.
 
-It serves nothing, and it reads the app only through Nitro's public names. None of the three is exported.
+It serves nothing, and it reads the app only through Nitro's public names. None of them is exported.
 """
 module NitroOpenAPI
 
@@ -17,7 +18,7 @@ using JSON: JSON
 using Nitro: Nitro, App, FormFile
 using UUIDs: UUID
 
-public document, write, report
+public document, write, report, response_mismatches
 
 # A struct's schema is shared under `components`, one for each way the struct can bind: `source` and
 # `nested` are the arguments `Nitro.describe_fields` takes. One more `source`, `:response`, is what the
@@ -486,6 +487,7 @@ function _type_name(@nospecialize(T), qualified::Bool)
 end
 
 include("written.jl")
+include("mismatches.jl")
 
 # The document with each reference pointing at its schema's name.
 _named(x, names) = x

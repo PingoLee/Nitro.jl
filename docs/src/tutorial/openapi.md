@@ -79,6 +79,20 @@ What is written is not what is accepted, so a struct can have two schemas, `Orde
 
 When both are equal, one schema serves both.
 
+**Test the declaration.** `NitroOpenAPI.response_mismatches` compares a real response with what its route
+declares, by the same schema, and returns the differences:
+
+```julia
+@testset "order-detail answers what it declares" begin
+    resp = internalrequest(app, Request("GET", "/orders/7"))
+    @test NitroOpenAPI.response_mismatches(app, "order-detail", resp) == []
+end
+```
+
+It reports a status that is not declared, a content type other than JSON, a missing field, a field that is not
+declared and a value of another type. Its sentences name the field and the expected type, never the value, so
+a failing test does not print private data. It is for tests: nothing calls it while serving.
+
 **Your errors.** `error_body = Problem` describes the `default` response of every operation with your
 app's error type. Without it, `default` says "Not described.": Nitro's own refusals do not all have the same body.
 
