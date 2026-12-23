@@ -1,6 +1,15 @@
+# The `task_events` streams open now (#11). `lock` is a leaf: no store or app code runs under it.
+mutable struct _TaskStreams
+    const lock::ReentrantLock
+    open::Int
+    const by_owner::Dict{String, Int}    # the owners with a stream open, and nobody else
+end
+_TaskStreams() = _TaskStreams(ReentrantLock(), 0, Dict{String, Int}())
+
 """
     WorkerRuntime(store::AbstractWorkerStore; max_concurrent_runs=64, max_runs_per_owner=nothing,
-                  allow_undeclared_queues=false, log_runs=false, max_task_streams=1000, queues=String[])
+                  allow_undeclared_queues=false, log_runs=false, max_task_streams=1000,
+                  max_task_streams_per_owner=100, queues=String[])
 
 The live half of the worker subsystem: the declared queues and their processor `Task`s, the
 cleanup scheduler, and the process-local handles for runs executing **right now**.
@@ -43,6 +52,10 @@ refuses a submission **before anything is written**, with a [`WorkerCapacityErro
 
 - `max_task_streams` (default `1000`): how many [`task_events`](@ref) streams may be open at once. Past
   it, a `503`. `0` refuses them all.
+- `max_task_streams_per_owner` (default `100`): how many of those one [`Owner`](@ref) may have, so one
+  user cannot take every place. Past it, a `429`; `nothing` removes the limit. `System()` has none. The
+  default is far above a person with several tabs: a closed tab can keep its place for about 30 s, so
+  reloading a page counts more than once.
 
 The declared set bounds which processors this runtime will run. It is a resource bound, not
 authorization: who may submit to a declared queue is still the store's queue authorizer.
@@ -132,7 +145,8 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
 
     metrics::_RunMetrics                 # what `queue_metrics` answers, and `log_runs` (#10)
     max_task_streams::Int
-    task_streams::Threads.Atomic{Int}    # the `task_events` streams open now (#11)
+    max_task_streams_per_owner::Union{Nothing, Int}
+    task_streams::_TaskStreams
 
     function WorkerRuntime(store::S;
                            max_concurrent_runs::Union{Nothing, Integer} = 64,
@@ -140,12 +154,15 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
                            allow_undeclared_queues::Bool = false,
                            log_runs::Bool = false,
                            max_task_streams::Integer = 1000,
+                           max_task_streams_per_owner::Union{Nothing, Integer} = 100,
                            queues::AbstractVector = String[]) where {S <: AbstractWorkerStore}
         for (name, value) in ((:max_concurrent_runs, max_concurrent_runs), (:max_runs_per_owner, max_runs_per_owner))
             value === nothing || value >= 1 ||
                 throw(ArgumentError("`$name` must be at least 1 or `nothing`, got $value"))
         end
         max_task_streams >= 0 || throw(ArgumentError("`max_task_streams` must not be negative, got $max_task_streams"))
+        max_task_streams_per_owner === nothing || max_task_streams_per_owner >= 0 || throw(ArgumentError(
+            "`max_task_streams_per_owner` must not be negative, got $max_task_streams_per_owner"))
         initial = _queue_specs(queues)
         reservation_lock = ReentrantLock()
         return new{S}(
@@ -171,7 +188,8 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
             Threads.Condition(reservation_lock),
             _RunMetrics(first.(initial), log_runs),
             Int(max_task_streams),
-            Threads.Atomic{Int}(0),
+            max_task_streams_per_owner === nothing ? nothing : Int(max_task_streams_per_owner),
+            _TaskStreams(),
         )
     end
 end

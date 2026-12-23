@@ -11,7 +11,7 @@ export record, events_app, with_server, frames, read_stream, watch, next!, event
 const ana, bob = Owner("ana"), Owner("bob")
 record(id, watchers) = (t = _W.TaskInfo(id); t.watchers = watchers; t)
 eventually(f; timeout = 20.0) = timedwait(f, timeout; pollint = 0.01) === :ok
-places(rt) = rt.task_streams[]
+places(rt) = rt.task_streams.open
 final_state(rt, id) = eventually(() -> _W.get_task_info(rt.store, id).status ∉ (PENDING, RUNNING))
 
 # The user is a header here: who is asking is the application's business.
@@ -244,6 +244,70 @@ const _W = Nitro.Workers
         @test read_stream(base, id)[1] == 200
     end
     shutdown!(rt)
+end
+
+@testset "one owner's limit is a 429, and takes nothing from anybody else" begin
+    @test_throws ArgumentError WorkerRuntime(InMemoryWorkerStore(); max_task_streams_per_owner = -1)
+    @test WorkerRuntime(InMemoryWorkerStore()).max_task_streams_per_owner == 100
+    rt = WorkerRuntime(InMemoryWorkerStore(); max_task_streams_per_owner = 2)
+    owners = rt.task_streams.by_owner
+    go, n = Base.Event(), Threads.Atomic{Int}(0)
+    busy(t) = (while !go.set; update_progress!(t, Threads.atomic_add!(n, 1) % 100); sleep(0.02); end; 1)
+    id = submit_task("a", busy, ana; runtime = rt, watchers = [bob])
+    with_server(events_app(rt), get_free_port()) do base
+        open_ = [watch(base, id) for _ in 1:2]
+        foreach(next!, open_)
+        status, r, _ = read_stream(base, id)
+        @test status == 429 && HTTP.header(r, "Retry-After") == "5"
+        @test !occursin("ana", String(copy(r.body))) && !occursin("bob", String(copy(r.body)))
+        @test owners == Dict("ana" => 2) && places(rt) == 2       # the refusal took nothing
+        @test read_stream(base, "bob::none"; user = "ana")[1] == 404
+        other = watch(base, id; user = "bob")
+        next!(other)
+        @test owners == Dict("ana" => 2, "bob" => 1)
+        # One that leaves makes room, for the same owner.
+        open_[1].stop[] = true
+        @test eventually(() -> get(owners, "ana", 0) == 1)
+        again = watch(base, id)
+        next!(again)
+
+        # A client that opens and drops streams as fast as it can keeps none of them.
+        foreach(w -> w.stop[] = true, (open_[2], other, again))
+        @test eventually(() -> isempty(owners) && places(rt) == 0)
+        @sync for _ in 1:4
+            Threads.@spawn for _ in 1:10
+                w = watch(base, id)
+                w.stop[] = true
+                wait(w.task)
+            end
+        end
+        @test eventually(() -> isempty(owners) && places(rt) == 0)
+        # The task's end gives them back too, and leaves no entry.
+        w = watch(base, id)
+        next!(w)
+        notify(go)
+        @test eventually(() -> istaskdone(w.task) && isempty(owners) && places(rt) == 0)
+    end
+    shutdown!(rt)
+end
+
+@testset "places: System has no limit of its own, and a start that fails keeps none" begin
+    rt = WorkerRuntime(InMemoryWorkerStore(); max_task_streams = 4, max_task_streams_per_owner = 1)
+    take(who) = _W._take_stream_place!(rt, who)
+    code(f) = try f(); 200 catch e; e.status end
+    foreach(_ -> take(System()), 1:3)
+    @test isempty(rt.task_streams.by_owner)
+    @test_throws "did not start" _W._start_in_place(() -> error("did not start"), rt, ana)
+    @test places(rt) == 3 && isempty(rt.task_streams.by_owner)
+    take(ana)
+    @test (code(() -> take(ana)), code(() -> take(bob)), code(() -> take(System()))) == (429, 503, 503)
+    @test places(rt) == 4 && rt.task_streams.by_owner == Dict("ana" => 1)
+    _W._free_stream_place!(rt, ana)
+    @test places(rt) == 3 && isempty(rt.task_streams.by_owner)
+
+    free = WorkerRuntime(InMemoryWorkerStore(); max_task_streams_per_owner = nothing)
+    foreach(_ -> _W._take_stream_place!(free, ana), 1:200)
+    @test free.task_streams.by_owner == Dict("ana" => 200)
 end
 
 @testset "terminate ends a stream at once, with no end event" begin

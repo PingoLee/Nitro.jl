@@ -106,12 +106,51 @@ end
 
 # -- Places -------------------------------------------------------------------
 
-function _take_stream_place!(runtime::WorkerRuntime)
-    Threads.atomic_add!(runtime.task_streams, 1) < runtime.max_task_streams && return nothing
-    _free_stream_place!(runtime)
-    throw(ApiError(503, "Too many task streams are open; try again later"; headers = ["Retry-After" => "5"]))
+# One place of the runtime and one of the owner, taken together or not at all.
+function _take_stream_place!(runtime::WorkerRuntime, authority::TaskAuthority)
+    streams, own = runtime.task_streams, runtime.max_task_streams_per_owner
+    lock(streams.lock)
+    try
+        if authority isa Owner
+            mine = get(streams.by_owner, authority.user_id, 0)
+            own === nothing || mine < own || throw(ApiError(429,
+                "You have too many task streams open; close some and try again"; headers = ["Retry-After" => "5"]))
+        end
+        streams.open < runtime.max_task_streams ||
+            throw(ApiError(503, "Too many task streams are open; try again later"; headers = ["Retry-After" => "5"]))
+        authority isa Owner && (streams.by_owner[authority.user_id] = mine + 1)
+        streams.open += 1
+    finally
+        unlock(streams.lock)
+    end
+    return nothing
 end
-_free_stream_place!(runtime::WorkerRuntime) = (Threads.atomic_sub!(runtime.task_streams, 1); nothing)
+
+function _free_stream_place!(runtime::WorkerRuntime, authority::TaskAuthority)
+    streams = runtime.task_streams
+    lock(streams.lock)
+    try
+        streams.open -= 1
+        if authority isa Owner
+            left = streams.by_owner[authority.user_id] - 1
+            left == 0 ? delete!(streams.by_owner, authority.user_id) : (streams.by_owner[authority.user_id] = left)
+        end
+    finally
+        unlock(streams.lock)
+    end
+    return nothing
+end
+
+# Runs `start` holding a place. What it starts gives the place back; when it throws, nothing runs.
+function _start_in_place(start::F, runtime::WorkerRuntime, authority::TaskAuthority) where {F}
+    _take_stream_place!(runtime, authority)
+    try
+        return start()
+    catch
+        _free_stream_place!(runtime, authority)
+        rethrow()
+    end
+end
 
 """
     task_events(req, app, task_id, authority::TaskAuthority; include_error = false,
@@ -146,8 +185,9 @@ task was submitted again: then it gets the new run.
   task is read from the store once per second and per stream, without its result. A run in another
   process shows the progress that process stored: a consumer does at each heartbeat, and another web
   process only at the end.
-- **A place per stream.** A runtime serves `max_task_streams` at once, 1,000 by default
-  ([`WorkerRuntime`](@ref)), and answers `503` past it. A client that left is noticed when a write
+- **A place per stream.** A runtime serves `max_task_streams` at once, 1,000 by default, and answers
+  `503` past it. One [`Owner`](@ref) has at most `max_task_streams_per_owner` of them, 100 by default,
+  and gets a `429` past that ([`WorkerRuntime`](@ref)). A client that left is noticed when a write
   fails: within about 30 s when its connection was closed, and only when the operating system gives up
   on the connection, which can take many minutes, when it vanished from the network. A store read that
   never returns keeps its place too, so give the database a statement timeout.
@@ -174,8 +214,7 @@ function task_events(req::Request, task_id::AbstractString, authority::TaskAutho
         return head
     end
 
-    _take_stream_place!(runtime)
-    try
+    return _start_in_place(runtime, authority) do
         response = Res.sse(req)
         events = response.body::Res.SSEStream
         # Detached, unlike `Res.sse(producer, req)`: the handler's scope, an open transaction in it
@@ -183,12 +222,9 @@ function task_events(req::Request, task_id::AbstractString, authority::TaskAutho
         errormonitor(_spawn_detached(() -> try
             Res._run_sse_producer(e -> _stream_task(e, runtime, authority, id, view, include_error), events)
         finally
-            _free_stream_place!(runtime)
+            _free_stream_place!(runtime, authority)
         end))
         return response
-    catch
-        _free_stream_place!(runtime)
-        rethrow()
     end
 end
 
