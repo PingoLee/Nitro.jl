@@ -198,7 +198,7 @@ serve(app; middleware = [RequireApiKey(key = SecretString(ENV["API_KEY"]))])
 ```
 
 Write one of these for a credential Nitro has no middleware for. If what you want is the
-built-in `BearerAuth` with a different refusal — a JSON body, a `WWW-Authenticate` challenge —
+built-in `BearerAuth` with a different refusal — a JSON body, another `WWW-Authenticate` challenge —
 pass it `unauthorized = (req, reason) -> …` instead; see
 [your own error contract](authentication.md#Your-own-error-contract).
 

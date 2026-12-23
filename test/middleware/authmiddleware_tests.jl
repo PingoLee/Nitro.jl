@@ -602,10 +602,16 @@ end
     end
 end
 
-@testset "without `unauthorized`, the responses are exactly today's consts" begin
+@testset "without `unauthorized`, the responses are the consts, a bearer one with its challenge" begin
     ok = _ -> Response(200)
-    @test BearerAuth(_ -> "u")(ok)(Request("GET", "/")) === AM.INVALID_HEADER
-    @test BearerAuth(_ -> nothing)(ok)(bearer("Bearer t")) === AM.EXPIRED_TOKEN
+    # The challenge is on a response of the layer's own (#1096), never on the shared const.
+    for (mw, req, const_, challenge) in (
+            (BearerAuth(_ -> "u"), Request("GET", "/"), AM.INVALID_HEADER, "Bearer"),
+            (BearerAuth(_ -> nothing), bearer("Bearer t"), AM.EXPIRED_TOKEN, "Bearer error=\"invalid_token\""))
+        res = mw(ok)(req)
+        @test res.status == const_.status && res.body == const_.body && isempty(const_.headers)
+        @test collect(res.headers) == ["WWW-Authenticate" => challenge]
+    end
     @test CookieAuthMiddleware(_ -> "u")(ok)(Request("GET", "/")) === AM.MISSING_COOKIE
     @test CookieAuthMiddleware(_ -> nothing)(ok)(cookie("t")) === AM.EXPIRED_TOKEN
 end

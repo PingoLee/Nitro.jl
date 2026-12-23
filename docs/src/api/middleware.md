@@ -139,7 +139,8 @@ app: a handler that calls `internalrequest(other_app, req)` gets the other app's
 **Refusals.** `f` also builds the `401` of `BearerAuth` and `CookieAuthMiddleware`, the `403` of
 `claim_required`, `role_required`, `permission_required` and `kid_required`, and both answers of a
 `Claims{T}` parameter. `info.kind` is then the reason a denial factory is told: `:missing_credentials`,
-`:invalid_credentials` or `:forbidden`. `info.message` is `""` and `info.payload` is `nothing`; which
+`:invalid_credentials` or `:forbidden`. On `BearerAuth`'s `401` Nitro adds the `WWW-Authenticate`
+challenge, unless `f` set one. `info.message` is `""` and `info.payload` is `nothing`; which
 claim failed is not told.
 
 - A factory given for one place wins: `unauthorized`, `denied`, `claims_unauthorized` or
