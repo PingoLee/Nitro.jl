@@ -1,16 +1,16 @@
-# ── Nitro's HTTP/1.1 connection: the type and the read side (#1021 step 2) ──────────────────────
-# Included into `module Core` by src/core.jl, after transport.jl. Not exported. It is the server
-# `serve` runs since #1021 step 9 (`_listen_h1`, h1server.jl), in place of HTTP.jl's.
+# ── Nitro's HTTP/1.1 connection: the type and the read side ─────────────────────────────────────
+# Included into `module Core` by src/core.jl, after transport.jl. Not exported. It is the connection
+# of the server `serve` runs (`_listen_h1`, h1server.jl).
 #
-# One concrete struct around Reseau's TCP connection (#967 point 2): the read buffer, the head
+# One concrete struct around Reseau's TCP connection: the read buffer, the head
 # parser's resume state, the chunked decoder, and the connection's state. It is the type the write
 # path (h1write.jl) takes, so the write is typed through and `--trim` sees every call. It is not
 # public API: no application sees it.
 #
-# What the connection does between and around requests follows HTTP.jl 2.16's `_serve_h1_conn!`
-# (src/http_server.jl, MIT, notice in LICENSE.md), which `serve` ran until #1021 step 9 and which the
-# differential test (test/h1server_tests.jl) still holds this one to, as a test-only oracle: the four deadlines in its order,
-# the error statuses it answers before closing, its drain before a close, its `100 Continue`. One
+# What the connection does between and around requests is ported from HTTP.jl 2.16's `_serve_h1_conn!`
+# (src/http_server.jl, MIT, notice in LICENSE.md), the test-only oracle the differential test
+# (test/h1server_tests.jl) holds this one to: the four deadlines in its order, the error statuses it
+# answers before closing, its drain before a close, its `100 Continue`. One
 # departure (#1027): the loop closes with a lingering close (`_h1_close_lingering!`) on EVERY path
 # where the client may still be sending, a pipelined request after `Connection: close` and the
 # drain's close included, where HTTP.jl drains only after an error and so loses the response to a
@@ -36,14 +36,13 @@ const _H1_COALESCE_BYTES = 4096
     H1Timeouts(; read_header_ns, read_ns, idle_ns, write_ns)
 
 The four timeouts `serve` takes (`read_header_timeout`, `read_timeout`,
-`idle_timeout`, `write_timeout`), in nanoseconds, `0` for none. The defaults are what `serve` hands
-HTTP.jl when the caller says nothing (`preprocesskwargs`): 15 s for the head and 120 s idle, no
-read or write timeout.
+`idle_timeout`, `write_timeout`), in nanoseconds, `0` for none. The defaults are `serve`'s: 15 s for
+the head and 120 s idle, no read or write timeout.
 
-Each bounds what it bounds in HTTP.jl 2.16:
+What each bounds:
 - `read_header_ns`: the request head, from the first iteration's start (the first request) or from
   the first byte of the next one (later requests); falls back to `read_ns`;
-- `read_ns`: the request body. `0` CLEARS the head's deadline for the body, as HTTP.jl does
+- `read_ns`: the request body. With `0` the head's deadline does not carry over to the body
   (Go's `ReadHeaderTimeout` contract, #316), so with the defaults a body read is unbounded in time;
 - `idle_ns`: the wait for the next request on a kept-alive connection; falls back to `read_ns`;
 - `write_ns`: the response write.
@@ -73,8 +72,9 @@ end
 
 What the loop needs to find a request's route before its body is read (#1026): the app's route tree,
 and `serve`'s normalized `prefix` (`""` for none). `on` says whether any route had a cap, or
-`stream_body`, as the server started (`_route_caps`); when it is `false`, nothing is ever looked up. A field and not a
-`Nullable`, because a `Union` passed on as a keyword is a dynamic call in a `--trim` build.
+`stream_body`, as the server started (`_route_caps`); when it is `false`, nothing is ever looked up.
+A field and not a `Nullable`, because a `Union` passed on as a keyword is a dynamic call in a
+`--trim` build.
 """
 struct H1RouteCaps
     on::Bool
@@ -97,7 +97,7 @@ What one `_listen_h1` server applies to every connection: the timeouts, the pars
 body cap (`0` = none, as `serve(max_body_bytes = nothing)`), and the headers a refusal written
 before the middleware chain carries (`SecurityHeaders`' vector).
 
-Then what `serve` passes for admission and lifecycle (#1021 step 3), with its meanings and
+Then what `serve` passes for admission and lifecycle, with its meanings and
 its `0` = off: the request cap (#298) and the WebSocket budget (#376), the handler's deadline in
 nanoseconds (#661), and the run's shutdown signal, which a request's eager cancellation token
 captures (`serve` passes `app.service.shutting_down[]`).
@@ -155,7 +155,7 @@ const _H1_CLOSED = 0x03
 const _H1_NEW_GRACE_S = 5
 
 # How a lingering close ended (`H1Conn.linger_end`, #1027) is one of `Messages._LINGER_*`, shared
-# with a WebSocket's close since #1079 (`Messages._linger_drain!`).
+# with a WebSocket's close (`Messages._linger_drain!`).
 
 """
     H1Conn
@@ -178,12 +178,11 @@ One HTTP/1.1 connection. Every field is concrete (test/h1server_types_tests.jl).
   `lingered` (the bytes discarded) record how the lingering close ended. The connection's own task
   writes all three, before the task ends.
 - `ws_head` is the current request's head as the client sent it, copied before the middleware chain
-  runs, for a request that asks to upgrade: what a WebSocket handshake is checked against (#1021
-  step 5), so a middleware that rewrote `req`'s `Origin`, in place or not, cannot widen what is
-  admitted (HTTP.jl's server, until #1021 step 9, copied every request's headers for the same reason). `upgraded` says a WebSocket
-  took the connection (the handshake was answered, 101 or a refusal): the loop then writes nothing
-  more and closes it once the handler returns. Both are written on the request's task while the
-  connection's task waits for it.
+  runs, for a request that asks to upgrade: what a WebSocket handshake is checked against, so a
+  middleware that rewrote `req`'s `Origin`, in place or not, cannot widen what is admitted.
+  `upgraded` says a WebSocket took the connection (the handshake was answered, 101 or a refusal):
+  the loop then writes nothing more and closes it once the handler returns. Both are written on the
+  request's task while the connection's task waits for it.
 - `deadline_ns` is the `time_ns()` instant past which the connection's head or idle wait has timed
   out (`read_header_timeout`, `idle_timeout`), `0` for none (#1068). The connection's task writes it;
   the server's sweeper (`H1SweepTask`) reads it once a second and closes the connection past it
@@ -235,18 +234,18 @@ end
 # Two kinds, by how often they change:
 #
 # - **The head and idle waits, swept.** `read_header_timeout` and `idle_timeout` change every
-#   keep-alive request. Each change of a Reseau deadline costs the calling thread about 0.4 µs
-#   under Reseau's global timer lock (#947), and HTTP.jl 2.16's sequence, which this loop ported,
-#   made three per request plus a clear that changed nothing: about 12% of `/plaintext`'s
-#   throughput at `--threads=N,1`, where the one interactive thread is the ceiling (#462, #1068).
+#   keep-alive request. Do not set them as Reseau deadlines: each change of one costs the calling
+#   thread about 0.4 µs under Reseau's global timer lock (#947), and the four calls per request that
+#   takes were about 12% of `/plaintext`'s throughput at `--threads=N,1`, where the one interactive
+#   thread is the ceiling (#462, #1068).
 #   So the connection's task writes the instant into `H1Conn.deadline_ns` (an atomic store, no
 #   lock), and one sweeper per server (`H1SweepTask`, h1server.jl) closes, once a second, each
 #   connection past it, with the close a passed deadline causes: a `408` for a head, a quiet close
 #   for an idle wait. So each fires up to one sweep (1 s) late, never early. ASP.NET Core's
 #   Kestrel enforces its connection timeouts the same way, from a once-a-second heartbeat.
 # - **Everything else, exact.** `read_timeout` (the body; the head and the idle wait too when their
-#   own timeout is 0), `write_timeout`, the lingering close and the 413's swallow keep Reseau's own
-#   deadlines, set as before: a user-set `read_timeout` or `write_timeout` can be small, and a
+#   own timeout is 0), `write_timeout`, the lingering close and the 413's swallow use Reseau's own
+#   deadlines: a user-set `read_timeout` or `write_timeout` can be small, and a
 #   1 s error on it would not be.
 #
 # With `serve`'s defaults (15 s head, 120 s idle, no read or write timeout) a keep-alive request
@@ -268,7 +267,7 @@ function _h1_header_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
         # The idle wait just ended under an exact `read_timeout` (no `idle_timeout`): clear it.
         t.idle_ns == 0 && t.read_ns > 0 && _H1_TCP.set_read_deadline!(c.tcp, Int64(0))
     else
-        # No header timeout: `read_timeout` bounds the head, exactly, as HTTP.jl's falls back to it.
+        # No header timeout: `read_timeout` bounds the head, exactly.
         _h1_swept(t) && _h1_set_swept!(c, Int64(0))
         t.read_ns > 0 && _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
     end
@@ -278,7 +277,7 @@ end
 # The body: `read_timeout`, exact, when set. The loop took the connection out of the sweep when its
 # head was read (`_h1_conn_loop`). With `read_timeout = 0` no Reseau deadline is armed at this point
 # (the head's was swept, or there was none), so there is nothing to clear, and the body read is
-# unbounded in time, as HTTP.jl's (#316).
+# unbounded in time (#316).
 function _h1_body_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
     t.read_ns > 0 && _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
     return nothing
@@ -291,14 +290,14 @@ function _h1_write_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
 end
 
 # After the response: only an exact deadline can still be armed (the body's `read_timeout`, the
-# response's `write_timeout`), so with neither set there is nothing to clear and no call is made.
-# HTTP.jl's loop makes this call whatever the timeouts, which with the defaults changed nothing (#947).
+# response's `write_timeout`), so with neither set there is nothing to clear and no call is made:
+# the call takes Reseau's timer lock even when it changes nothing (#947).
 function _h1_clear_deadlines!(c::H1Conn, t::H1Timeouts)::Nothing
     t.read_ns > 0 || t.write_ns > 0 || return nothing
     try
         _H1_TCP.set_deadline!(c.tcp, Int64(0))
     catch err
-        # HTTP.jl ignores this one's failure too: a connection closed underneath is going anyway.
+        # Ignored: a connection closed underneath is going anyway.
         err isa InterruptException && rethrow()
     end
     return nothing
@@ -308,7 +307,7 @@ function _h1_idle_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
     if t.idle_ns > 0
         _h1_set_swept!(c, _h1_deadline_after(t.idle_ns))
     elseif t.read_ns > 0
-        # No idle timeout: `read_timeout` bounds the wait, exactly, as HTTP.jl's falls back to it.
+        # No idle timeout: `read_timeout` bounds the wait, exactly.
         _H1_TCP.set_read_deadline!(c.tcp, _h1_deadline_after(t.read_ns))
     end
     return nothing
@@ -316,15 +315,13 @@ end
 
 # ── Classifying a connection's failures ─────────────────────────────────────────────────────────
 
-# A read deadline that passed: HTTP.jl answers it 408 (`_server_error_status`).
+# A deadline that passed. A head's or a body's is answered 408 by the loop.
 _h1_timed_out(@nospecialize(err))::Bool = err isa Reseau.IOPoll.DeadlineExceededError
 
 # The peer went away, or the connection was closed underneath (`close(::H1Server)`): the connection
-# ends, and nothing is logged. HTTP.jl's `_classify_server_conn_error` closes on the same set; a
-# socket's errno (ECONNRESET, EPIPE, …) reaches here as a `SystemError`. This named
-# `Reseau.SocketOps.SocketError` too, which Reseau does not define, so every error none of the other
-# four types matched (a passed write deadline, above all) threw `UndefVarError` from inside the
-# caller's `catch` (#1021 step 4 found it).
+# ends, and nothing is logged. A socket's errno (ECONNRESET, EPIPE, …) reaches here as a
+# `SystemError`. Name only types Reseau defines: this runs inside the callers' `catch`, where an
+# undefined name throws `UndefVarError` for every error the types before it do not match.
 function _h1_peer_gone(@nospecialize(err))::Bool
     return err isa Reseau.IOPoll.NetClosingError || err isa EOFError || err isa Base.IOError ||
            err isa SystemError
@@ -382,17 +379,16 @@ struct _H1Abort
     status::Int16
     drain::Bool
 end
-# The stream ended inside a head or a body: HTTP.jl's reader raises a `ParseError` there, which its
-# loop answers 400 before closing. A head that never started is not this: an end of stream before a
-# connection's first byte (`_h1_conn_loop`, #1089, as HTTP.jl 2.17 does) and one BETWEEN requests
-# (the idle wait) both close quietly.
+# The stream ended inside a head or a body: answered 400 before closing. A head that never started
+# is not this: an end of stream before a connection's first byte (`_h1_conn_loop`, #1089, as HTTP.jl
+# 2.17 does) and one BETWEEN requests (the idle wait) both close quietly.
 const _H1_TRUNCATED = _H1Abort(Int16(400), false)
 
 """
     _h1_read_head!(c, limits) -> HTTP1Head | _H1Abort
 
-Read one request head with Nitro's parser over the growing buffer. A parser refusal's status, or
-`400` when the stream ends before a complete head (`_H1_TRUNCATED`), as HTTP.jl answers both.
+Read one request head with Nitro's parser over the growing buffer. A refusal is returned with the
+parser's status, and a stream that ends before a complete head with `400` (`_H1_TRUNCATED`).
 """
 function _h1_read_head!(c::H1Conn, limits::HTTP1Limits)::Union{HTTP1Head, _H1Abort}
     cap = _h1_head_capacity(limits)
@@ -410,9 +406,9 @@ function _h1_read_head!(c::H1Conn, limits::HTTP1Limits)::Union{HTTP1Head, _H1Abo
     end
 end
 
-# `HTTP/1.1 100 Continue`, what HTTP.jl writes when a handler first reads the body of a request that
-# asked for it (`_maybe_write_continue!`). The parser sets `expect_continue` only for HTTP/1.1, so
-# an HTTP/1.0 client asking for one does not get it (RFC 9110 §10.1.1); HTTP.jl sends it anyway.
+# `HTTP/1.1 100 Continue`, written before the first read of the body of a request that asked for it.
+# The parser sets `expect_continue` only for HTTP/1.1, so an HTTP/1.0 client asking for one does not
+# get it (RFC 9110 §10.1.1).
 const _H1_CONTINUE = Vector{UInt8}(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
 
 # The body cap of the request `head` starts, its route's own or the server's, and whether its handler
@@ -454,8 +450,7 @@ end
 """
     _h1_read_body!(c, head, opts, limit = opts.max_body_bytes) -> Vector{UInt8} | _H1Abort
 
-Read the request's body whole, under `limit` (`_h1_body_rule`; `0` for no cap), as the HTTP.jl-era `stream_handler`'s
-`_http_stream_request` did:
+Read the request's body whole, under `limit` (`_h1_body_rule`; `0` for no cap):
 
 - a `Content-Length` over the cap is refused before any read (`413`, and no `100 Continue`, so a
   client waiting for one never sends the body);
@@ -465,8 +460,7 @@ Read the request's body whole, under `limit` (`_h1_body_rule`; `0` for no cap), 
   is wanted;
 - the buffer grows with the bytes received, never with the client's claim.
 
-A stream that ends mid-body is answered `400` (`_H1_TRUNCATED`) and a passed body deadline `408`,
-as HTTP.jl answers them.
+A stream that ends mid-body is answered `400` (`_H1_TRUNCATED`) and a passed body deadline `408`.
 """
 function _h1_read_body!(c::H1Conn, head::HTTP1Head, opts::H1Options,
                         limit::Int64 = opts.max_body_bytes)::Union{Vector{UInt8}, _H1Abort}
@@ -516,8 +510,8 @@ function _h1_read_chunked_body!(c::H1Conn, opts::H1Options, limit::Int64)::Union
             # Sized once, by the bytes already received: a chunked body decodes to no more bytes than
             # it took on the wire, so this never allocates past what the client sent, whatever a
             # chunk-size line claims. A body that arrived whole (the common case) is then decoded
-            # into one allocation instead of growing by `append!` from empty, which at 12 KiB in
-            # 4 KiB chunks allocated three buffers, 3.2 bodies (test/h1server_tests.jl). Only while
+            # into one allocation; growing by `append!` from empty takes three buffers, 3.2 bodies,
+            # at 12 KiB in 4 KiB chunks (test/h1server_tests.jl). Only while
             # the body is empty: later reads keep `append!`'s doubling, so a trickled body is not
             # copied once per read.
             isempty(body) && sizehint!(body, c.hi - c.lo + 1)
@@ -544,8 +538,8 @@ end
 # ── Refusals before the middleware chain ────────────────────────────────────────────────────────
 
 # HTTP.jl `_try_write_server_error!`: the status with `Connection: close` and an empty body, then
-# the lingering close (#1027), which is HTTP.jl's half-close and drain there. Its head is `Response(status; close = true, content_length =
-# 0)`'s, byte for byte: the status line, `Connection: close`, `Content-Length: 0`.
+# the lingering close (#1027). The head is the status line, `Connection: close` and
+# `Content-Length: 0`, in that order, HTTP.jl's bytes.
 function _h1_write_error!(c::H1Conn, status::Integer)::Nothing
     try
         out = c.out
@@ -582,7 +576,7 @@ it runs after an error only. Skipped when the peer already ended its side or the
 (`quiet_close`). Every failure ends it quietly except an interrupt: a socket the drain's
 `_force_close` closes underneath ends it at once. The read buffer is the scratch space, so nothing is
 allocated. Steps 1 and 2 are `Messages._linger_drain!`, which a WebSocket the server closes runs
-too (#1079); this method keeps the connection's own bookkeeping.
+too; this method keeps the connection's own bookkeeping.
 """
 function _h1_close_lingering!(c::H1Conn)::Nothing
     if c.quiet_close
@@ -604,12 +598,10 @@ function _h1_close_lingering!(c::H1Conn)::Nothing
     return nothing
 end
 
-# The 413 for a body past `limit`, the cap that applied (the server's or the route's, #1026), as the HTTP.jl-era `stream_handler` answered it
-# (`_reject_oversized_body!`, `_send_rejection!`): the same log records, the same body and headers,
-# and the same bounded swallow first when the client is already sending, then the close. HTTP.jl
-# then half-closes and drains, since the body was left unread; here that is the lingering close
-# (#1027). The caller has already given back
-# the request's `max_concurrent_requests` slot (#894).
+# The 413 for a body past `limit`, the cap that applied (the server's or the route's, #1026): one
+# first-sighting warning and the detail at debug, then `_h1_send_rejection!`, with the bounded swallow
+# first when the client is already sending (`drain`). The caller has already given back the request's
+# `max_concurrent_requests` slot (#894).
 function _h1_reject_oversized!(c::H1Conn, head::HTTP1Head, opts::H1Options, limit::Int64,
                                drain::Bool)::Nothing
     @warn("Refusing request bodies over max_body_bytes with 413 (detail at debug level)",
@@ -623,11 +615,10 @@ function _h1_reject_oversized!(c::H1Conn, head::HTTP1Head, opts::H1Options, limi
     return nothing
 end
 
-# The 503 for a request that arrived with `max_concurrent_requests` already in flight (#298), as
-# `_reject_over_capacity!` answers it: refused BEFORE the body is read, with `Retry-After: 1` and
-# the rejection headers, the same log records (one first-sighting warning, the detail at debug),
-# and the same `100-continue` rule for the swallow: a client still waiting for permission to send
-# is not invited to.
+# The 503 for a request that arrived with `max_concurrent_requests` already in flight (#298):
+# refused BEFORE the body is read, with `Retry-After: 1` and the rejection headers, logged like the
+# 413 (one first-sighting warning, the detail at debug). No swallow for a client still waiting for
+# its `100 Continue`: reading would wait for a body it has not been invited to send.
 function _h1_reject_over_capacity!(c::H1Conn, head::HTTP1Head, opts::H1Options)::Nothing
     limit = opts.max_concurrent_requests
     @warn("Refusing requests over max_concurrent_requests with 503 (detail at debug level)",
@@ -641,7 +632,7 @@ function _h1_reject_over_capacity!(c::H1Conn, head::HTTP1Head, opts::H1Options):
     return nothing
 end
 
-# The shared tail of the two refusals that answer before the middleware chain (`_send_rejection!`):
+# The shared tail of the two refusals that answer before the middleware chain:
 # the bounded swallow first when `drain` and the declared length is within its budget (#894), then
 # the response with `Connection: close`, then the lingering close (#1027).
 function _h1_send_rejection!(c::H1Conn, head::HTTP1Head, opts::H1Options, resp::Response,

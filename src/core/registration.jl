@@ -152,8 +152,8 @@ end
 # `const THEME = Cookie("ui-theme", String)`): the lowered code reads a global rather than building
 # one, so `Reflection._extractor_build` does not match it, but it is refused the same way -- as
 # configured when the instance carries a cookie name, as an undeclared extractor otherwise. Without
-# this an untyped parameter took the instance's type and bound with its configuration dropped. No
-# other extractor can carry configuration: none takes a validator since #992.
+# this an untyped parameter would take the instance's type and bind with its configuration dropped.
+# No other extractor can carry configuration: none takes a validator (#992).
 _const_extractor_default(@nospecialize(v)) = nothing
 function _const_extractor_default(v::Extractor)
     configured = v isa Cookie || v isa Session
@@ -254,7 +254,7 @@ Give every parameter that has a default its value, read only when the default is
 `"asc"`, `nothing`), a quoted symbol (`:asc`) or a `const` (#984): `Reflection._literal_defaults`
 reads it from the lowered code without running anything. Any other default -- a call, a closure,
 control flow -- is refused here, naming the route and the parameter. An untyped parameter takes the
-literal's type, as before. Extractor and `Context` parameters are always bound, so their defaults
+literal's type. Extractor and `Context` parameters are always bound, so their defaults
 are not consulted.
 """
 function apply_literal_defaults(route::String, info)
@@ -288,7 +288,7 @@ function apply_literal_defaults(route::String, info)
 end
 
 # The field names an extractor's `T` binds, or none for a type that has no definite fields.
-# `fieldnames(Any)` throws, so `Body{Any}`/`Json{Any}` could not even be registered (#327).
+# `fieldnames(Any)` throws, so without this `Body{Any}`/`Json{Any}` could not be registered (#327).
 bound_fieldnames(T) = isconcretetype(T) ? fieldnames(T) : ()
 
 """
@@ -403,10 +403,10 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
     )
 end
 
-# `method = "STREAM"` is gone (#1021 step 6): its handlers wrote on HTTP.jl's raw `HTTP.Stream`,
-# which exists only inside HTTP.jl's server, and lost every header the middleware chain adds. A
-# registration that still asks for it, by method or by a handler typed on `HTTP.Stream`, is refused
-# with the replacement, rather than registered as something else.
+# There is no `method = "STREAM"`: a handler that writes on the raw connection loses every header the
+# middleware chain adds, and an `HTTP.Stream` exists only inside HTTP.jl's server. A registration that
+# asks for one, by method or by a handler typed on `HTTP.Stream`, is refused with the replacement,
+# rather than registered as something else.
 const _STREAM_REMOVED = "`method = \"STREAM\"` routes were removed (#1021 step 6): return " *
     "`Res.stream(producer, req)` from a `GET` (or `POST`) route instead; the producer writes the body, and " *
     "the middleware chain applies to it. See `Nitro.upgrade_guide()`, entry \"`Res.stream` replaces " *
@@ -418,8 +418,8 @@ function _refuse_stream_route(httpmethod::String, arg_type::Type)::Nothing
     return nothing
 end
 
-# A handler typed on HTTP.jl's `Request` (#1049 step 5b, design decision 7). Nitro's request is its own
-# type since that step, so such a handler would never match: it is refused at registration, with the
+# A handler typed on HTTP.jl's `Request`. Nitro's request is its own type, so such a handler would
+# never match: it is refused at registration, with the
 # replacement, rather than failing with a `MethodError` on its first request. Matched by the type's
 # name and its package's, so Nitro does not need HTTP.jl to recognise it. A refusal, not a shim.
 const _HTTP_REQUEST_REFUSED = "this handler's first argument is typed `HTTP.Request`, which Nitro no " *
@@ -427,7 +427,7 @@ const _HTTP_REQUEST_REFUSED = "this handler's first argument is typed `HTTP.Requ
     "`Nitro.upgrade_guide()`, entry \"Nitro's own `Request`, `Response` and `Headers` replace HTTP.jl's\"."
 
 # Whether `T` is HTTP.jl's type of that name, matched by the type's name and its package's: Nitro
-# does not depend on HTTP.jl at run time since #1049 step 6, so it cannot name the type itself.
+# does not depend on HTTP.jl at run time, so it cannot name the type itself.
 function _is_http_jl_type(@nospecialize(T), name::Symbol)::Bool
     T === Union{} && return false
     U = Base.unwrap_unionall(T)
@@ -456,7 +456,7 @@ function register_internal(ctx::App, router::Types.NitroRouter, httpmethod::Stri
     registerhandler(ctx, router, httpmethod, route, func, func_details)
 end
 
-# `router` is a `NitroRouter`, which carries no HTTP.jl-level middleware (#625), so
+# `router` is a `NitroRouter`, which carries no middleware of its own (#625), so
 # `register_route!` stores every leaf as-is and a `DeclaredMethodHandler` stays visible to `compose`.
 function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String, route::String, func::Function, func_details::NamedTuple,
                          max_body_bytes::Nullable{Int64} = nothing, stream_body::Bool = false)
@@ -489,10 +489,9 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
         # A `Claims{T}` refusal is a response the app's denial factory already built, thrown as an
         # `AuthDenial` because an extractor can only throw (#527). It is served HERE, as this
         # route's response, so `catch_errors` and `serialize` do not decide whether the app's
-        # 401/403 reaches the client (#594): `handlerequest` converted it only under
-        # `catch_errors=true`, and with `serialize=false` there is no `handlerequest` at all. A
-        # guard returns its 403 the same way rather than throwing. It still leaves through
-        # `format_response` and every middleware, the position the `catch_errors=true` path gave it.
+        # 401/403 reaches the client (#594): with `serialize=false` there is no `handlerequest` to
+        # convert it. A guard returns its 403 the same way rather than throwing. It still leaves
+        # through `format_response` and every middleware.
         #
         # Only a route that binds a `Claims` pays for the `try`; nothing else throws an `AuthDenial`.
         handle = function(req::Request)
@@ -568,9 +567,9 @@ _is_declared_only(httpmethod::String)::Bool =
 """
     RetiredHeadHandler(router, misses)
 
-The `HEAD` leaf left where an auto-`HEAD` used to be, after a `WEBSOCKET` route replaced
-the `GET` leaf beside it (#277). HTTP.jl cannot remove a leaf, so this one answers `405` in its
-place, with `Allow` (#281). The `405` is the app's own `method_not_allowed` (#625).
+The `HEAD` leaf that takes an auto-`HEAD`'s place after a `WEBSOCKET` route replaced
+the `GET` leaf beside it (#277). The route tree cannot remove a leaf, so this one answers `405` in
+its place, with `Allow` (#281). The `405` is the app's own `method_not_allowed` (#625).
 
 It is a distinct type so [`_allowed_methods`](@ref) can leave `HEAD` out of that `Allow`: the
 router does resolve `HEAD` to this leaf, but the leaf refuses it.
@@ -661,7 +660,7 @@ Register `handler` as `route`'s `HEAD` leaf, resolving who owns it (#277). `clai
 
 The tree warns whenever a leaf is replaced. Replacing a leaf this table added itself (`:auto` or
 `:retired`) is expected, so it is silenced; the `GET` replacement that triggers it has already
-warned. Two explicit `HEAD` routes on one shape still warn, as before.
+warned. Two explicit `HEAD` routes on one shape still warn.
 """
 function _register_head!(ctx::App, router::Types.NitroRouter, route::String, handler::Function, claim::Symbol,
                          body_cap::Int64 = Types.NO_BODY_CAP, stream_body::Bool = false)

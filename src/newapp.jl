@@ -42,7 +42,7 @@ const _NEWAPP_MEMORY =
     _NewappDB(usings = "using Nitro", store = "Nitro.Workers.InMemoryWorkerStore()")
 
 # Kept equal to Nitro's own `julia` compat by `test/newapp_tests.jl`. The generated app does not
-# depend on HTTP.jl since #1049 step 6: its handlers take Nitro's own `Request`.
+# depend on HTTP.jl: its handlers take Nitro's own `Request`.
 const _NEWAPP_JULIA_COMPAT = "^1.13"
 const _NEWAPP_NITRO_URL = "https://github.com/PingoLee/Nitro.jl.git"
 const _TEST_UUID = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
@@ -403,8 +403,8 @@ function _newapp_module(name::String, db::_NewappDB)
     return join(lines, "\n") * "\n"
 end
 
-# `main.jl`, the program. The catch is #798's: before `serve`'s own swap starts (#749, #752), an
-# exception from the boot would reach the runtime's fatal printer, which writes its fields.
+# `main.jl`, the program. It catches (#798) because, before `serve`'s own swap starts (#749, #752),
+# an exception from the boot would reach the runtime's fatal printer, which writes its fields.
 function _newapp_entry(name::String, db::_NewappDB)
     lines = String[
         "# The program: `julia --project main.jl` runs it, and a JuliaC build compiles it into an",

@@ -1,36 +1,25 @@
-# ── The request's state (#1049 step 5a) ──────────────────────────────────────────────────────────
+# ── The request's state ─────────────────────────────────────────────────────────────────────────
 #
 # Included into `module Types` (src/types.jl), after `RouteResolution` and `WebSocketOriginPolicy`,
 # which its fields name. Everything Nitro keeps per request lives in one `RequestState`, with a
-# concrete field per slot, where it used to live under ~30 keys of HTTP.jl's `RequestContext`
-# metadata, a `Dict{Symbol,Any}`: every read of one came back as `Any`. The application's own values
-# go in `extensions(req)`, the role of Rust `http`'s `Extensions` (the reference #1049 chose), keyed
-# by `Symbol` so that `req.context[:k]` moves to `Nitro.extensions(req)[:k]`.
+# concrete field per slot. Do not keep any of it in a `Dict{Symbol,Any}`: every read of one comes
+# back as `Any` (`test/request_state_tests.jl` greps `src/` and `ext/` for a request context). The
+# application's own values go in `extensions(req)`, the role of Rust `http`'s `Extensions`, keyed by
+# `Symbol`.
 #
-# Since #1049 step 5b the state is a field of `Nitro.Request`, defined below it: every request is
-# built with one, and nothing in Nitro reads a context `Dict` any more (`test/request_state_tests.jl`
-# greps `src/` and `ext/` for one).
+# The state is a field of `Nitro.Request`, defined below it: every request is built with one.
 #
-# The three types the state names below were defined in `Core` (src/core/request.jl and
-# src/core/transport.jl), after this module, and moved here so the fields that hold them are
-# concrete. Their methods stay where they were.
+# The types the state names below are defined here, not in `Core` with their methods
+# (src/core/request.jl and src/core/transport.jl), so the fields that hold them are concrete.
 
-# Per request. Created on the first `cancel_reason`/`cancel_requested`/`cancel_token` call, or by
-# the loop (`_h1_request!`) before the body read when `serve(handler_timeout = …)` is set (#661), and never
-# otherwise: a handler that never asks, on a server without a deadline, pays nothing.
+# Nitro's own HTTP/1.1 loop: what a request's token probes (the connection's socket), and whether
+# the request has been answered. One per request, written once to the state's `peer`. The loop sets
+# `ended` once the response is written, on every path (`_h1_handle`), so a token made before that
+# and one made after both read `:completed` without a second write to the request, which would show
+# in the loop's throughput.
 #
-# Every field is atomic or `const`. Reaching the token through `req` means reading the request's
-# `RequestState`, which is not synchronized: hence "call `cancel_reason(req)` from the handler's
-# task". Holding the state itself (`cancel_token(req)`, #662) needs no such lookup, so any task
-# may read it.
-# Nitro's own HTTP/1.1 loop (#1021 step 3): what a request's token probes (the connection's socket),
-# and whether the request has been answered. One per request, written once to the state's `peer`.
-# The loop sets `ended` once the response is written, on every path (`_h1_handle`), so a token
-# made before that and one made after both read `:completed` without a second write to the
-# request: a context write showed in the loop's 8,1 c=500 throughput (step 3's cost).
-#
-# `conn` is the connection itself, for a WebSocket upgrade, which takes it (#1021 step 5:
-# `_ws_transport`, `_ws_commit!`, `_ws_buffered!`). Typed abstractly because `H1Conn` is defined
+# `conn` is the connection itself, for a WebSocket upgrade, which takes it (`_ws_transport`,
+# `_ws_commit!`, `_ws_buffered!`). Typed abstractly because `H1Conn` is defined
 # after this file; its one reader asserts it back to `H1Conn`. The probe reads `tcp`, concrete, so
 # the token's path never touches `conn`.
 mutable struct _H1Peer
@@ -40,6 +29,14 @@ mutable struct _H1Peer
 end
 _H1Peer(conn::AbstractH1Conn, tcp::Reseau.TCP.Conn) = _H1Peer(conn, tcp, false)
 
+# Per request. Created on the first `cancel_reason`/`cancel_requested`/`cancel_token` call, or by
+# the loop (`_h1_request!`) before the body read when `serve(handler_timeout = …)` is set (#661),
+# and never otherwise: a handler that never asks, on a server without a deadline, pays nothing.
+#
+# Every field is atomic or `const`. Reaching the token through `req` means reading the request's
+# `RequestState`, which is not synchronized: hence "call `cancel_reason(req)` from the handler's
+# task". Holding the token itself (`cancel_token(req)`, #662) needs no such lookup, so any task
+# may read it.
 """
     Nitro.CancelToken
 
@@ -67,8 +64,8 @@ mutable struct CancelToken
     # the state is created: the run's signal, not whatever scope a later call happens to run in.
     const shutting_down   :: Constants.ShutdownSignal
     # What the disconnect probe asks (#466): the request's `_H1Peer` (the connection's Reseau socket
-    # and the request's end, #1021 step 3), or `nothing` for a request with no socket of its own
-    # (`internalrequest`). The `HTTP.Stream` member went with HTTP.jl's server (#1021 step 9).
+    # and the request's end), or `nothing` for a request with no socket of its own
+    # (`internalrequest`).
     const peer            :: Union{Nothing, _H1Peer}
 end
 
@@ -77,7 +74,7 @@ CancelToken(shutting_down::Constants.ShutdownSignal, peer::Union{Nothing, _H1Pee
     CancelToken(:none, zero(UInt64), deadline_ns, false, shutting_down, peer)
 
 # One request's standing against the two caps (#298, #376). Allocated only when a cap is
-# configured, so an uncapped server's request path is exactly what it was.
+# configured, so an uncapped server's request path pays nothing for it.
 #
 # `held` is whether this request still holds a `max_concurrent_requests` slot. It is released from
 # up to four places — a refused 413 before its swallow (#894), the early SSE release, a WebSocket's
@@ -131,15 +128,14 @@ StreamedBody(conn::Union{Nothing, AbstractH1Conn}, dir::Union{Nothing, SpoolDir}
 
 Base.show(io::IO, ::StreamedBody) = print(io, "StreamedBody(…)")
 
-# What five of the fields below carry. They were keys of the request context, each documented
-# where its constant was defined (src/types.jl) until #1049 step 5a:
+# What five of the fields below carry:
 #
-# `route_resolution` (was `ROUTE_RESOLUTION_KEY`):
+# `route_resolution`:
 #
 # Carries the `RouteResolution` `compose` produced for this request
 # (#80). Internal.
 #
-# `route_miss` (was `ROUTE_MISS_KEY`):
+# `route_miss`:
 #
 # Set to the `(method, target)` that missed where Nitro answers "no route here":
 # the router's 404/405, a static mount's miss, the `serve(prefix = …)` strip's 404, and
@@ -148,26 +144,27 @@ Base.show(io::IO, ::StreamedBody) = print(io, "StreamedBody(…)")
 # terminal handler runs, so its absence also covers a request a guard or middleware refused on a
 # real route, and an access log must not mistake those for probes.
 #
-# `forwarded_proto` (was `REQUEST_FORWARDED_PROTO_KEY`):
+# `forwarded_proto`:
 #
-# Carries the request scheme (`"http"` or `"https"`) a **trusted** proxy reported
-# in `X-Forwarded-Proto` (#374) or `Forwarded: proto=` (#383). Written only by `ExtractIP(forwarded_proto = …)` for a hop that
-# matches its `trusted_proxies`, and read by the WebSocket upgrade's Origin check. Internal — absent
-# means "no trusted proxy said", and the transport's own scheme applies.
+# Carries the request scheme (`"http"` or `"https"`) a **trusted** proxy reported in
+# `X-Forwarded-Proto` (#374) or `Forwarded: proto=` (#383). Written only by
+# `ExtractIP(forwarded_proto = …)` for a hop that matches its `trusted_proxies`, and read by the
+# WebSocket upgrade's Origin check. Internal — absent means "no trusted proxy said", and the
+# transport's own scheme applies.
 #
-# `ws_origins` (was `REQUEST_WS_ORIGINS_KEY`):
+# `ws_origins`:
 #
 # Carries the `WebSocketOriginPolicy` a `WebSocketOrigins` middleware
 # installed (#382). Every such layer REPLACES it as the request passes inward, so the one closest to
 # the route wins. Read once by the WebSocket upgrade's Origin check, and consulted only after the
 # same-origin rule has said no. Internal — absent means same-origin only.
 #
-# `ws_taken` (was `REQUEST_WS_TAKEN_KEY`):
+# `ws_taken`:
 #
 # Set to `true` once a WebSocket upgrade has taken the request's connection (its
 # handshake answer, `101` or a refusal, is on the wire). The handler's return value then reaches no
 # client, so the serializer's check that a middleware returned a response (`_not_a_response`) lets it
-# pass without logging, as `serve` did when it read the started stream (#1021 step 9). Internal.
+# pass without logging. Internal.
 
 """
     RequestStateCold
@@ -195,15 +192,15 @@ mutable struct RequestStateCold
     json             :: Any
     json_cached      :: Bool
     # The transport's, but here: beside another `Bool` it takes no word of its own, which keeps the
-    # struct in the size class it had before `stream` (#1026).
-    ws_taken         :: Bool                        # was REQUEST_WS_TAKEN_KEY
+    # struct in its size class.
+    ws_taken         :: Bool                        # a WebSocket upgrade took the connection
 
     # ── The transport's optional slots ──
     peer_ip          :: Union{Nothing, IPv4, IPv6}  # the socket peer `ExtractIP` saw first (#330)
-    admission        :: Union{Nothing, _Admission}  # was _ADMISSION_KEY: the WebSocket budget (#376)
-    cancel           :: Union{Nothing, CancelToken} # was REQUEST_CANCEL_STATE_KEY (#466, #661)
-    forwarded_proto  :: Union{Nothing, String}      # was REQUEST_FORWARDED_PROTO_KEY (#374)
-    ws_origins       :: Union{Nothing, WebSocketOriginPolicy}  # was REQUEST_WS_ORIGINS_KEY (#382)
+    admission        :: Union{Nothing, _Admission}  # the two caps' slots (#298, #376)
+    cancel           :: Union{Nothing, CancelToken} # the cancellation token (#466, #661)
+    forwarded_proto  :: Union{Nothing, String}      # a trusted proxy's scheme (#374)
+    ws_origins       :: Union{Nothing, WebSocketOriginPolicy}  # `WebSocketOrigins`' policy (#382)
     stream           :: Union{Nothing, StreamedBody}  # the body of a `stream_body` route (#1026)
 
     # ── `SessionMiddleware` ──
@@ -236,9 +233,9 @@ end
 """
     RequestState
 
-Everything Nitro keeps about one request (#1049 step 5a): the router's result, the per-request
+Everything Nitro keeps about one request: the router's result, the per-request
 caches, the transport's slots, the session's and CSRF's flags, the authenticated identity, and the
-application's own values (`extensions`). It is the request's `state` field (#1049 step 5b), made
+application's own values (`extensions`). It is the request's `state` field, made
 with the request.
 
 Internal. An application reads and writes it through the accessors (`getuser`/`setuser!`,
@@ -248,26 +245,25 @@ Internal. An application reads and writes it through the accessors (`getuser`/`s
 **Two halves (#1069).** The fields a served request writes, whatever it is (the route, the
 pipeline's scope, the client's address and connection), and the authenticated identity, are
 `RequestState`'s own: 96 bytes, one 112-byte allocation. Their size is a multiple of 16, because
-`ip` can hold an `IPv6`, so one more pointer field takes the struct to 112 bytes and the
-allocation to 128: #1073 moved the app context into the pipeline's scope to add `scope` here. Everything else lives in a `RequestStateCold` that the
-first write to one of its fields allocates (`_cold`). A
-plain request never writes one, so it never allocates the 240 bytes they take. `getproperty` and
-`setproperty!` hide the split: `st.session` reads the cold half's field, or its default (`nothing`,
-`false`) when the request has none, and `st.session = x` creates it. Every `st.field` in Nitro is
-written as before.
+`ip` can hold an `IPv6`, so one more pointer field takes the struct to 112 bytes and the allocation
+to 128: do not add one. The app context is in the pipeline's scope for that reason (#1073).
+Everything else lives in a `RequestStateCold` that the first write to one of its fields allocates
+(`_cold`). A plain request never writes one, so it never allocates the 240 bytes they take.
+`getproperty` and `setproperty!` hide the split: `st.session` reads the cold half's field, or its
+default (`nothing`, `false`) when the request has none, and `st.session = x` creates it.
 
 Every field is concrete except the three noted `Any`, which hold the application's own values.
 """
 mutable struct RequestState
     # ── The router (`_dispatch_resolved`, `_route_call`) ──
-    params           :: Union{Nothing, PathParams}         # was `:params`: the router's, still encoded
-    route            :: Union{Nothing, String}             # was `:route`: the matched pattern
-    route_resolution :: Union{Nothing, RouteResolution}    # was ROUTE_RESOLUTION_KEY (#80)
-    route_miss       :: Union{Nothing, Tuple{String,String}} # was ROUTE_MISS_KEY (#401)
+    params           :: Union{Nothing, PathParams}         # the router's, still encoded
+    route            :: Union{Nothing, String}             # the matched pattern
+    route_resolution :: Union{Nothing, RouteResolution}    # what `compose` chose (#80)
+    route_miss       :: Union{Nothing, Tuple{String,String}} # what `route_missed` reads (#401)
 
     # ── The transport: what the loop writes for every served request ──
     ip               :: Union{Nothing, IPv4, IPv6}  # `setip!`: the client, or `ExtractIP`'s resolution
-    peer             :: Union{Nothing, _H1Peer}     # was _H1_CONN_KEY: the loop's connection (#1021)
+    peer             :: Union{Nothing, _H1Peer}     # the loop's connection
 
     # ── Authentication. `user` is `Any`: it is whatever the application's validator returned, read
     #    back as-is by `getuser` and narrowed with `isa` by the guards (`_request_claims`).
@@ -343,8 +339,7 @@ Base.show(io::IO, ::RequestState) = print(io, "RequestState(…)")
             proto_major = 1, proto_minor = 1, close = false)
     Request(method, target; headers = [], body = UInt8[], …)
 
-An HTTP request: what a handler and a middleware receive. One concrete type (#1049 step 5b), in
-place of HTTP.jl's `Request{B}`:
+An HTTP request: what a handler and a middleware receive. One concrete type:
 
 - `method`, `target`: the request line, as sent;
 - `headers`: a `Headers`; read them with `Nitro.header(req, name)`;
@@ -430,7 +425,7 @@ end
 
 Messages._request_type() = Request
 
-# The request's state. A field since #1049 step 5b: every request is built with one.
+# The request's state: every request is built with one.
 @inline _state(req::Request)::RequestState = req.state
 
 # The pipeline's scope, for the modules that load before this one (#1073): the body parsers' field
@@ -462,8 +457,7 @@ current_tenant(req) = Nitro.extensions(req)[:tenant]::Tenant
 
 Values come back as `Any`: assert the type where you read one (`::Tenant` above), which is the
 function barrier that keeps the code after it typed (nitro-core §7). Public, not exported:
-`extensions` is too generic a name for every `using Nitro` namespace. It replaces writing to
-`req.context`, which Nitro no longer reads (#1049 step 5a).
+`extensions` is too generic a name for every `using Nitro` namespace.
 """
 function extensions(req::Request)::Dict{Symbol,Any}
     s = _state(req)

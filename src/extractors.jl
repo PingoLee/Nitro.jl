@@ -22,9 +22,8 @@ using ...Core: getjson, getform, getprincipal
 using ..Types
 using ..Cookies
 using ..Crypto: SecretString, CookieKey
-# HTTP.jl v2 newly exports `Cookie` at the top level, which collides with Nitro's
-# `Cookie` extractor (defined in `Types`). Import it explicitly so the unqualified
-# `Cookie` references below resolve unambiguously to ours, not `HTTP.Cookie`.
+# Explicit, so that the unqualified `Cookie` below is the extractor defined in `Types` whatever
+# another `using` exports.
 using ..Types: Cookie
 
 export extract, validate, extracttype, isextractor, isreqparam, isbodyparam,
@@ -348,17 +347,16 @@ Validate an instance through the type-level `validate(::T)`. If it passes, the i
 returned; if not, a `ValidationError` is thrown.
 """
 function try_validate(param::Param{U}, instance) :: T where {T, U <: Extractor{T}}
-    # `T` comes from the extractor, never from the instance: dispatching on `instance::T` bound
+    # `T` comes from the extractor, never from the instance: dispatching on `instance::T` would bind
     # `T` to the value's RUNTIME type, so `Session{Any}` (or `Body{Any}`, `Json{Any}`) holding a
-    # `User` matched no method at all -- a `MethodError`, answered as a 500 (#327, the #293
-    # family). Every caller hands over a value it bound as a `T`; the return type asserts it.
+    # `User` would match no method at all -- a `MethodError`, answered as a 500 (#327). Every caller
+    # hands over a value it bound as a `T`; the return type asserts it.
 
-    # The message names the parameter, its type, and the validator that rejected it —
-    # never the instance. For a body-bound extractor the instance *is* the client's
-    # deserialized payload, so interpolating it put submitted credentials into `.msg`,
-    # which is app-reachable through `showerror` and any `catch ValidationError` (#72).
-    # This matches what `parseparam_checked` (src/utilities/misc.jl) already does for
-    # query and path parameters.
+    # The message names the parameter, its type, and the validator that rejected it — never the
+    # instance. For a body-bound extractor the instance *is* the client's deserialized payload, so
+    # interpolating it would put submitted credentials into `.msg`, which is app-reachable through
+    # `showerror` and any `catch ValidationError` (#72). This matches what `parseparam_checked`
+    # (src/utilities/misc.jl) does for query and path parameters.
 
     # The type-level `validate`, the only validator (#984, #992): `true` when the type defines none.
     passed = validator_verdict(validate, instance)
@@ -374,8 +372,9 @@ end
 # A validator's verdict: `true`/`false`, or `nothing` when it threw or returned a non-`Bool` (#595).
 # A validator is application code handed the bound value -- a client's deserialized body, a token's
 # claims -- and its most likely accidental throw is a `MethodError`, which renders its arguments.
-# Reaching `handlerequest`'s `@error` that wrote the value to the log, so the exception is dropped
-# here. A non-`Bool` is caught by type, not by `!` throwing: `!x` is a `MethodError` holding `x`.
+# Reaching `handlerequest`'s `@error` that would write the value to the log, so the exception is
+# dropped here. A non-`Bool` is caught by type, not by `!` throwing: `!x` is a `MethodError` holding
+# `x`.
 #
 # The fault is raised by the CALLER, after this returns, never from inside the `catch`: a throw
 # from a `catch` block leaves the original on the task's exception stack (`current_exceptions()`),
@@ -418,14 +417,13 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         # `handlerequest` nor `serve` -- both of which special-case `InterruptException` --
         # ever sees it.
         #
-        # Widened from `InterruptException` alone in #254, and this site is the reason that
-        # issue's fix is not confined to the parsers. If this guard named only
-        # `InterruptException`, a `StackOverflowError` or `OutOfMemoryError` raised while
-        # binding would be caught here and laundered into a `ValidationError` -- so every
-        # extractor-based route, the most idiomatic shape in the framework, would answer 400
-        # for a corrupted worker while a bare `getjson` handler answered 500.
+        # Not `InterruptException` alone (#254): if this guard named only that, a
+        # `StackOverflowError` or `OutOfMemoryError` raised while binding would be caught here and
+        # laundered into a `ValidationError` -- so every extractor-based route, the most idiomatic
+        # shape in the framework, would answer 400 for a corrupted worker while a bare `getjson`
+        # handler answered 500.
         #
-        # A deeply-nested body no longer overflows on the way here: every JSON parse behind
+        # A deeply-nested body does not overflow on the way here: every JSON parse behind
         # `Json{T}`/`JsonFragment{T}` is depth-bounded (#314) and answers an
         # ordinary `ArgumentError`, which becomes the 400 below. This line is the backstop
         # for what the bound does not cover.
@@ -440,10 +438,10 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         #
         # `e` becomes `.cause`, and it is NOT value-free: for a body-bound extractor it is the
         # deserializer's own error, and those quote their input -- a JSON parse `ArgumentError`
-        # echoes the submitted bytes, so this is the highest-severity of the four sites that
-        # attach a cause. Keeping it attached is safe as of #130, because none of `showerror`,
-        # `show` or `JSON.lower` renders a cause by default; it is reachable only through an
-        # explicit `showerror(io, err; cause=true)` or `Errors.cause_report`. Never log it.
+        # echoes the submitted bytes, so this is the highest-severity of the four sites that attach
+        # a cause. Keeping it attached is safe because none of `showerror`, `show` or `JSON.lower`
+        # renders a cause by default (#130); it is reachable only through an explicit `showerror(io,
+        # err; cause=true)` or `Errors.cause_report`. Never log it.
         throw(ValidationError("Failed to serialize data for | parameter: $(param.name) | extractor: $U | type: $T", e))
     end
 end
@@ -475,9 +473,8 @@ function extract(param::Param{Json{T}}, request::LazyRequest) :: Json{T} where {
     require_json_media_type(param, request)
     instance = safe_extract(param) do
         # Straight from the body's bytes: `textbody` would copy the whole body into a `String`
-        # first, only for JSON.jl to read it back as bytes (#327). The body's type is abstract
-        # here, so this is a dynamic call whatever it calls; calling the binder directly keeps
-        # it the only one (see `json_binder`). The key cap is the request's own (#327, #1101).
+        # first, only for JSON.jl to read it back as bytes (#327). One dynamic call, on purpose (see
+        # `json_binder`). The key cap is the request's own (#327, #1101).
         Base.inferencebarrier(json_binder(T))(_body_view(request.request.body),
                                               Constants.json_field_cap(request.request)) :: T
     end
@@ -491,17 +488,16 @@ end
 `JSON.parse(text, T)`, except that a `@kwdef` struct is built through its keyword constructor, so
 a field the body omits takes its declared default (#294). JSON.jl 1.x knows only StructUtils-style
 defaults, not `Base.@kwdef`'s, and answers a partial body with "field has no default and is absent
-from the source" -- while `Query{T}`, `Form{T}` and `JsonFragment{T}` already honored the defaults
-through `struct_builder`.
+from the source" -- while `Query{T}`, `Form{T}` and `JsonFragment{T}` honor the defaults through
+`struct_builder`.
 
 A `@kwdef` struct is bound in one `JSON.parse` over the body, through the `KwdefBind{T}` hook: each
 present field is parsed against its own declared type, with JSON.jl's own read style, so field
 values bind exactly as they do for a plain struct, and the parse rejects a malformed or
-trailing-garbage body as before. It used to parse the body twice -- once into
-`Dict{String, JSON.JSONText}` to learn which fields were present, then each field again -- which
-made a large `@kwdef` body slower to bind than an untyped `getjson` (#493). A `@kwdef` struct
-nested directly as a field is bound the same way; one inside a container or a `Union` follows
-JSON.jl's own rules.
+trailing-garbage body. Do not parse it twice, once to learn which fields are present and then each
+field again: that makes a large `@kwdef` body slower to bind than an untyped `getjson` (#493). A
+`@kwdef` struct nested directly as a field is bound the same way; one inside a container or a
+`Union` follows JSON.jl's own rules.
 
 A struct that already speaks StructUtils -- field tags or defaults, as `StructUtils.@kwarg`,
 `@tags` and `@defaults` declare -- is left to `JSON.parse` whole: JSON.jl honors those itself, and
@@ -510,23 +506,20 @@ the per-field path would drop the tags, so a renamed key would silently bind the
 The parse goes through `_parse_json_bounded`, so a body nested deeper than 512 is an
 `ArgumentError` -- a 400 via `safe_extract` -- before `JSON.parse` recurses into it (#314). And
 it uses Nitro's read style, which never interns a client string as a `Symbol` (#306): JSON.jl's
-default style did so for every enum field, valid name or not.
+default style does so for every enum field, valid name or not.
 """
 function json_bind(::Type{T}, text::Union{AbstractString, AbstractVector{UInt8}}) :: T where {T}
     return Base.inferencebarrier(json_binder(T))(text, DEFAULT_MAX_JSON_FIELDS) :: T
 end
 
 # `json_bind` reaches its parse through `inferencebarrier`, and that is what keeps a type's first
-# request cheap (#508). Which parse a type takes is answered at run time, so the compiler, unable
-# to know it, used to compile BOTH for every `T`: for a `@kwdef` type the branch it never takes is
-# JSON.jl's whole plain-struct parse specialized on `T`, which cost more to compile than the
-# branch it does take. And it compiled them twice: `Json{T}` handed over the body through a
-# `LazyRequest` whose request was then abstractly typed (it carries the request's type since
-# #460), so each branch was inferred once for `AbstractVector{UInt8}` and again for the body's
-# concrete type. Behind the barrier only the parse a request takes is compiled, for the text it
-# has. The price is one dynamic call per bind, about 25 ns, plus a box for the result when `T` is
-# isbits. The call is on an instance rather than on the `Type`, which dispatches about four times
-# faster.
+# request cheap (#508). Which parse a type takes is answered at run time, so without it the
+# compiler, unable to know, compiles BOTH for every `T`: for a `@kwdef` type the branch it never
+# takes is JSON.jl's whole plain-struct parse specialized on `T`, which costs more to compile than
+# the branch it does take. Behind the barrier only the parse a request takes is compiled, for the
+# text it has. The price is one dynamic call per bind, about 25 ns, plus a box for the result when
+# `T` is isbits. The call is on an instance rather than on the `Type`, which dispatches about four
+# times faster.
 #
 # The binder takes the field cap as an argument (#1073): `Json{T}` passes its request's
 # (`json_field_cap(req)`), and `json_bind`, which has only the text, `DEFAULT_MAX_JSON_FIELDS`.
@@ -555,8 +548,8 @@ function stored_json_bind(::Type{T}, text::Union{AbstractString, AbstractVector{
     return Base.inferencebarrier(stored_json_binder(T))(text) :: T
 end
 
-# A separate binder type, not a keyword on `JsonBinder`, so `Json{T}`'s request path compiles and
-# runs exactly as before; the barrier reasoning above applies to this one unchanged.
+# A separate binder type, not a keyword on `JsonBinder`, which would change what `Json{T}`'s request
+# path compiles; the barrier reasoning above applies to this one unchanged.
 struct StoredJsonBinder{P} end
 (::StoredJsonBinder{P})(text) where {P} =
     _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields = 0)
@@ -565,7 +558,7 @@ stored_json_binder(::Type{T}) where {T} =
     binds_by_keyword(T) ? StoredJsonBinder{KwdefBind{T}}() : StoredJsonBinder{T}()
 
 # Asked once per `Json{T}` request and once per field of a keyword-bound struct, so the answer is
-# memoized per type (#493): uncached, the `hasmethod` behind `kw_constructible` cost ~1 µs, three
+# memoized per type (#493): uncached, the `hasmethod` behind `kw_constructible` costs ~1 µs, three
 # times the parse of a small body. StructUtils is reached through JSON, whose typed-parse API is
 # built on it, so it is not a dependency of Nitro's own.
 const _SU = JSON.StructUtils
@@ -606,12 +599,12 @@ function _SU.make(st::_SU.StructStyle, ::Type{KwdefBind{T}}, source) where {T}
 end
 
 # An array hands its elements over with integer keys, an object its field names. JSON.jl would bind
-# a struct from an array positionally; the keyword path never has. An empty array has no element
-# to refuse and binds every default -- as it did through the `Dict` this walk replaced.
+# a struct from an array positionally; the keyword path refuses it. An empty array has no element
+# to refuse and binds every default.
 #
 # The key is materialized once. JSON.jl hands it over undecoded, and comparing an escaped key to a
 # `String` decodes it again on every comparison: one long escaped key, matched against every field
-# of a wide struct, allocated its length once per field.
+# of a wide struct, would allocate its length once per field.
 function (fields::KwdefFields)(key, value)
     key isa Integer && _throw_not_an_object()
     return bind_field!(fields, String(key), value)
@@ -629,9 +622,9 @@ end
     return body
 end
 
-# A field's type takes one of the same two parses as `json_bind`'s `T`, with the same problem. Both
-# were compiled for every field type: an `Int` field compiled a keyword walk it never takes, and a
-# `Vector` field's recursed into `Vector`'s own fields (#508). Only that branch is behind a
+# A field's type takes one of the same two parses as `json_bind`'s `T`, with the same problem:
+# compiled for every field type, an `Int` field's would hold a keyword walk it never takes, and a
+# `Vector` field's would recurse into `Vector`'s own fields (#508). Only that branch is behind a
 # barrier. It is the one a field rarely takes -- a `@kwdef` struct nested directly as a field --
 # so a plain field keeps its static call and only a nested `@kwdef` field pays the dynamic one.
 function bind_field!(fields::KwdefFields, name::Symbol, ::Type{FT}, value) where {FT}
@@ -640,7 +633,7 @@ function bind_field!(fields::KwdefFields, name::Symbol, ::Type{FT}, value) where
         _SU.make(fields.style, FT, value)
     # A repeated key replaces the earlier value, so the last one binds. Every occurrence is parsed,
     # though, so an invalid one refuses the body even when a later one is valid -- as JSON.jl's
-    # plain-struct path does. The `Dict` this walk replaced kept only the last text and parsed that.
+    # plain-struct path does.
     i = findfirst(p -> p.first === name, fields.kwargs)
     i === nothing ? push!(fields.kwargs, name => bound) : (fields.kwargs[i] = name => bound)
     return pos
@@ -648,8 +641,8 @@ end
 
 # The barrier's result is asserted to what its source reports as a position. A JSON body's lazy
 # value reports the byte after it, which the walk hands back to JSON.jl. A decoded claim is a Julia
-# value and reports StructUtils' default state, `nothing`: asserting `Int` for both refused every
-# `Claims{T}` with a nested `@kwdef` field (#765).
+# value and reports StructUtils' default state, `nothing`: asserting `Int` for both would refuse
+# every `Claims{T}` with a nested `@kwdef` field (#765).
 bind_nested(::Type{FT}, style, value::JSON.LazyValue) where {FT} =
     Base.inferencebarrier(KwdefBind{FT}())(style, value) :: Tuple{FT, Int}
 bind_nested(::Type{FT}, style, value) where {FT} =
@@ -663,8 +656,8 @@ function extract(param::Param{JsonFragment{T}}, request::LazyRequest) :: JsonFra
     instance = safe_extract(param) do
         # The fragment lookup belongs INSIDE the guard: a body that is not a JSON object
         # (`MethodError` on `getindex(::Nothing, ::String)`) or one missing this fragment's
-        # key (`KeyError`) is client input, and used to escape as a 500 with a backtrace
-        # while every sibling extractor returned a 400.
+        # key (`KeyError`) is client input, so it is a 400 as in every sibling extractor, not a
+        # 500 with a backtrace.
         #
         # Through the cached `getjson`, so several fragments of one body parse it once.
         struct_builder(T, getjson(request.request)[string(param.name)])
@@ -798,10 +791,9 @@ end
 
 The verified claims converted to `T` with `json_bind`'s binder, which walks a `Dict` exactly as it
 walks a JSON body: StructUtils' `make` with Nitro's read style, through `KwdefBind{T}` for a
-`@kwdef` struct. There is no JSON parse and no re-serialization: the token was decoded and
-validated by `jwt_validator` already (#449 refused binding a JWT straight from its text). The call
-goes through `inferencebarrier` for the reason `json_bind`'s does (#508): only the branch a type
-takes is compiled.
+`@kwdef` struct. There is no JSON parse and no re-serialization: the token was decoded and validated
+by `jwt_validator` already. The call goes through `inferencebarrier` for the reason `json_bind`'s
+does (#508): only the branch a type takes is compiled.
 """
 claims_bind(::Type{T}, claims::Dict{String, Any}) where {T} =
     Base.inferencebarrier(claims_binder(T))(claims) :: T
@@ -810,15 +802,16 @@ struct ClaimsBinder{P} end
 (::ClaimsBinder{P})(claims) where {P} = first(_SU.make(NITRO_READ_STYLE, P, claims))
 
 # A collection field takes only a collection. StructUtils walks whatever source it is handed, so a
-# scalar claim bound to an array, set or dict field made an EMPTY one -- `"aud" => "api"` bound
-# `aud::Vector{String}` as `String[]`, and a deny-list check on it admitted everything -- where
-# `Json{T}` refuses the same `{"aud":"api"}`. These are the scalars a decoded claim can be. A JSON
-# body never reaches this method: JSON.jl hands `make` its own lazy values, not Julia scalars.
+# scalar claim bound to an array, set or dict field would make an EMPTY one -- `"aud" => "api"`
+# would bind `aud::Vector{String}` as `String[]`, and a deny-list check on it admit everything --
+# where `Json{T}` refuses the same `{"aud":"api"}`. These are the scalars a decoded claim can be. A
+# JSON body never reaches this method: JSON.jl hands `make` its own lazy values, not Julia scalars.
 @noinline _throw_scalar_for_collection() = throw(ArgumentError("expected a JSON array or object"))
 _SU.make(::NitroReadStyle, ::Type{T}, ::Union{AbstractString, Number, Nothing}) where
     {T <: Union{AbstractArray, AbstractSet, AbstractDict}} = _throw_scalar_for_collection()
-# The same for a nested `@kwdef` field, which takes only an object: StructUtils walked a scalar as a
-# struct with no fields, so `"inner" => "x"` bound every default where `Json{T}` refuses it (#765).
+# The same for a nested `@kwdef` field, which takes only an object: StructUtils walks a scalar as a
+# struct with no fields, so `"inner" => "x"` would bind every default where `Json{T}` refuses it
+# (#765).
 _SU.make(::NitroReadStyle, ::Type{KwdefBind{T}}, ::Union{AbstractString, Number, Nothing}) where {T} =
     _throw_not_an_object()
 
@@ -868,7 +861,8 @@ function claims_mismatch(::Type{T}, claims::Dict{String, Any}) :: String where {
 end
 
 # The same two parses as `bind_field!`, behind the same barrier. Choosing the TYPE with a ternary
-# handed `make` a union, so every claim field compiled the keyword walk too, plain or not (#755).
+# would hand `make` a union, so every claim field would compile the keyword walk too, plain or not
+# (#755).
 # The value is a decoded claim, not JSON text, so `make` reports no position: assert on the value.
 claims_field_bind(::Type{FT}, value) where {FT} =
     binds_by_keyword(FT) ?
@@ -894,8 +888,8 @@ function extract(param::Param{Cookie{T}}, request::LazyRequest, secret_key::Unio
     #
     # That string is NOT percent-decoded, and must not be: `set_cookie!` does not percent-encode
     # on write — `_validate_cookie_value` rejects out-of-range octets instead, and `%` is a legal
-    # cookie octet. Decoding here (which `parseparam` used to do by default) therefore mangled any
-    # cookie carrying a literal `%` on the way back in — a write/read asymmetry removed with #70.
+    # cookie octet. Decoding here would therefore mangle any cookie carrying a literal `%` on the way
+    # back in (#70).
     # From the REQUEST, not `headers(request)`: that is a lowercased Dict keeping only the last
     # `cookie` header, so repeated headers would resolve differently here than in
     # `get_cookie(req)` / `parse_cookies(req)` (#329).
@@ -940,10 +934,10 @@ function extract(param::Param{Session{T}}, request::LazyRequest, secret_key::Uni
     # app_context is expected to be a Context object
     store = app_context.payload
 
-    # Only a session store is read (#327). Any other context used to be indexed directly by the
-    # cookie's value -- meant for a `Dict` of sessions, but a context that was the app's
-    # CONFIGURATION let `Cookie: session=admin_defaults` bind that config entry as the session,
-    # and without a `secret_key` the client picks the cookie value freely.
+    # Only a session store is read (#327). Any other context, a `Dict` included, is not indexed by
+    # the cookie's value: a context that is the app's CONFIGURATION would let `Cookie:
+    # session=admin_defaults` bind that config entry as the session, and without a `secret_key` the
+    # client picks the cookie value freely.
     if !(store isa AbstractSessionStore{String})
         @warn "Session{T} reads only an AbstractSessionStore{String} app context; this one is not a store, so no Session{T} parameter will ever bind a session" context_type = typeof(store) maxlog = 1
         return Session(session_cookie_name, T)
@@ -958,8 +952,8 @@ function extract(param::Param{Session{T}}, request::LazyRequest, secret_key::Uni
         nothing
     end
 
-    # A stored value of another type is not this parameter's session. It used to reach
-    # `try_validate` with the wrong type and fail there as a 500 (the #293 family).
+    # A stored value of another type is not this parameter's session; reaching `try_validate` with
+    # it would be a 500.
     if isnothing(instance) || !(instance isa T)
         return Session(session_cookie_name, T)
     end
@@ -1072,7 +1066,7 @@ function extract(param::Param{MultipartForm{T}}, request::LazyRequest) :: Multip
     # "Content-Type must be multipart/form-data".
     content_type = Messages.header(request.request, "Content-Type", "")
     if !is_multipart_form_media_type(content_type)
-        # 415, like a JSON extractor given the wrong type (#327). It was a 400.
+        # 415, like a JSON extractor given the wrong type (#327).
         throw(UnsupportedMediaTypeError("parameter '$(param.name)' needs a multipart/form-data body"))
     end
 

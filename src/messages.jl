@@ -1,7 +1,5 @@
 # `Messages`: Nitro's HTTP message types and their header verbs (#1049).
 #
-# Step 5b puts Nitro's own message types here, in place of HTTP.jl's:
-#
 # - `Headers`, an ordered vector of name/value pairs. Duplicates are kept apart, names are stored as
 #   given (the parser gives them in canonical form), and every lookup folds ASCII case;
 # - the response bodies Nitro builds, and `ResponseBody`, their closed `Union` (not `Body`, the
@@ -17,7 +15,7 @@
 # §4). The body is one closed `Union` instead of axum's erased `Body`, because that is what a
 # trimmed image can dispatch on statically (`with_body`, src/routeendpoint.jl).
 #
-# The **header verbs** (step 5a) are `header`, `headers`, `hasheader`, `setheader!`, `appendheader!`
+# The **header verbs** are `header`, `headers`, `hasheader`, `setheader!`, `appendheader!`
 # and `headercontains`. They are **public but not exported** (`Nitro.header(req, "Accept")`): names
 # this generic do not belong in every `using Nitro` namespace. They answer exactly as HTTP.jl 2.16's
 # functions of the same names do (`src/http_core.jl`, MIT, notice in `LICENSE.md`), which stay the
@@ -182,7 +180,7 @@ end
 # What a response's `body` holds besides a `String` or a `Vector{UInt8}`. The structs are here so
 # that `Response`'s `ResponseBody` can name them; their methods live where they are built (`Res`,
 # src/core/filebody.jl). A streamed body is read with `body_read!` until it returns `0`, and released
-# with `body_close!`: the protocol HTTP.jl's `AbstractBody` had, under Nitro's own names.
+# with `body_close!`.
 
 """
     Nitro.AbstractBody
@@ -251,8 +249,8 @@ A file's bytes, or one range of them, read as the response is written: `remainin
 closes it, as HTTP.jl's `_SeekableResponseBody` does (ported from HTTP 2.16's
 `src/http_server_files.jl`, MIT, notice in LICENSE.md).
 
-The body of every streamed file Nitro serves since #1021 step 4: a mount's file over its
-`stream_threshold` and `Res.file(req, path)` streamed, built by `Res._servecontent` (#1049 step 3).
+The body of every streamed file Nitro serves: a mount's file over its
+`stream_threshold` and `Res.file(req, path)` streamed, built by `Res._servecontent`.
 A response carries `SeekableFileBody{IOStream}`, the one `ResponseBody` names. Its methods are in `Res`.
 """
 mutable struct SeekableFileBody{I<:IO} <: AbstractBody
@@ -263,16 +261,16 @@ mutable struct SeekableFileBody{I<:IO} <: AbstractBody
 end
 
 # ── The server run's shutdown signal ───────────────────────────────────────────────────────────
-# Here, not in `Constants`, since #1073: a stream body (`ByteStream`, below) holds the signal of the
+# Here, not in `Constants` (#1073): a stream body (`ByteStream`, below) holds the signal of the
 # run that built it, and `Messages` loads first. `Constants` imports these names back.
 
 """
     ShutdownSignal()
 
 One server run's shutdown signal: a flag `terminate` sets once, plus the waiters it wakes when it
-does (#815). It replaced a bare `Threads.Atomic{Bool}` (#466), which a reader could only poll. A
-flag answered `cancel_reason(req)`, which a handler calls between steps, but not a task that
-*parks*: an `Res.sse` producer asleep between events outlived `terminate` by up to one sleep.
+does (#815). A bare atomic flag is not enough, since a reader can only poll it: that answers
+`cancel_reason(req)` (#466), which a handler calls between steps, but not a task that *parks*. A
+`Res.sse` producer asleep between events would outlive `terminate` by up to one sleep.
 
 - [`shutdown_started`](@ref) is the flag: one atomic load, which is all `cancel_reason(req)` pays.
 - [`signal_shutdown!`](@ref) sets it and wakes every registered waiter. `terminate` calls it.
@@ -405,8 +403,7 @@ const ResponseBody = Union{String, Vector{UInt8}, EmptyBody, RangeBody, Seekable
     Response(status, headers; body = nothing)
     Response(body)
 
-An HTTP response: what a handler returns. One concrete type (#1049 step 5b); `body` is a
-`ResponseBody`.
+An HTTP response: what a handler returns. One concrete type; `body` is a `ResponseBody`.
 
 Handlers build responses with `Res` (`Res.json`, `Res.send`, …); the constructor is for a fixed
 response a middleware returns. `body` may be a `String`, a byte vector, `nothing` or a `ResponseBody` member. A
@@ -702,7 +699,7 @@ appendheader!(m::_Message, p::Pair) = (appendheader!(m.headers, p); m)
 appendheader!(m::_Message, key::AbstractString, value::AbstractString) = appendheader!(m, key => value)
 
 # ── The lingering close ───────────────────────────────────────────────────────────────────────
-# Here, not in `Constants` or beside the HTTP/1.1 loop, since #1079: the loop (`_h1_close_lingering!`,
+# Here, not in `Constants` or beside the HTTP/1.1 loop (#1079): the loop (`_h1_close_lingering!`,
 # src/core/h1conn.jl, #1027) and a WebSocket the server closes (`_close_transport!`,
 # src/websockets.jl) close the same way, and `WebSockets` loads before `Constants`. `Constants`
 # imports the two bounds back, so `Constants.H1_LINGER_NS` & co. still name them.
@@ -716,9 +713,8 @@ appendheader!(m::_Message, key::AbstractString, value::AbstractString) = appendh
 # the same way.
 #
 # Both bounds keep a client that never stops sending from holding the connection. The values are
-# the ones the loop's refusals already drained with (HTTP.jl 2.16's `_drain_before_close!`: 500 ms,
-# Go's `rstAvoidanceDelay` too, and 1 MiB), so no closing path that lingered before changes its
-# bound. Not `serve` keywords: nobody has asked for one. `serve(shutdown_timeout = …)`'s force-close
+# HTTP.jl 2.16's (`_drain_before_close!`): 500 ms, Go's `rstAvoidanceDelay` too, and 1 MiB. Not
+# `serve` keywords: nobody has asked for one. `serve(shutdown_timeout = …)`'s force-close
 # still ends a linger in progress.
 const H1_LINGER_NS :: Int64 = 500_000_000
 const H1_LINGER_BYTES :: Int = 1024 * 1024

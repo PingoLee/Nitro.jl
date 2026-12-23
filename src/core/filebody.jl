@@ -1,4 +1,4 @@
-# ── Serving a file's content: `servecontent`, ported (#1021 step 2, #1049 step 3) ───────────────
+# ── Serving a file's content: `servecontent`, ported ────────────────────────────────────────────
 # Included into `module Core` by src/core.jl, after h1server.jl.
 #
 # What `Res.file` and the static mounts (`src/core/staticfiles.jl`) answer for a file or a byte
@@ -8,14 +8,13 @@
 # `Content-Type` (the caller's, else the name's extension, else `Util.sniff`), the single byte
 # range, and the body. Ported from HTTP 2.16's `src/http_server_files.jl` (`servecontent` and its
 # helpers, and `_parse_http_gmt_datetime` from `src/http_cookies.jl`; MIT, notice in LICENSE.md).
-# The range half came first (#1021 step 2, test/filebody_tests.jl); the rest replaced
-# `HTTP.servecontent` in #1049 step 3. HTTP.jl stays the oracle: test/servecontent_differential_tests.jl
-# holds `Res._servecontent` to `HTTP.servecontent` on status, headers, length and body bytes, for
-# every precondition and range.
+# HTTP.jl stays the oracle: test/servecontent_differential_tests.jl holds `Res._servecontent` to
+# `HTTP.servecontent` on status, headers, length and body bytes, for every precondition and range
+# (the range half is also tested alone, test/filebody_tests.jl).
 #
-# The file body itself, `SeekableFileBody`, is defined in src/messages.jl (#1049 step 5b, so that
-# `ResponseBody` can name it) and read in src/response.jl. `_servecontent` is declared there, since `Res`
-# loads before `Util`, whose `sniff` it needs.
+# The file body itself, `SeekableFileBody`, is defined in src/messages.jl, so that `ResponseBody` can
+# name it, and read in src/response.jl. `_servecontent` is declared there and defined here, since
+# `Res` loads before `Util`, whose `sniff` it needs.
 
 "One byte range of a file: `length` bytes from offset `start`."
 struct _FileRange
@@ -26,7 +25,7 @@ end
 """
     _parse_single_range(range_header, size) -> nothing | _FileRange | :invalid | :no_overlap
 
-One `bytes=` range over a file of `size` bytes, as `servecontent` reads it: `nothing` for no
+One `bytes=` range over a file of `size` bytes: `nothing` for no
 `Range`, another unit or several ranges (the whole file is sent); `:invalid` and `:no_overlap` are
 answered `416` (`:no_overlap` only for a non-empty file).
 """
@@ -66,10 +65,10 @@ end
 """
     _select_range(range_header, size) -> nothing | _FileRange | :unsatisfiable
 
-What `servecontent` answers for a file of `size` bytes and the request's `Range`: the whole file
+What is answered for a file of `size` bytes and the request's `Range`: the whole file
 (`nothing`, a `200`), one range (a `206`), or `:unsatisfiable` (a `416`, with `Content-Range:
 bytes */size`). An empty range (`bytes=-0`) and an unsatisfiable one over an empty file are the
-whole file, as there.
+whole file, as in HTTP.jl.
 """
 function _select_range(range_header::AbstractString, size::Int64)::Union{Nothing, _FileRange, Symbol}
     r = _parse_single_range(range_header, size)
@@ -96,7 +95,7 @@ end
 """
     _file_range_body(io, range, total; owns_io = false) -> SeekableFileBody
 
-The body `servecontent` builds for `io` and the selected range: the whole file from its start
+The body for `io` and the selected range: the whole file from its start
 (`range === nothing`), or `range.length` bytes from `range.start`.
 """
 function _file_range_body(io::I, range::Union{Nothing, _FileRange}, total::Int64;
@@ -109,7 +108,7 @@ function _file_range_body(io::I, range::Union{Nothing, _FileRange}, total::Int64
     return SeekableFileBody{I}(io, range.length, owns_io, false)
 end
 
-# ── The rest of `servecontent` (#1049 step 3) ────────────────────────────────────────────────────
+# ── Preconditions, content type and the response ────────────────────────────────────────────────
 
 # HTTP.jl `_strip_ows`: SP and HTAB off both ends, as a view, read byte by byte (`strip` would
 # throw on the overlong UTF-8 a peer can send in a header value).
@@ -390,7 +389,7 @@ function _not_modified_headers(headers::Headers)::Headers
     return result
 end
 
-# The types HTTP.jl's `servecontent` gives by extension when it is told none (21 of them).
+# The types given by extension when the caller names none: HTTP.jl's 21.
 const _EXTENSION_TYPES = Dict{String, String}(
     ".css" => "text/css; charset=utf-8", ".csv" => "text/csv; charset=utf-8", ".gif" => "image/gif",
     ".htm" => "text/html; charset=utf-8", ".html" => "text/html; charset=utf-8",
@@ -438,8 +437,7 @@ end
 _content_size(source::Vector{UInt8})::Int64 = Int64(length(source))
 _content_size(source::IO)::Int64 = _source_size(source)
 
-# A finished response as HTTP.jl's keyword constructor builds one: no reason phrase, no trailers,
-# the request's version.
+# A finished response: no reason phrase, no trailers, the request's version.
 @inline _file_response(status::Int, body::ResponseBody, headers::Headers, n_bytes::Int64, req::Request) =
     Response(status, "", headers, nothing, body, n_bytes, req.proto_major, req.proto_minor, false)
 
@@ -451,8 +449,8 @@ _content_body(source::Vector{UInt8}, total::Int64, range::_FileRange) =
 _content_body(source::IOStream, total::Int64, range::Union{Nothing, _FileRange}) =
     _file_range_body(source, range, total; owns_io = true)
 
-# An `IO` other than a file's (`IOStream`) is read into bytes, whole, and closed (#1049 step 5b):
-# `Messages.Body` holds `SeekableFileBody{IOStream}` and no other, so that a trimmed image can
+# An `IO` other than a file's (`IOStream`) is read into bytes, whole, and closed:
+# `Messages.ResponseBody` holds `SeekableFileBody{IOStream}` and no other, so that a trimmed image can
 # dispatch on it. Nitro's own callers (`Res.file`, the static mounts) only ever pass an `IOStream`.
 _content_source(source::Union{Vector{UInt8}, IOStream}) = source
 function _content_source(source::IO)::Vector{UInt8}

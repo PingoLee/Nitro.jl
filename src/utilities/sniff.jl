@@ -1,6 +1,6 @@
 # Included into `Util` before `misc.jl`: content sniffing, the third choice of `Util.response`'s
 # `Content-Type` (after a caller's header and a template's `mime_type`), and so part of the
-# templating markup sink (nitro-core §4). It replaced `HTTP.sniff` (#1049 step 1).
+# templating markup sink (nitro-core §4).
 #
 # Ported from HTTP.jl's `src/http_sniff.jl` (HTTP 2.16.0): the WHATWG MIME-sniffing table in the
 # order Go's `net/http` `DetectContentType` checks it, plus HTTP.jl's JSON detection. HTTP.jl is

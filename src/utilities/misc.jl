@@ -27,7 +27,7 @@ function _failure_request end
 
 
 # What the boundary answers for the exception it caught, by a closed set of `isa` tests over the types
-# that have an answer of their own. The caught value is `Any`, so a method per type was a runtime
+# that have an answer of their own. The caught value is `Any`, so a method per type would be a runtime
 # dispatch on every caught exception, and a call `juliac --trim` cannot resolve
 # (docs/design/juliac-trim.md §3.2). Everything else is the generic 500. A branch added here gets its
 # kind in `Errors.ERROR_KINDS` and its row in `ErrorInfo`'s docstring.
@@ -38,22 +38,20 @@ function _error_info(@nospecialize(error))::ErrorInfo
     error isa ApiError && return ErrorInfo(error.status, :api_error, error.message, error.payload)
     error isa ValidationError && return ErrorInfo(400, :validation, error.msg, nothing)
     error isa UnsupportedMediaTypeError && return ErrorInfo(415, :unsupported_media_type, "", nothing)
-    # A refusal, not a fault (#323). It used to be the generic 500 plus an `@error` with a full
-    # backtrace, so every probe of someone else's task wrote a stack trace (the #18 log-flood
-    # class) while a missing task answered 404 -- the difference was the oracle.
+    # A refusal, not a fault (#323): as the generic 500 plus an `@error` with a full backtrace,
+    # every probe of someone else's task would write a stack trace (the #18 log-flood class).
     error isa AuthorizationError && return ErrorInfo(403, :authorization, "", nothing)
     # A refused refresh token (#231) is a refused CREDENTIAL, so 401 by the auth contract -- the
     # status `BearerAuth` gives an expired token -- not the 403 a guard gives an
     # authorized-but-denied caller. One answer for every reason: which reason it was is the app's to
     # reveal or not, by catching the error itself.
     error isa RefreshTokenError && return ErrorInfo(401, :refresh_token, "", nothing)
-    # The App a worker call named has no runtime installed (#322). It used to fall back to the
-    # process-wide runtime, which carries none of the app's policy; now it is refused, and "the
-    # service this route needs is not up" is a 503, not a 500.
+    # The App a worker call named has no runtime installed (#322). It is refused, never sent to the
+    # process-wide runtime, which carries none of the app's policy; and "the service this route
+    # needs is not up" is a 503, not a 500.
     error isa WorkerUnavailableError && return ErrorInfo(503, :worker_unavailable, "", nothing)
     # A worker limit (#324). The runtime's concurrency cap and a full queue are the SERVER's
-    # capacity, so 503; a per-owner quota is THIS caller's, so 429. A full queue used to block the
-    # handler in `put!` indefinitely instead.
+    # capacity, so 503; a per-owner quota is THIS caller's, so 429.
     error isa WorkerCapacityError &&
         return ErrorInfo(error.kind === :owner ? 429 : 503, :worker_capacity, "", nothing)
     # A streamed body (#1026) that could not be read: the client's doing in every case.
@@ -188,36 +186,33 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
         catch error
             if error isa ValidationError
                 # A rejected request is client input, not a server fault: never emit a
-                # backtrace. The old `@error` wrote one stack trace per malformed request,
-                # so a spray of bad URLs was a log-flood / disk-fill vector. `@debug` is
-                # compiled out at the default log level, so this costs nothing in
-                # production.
+                # backtrace. One stack trace per malformed request would make a spray of bad
+                # URLs a log-flood / disk-fill vector (#18). `@debug` is compiled out at the
+                # default log level, so this costs nothing in production.
                 #
-                # `.msg` — and ONLY `.msg` — is safe to log as of #72: every
+                # `.msg` — and ONLY `.msg` — is safe to log (#72): every
                 # `ValidationError` Nitro raises names the parameter, its source, and the
-                # expected type or the rejecting validator, never the submitted value.
-                # `try_validate` used to interpolate up to 300 characters of the
-                # deserialized payload, which put a submitted password on this line for a
-                # `Json{Login}` rejection; it no longer does. Keep that invariant when
-                # adding a `ValidationError` — `test/util_tests.jl` and
-                # `test/extractor_tests.jl` pin it.
+                # expected type or the rejecting validator, never the submitted value: part
+                # of the deserialized payload in it would put a submitted password on this
+                # line for a `Json{Login}` rejection. Keep that invariant when adding a
+                # `ValidationError` — `test/util_tests.jl` and `test/extractor_tests.jl`
+                # pin it.
                 #
                 # `.cause` is still attached -- by `safe_extract` (src/extractors.jl),
                 # `parseparam_checked` below, and both `Types.*` decode accessors -- and it
                 # still carries client input verbatim: a JSON parse `ArgumentError` quotes
-                # the offending bytes. As of #130 it no longer *renders* on any of Nitro's
-                # three output paths: `showerror` prints `.msg` only unless a caller passes
+                # the offending bytes. It does not *render* on any of Nitro's three output
+                # paths (#130): `showerror` prints `.msg` only unless a caller passes
                 # `cause=true`, and `show` and `JSON.lower` mask the cause down to its type
                 # name. So neither `exception=error` nor `sprint(showerror, error)` can leak
-                # here any more, whatever the log sink does with the value.
+                # here, whatever the log sink does with the value.
                 #
                 # Keep the line as `message=error.msg` anyway. `exception=error` would carry
                 # nothing this does not -- it renders the same `.msg` behind a prefix, as a
                 # blob a log sink cannot index -- and it sits one careless edit away from
-                # `exception=(error, catch_backtrace())`: the per-request stack trace #18
-                # removed as a log-flood / disk-fill vector. `.msg` is also pinned value-free
-                # by tests directly, where the renderer's safety is only transitive; two
-                # independent guarantees cost nothing to keep separate.
+                # `exception=(error, catch_backtrace())`, the per-request stack trace. `.msg`
+                # is also pinned value-free by tests directly, where the renderer's safety is
+                # only transitive; two independent guarantees cost nothing to keep separate.
                 show_errors && @debug "Request rejected (400 Bad Request)" message=error.msg
             elseif error isa ApiError
                 # An answer the application chose (#1096): its status only, and no backtrace. The
@@ -258,9 +253,9 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
             elseif show_errors && !isa(error, InterruptException)
                 # `showerror` of whatever the handler or a middleware threw, and ONLY that: the
                 # record carries a `LoggedException` (src/errors.jl), never the live exception. A
-                # sink that `show`s the record (a JSON or structured logger) printed a `MethodError`'s
-                # arguments and a `TypeError`'s value, so a handler or a guard that threw over a
-                # parsed body, a token or `req` (its query string) wrote them to the log (#613). This
+                # sink that `show`s the record (a JSON or structured logger) prints a `MethodError`'s
+                # arguments and a `TypeError`'s value, so a handler or a guard that throws over a
+                # parsed body, a token or `req` (its query string) would write them to the log (#613). This
                 # is the one place that covers handlers too, which Nitro cannot wrap.
                 #
                 # Beyond that, nothing keeps a value out of this line but the thrower. Validator
@@ -361,8 +356,8 @@ function parseparam(::Type{Regex}, str::String)
 end
 
 
-# There is deliberately no `parseparam(::Type{Symbol}, …)`. It was `Symbol(str)`, which interned
-# every value a client sent, and Julia never frees an interned `Symbol` (#306). A `Symbol`
+# There is deliberately no `parseparam(::Type{Symbol}, …)`: a `Symbol(str)` would intern
+# every value a client sends, and Julia never frees an interned `Symbol` (#306). A `Symbol`
 # parameter is refused at route registration; one reached any other way falls through to the
 # JSON fallback below, whose read style refuses it too.
 
@@ -379,12 +374,12 @@ Parse `str` as the first member type of `type` that accepts it.
 
 `Nothing` and `Missing` are never parse targets. `JSON.parse(str, Nothing)` succeeds for *any*
 valid JSON document (likewise `Missing`), and `Base.uniontypes` places them first, so trying them
-made every `Nullable{T}` parameter bind to `nothing` and silently discard the client's value —
-`parseparam(Union{Nothing,Int}, "5")` returned `nothing`. An *absent* optional parameter is
+would make every `Nullable{T}` parameter bind to `nothing` and silently discard the client's value.
+An *absent* optional parameter is
 handled one layer up by the parameter's declared default, not here.
 
-Throws a `ValidationError` when no member type parses. The previous behavior returned the raw
-unparsed `String`, producing a value outside the declared union type.
+Throws a `ValidationError` when no member type parses, never the raw unparsed `String`, which would
+be a value outside the declared union type.
 """
 function parseparam(type::Union, str::String)
     for current_type in Base.uniontypes(type)
@@ -394,7 +389,7 @@ function parseparam(type::Union, str::String)
         catch e
             # A member type failing is the normal case — but do not let the blanket catch
             # swallow a condition that is not a member type failing, which would defeat the
-            # guard in `parseparam_checked`. Widened past `InterruptException` in #254.
+            # guard in `parseparam_checked` (#254).
             is_unrecoverable(e) && rethrow()
             continue
         end
@@ -411,10 +406,10 @@ Tries to parse the type as is, if this fails then we assume it's a json string
 """
 parseparam(::Type{T}, str::String) where {T} = _parseparam_fallback(T, str)
 
-# The fallback's body, named so the float method below can reach it with a static call. It used
-# to get there through `invoke(parseparam, Tuple{Type{T}, String} where {T}, T, str)`, whose
-# `UnionAll` signature is looked up at run time on every call: 5.4 µs and 19 allocations for
-# `parseparam(Float64, "1.5")`, against ≈100 ns and none for `Int` (#631).
+# The fallback's body, named so the float method below can reach it with a static call. Not through
+# `invoke(parseparam, Tuple{Type{T}, String} where {T}, T, str)`, whose `UnionAll` signature is
+# looked up at run time on every call: 5.4 µs and 19 allocations for `parseparam(Float64, "1.5")`,
+# against ≈100 ns and none for `Int` (#631).
 function _parseparam_fallback(::Type{T}, str::String) where {T}
     try
         return parse(T, str)
@@ -425,9 +420,9 @@ function _parseparam_fallback(::Type{T}, str::String) where {T}
         # `parseparam_checked` never sees it without this rethrow.
         #
         # The fall-through below is reachable from ANY scalar parameter: `parse(Int, str)`
-        # fails first and lands here. Unbounded, `JSON.parse` overflowed the stack on ~3 KB of
+        # fails first and lands here. Unbounded, `JSON.parse` overflows the stack on ~3 KB of
         # `[[[[…` in a query string (#254). `_parse_json_bounded` rejects anything nested past
-        # `MAX_JSON_DEPTH` as malformed before the parser recurses (#314), so that is now an
+        # `MAX_JSON_DEPTH` as malformed before the parser recurses (#314), so that is an
         # `ArgumentError` -> `ValidationError` -> 400 like any other bad value. It parses with
         # Nitro's read style too: `str` is client input, and JSON.jl's default style interns the
         # strings it lifts into a `Symbol` or an enum field (#306).
@@ -501,8 +496,8 @@ Parse a scalar path or query parameter, converting **any** parse failure into a
 This is the scalar counterpart of `Extractors.safe_extract`, which cannot be reused here: it is
 typed `Param{U} where U <: Extractor{T}` and so cannot serve a bare `Param{Int}`. Without this
 guard, `parseparam`'s bare `ArgumentError`/JSON errors — plus the `BoundsError` from
-`parseparam(Char, "")` and the `ArgumentError` from an out-of-range `Enum` — reach
-`handle_error(::Any)` and are reported as server faults.
+`parseparam(Char, "")` and the `ArgumentError` from an out-of-range `Enum` — reach the error
+boundary's generic `500` and are reported as server faults.
 
 `source` is `:path` or `:query`. It reaches neither the response body — which stays the generic
 `400: Bad Request` — nor Nitro's own log, which reports only that a request was rejected; it is
@@ -511,7 +506,7 @@ The submitted **value is deliberately never interpolated** into the message: `.m
 app-reachable and must stay value-free, because a parameter value can be a token or other secret.
 
 The wrapped parse failure *is* attached as `.cause`, and that one is **not** value-free -- it is the
-parser's own exception, which quotes its input. Since #130 none of `showerror`, `show` or
+parser's own exception, which quotes its input. None of `showerror`, `show` or
 `JSON.lower` renders a cause by default (see `ValidationError` for the opt-in), so it is safe to
 carry; reaching `.cause` directly and logging it is still on you.
 """
@@ -521,7 +516,7 @@ function parseparam_checked(::Type{T}, str::String, name::String, source::Symbol
     catch e
         # #254: not just an interrupt. Wrapping a `StackOverflowError` or `OutOfMemoryError`
         # in a `ValidationError` would call a corrupted worker a client mistake. A deeply
-        # nested value no longer gets that far -- the JSON fall-through is depth-bounded
+        # nested value does not get that far -- the JSON fall-through is depth-bounded
         # (#314) -- so this is the backstop, not the defence.
         is_unrecoverable(e) && rethrow()
         # Already well-formed (e.g. the `Regex` length cap above) — do not double-wrap.
@@ -556,8 +551,8 @@ function format_response(content::Union{Number, Bool, Char, Symbol})
 end
 
 function format_response(content::Any)
-    # HTTP.jl's `Response` is not Nitro's since #1049 step 5b: serialized as JSON, it would send its
-    # own fields as the body. Refused instead, by its type's name, so `Util` needs no HTTP.jl: an
+    # HTTP.jl's `Response` is not Nitro's: serialized as JSON, it would send its own fields as the
+    # body. Refused instead, by its type's name, so `Util` needs no HTTP.jl: an
     # `ArgumentError`, answered 500 and logged by type. A refusal, not a conversion.
     _is_http_jl_response(typeof(content)) && throw(ArgumentError(_HTTP_RESPONSE_REFUSED))
     # Convert anthything else to a JSON string
@@ -576,7 +571,7 @@ function _is_http_jl_response(@nospecialize(T::Type))::Bool
 end
 
 # The response every `format_response` method builds: a 200 with its `Content-Type` only, made
-# through `Res._new_response` rather than HTTP's keyword constructor (#446). No `Content-Length`
+# through `Res._new_response` rather than the keyword constructor (#446). No `Content-Length`
 # header (#1078): `_new_response` records the body's length in `resp.content_length`, and the
 # writer frames from that, as it does for every `Res` builder. A `HEAD` gets the length from the
 # same field when it is above 0; an empty body's `HEAD` gets none, the #146 rule `Res.send("")`
@@ -590,17 +585,16 @@ end
 """
     header_name_isequal(a, b) -> Bool
 
-Case-insensitive comparison of two HTTP header field names. Replaces
-`HTTP.Messages.field_name_isequal`, which was removed in HTTP.jl v2.
+Case-insensitive comparison of two HTTP header field names.
 
-Only ASCII letters fold, as in HTTP.jl's own `header`/`hasheader`: a field name is a `token`
-(RFC 9110 §5.1), and HTTP.jl refuses any other name on the wire. It allocates nothing. It used to
-be `lowercase(a) == lowercase(b)`, which built two Strings per compare, and every caller compares
-once per header of the message (#542).
+Only ASCII letters fold, as in `Nitro.header`/`Nitro.hasheader`: a field name is a `token`
+(RFC 9110 §5.1), and the request parser refuses any other name on the wire. It allocates nothing,
+unlike `lowercase(a) == lowercase(b)`, which builds two Strings per compare, and every caller
+compares once per header of the message (#542).
 """
 header_name_isequal(a::AbstractString, b::AbstractString) = _eqfold(a, b)
 
-# Header values are BYTES: HTTP.jl passes anything >= 0x80 through unvalidated, so a value can
+# Header values are BYTES: the parser passes anything >= 0x80 through unvalidated, so a value can
 # hold malformed UTF-8 a client chose. Base `strip` asks `isspace` and `lowercase` asks the
 # Unicode tables, and both THROW `InvalidCharError` on a malformed char -- which in middleware is
 # a 500 for any request carrying it. So the request path trims only what RFC 9110 §5.6.3 calls
@@ -618,8 +612,8 @@ _ows_strip(s::AbstractString) = strip(c -> c == ' ' || c == '\t', s)
 # and `Cookies` (a cookie name, which RFC 6265bis makes a `token`).
 #
 # The letter range is spelled out as ASCII because Julia's `isletter` is Unicode-aware (`isdigit`
-# is not): `isletter('Ａ')` (fullwidth A) is `true`, and a cookie-name check built on it once
-# accepted `café` (#680). A 128-entry table, as `_is_pchar` is (#536), rather than
+# is not): `isletter('Ａ')` (fullwidth A) is `true`, and a cookie-name check built on it would
+# accept `café` (#680). A 128-entry table, as `_is_pchar` is (#536), rather than
 # `isletter`, which is a `utf8proc` ccall even for ASCII. `isascii` comes before `UInt8(c)`,
 # which would throw on a malformed `Char`.
 const _TCHAR_PUNCT = ('!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~')
@@ -636,8 +630,8 @@ _is_tchar(c::AbstractChar) = isascii(c) && _is_tchar(UInt8(c))
 # after `scheme`, or `nothing` when the scheme differs or nothing follows it. The scheme is a
 # case-insensitive token, so `bearer x` is `Bearer x`; HTAB is tolerated beside SP. The one
 # definition of "scheme + separator" that `BearerAuth`, `extract_auth_token` and
-# `CSRFMiddleware` share (#470) -- they used to disagree, so a request one layer read as a
-# bearer credential the other refused.
+# `CSRFMiddleware` share (#470): if they disagreed, one layer would read as a bearer credential a
+# request another refuses.
 function _auth_credential(value::AbstractString, scheme::AbstractString)
     credential = _ows_strip(value)
     gap = findfirst(c -> c == ' ' || c == '\t', credential)
@@ -676,8 +670,8 @@ const TAKES_REQUEST = TypeMemo()
 __init__() = reset!(TAKES_REQUEST)
 _takes_request(f::F) where {F} = memoized(_ -> _has_two_arg_method(f), TAKES_REQUEST, F)
 # `unwrap_unionall`: a method written with a `where` clause has a `UnionAll` signature, which has no
-# `parameters` field. Reading it threw a `FieldError` on every request, which the auth middleware's
-# catch turned into a silent 401 for a validator that was never called (#627).
+# `parameters` field. Reading it throws a `FieldError`, which the auth middleware's catch would turn
+# into a silent 401 for a validator that was never called (#627).
 _has_two_arg_method(f) =
     any(method -> length(Base.unwrap_unionall(method.sig).parameters) - 1 == 2, Base.methods(f))
 
@@ -710,9 +704,8 @@ _nitro_refusal(f) = false
 # them (#988); `Extractors` imports them.
 const CLAIMS_UNAUTHORIZED = Response(401, "Unauthorized")
 
-# The `Claims` factory options (`App(claims_…)`, `path(…; claims_…)`) hold a `Function`, as a
-# `Claims(T; denied = …)` default did; a callable struct is refused by name here rather than by a
-# `TypeError` from the field.
+# The `Claims` factory options (`App(claims_…)`, `path(…; claims_…)`) hold a `Function`; a callable
+# struct is refused by name here rather than by a `TypeError` from the field.
 _claims_function(f::Function, ::Symbol) = f
 _claims_function(f, keyword::Symbol) = throw(ArgumentError(
     "`$keyword` must be a function `(req::Request, reason::Symbol) -> Response`, " *
@@ -735,7 +728,7 @@ mutates the shared object: it leaks/accumulates headers across requests (e.g. a 
 race on the headers vector.
 
 `status` and `body` are shared by reference. Sharing the body is safe because Nitro
-writes bodies non-destructively (`Core._write_response_body!`); see
+writes bodies non-destructively (`Core._h1_send!`); see
 `docs/design/response-body-lifecycle.md`. Every other `Response` field
 (`reason`, `trailers`, HTTP version, `close`) is
 preserved — a handler returning `Response(...; close=true)` keeps `close=true`
@@ -764,14 +757,14 @@ add_response_headers(resp::Response, extra::Pair{<:AbstractString,<:AbstractStri
     _rebuild_with_headers(resp, _appended(resp.headers, (extra,)))
 add_response_headers(resp::Response, extra::AbstractVector{<:Pair{<:AbstractString,<:AbstractString}}) =
     _rebuild_with_headers(resp, _appended(resp.headers, extra))
-# Anything else -- tuples, vector-valued pairs, an untyped vector -- keeps HTTP's general
-# normalization, which is what every call went through before #447.
+# Anything else -- tuples, vector-valued pairs, an untyped vector -- goes through `Headers`' general
+# normalization.
 add_response_headers(resp::Response, extra) =
     _rebuild_with_headers(resp, Headers(vcat(resp.headers, extra)))
 
 # `resp.headers` then `extra`, through `appendheader`: adjacent duplicate names fold into `a,b`
 # and `Set-Cookie` never does. That is exactly what `Headers(vcat(resp.headers, extra))`
-# produces, minus the intermediate vector and the keyword constructor's second copy (#447).
+# produces, minus the intermediate vector (#447).
 function _appended(headers::Headers, extra)
     out = Headers(length(headers) + length(extra))
     for header in headers
@@ -784,17 +777,15 @@ function _appended(headers::Headers, extra)
 end
 
 # Rebuild `resp` around a `headers` collection the caller owns, carrying every other field over
-# as-is. The keyword constructors reset `reason`, `trailers`, HTTP version, `close` and the
-# client-side redirect fields unless each is passed back in; the server reads `close`/version to
-# decide connection teardown, so they must survive header-adding middleware. `body` is shared by
-# reference (see `own_response_headers`); `trailers` is copied, so the new response owns every
-# mutable collection it holds. `content_length` is carried as stored too: the keyword form
-# re-derived a negative one from the body, which no constructor produces for a sized body, so
-# only a handler that wrote `-1` into a built response would see a difference.
+# as-is. The keyword constructor resets `reason`, `trailers`, HTTP version and `close` unless each is
+# passed back in; the server reads `close`/version to decide connection teardown, so they must
+# survive header-adding middleware. `body` is shared by reference (see `own_response_headers`);
+# `trailers` is copied, so the new response owns every mutable collection it holds.
+# `content_length` is carried as stored too.
 #
-# This is `Res._new_response`'s field constructor (#446), not the keyword form: that form copied
-# both header collections, so each middleware layer built four of them per request (#447). Trailers
-# are `nothing` for every response a builder makes, so nothing is copied for them then.
+# The field constructor (#446), not the keyword form: that form copies both header collections
+# again, on every middleware layer (#447). Trailers are `nothing` for every response a builder
+# makes, so nothing is copied for them then.
 _rebuild_with_headers(resp::Response, headers::Headers)::Response = Response(
     resp.status, resp.reason, headers, _copy_trailers(resp.trailers), resp.body, resp.content_length,
     resp.proto_major, resp.proto_minor, resp.close,
@@ -804,9 +795,9 @@ _copy_trailers(::Nothing) = nothing
 _copy_trailers(t::Headers) = copy(t)
 
 # A response carrying one visitor's credential cookie must never be stored by a SHARED cache
-# (#317). A static file served `public, max-age=31536000, immutable` under a global
-# `SessionMiddleware` used to carry `Set-Cookie: <session>=<fresh id>` with no `private` and no
-# `Vary: Cookie`, so a CDN that stored it handed one session -- and the CSRF token bound to it --
+# (#317). Take a static file served `public, max-age=31536000, immutable` under a global
+# `SessionMiddleware`: with `Set-Cookie: <session>=<fresh id>` but no `private` and no
+# `Vary: Cookie`, a CDN that stores it hands one session -- and the CSRF token bound to it --
 # to every visitor. `SessionMiddleware` calls this on every response that sets its cookie, and
 # `CSRFMiddleware` on every response that sets its token cookie (#431): the token alone, sent
 # without a session write, is still one visitor's credential.
@@ -820,9 +811,9 @@ _copy_trailers(t::Headers) = copy(t)
 _mark_private!(response::Response) = (_mark_private!(response.headers); response)
 
 function _mark_private!(headers::Headers)
-    # One pass over the headers, reading each list element in place (#563). This used to build a
-    # `lowercase` String per header and `String[]` lists of every element: ~40 allocations per
-    # cookie write, for what is usually "append two fixed lines". Names and directives fold
+    # One pass over the headers, reading each list element in place (#563). A `lowercase` String per
+    # header and `String[]` lists of every element would be ~40 allocations per cookie write, for
+    # what is usually "append two fixed lines". Names and directives fold
     # ASCII only and trim only SP/HTAB, so a malformed-UTF-8 value cannot throw here either.
     vary_cookie = false
     cache_control = false
@@ -897,7 +888,7 @@ _directive_name(element::AbstractString) = _ows_strip(first(eachsplit(element, '
 # where the next one starts, and whether the element is well-formed. A `Cache-Control` directive
 # is `token [ "=" ( token / quoted-string ) ]` (RFC 9111 §5.2), and a comma inside the
 # quoted-string is content: `no-cache="a, private, b"` is ONE element, which a plain split on `,`
-# read as three, one of them a bare `private` (#697). Inside the quotes a backslash escapes the
+# would read as three, one of them a bare `private` (#697). Inside the quotes a backslash escapes the
 # next byte (§5.6.4). Not well-formed: a `"` anywhere but right after the `=`, anything but
 # SP/HTAB after the closing quote, or a quote still open at the end of `s` -- which then runs to
 # the end, so nothing after an unterminated quote is read as a directive.
@@ -947,9 +938,9 @@ The `Content-Type` is the first of these that applies, and there is only ever on
 2. `content_type` — the template's `mime_type`;
 3. `sniff(content)` (`src/utilities/sniff.jl`, ported from HTTP.jl's), only when `detect` is true.
 
-**An explicit type is never overridden by sniffing** (#328). It used to be: sniffing replaced the
-caller's header, so a template served as `text/plain` precisely so that unescaped output was safe
-went out as `text/html` whenever the rendered value looked like markup.
+**An explicit type is never overridden by sniffing** (#328): a template served as `text/plain`
+precisely so that unescaped output is safe would go out as `text/html` whenever the rendered value
+looks like markup.
 """
 function response(content::String, status=200, headers=Res.NO_HEADERS; content_type=nothing, detect=true) :: Response
     # Through `Res._new_response`, not `Response(status, headers, content)` (#541); the
@@ -1004,8 +995,8 @@ join_url_path(prefix::String, ::Nothing) :: String = prefix
 # Two cases stop that from being the whole story, and both are security-relevant, because
 # this feeds a log that is routinely shipped to third-party aggregators:
 #
-#   * **Absolute-form** (RFC 9112 §3.2.2) -- a server MUST accept `GET http://h/x?k=1`, and
-#     HTTP.jl passes the target through verbatim. A prefix slice keeps
+#   * **Absolute-form** (RFC 9112 §3.2.2) -- a server MUST accept `GET http://h/x?k=1`, and the
+#     request parser passes the target through verbatim. A prefix slice keeps
 #     `scheme://userinfo@host`, so `http://user:pa55w0rd@h/x` would put credentials straight
 #     into the log.
 #   * **A leading `//` is an authority, not a path.** `//user:pa55w0rd@evil.example/x` *does*
@@ -1039,10 +1030,11 @@ function _log_target_path(target::AbstractString)
     return SubString(startswith(parsed, '/') ? parsed : "-")
 end
 
-# Escape a request-target for a rendered log LINE (#320). HTTP.jl rejects C0 bytes in the
-# request line, but not C1 controls (`\u9b` is a terminal CSI), raw non-UTF-8 bytes, or the
-# Unicode line/bidi characters (U+2028, U+202E) -- a terminal may act on the first, and log UIs
-# render the last as forged line breaks or reversed text. `escape_string` turns every one of
+# Escape a request-target for a rendered log LINE (#320). The request parser refuses control and
+# non-ASCII bytes in a target, but `internalrequest` can deliver any string: C0 and C1 controls
+# (`\u9b` is a terminal CSI), invalid UTF-8, or the Unicode line/bidi characters (U+2028, U+202E) --
+# a terminal may act on the first, and log UIs render the last as forged line breaks or reversed
+# text. `escape_string` turns every one of
 # those into a visible `\u…`/`\x…` escape, and escapes `"` too, which matters because the line
 # wraps the target in quotes: a raw `"` could close that field and forge the next. Printable
 # non-ASCII (`/café`) and percent-escapes pass through unchanged.
@@ -1051,12 +1043,11 @@ end
 # is never escaped -- escaping is the renderer's job, as it is here for the console line.
 _log_escape(s::AbstractString) = escape_string(s)
 
-# Both access logs take a post-response `skip(req, resp) -> Bool` (#401). Until then the
-# structured `AccessLog`'s `skip` was `req -> Bool`, called before the handler. An old one-argument
-# hook would now throw a `MethodError` on every request -- caught, warned, and the request logged
-# anyway -- so the migration would surface as a warning flood instead of an error. Refuse that
-# shape at construction, where the call that contains it is on the stack. Only the clearly-old
-# shape is refused: a hook with no method we can see is left to fail per request as any other.
+# Both access logs take a post-response `skip(req, resp) -> Bool` (#401). A one-argument `req -> Bool`
+# hook would throw a `MethodError` on every request -- caught, warned, and the request logged
+# anyway -- so the mistake would surface as a warning flood instead of an error. Refuse that
+# shape at construction, where the call that contains it is on the stack. Only that shape is
+# refused: a hook with no method we can see is left to fail per request as any other.
 function _check_access_log_skip(skip, owner::AbstractString)
     skip === nothing && return nothing
     R = Messages._request_type()
@@ -1068,49 +1059,3 @@ function _check_access_log_skip(skip, owner::AbstractString)
     end
     return nothing
 end
-
-# """
-#     generate_parser(func::Function, pathparams::Vector{Tuple{String,Type}})
-
-# This function generates a parsing function specifically tailored to a given path.
-# It generates parsing expressions for each parameter and then passes them to the given function. 
-
-# ```julia
-
-# # Here's an exmaple endpoint
-# @get "/" function(req::Request, a::Float64, b::Float64)
-#     return a + b
-# end
-
-# # Here's the function that's generated by the macro
-# function(func::Function, req::Request)
-#     # Extract the path parameters 
-#     params = getparams(req)
-#     # Generate the parsing expressions
-#     a = parseparam(Float64, params["a"])
-#     b = parseparam(Float64, params["b"])
-#     # Call the original function with the parsed parameters in the order they appear
-#     func(req, a, b)
-# end
-# ```
-# """
-# function generate_parser(pathparams)    
-#     # Extract the parameter names
-#     func_args = [Symbol(param[1]) for param in pathparams]
-
-#     # Create the parsing expressions for each path parameter
-#     parsing_exprs = [
-#         :( $(Symbol(param_name)) = parseparam($(param_type), params[$("$param_name")]) ) 
-#         for (param_name, param_type) in pathparams
-#     ]
-#     quote 
-#         function(func::Function, req::Request)
-#             # Extract the path parameters 
-#             params = getparams(req)
-#             # Generate the parsing expressions
-#             $(parsing_exprs...)
-#             # Pass the func at runtime, so that revise can work with this
-#             func(req, $(func_args...))
-#         end
-#     end |> eval
-# end

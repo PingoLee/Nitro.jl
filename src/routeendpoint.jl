@@ -13,19 +13,19 @@
 One route chain or one route handler, behind one concrete type (#718). Built once, at
 registration, by `publish_route_middleware!` (the chain) and `registerhandler` (the leaf).
 
-**Under the JIT it is a direct call**, `obj(req)`: the same one dynamic call per route that the
-untyped table made before, and nothing more (docs/design/juliac-trim.md §4: the JIT build does not
-pay for the trim).
+**Under the JIT it is a direct call**, `obj(req)`: one dynamic call per route, and nothing more
+(docs/design/juliac-trim.md §4: the JIT build does not pay for the trim).
 
 **In a trimmed image it is a `ccall`**, which `juliac --trim=safe` accepts where it rejects the
-dynamic call. Registration in a `--trim` build exports one thunk per chain type under a C symbol (`Base._ccallable`), roots it (`Base.Experimental.entrypoint`), and flips
-[`_trimmed`](@ref) to `true`. The image keeps the symbol but not a pointer to it, so the first
+dynamic call. Registration in a `--trim` build exports one thunk per chain type under a C symbol
+(`Base._ccallable`), roots it (`Base.Experimental.entrypoint`), and flips [`_trimmed`](@ref) to
+`true`. The image keeps the symbol but not a pointer to it, so the first
 call looks the pointer up with `dlsym` and keeps it. The two `Base` internals are pinned by
 test/juliac_internals_contract_tests.jl.
 
 A trimmed image serves only routes registered while it was built (at top level). Anything else is
-an error there, never a silent dynamic call. Since #1049 step 5b there is one request type, so one
-thunk per route type, where HTTP.jl's two request shapes (an empty body and a byte body) took two.
+an error there, never a silent dynamic call. There is one request type, so one thunk per
+route type.
 """
 mutable struct RouteEndpoint <: Function
     const obj :: Any
@@ -61,7 +61,7 @@ logging macro compiles to a no-op whatever logger is installed, and `Base.stderr
 process's stream, never initialized (docs/design/juliac-trim.md §3.16). What reaches the terminal
 there is what is written to `Core.stderr` directly. So a site that catches a failure and logs it
 calls this, or `_trimmed_failure`, **beside** its `@error` or `@warn`, never instead of it:
-under the JIT `_trimmed()` folds the call away and the record goes to the logger as before.
+under the JIT `_trimmed()` folds the call away and the record goes to the logger.
 """
 function _trimmed_note(text::String)::Union{Nothing, String}
     _trimmed() || return nothing
@@ -100,11 +100,11 @@ end
 # ── The request path's line, once per (type, route) (#883) ──────────────────────────────────────
 #
 # The error boundary's failures are per request, so a bare `_trimmed_failure` there would write one
-# line per request, and a client that can make a route fail could fill the terminal with them (the
-# flood #18 removed from the `ValidationError` branch). The guard is a memo: each (type, route
-# pattern) pair is written once per process, and after `_REQUEST_FAILURE_CAP` pairs one final line
-# says the list stops there. No clock and no timer: nothing a trimmed image would have to resolve
-# at run time, and nothing that runs when no request fails.
+# line per request, and a client that can make a route fail could fill the terminal with them. The
+# guard is a memo: each (type, route pattern) pair is written once per process, and after
+# `_REQUEST_FAILURE_CAP` pairs one final line says the list stops there. No clock and no timer:
+# nothing a trimmed image would have to resolve at run time, and nothing that runs when no request
+# fails.
 
 const _REQUEST_FAILURE_CAP = 256
 
@@ -198,7 +198,7 @@ function Util._trimmed_request_failure(site::String, @nospecialize(e),
 end
 
 # The registered pattern of the route `req` was matched to, or `nothing`. Both places it is read
-# from are written by Nitro, never from the request: `:route` is what the router terminal stores
+# from are written by Nitro, never from the request: `route` is what the router terminal stores
 # before the leaf runs (`_route_call`, `_dispatch_resolved`; the router's `leaf.path`), and the
 # stash is what `compose` writes before a route's middleware chain runs, so a route middleware
 # that throws still names its route. Neither exists for a request that missed every route or
@@ -227,8 +227,9 @@ function Util._failure_request(req::Union{Nothing,Request})
     return (; method, route = _failure_route(req))
 end
 
-# The exported entry for chain type `C` and request type `R` (`Request`, the one there is). `@ccallable` wants C argument types,
-# so it takes three object pointers (the endpoint, the request, an output cell) and returns nothing.
+# The exported entry for chain type `C` and request type `R` (`Request`, the one there is).
+# `@ccallable` wants C argument types, so it takes three object pointers (the endpoint, the request,
+# an output cell) and returns nothing.
 struct EndpointThunk{C,R} end
 
 # What the thunk hands back instead of a result when the call threw. An exception never unwinds
@@ -279,12 +280,12 @@ end
 # The symbol stem for `C`, exporting it on first sight. Only a `--trim` build exports: that is
 # the build that runs this file's registration at build time and keeps only what it roots.
 #
-# The export is behind an inference barrier (#726). The `trim` test is a run-time read, so
-# inference cannot fold the export away: every handler and chain type inferred the lock closure,
-# the `get!` and both `_export_thunk`s for itself, about 50 ms per route under the JIT, which
-# never runs them. `@nospecialize` alone does not stop it, because `C` arrives as a constant and
-# inference propagates it. Behind the barrier `_export_endpoint` is inferred once, for `Type`. The
-# `--trim` build that runs it runs it while it builds, where the dynamic call is fine.
+# The export is behind an inference barrier (#726). The `trim` test is a run-time read, so inference
+# cannot fold the export away: every handler and chain type would infer the lock closure, the `get!`
+# and `_export_thunk` for itself, about 50 ms per route under the JIT, which never runs them.
+# `@nospecialize` alone does not stop it, because `C` arrives as a constant and inference propagates
+# it. Behind the barrier `_export_endpoint` is inferred once, for `Type`. The `--trim` build that
+# runs it runs it while it builds, where the dynamic call is fine.
 function _endpoint_symbol(@nospecialize(C::Type))::String
     Base.JLOptions().trim == 0 && return ""
     return _export_endpoint(Base.inferencebarrier(C)::Type)
@@ -302,7 +303,7 @@ end
 end
 
 # Neither this nor `leaf_endpoint` specializes on the handler or chain it wraps (#726): a route's
-# closure type is deep, and inferring even these few lines for it took several milliseconds per
+# closure type is deep, and inferring even these few lines for it takes several milliseconds per
 # route. The one call that does need the type, `FormattedLeaf(obj)`, dispatches on it at run time.
 function RouteEndpoint(@nospecialize(obj))
     obj isa RouteEndpoint && return obj
@@ -343,8 +344,9 @@ end
     call_formatted(e, req) -> Response
 
 The leaf call when the pipeline serializes: the handler and `format_response` in one call, through
-`e.formatted`. Under the JIT that is one dynamic call per request where the serializer made two
-(the handler, then `format_response` on its `Any` result); in a trimmed image it is a `ccall`.
+`e.formatted`. Under the JIT that is one dynamic call per request, where formatting in the
+serializer would take two (the handler, then `format_response` on its `Any` result); in a trimmed
+image it is a `ccall`.
 """
 function call_formatted(e::RouteEndpoint, req::Request)
     f = e.formatted
@@ -353,8 +355,8 @@ function call_formatted(e::RouteEndpoint, req::Request)
 end
 
 # A leaf endpoint built without its formatted half: `RouteEndpoint(f)` rather than
-# `leaf_endpoint(f)`, as a test driving the terminal builds one. The JIT formats its result here,
-# as the serializer did. A trimmed image refuses it: that call is the dynamic one
+# `leaf_endpoint(f)`, as a test driving the terminal builds one. The JIT formats its result
+# here. A trimmed image refuses it: that call is the dynamic one
 # `FormattedLeaf` exists to remove, and `_trimmed()` folds this branch away there.
 @noinline function _format_unregistered(e::RouteEndpoint, req::Request)
     _trimmed() && throw(ArgumentError("Nitro: a route handler endpoint has no formatted call; register routes with path()"))
@@ -362,8 +364,8 @@ end
 end
 
 # The same call, for `compose`'s chain. A second method rather than the call above so the JIT's
-# dynamic call has a site of its own, as the chain and the leaf had before #718: one shared site,
-# alternating between a route's chain type and its handler type on every request, measured slower.
+# dynamic call has a site of its own: one shared site, alternating between a route's chain type and
+# its handler type on every request, measured slower.
 function call_chain(e::RouteEndpoint, req::Request)
     _trimmed() || return e.obj(req)
     return _call_exported(e, req)
@@ -435,21 +437,19 @@ end
 
 # ── The response's body (docs/design/juliac-trim.md §3.7) ───────────────────────────────────────
 #
-# `Response` is one concrete type since #1049 step 5b, so a response that leaves a route chain is
-# concrete, and a layer that rebuilds it (`add_response_headers`) makes a static call. Its `body` is
-# `Messages.Body`, a closed `Union` of seven members, past the four inference splits: code that
-# reads the body and dispatches on it goes through `with_body`, the closed set of `isa`s over those
-# members, so each branch is a static call. (HTTP.jl's `Response{B}` was a `UnionAll` over its body,
-# and `with_response` was the same chain over the response's type.)
+# `Response` is one concrete type, so a response that leaves a route chain is concrete, and a layer
+# that rebuilds it (`add_response_headers`) makes a static call. Its `body` is
+# `Messages.ResponseBody`, a closed `Union` of seven members, past the four inference splits: code
+# that reads the body and dispatches on it goes through `with_body`, the closed set of `isa`s over
+# those members, so each branch is a static call.
 
 # The names the write path and the tests use for three members of `ResponseBody`.
 # A streamed file over `open(path)`: `Res.file(req, path; stream = true)` and a mount's files over
-# its threshold, Nitro's own body since #1021 step 4 (`Res._servecontent` builds it since #1049
-# step 3).
+# its threshold (`Res._servecontent` builds it).
 const StreamedFileBody = SeekableFileBody{IOStream}
-# `Res.stream`'s body (#1021 step 6).
+# `Res.stream`'s body.
 const StreamBody = Messages.ByteStream
-# `Res.sse`'s body, Nitro's own since #1049 step 4 (HTTP.jl's `SSEStream` until then).
+# `Res.sse`'s body.
 const SSEBody = Messages.SSEStream
 
 """
@@ -472,8 +472,9 @@ function with_body(f::F, resp::Response, args::Vararg{Any,N}) where {F,N}
     body isa StreamedFileBody && return f(body, resp, args...)
     body isa SSEBody && return f(body, resp, args...)
     body isa StreamBody && return f(body, resp, args...)
-    # Unreachable: `ResponseBody` has no other member. Kept so the chain stays exhaustive by test, not by
-    # assumption (test/response_type_tests.jl compares the branches with `ResponseBody`'s members).
+    # Unreachable: `ResponseBody` has no other member. Kept so the chain stays exhaustive by test,
+    # not by assumption (test/response_type_tests.jl compares the branches with `ResponseBody`'s
+    # members).
     throw(ArgumentError("Nitro: a response body outside Messages.ResponseBody"))
 end
 
@@ -496,11 +497,11 @@ One registered [`LifecycleMiddleware`](@ref), behind one concrete type, for
 dedup and promotion compare by `===`; [`startup`](@ref), [`shutdown`](@ref) and [`stopped`](@ref)
 on the entry run that object's hooks.
 
-**Under the JIT it is a direct call**, `startup(e.mw)`: one dynamic call per hook per server, as
-before. **In a trimmed image it is a `ccall`**: through the thunk a `--trim` build exported for a
-route-owned entry ([`route_lifecycle_entry`](@ref)), or through the `@cfunction` `serve` took for
-a serve-owned one ([`serve_lifecycle_entry`](@ref)). An entry with neither has no code to call,
-and running it is an error.
+**Under the JIT it is a direct call**, `startup(e.mw)`: one dynamic call per hook per server. **In a
+trimmed image it is a `ccall`**: through the thunk a `--trim` build exported for a route-owned entry
+([`route_lifecycle_entry`](@ref)), or through the `@cfunction` `serve` took for a serve-owned one
+([`serve_lifecycle_entry`](@ref)). An entry with neither has no code to call, and running it is an
+error.
 
 Running an entry returns `nothing`, the hook's deferred `InterruptException`, or an
 `EndpointFailure` when Nitro's own hook runner failed past the catch around the hook (#892). The
@@ -513,8 +514,8 @@ mutable struct LifecycleEntry
     @atomic thunk :: Ptr{Cvoid} # `sym`, looked up on first use
 end
 
-# The hook a foreign call asks for, as the `Cint` both kinds of pointer carry. `0`/`1` keep the
-# meaning of the `up` flag this replaced; `2` is the post-drain hook (#161).
+# The hook a foreign call asks for, as the `Cint` both kinds of pointer carry. `2` is the
+# post-drain hook (#161).
 const _PHASE_SHUTDOWN = Cint(0)
 const _PHASE_STARTUP  = Cint(1)
 const _PHASE_STOPPED  = Cint(2)
@@ -598,10 +599,10 @@ end
 
 # Run one entry's hook for `phase`. A failure that escapes Nitro's own hook runner
 # (`startup`/`shutdown`/`stopped` on the middleware) is RETURNED as an `EndpointFailure`, not
-# thrown, in both builds (#892). The runners catch whatever a hook throws, so this is a bug in
-# Nitro (in a trimmed build, a miss inside the runner's own catch, #846). Throwing it here used to
-# abort the broadcast: every later hook was skipped, a pool-closing `on_stopped` among them. The
-# broadcast now keeps the first failure, runs the rest of the lifecycle, and throws it at the end
+# thrown, in both builds (#892). The runners catch whatever a hook throws, so this is a bug in Nitro
+# (in a trimmed build, a miss inside the runner's own catch, #846). Throwing it here would abort the
+# broadcast: every later hook would be skipped, a pool-closing `on_stopped` among them. The
+# broadcast keeps the first failure, runs the rest of the lifecycle, and throws it at the end
 # (`_raise_runner_failure`, src/core/lifecycle.jl), so `serve` or `terminate` still raises it, as
 # itself.
 #
@@ -612,8 +613,8 @@ end
 # so it needs no memo. There the failure comes back from `_lifecycle_call`, the far side of the
 # `ccall`.
 #
-# An interrupt is not a failure. It is thrown again here, as itself, as it always was: the
-# broadcast's caller defers it (#185), and `handlerequest` reports none either.
+# An interrupt is not a failure. It is thrown again here, as itself: the broadcast's caller defers
+# it (#185), and `handlerequest` reports none either.
 function _run_lifecycle(e::LifecycleEntry, phase::Cint)::Union{Nothing,InterruptException,EndpointFailure}
     if !_trimmed()
         try

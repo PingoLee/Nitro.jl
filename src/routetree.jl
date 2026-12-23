@@ -1,7 +1,5 @@
-# Included into `Types`: Nitro's route tree (#966, stage 1 of #964). Every app's routes live here,
-# registered by `src/core/registration.jl` and resolved by `RouterHOF._gethandler`. It replaced
-# HTTP.jl's `Router`, which Nitro reached field by field (its `Node`/`Leaf` fields, `match`, the
-# sort order of `Node.exact`) and canaried in the HTTP.jl contract test (deleted in #1049 step 6).
+# Included into `Types`: Nitro's route tree (#966). Every app's routes live here, registered by
+# `src/core/registration.jl` and resolved by `RouterHOF._gethandler`.
 #
 # The matching rules are HTTP.jl's (`src/http_handlers.jl`, HTTP 2.16.0), which is MIT-licensed:
 # Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors. The notice is
@@ -25,7 +23,7 @@
 #
 # What is Nitro's own: the exact children are sorted at registration and found by binary search
 # past a few (#559), and each node keeps the sorted methods of its leaves (`allow`), which a `405`
-# reads (#281). HTTP.jl's `match` also overwrote its "a branch found the path under another
+# reads (#281). HTTP.jl's `match` also overwrites its "a branch found the path under another
 # method" flag on every branch; `_match_route` keeps the same answers, and `_allowed_methods`
 # (src/core/pipeline.jl) still decides a `nothing` that hides a mismatch.
 
@@ -33,7 +31,7 @@
     PathParams
 
 The path parameters of a matched route, `name => segment as sent`: a `Dict{String,String}`, the
-shape `getparams(req)` has always returned (decoded there, once).
+shape `getparams(req)` returns (decoded there, once).
 """
 const PathParams = Dict{String,String}
 
@@ -41,7 +39,7 @@ const PathParams = Dict{String,String}
     EMPTY_PARAMS :: PathParams
 
 The path parameters of every route with no variables: one shared, empty `Dict`. **Never mutate
-it.** It is safe to share only because nothing does: the router's terminal writes `:params` onto
+it.** It is safe to share only because nothing does: the router's terminal writes `params` onto
 the request only when it is non-empty, so this object never reaches the request's state or a handler.
 """
 const EMPTY_PARAMS = PathParams()

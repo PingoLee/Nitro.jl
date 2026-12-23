@@ -1,6 +1,6 @@
 # Included into `Util`, and not exported: an internal type behind `MemoryStore.data` and the `:lazy`
-# static-mount cache (#850). It replaced LRUCache.jl's `LRU`, whose `by` and `finalizer` fields
-# were `Any` and called on every insert -- one dynamic call per write under the JIT, a
+# static-mount cache (#850). Do not replace it with LRUCache.jl's `LRU`, whose `by` and `finalizer`
+# fields are `Any` and called on every insert -- one dynamic call per write under the JIT, a
 # `MethodError` in a `juliac --trim` image (docs/design/juliac-trim.md §3.11).
 
 # One entry, linked into the recency list.
@@ -30,19 +30,18 @@ A least-recently-used map whose entries' total `by(value)` never exceeds `maxsiz
 to counting entries (`_count_one`); the static-mount cache passes a byte measure. `by` is a type
 parameter, so every call to it is static, and must return an `Int`.
 
-The contract, which is Nitro's to keep now that the type is:
+The contract:
 
 - **Recency.** `get(lru, k, default)` on a hit, `lru[k]`, `get!` on a hit and `lru[k] = v` make `k`
   the most recently used; a new key enters as the most recent. `haskey`, `length` and iteration
-  leave the order alone. This is LRUCache.jl 1.6's behaviour, kept on purpose: it decides which
-  session a full `MemoryStore` drops.
+  leave the order alone. Do not change it lightly: it decides which session a full `MemoryStore`
+  drops.
 - **Eviction** runs from the least recent end while the total exceeds `maxsize`, so a total equal
   to the budget is kept. It never evicts the entry just written.
 - **An entry larger than the whole budget is not stored,** and nothing is evicted for it: `get!`
   still returns it (a `:lazy` mount serves an oversized file and reads it again next time, leaving
   the cache as it was), and `lru[k] = v` over a present `k` removes the old entry, since keeping a
-  stale value under `k` would be wrong. Also LRUCache.jl 1.6's behaviour; changing it would change
-  what a `:lazy` mount holds.
+  stale value under `k` would be wrong.
 - **`delete!` of a missing key is a no-op,** as for `Dict`.
 - **`lru_oldest(lru)`** reads the least recent entry without changing the order.
 - **Iteration** runs from most to least recent, and **any mutation invalidates it** -- a recency
@@ -50,7 +49,7 @@ The contract, which is Nitro's to keep now that the type is:
   `ConcurrencyViolationError` rather than skip or repeat an entry. To delete while sweeping,
   collect the keys first.
 - **No lock of its own.** Each owner holds exactly one: `MemoryStore` already locks every compound
-  operation, so an internal lock would have been a second lock with an overlapping duty. A shared
+  operation, so an internal lock would be a second lock with an overlapping duty. A shared
   `BoundedLRU` must only be touched under its owner's lock; [`get_locked!`](@ref) is the
   read-through protocol for an owner that computes a missing value outside it. This is the split
   Go's `groupcache/lru` and `hashicorp/golang-lru`'s `simplelru` make: an unsynchronized core, and

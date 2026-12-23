@@ -1,10 +1,9 @@
 """
     Nitro.WebSockets
 
-Nitro's own WebSocket (#1021 step 5): the server half of RFC 6455 over a Reseau socket, on both of
-Nitro's servers. A handler of a `method = "WEBSOCKET"` route takes a [`WebSocket`](@ref) and talks
-to the client with [`send`](@ref), [`receive`](@ref), [`ping`](@ref), [`pong`](@ref), `close` and
-iteration.
+Nitro's own WebSocket: the server half of RFC 6455 over a Reseau socket. A handler of a
+`method = "WEBSOCKET"` route takes a [`WebSocket`](@ref) and talks to the client with
+[`send`](@ref), [`receive`](@ref), [`ping`](@ref), [`pong`](@ref), `close` and iteration.
 
 The handshake answer is written by Nitro (`_upgrade_websocket!`, `src/core/transport.jl`); this
 module owns what follows it: the frame codec (masking, fragmentation, control frames, the close
@@ -21,7 +20,7 @@ pins it with `@async`; Nitro never starts a sticky task on a request's behalf, s
 .github/instructions/concurrency.instructions.md §3), the transport is always a plain
 `Reseau.TCP.Conn` (Nitro serves no TLS), and the state flags are atomics. One is visible to
 clients (#1042): a fragmented message is capped by its total size (`DEFAULT_MAX_MESSAGE_SIZE`), not,
-as in HTTP.jl, by its number of fragments (1024), which refused a small message sent in many small
+as in HTTP.jl, by its number of fragments (1024), which refuses a small message sent in many small
 fragments.
 """
 module WebSockets
@@ -40,9 +39,9 @@ const _TCP = Reseau.TCP
 
 # A frame over the frame cap (HTTP.jl 2.16's default) closes with 1009 "frame too large". A message
 # whose assembled bytes would pass the message cap closes with 1009 "message too large", checked
-# before each fragment is appended, so the assembly buffer never passes it (#1042). The message cap
-# replaces HTTP.jl's cap on the number of fragments (1024), which let a fragmented message grow to
-# 1024 frames' worth while refusing a small message in many small fragments.
+# before each fragment is appended, so the assembly buffer never passes it (#1042). HTTP.jl caps the
+# number of fragments instead (1024), which lets a fragmented message grow to 1024 frames' worth
+# while refusing a small message in many small fragments.
 const DEFAULT_MAX_FRAME_SIZE = 16 * 1024 * 1024
 const DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 const DEFAULT_READ_BUFFER_BYTES = 16 * 1024
@@ -282,7 +281,7 @@ const _WS_FRAME_TOO_LARGE = "incoming websocket frame exceeds configured maximum
 const _WS_MESSAGE_TOO_LARGE = "incoming websocket message exceeds configured maximum"
 
 # The header guard of the configured maxima (`_WsMaxLengthGuard` in HTTP.jl): each frame is held to
-# the frame cap, and a data message's running total to the message cap (#1042; HTTP.jl held both to
+# the frame cap, and a data message's running total to the message cap (#1042; HTTP.jl holds both to
 # one maximum), as soon as a frame's length is known, before any of its payload is buffered.
 mutable struct _WsMaxLengthGuard
     const max_frame::UInt64
@@ -565,9 +564,9 @@ end
 """
     WebSocket
 
-One server-side WebSocket connection: what the handler of a `method = "WEBSOCKET"` route receives,
-on either of Nitro's servers. Use [`send`](@ref), [`receive`](@ref), [`ping`](@ref),
-[`pong`](@ref) and `close(ws)`; iterating over it yields each message until the client closes.
+One server-side WebSocket connection: what the handler of a `method = "WEBSOCKET"` route receives.
+Use [`send`](@ref), [`receive`](@ref), [`ping`](@ref), [`pong`](@ref) and `close(ws)`; iterating
+over it yields each message until the client closes.
 
 Its fields are not API.
 """
@@ -1066,9 +1065,9 @@ end
 """
     _run_handler!(f, ws) -> nothing
 
-Run the route's handler on `ws`, as HTTP.jl's `upgrade` does: a handler that throws closes the
-socket with its `WebSocketError`'s code, or 1011; a normal close (`isok`) is not an error; and the
-socket is closed, with 1000 or the code it received, whatever way the handler ends. Internal.
+Run the route's handler on `ws`: a handler that throws closes the socket with its `WebSocketError`'s
+code, or 1011; a normal close (`isok`) is not an error; and the socket is closed, with 1000 or the
+code it received, whatever way the handler ends. Internal.
 """
 function _run_handler!(f::F, ws::WebSocket)::Nothing where {F}
     try

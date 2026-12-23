@@ -18,8 +18,8 @@ struct ReviseWaitCancelled <: Exception end
 
 const REVISE_HOOKS::Ref{Union{Nothing,ReviseHooks}} = Ref{Union{Nothing,ReviseHooks}}(nothing)
 
-# `cancel_revision_wait` defaults to "never parked", so a caller that cannot cancel its wait keeps
-# today's behavior: `terminate` sets the watcher's flag and the watcher exits at its next event.
+# `cancel_revision_wait` defaults to "never parked", for a caller that cannot cancel its wait:
+# `terminate` then sets the watcher's flag and the watcher exits at its next event.
 function register_revise_hooks!(; revise::Function, has_pending_revisions::Function,
                                 wait_for_revision_event::Function,
                                 cancel_revision_wait::Function = _ -> false)
@@ -43,21 +43,18 @@ using .Auth
 include("Workers.jl")
 using .Workers
 
-# Nitro's own message types since #1049 step 5b, no longer HTTP.jl's: `Request` (src/requeststate.jl),
-# `Response` and `Headers` (src/messages.jl). HTTP.jl does not export its types of the same names, so
-# `using Nitro, HTTP` does not clash on them.
+# Nitro's own message types: `Request` (src/requeststate.jl), `Response` and `Headers`
+# (src/messages.jl). HTTP.jl does not export its types of the same names, so `using Nitro, HTTP`
+# does not clash on them.
 using .Core: Request, Response, Headers
 # `queryparams` is URIs.jl's function (HTTP.jl re-exports the same binding), so `Nitro.queryparams`
-# and `HTTP.queryparams` stay one object and `using Nitro, HTTP` does not clash (#1049 step 1).
+# and `HTTP.queryparams` stay one object and `using Nitro, HTTP` does not clash.
 import URIs: queryparams
-# `HTTP.Stream` and its write primitives (`startwrite`/`closewrite` and the read side) are no longer
-# re-exported: they were for `method = "STREAM"` handlers, which `Res.stream` replaced (#1021 step 6).
-# `SSEEvent` is the value `Res.sse`'s producer writes, so it is exported. Nitro's own type since
-# #1049 step 4 (`Res.SSEEvent`), no longer HTTP.jl's. `Res.SSEStream` is not exported: the stream
-# arrives as an argument to the producer, and building the response is `Res.sse`'s job.
+# `SSEEvent` is the value `Res.sse`'s producer writes, so it is exported. `Res.SSEStream` is not:
+# the stream arrives as an argument to the producer, and building the response is `Res.sse`'s job.
 using .Core.Res: SSEEvent
-# `WebSocket` is Nitro's own since #1021 step 5 (`src/websockets.jl`), not HTTP.jl's: a WEBSOCKET
-# route's handler takes one on either server. Its functions are `Nitro.WebSockets.send` & co.
+# `WebSocket` is what a WEBSOCKET route's handler takes (`src/websockets.jl`). Its functions are
+# `Nitro.WebSockets.send` & co.
 using .Core: WebSocket, WebSocketError, WebSockets
 using .Core: App, Nullable, HOFRouter
 using .Core: GET, POST, PUT, DELETE, PATCH
@@ -129,15 +126,15 @@ export  # The application handle
 using .Core.Describe: describe, describe_fields, describe_guard, RouteInfo, ParameterInfo, FieldInfo, AccessRule
 public describe, describe_fields, describe_guard, RouteInfo, ParameterInfo, FieldInfo, AccessRule
 
-# Nitro's header verbs (#1049 step 5a): public, not exported, as HTTP.jl's functions of the same
-# names are: `header` and `headers` are too generic for every `using Nitro` namespace, where they
-# would collide with an application's own names. Call them qualified, `Nitro.header(req, "Accept")`. `Nitro.extensions(req)`, the application's own per-request values,
-# is public and not exported for the reason `newapp` is: too generic a name for every namespace.
+# Nitro's header verbs: public, not exported. `header` and `headers` are too generic for every
+# `using Nitro` namespace, where they would collide with an application's own names. Call them
+# qualified, `Nitro.header(req, "Accept")`. `Nitro.extensions(req)`, the application's own
+# per-request values, is public and not exported for the same reason.
 using .Core.Messages: header, headers, hasheader, setheader!, appendheader!, headercontains
 using .Core: extensions
 public header, headers, hasheader, setheader!, appendheader!, headercontains, extensions
-# A streamed response body's reader and release (#1049 step 5b, in place of HTTP.jl's): what a test
-# drains an `internalrequest` response's open body with. Public, not exported, for the same reason.
+# A streamed response body's reader and release: what a test drains an `internalrequest` response's
+# open body with. Public, not exported, for the same reason.
 using .Core.Messages: body_read!, body_close!
 public body_read!, body_close!
 
@@ -180,12 +177,12 @@ public CancelToken
 
 # Public, not exported (#1038): the handle `serve(app; async = true)` returns, named so an app can
 # hold it in a typed field or dispatch on it (`server::Nitro.H1Server`). Not exported, since the
-# name carries the protocol: if TLS (#1021 step 8) or another server returns a different handle, the
+# name carries the protocol: if TLS or another server returns a different handle, the
 # shared supertype `AbstractH1Server` (src/types.jl) is the name to make public instead.
 using .Core: H1Server
 public H1Server
 
-# Public, not exported (#1021 step 5): the module of a WebSocket handler's functions, called
+# Public, not exported: the module of a WebSocket handler's functions, called
 # qualified (`Nitro.WebSockets.send(ws, msg)`), since a bare `send`/`receive` would clash with
 # `Sockets.send` and with HTTP.jl's client functions.
 public WebSockets
@@ -195,9 +192,8 @@ public WebSockets
 using .Core.Errors: startup_failure_text
 public startup_failure_text
 
-# Public, not exported (#1049 step 2): what `serve` throws on a port already in use, Nitro's own since
-# its server stopped being HTTP.jl's. Caught qualified, `e isa Nitro.AddressInUseError`, like the
-# other start-up names above.
+# Public, not exported: what `serve` throws on a port already in use. Caught qualified,
+# `e isa Nitro.AddressInUseError`, like the other start-up names above.
 using .Core.Errors: AddressInUseError
 public AddressInUseError
 

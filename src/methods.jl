@@ -23,7 +23,7 @@ end
 # `generating_output(false)` alone, which is also true while PackageCompiler runs a sysimage's
 # `script`. docs/design/juliac-trim.md has the measurements, in "The signal for 'a juliac
 # executable'" (inside §3.8). If JuliaC renamed `_main`, this
-# would read `false` again; `bench/juliac/fatal_check.sh` on a `--trim=no` build is what notices.
+# would read `false`; `bench/juliac/fatal_check.sh` on a `--trim=no` build is what notices.
 _juliac_executable() = isdefined(Main, :_main)
 
 # Called from the outermost `catch` of both `serve` forms below, so `rethrow` still sees the
@@ -45,8 +45,8 @@ end
 # A blocking `serve`'s own cleanup: stop the run THIS call claimed, and nothing else (#834).
 # `won[]` is that run's generation, set by `Core.serve` the moment its claim succeeds, and `0`
 # when the call was refused before claiming: the run then belongs to another call, which the
-# refusal leaves alone. Ownership used to be read off the phase BEFORE the call, which two
-# blocking calls could both read as idle; the loser's `finally` then stopped the winner's healthy
+# refusal leaves alone. Do not read ownership off the phase BEFORE the call: two blocking calls
+# could both read it as idle, and the loser's `finally` would then stop the winner's healthy
 # server. Returns whether this call claimed a run.
 function _blocking_serve_cleanup!(app::App, won::Base.RefValue{UInt64})::Bool
     iszero(won[]) && return false
@@ -71,15 +71,15 @@ Start the Nitro HTTP server with the registered routes. Runs until `terminate()`
 (or `Ctrl-C`); pass `async=true` to return as soon as the server is listening, its startup
 hooks done, and serve in the background.
 
-Nitro serves with its own HTTP/1.1 server, on Reseau's sockets (#1021; HTTP.jl's server
-until #1021 step 9). Returns the running server ([`Nitro.H1Server`](@ref)) in `async=true` mode:
-`close`, `isopen` and `wait` work on it, and `server.port` is the port it bound (useful with
-`port = 0`). In blocking mode it returns `nothing`, since the server has already shut down by
-the time control returns and a shut-down handle is not useful. The returned handle is safe to
-display: its `show` prints only the port and whether it is closing, so secrets captured in the handler closures — cookie/JWT `secret_key`, API keys, DB
-credentials — are never printed by an accidental REPL auto-display, `@show`, string
-interpolation, or logging. (`dump` bypasses `show` and still walks raw fields; that
-is explicit introspection, not accidental disclosure.)
+Nitro serves with its own HTTP/1.1 server, on Reseau's sockets. Returns the running server
+([`Nitro.H1Server`](@ref)) in `async=true` mode: `close`, `isopen` and `wait` work on it, and
+`server.port` is the port it bound (useful with `port = 0`). In blocking mode it returns
+`nothing`, since the server has already shut down by the time control returns and a shut-down
+handle is not useful. The returned handle is safe to display: its `show` prints only the port
+and whether it is closing, so secrets captured in the handler closures — cookie/JWT
+`secret_key`, API keys, DB credentials — are never printed by an accidental REPL auto-display,
+`@show`, string interpolation, or logging. (`dump` bypasses `show` and still walks raw fields;
+that is explicit introspection, not accidental disclosure.)
 
 # Keyword arguments
 - `middleware=()`: global middleware applied to every request, outermost first. A `Tuple`
@@ -100,7 +100,7 @@ is explicit introspection, not accidental disclosure.)
   reverse proxy terminates TLS in front of Nitro. The listener is plaintext **HTTP/1.x only**
   (#375): a client that opens with the cleartext HTTP/2 (h2c) preface is answered
   `505 HTTP Version Not Supported` and disconnected. There is no keyword to change that:
-  HTTP.jl's `allow_h2c` is refused with an `ArgumentError`, whatever its value (#1037). Put
+  `allow_h2c` is refused with an `ArgumentError`, whatever its value (#1037). Put
   HTTP/2 and TLS at the proxy, and have it speak HTTP/1.1 upstream.
 - `async=false`: when `true`, return the running server instead of blocking.
 - Every request runs on its own `Threads.@spawn` task in Julia's default thread pool; there is
@@ -242,7 +242,7 @@ is explicit introspection, not accidental disclosure.)
   connection it starts when the next request's first byte arrives; the wait before that byte is
   `idle_timeout`'s. On a fresh connection it runs from accept, so a socket opened and left
   silent is answered 408 and closed. See `DEFAULT_READ_HEADER_TIMEOUT_SECONDS` for why 15
-  (#531; it was 120 while it doubled as the keep-alive idle limit).
+  (#531).
 - `idle_timeout=120`: seconds a keep-alive connection waits for the first byte of its next
   request before it is closed, silently. `read_timeout` takes its place when `idle_timeout` is
   `0`; with both `0` an idle connection is kept until the client closes it. Behind nginx or an
@@ -274,13 +274,11 @@ is explicit introspection, not accidental disclosure.)
   starts. These are a floor, not a replacement for your reverse proxy's own timeouts — see
   *Behind a Reverse Proxy* in the docs.
 
-`reuseaddr` and the four timeouts, in either spelling, are the server's socket options, with the
-names and meanings they had when `serve` forwarded them to HTTP.jl's `listen!`. Any keyword not
-listed here is an `ArgumentError` at this call, before anything starts, and the message names it
-(#963). That includes HTTP.jl's `invokelatest` (use `revise = :lazy` or `:eager` instead), its
-deprecated `readtimeout` (use `read_timeout`), `queuesize`, which the server never used, and
-`handler`, which took an HTTP.jl stream handler until #1021 step 9 (wrap requests with
-`middleware`, stream a body with `Res.stream`, take a raw connection with a `WEBSOCKET` route).
+`reuseaddr` and the four timeouts, in either spelling, are the server's socket options. Any keyword
+not listed here is an `ArgumentError` at this call, before anything starts, and the message names it
+(#963). That includes HTTP.jl's `invokelatest` (use `revise = :lazy` or `:eager` instead),
+`readtimeout` (use `read_timeout`), `queuesize`, and `handler` (wrap requests with `middleware`,
+stream a body with `Res.stream`, take a raw connection with a `WEBSOCKET` route).
 
 Calling `serve` on an app that is **already serving** throws an `ArgumentError`: the second
 call would overwrite the running server's handle and strand its port. Terminate that app
@@ -303,9 +301,9 @@ gets its `on_shutdown` and `on_stopped` before `serve` throws, and the app can b
 
 **Ctrl-C is honored at both points it can land (#185).** An interrupt inside a startup hook lets
 the remaining hooks finish, then runs every hook's `on_shutdown` and `on_stopped` and rethrows,
-with no listener ever opened — so the app is left not-serving and `serve` can simply be retried. An interrupt out of the blocking wait
-(`async = false`) is the documented way to stop the server, and now tears it down before
-returning rather than leaving the listener up.
+with no listener ever opened — so the app is left not-serving and `serve` can simply be retried.
+An interrupt out of the blocking wait (`async = false`) is the documented way to stop the server,
+and tears it down before returning.
 
 **That holds in a REPL; outside one, Julia decides what Ctrl-C does (#426).** In an interactive
 REPL, a press stops an idle blocking `serve` cleanly, `on_shutdown` and `on_stopped` hooks
@@ -442,17 +440,13 @@ root.
 
 It is also **validated**, and throws `ArgumentError` at mount time rather than registering a mount
 that cannot work. A segment is refused when it would register as a router pattern (`*`, `**`, or one
-containing `{`/`}`) — the rule that has always applied to filenames, so a mount cannot claim URLs a
+containing `{`/`}`) — the rule that applies to filenames, so a mount cannot claim URLs a
 file may not — or when it is not a legal URL path segment (outside RFC 3986 `pchar`). A prefix is
 written the way it appears in a URL, so `"my static"` and `"café"` are refused while
 `"my%20static"` and `"caf%C3%A9"` mount and serve. Its escapes are canonicalized like every request
-path (#351), so `"caf%c3%a9"` is the same prefix and every client spelling of it reaches the mount. A relative dot-segment (`.`, `..`) is refused too, because clients strip it
+path (#351), so `"caf%c3%a9"` is the same prefix, and every client spelling of it reaches the mount,
+a raw `café` included. A relative dot-segment (`.`, `..`) is refused too, because clients strip it
 before sending.
-
-Note `"café"`, `"a#b"`, `"a|b"` and `"100%"` *were* reachable by a client that sends raw bytes instead
-of encoding them (curl does), so refusing them takes a working mount away from those callers, and the
-encoded spelling is a different byte string that will not answer them. Only a space, a `?` and
-control characters were strictly unmatchable.
 
 Returns `Vector{Pair{String,String}}` — `route => filepath` for everything it registered, in
 registration order. An `index.html` contributes two pairs naming the *same* file: its own route and
@@ -559,17 +553,13 @@ root.
 
 It is also **validated**, and throws `ArgumentError` at mount time rather than registering a mount
 that cannot work. A segment is refused when it would register as a router pattern (`*`, `**`, or one
-containing `{`/`}`) — the rule that has always applied to filenames, so a mount cannot claim URLs a
+containing `{`/`}`) — the rule that applies to filenames, so a mount cannot claim URLs a
 file may not — or when it is not a legal URL path segment (outside RFC 3986 `pchar`). A prefix is
 written the way it appears in a URL, so `"my static"` and `"café"` are refused while
 `"my%20static"` and `"caf%C3%A9"` mount and serve. Its escapes are canonicalized like every request
-path (#351), so `"caf%c3%a9"` is the same prefix and every client spelling of it reaches the mount. A relative dot-segment (`.`, `..`) is refused too, because clients strip it
+path (#351), so `"caf%c3%a9"` is the same prefix, and every client spelling of it reaches the mount,
+a raw `café` included. A relative dot-segment (`.`, `..`) is refused too, because clients strip it
 before sending.
-
-Note `"café"`, `"a#b"`, `"a|b"` and `"100%"` *were* reachable by a client that sends raw bytes instead
-of encoding them (curl does), so refusing them takes a working mount away from those callers, and the
-encoded spelling is a different byte string that will not answer them. Only a space, a `?` and
-control characters were strictly unmatchable.
 
 Returns `Vector{Pair{String,String}}` — `route => filepath` for everything it registered, in
 registration order. An `index.html` contributes two pairs naming the *same* file: its own route and
@@ -587,7 +577,7 @@ in [`staticfiles`](@ref); the same rules apply here. Three SPA-specific conseque
   than a mounted file, and it has no filepath of its own to pair with.
 - Because the fallback answers any unmatched path under the mount, a file that *was* refused reads
   as `index.html` with a 200 rather than a 404. That is not a leak, but it can be confusing in logs.
-  A filename needing percent-encoding is no longer in that class: it is mounted at its encoded
+  A filename needing percent-encoding is not in that class: it is mounted at its encoded
   route, so `/<prefix>/caf%C3%A9.txt` serves the asset rather than silently resolving to the app
   shell ([#121](https://github.com/PingoLee/Nitro.jl/issues/121)).
 
@@ -653,17 +643,13 @@ root.
 
 It is also **validated**, and throws `ArgumentError` at mount time rather than registering a mount
 that cannot work. A segment is refused when it would register as a router pattern (`*`, `**`, or one
-containing `{`/`}`) — the rule that has always applied to filenames, so a mount cannot claim URLs a
+containing `{`/`}`) — the rule that applies to filenames, so a mount cannot claim URLs a
 file may not — or when it is not a legal URL path segment (outside RFC 3986 `pchar`). A prefix is
 written the way it appears in a URL, so `"my static"` and `"café"` are refused while
 `"my%20static"` and `"caf%C3%A9"` mount and serve. Its escapes are canonicalized like every request
-path (#351), so `"caf%c3%a9"` is the same prefix and every client spelling of it reaches the mount. A relative dot-segment (`.`, `..`) is refused too, because clients strip it
+path (#351), so `"caf%c3%a9"` is the same prefix, and every client spelling of it reaches the mount,
+a raw `café` included. A relative dot-segment (`.`, `..`) is refused too, because clients strip it
 before sending.
-
-Note `"café"`, `"a#b"`, `"a|b"` and `"100%"` *were* reachable by a client that sends raw bytes instead
-of encoding them (curl does), so refusing them takes a working mount away from those callers, and the
-encoded spelling is a different byte string that will not answer them. Only a space, a `?` and
-control characters were strictly unmatchable.
 
 Returns `Vector{Pair{String,String}}` — `route => filepath` for everything it registered, in
 registration order. An `index.html` contributes two pairs naming the *same* file: its own route and
@@ -797,7 +783,8 @@ Create a new router instance.
 
 # Arguments
 - `prefix::String`: A string to be prefixed to all routes in this router.
-- `tags::Vector{String}`: A vector of strings to tag the router for documentation and management purposes.
+- `tags::Vector{String}`: A vector of strings to tag the router with. Nitro stores them and reads
+them nowhere.
 - `middleware::Nullable{Vector}`: Optional middleware to be applied to all routes in the router.
   It runs top-down in list order, after global middleware and before each route's own.
 
@@ -840,7 +827,7 @@ Configure global cookie defaults for the application. Returns `nothing`.
 """
 function configcookies(defaults::Dict)
     CONTEXT[].service.cookies[] = Nitro.Core.load_cookie_settings!(defaults)
-    # Not the config: returning it put the key in front of every REPL auto-display (#307).
+    # Not the config: returning it would put the key in front of every REPL auto-display (#307).
     return nothing
 end
 
@@ -848,11 +835,10 @@ function configcookies(; kwargs...)
     configcookies(Dict(string(k) => v for (k, v) in kwargs))
 end
 
-# #308 moved the argument-less `get_cookie(req, …)` from the GLOBAL app's cookie config to the
-# SERVING app's. One setup is worse off for it: a key configured on the global app
-# (`configcookies(secret_key = …)`, no `app`) while an explicit `App` is served. That helper used to
-# decrypt under the global key by accident; now it would read raw values without a word. Say so,
-# once, where the mix is visible. Never names the key.
+# The argument-less `get_cookie(req, …)` reads the SERVING app's cookie config, not the GLOBAL app's
+# (#308). So a key configured on the global app (`configcookies(secret_key = …)`, no `app`) while an
+# explicit `App` is served leaves cookies unencrypted without a word. Say so, once, where the mix is
+# visible. Never names the key.
 #
 # `secret_key` is the one `serve` keyword this reads, passed on its own rather than as the kwargs
 # bag (#571): a `get` on a `Base.Pairs` of unknown keys is a call `juliac --trim` cannot resolve.
@@ -990,9 +976,9 @@ terminate(; timeout::Nullable{Real} = nothing) = terminate(CONTEXT[]; timeout)
 ### Setup Docs Strings ###
 
 
-# `serve` and `terminate` used to be propagated here too. They now carry their docstrings directly
-# (above), because a copy leaves the original on `Nitro.Core` where Documenter counts it as a
-# docstring missing from the manual (#186). `staticfiles`/`dynamicfiles`/`spafiles` carry their own
+# `serve` and `terminate` are not propagated here. They carry their docstrings directly (above),
+# because a copy leaves the original on `Nitro.Core` where Documenter counts it as a docstring
+# missing from the manual (#186). `staticfiles`/`dynamicfiles`/`spafiles` carry their own
 # docstrings above, and `Nitro.Core` has none for them, so propagating would replace real docs.
 for method in [:internalrequest]
     eval(quote
@@ -1008,14 +994,12 @@ end
 #
 # Everything above this line is the SINGLETON convenience layer: one-argument-shorter forms
 # that read and write the process-wide `CONTEXT[]`. Every one of them is defined HERE, in
-# `Nitro`, which means it SHADOWS the same-named function `using .Core` brought in from
-# `Nitro.Core` — so before this block, `Nitro.urlpatterns` had only the `CONTEXT[]` methods
-# and `Core`'s `(ctx, …)` methods were unreachable through `using Nitro`. Exporting `App`
-# without these forwards would have produced a public type with no public API taking it.
+# `Nitro`, which means it SHADOWS the same-named function `using .Core` brings in from
+# `Nitro.Core`. So without these forwards `Core`'s `(ctx, …)` methods are unreachable through
+# `using Nitro`: a function that takes an `App` needs its method here.
 #
 # Each forward is deliberately thin: it adds the `App` method to the `Nitro`-level function
-# and hands straight to the implementation, which already took an app-shaped first argument.
-# No behavior is defined here.
+# and hands straight to the implementation. No behavior is defined here.
 #
 # `route` is absent on purpose -- it is plumbing for `path`/`urlpatterns`, not public API
 # (nitro-core §3). `resetstate` is absent because it is singleton-shaped by definition: the
@@ -1086,7 +1070,7 @@ function precompile_server(app::App; revise::Symbol = :none, kwargs...)::Bool
     revise in (:none, :lazy, :eager) ||
         throw(ArgumentError("Invalid `revise` value :$revise. Expected one of :none, :lazy, or :eager."))
     revise === :none || return false
-    # Nitro's HTTP/1.1 loop, for the pipeline `serve` hands it (#1021 steps 7 and 9).
+    # Nitro's HTTP/1.1 loop, for the pipeline `serve` hands it.
     return Nitro.Core._precompile_h1(typeof(Nitro.Core._pipeline_for(app; kwargs...)))
 end
 precompile_server(; kwargs...)::Bool = precompile_server(CONTEXT[]; kwargs...)
@@ -1098,7 +1082,7 @@ precompile_server(; kwargs...)::Bool = precompile_server(CONTEXT[]; kwargs...)
 Compile every route registered on `app` for the requests the server builds, without calling any
 of them (#972). For each route it compiles the route's handler with `format_response` folded in
 (what the serializer calls), the handler as written, and the route's own middleware chain, each
-for `Request`, the one request type the transport serves (#1049 step 5b; two until then, #921).
+for `Request`, the one request type the transport serves.
 
 Call it in an application's precompile workload, after the routes are registered, so a route's
 first request does not compile its leaf. It never runs a handler, so it also reaches routes the

@@ -1,6 +1,6 @@
 # Included into `Util` before `BodyParsers`: the `multipart/form-data` parser behind
 # `multipart(req)`, and through it `getfiles`, `getpost`, `payload`, `Files{…}` and
-# `MultipartForm{T}` (#965, stage 1 of #964). It replaced `HTTP.parse_multipart_body`.
+# `MultipartForm{T}` (#965).
 #
 # HTTP.jl stays the reference: for every body HTTP 2.16's parser accepts, this one returns the same
 # parts (names, filenames, content types, bytes), including HTTP 2.15.3's rule that a part which
@@ -15,8 +15,8 @@
 # The delimiter checks, the header split and the part rules are ported from HTTP.jl's
 # `src/http_forms.jl` (`find_multipart_boundary`, `find_multipart_boundaries`,
 # `find_header_boundary`, `parse_multipart_chunk`, HTTP 2.16.0). The scan for the delimiter and the
-# readers of the part headers are this file's own since #981: they answer as HTTP.jl's loop and
-# regexes do, in linear time. HTTP.jl is MIT-licensed:
+# readers of the part headers are this file's own (#981): they answer as HTTP.jl's loop and regexes
+# do, in linear time. HTTP.jl is MIT-licensed:
 # Copyright (c) 2026: https://github.com/JuliaWeb/HTTP.jl/graphs/contributors. The notice is
 # reproduced in LICENSE.md.
 
@@ -82,9 +82,9 @@ const _MP_SPACE = 0x20
 const _MP_SCAN_WINDOW = 1 << 16
 
 # The delimiter `"--" * boundary`, compiled once per body into the automaton that finds it (#981).
-# HTTP.jl's scan compared the boundary at every `--`, which on a body built to near-match it
-# everywhere cost a boundary's length of comparisons per body byte (~24 ms of CPU per MiB, 48× a
-# benign body). Here the Knuth–Morris–Pratt failure function is folded into a transition table, so
+# Comparing the boundary at every `--`, as HTTP.jl's scan does, costs a boundary's length of
+# comparisons per body byte on a body built to near-match it everywhere (~24 ms of CPU per MiB, 48×
+# a benign body). Here the Knuth–Morris–Pratt failure function is folded into a transition table, so
 # each body byte costs one lookup whatever the body holds, and no byte is read twice.
 # - `class[b + 1]` maps a byte to its column: `0` for a byte the delimiter does not contain, else
 #   one of its distinct bytes;
@@ -134,7 +134,7 @@ end
 # The next delimiter at or after `start`: whether it is the closing one, the index its line starts
 # at (the CR before it, unless it opens the body), and the index of the LF that ends its line (the
 # body's last byte, for a closing delimiter that ends the body). The
-# first occurrence of `--boundary` is the one HTTP.jl's scan found too: a match that fails a check
+# first occurrence of `--boundary` is the one HTTP.jl's scan finds too: a match that fails a check
 # below throws, rather than scanning on, in both.
 function _mp_find_delimiter(bytes::AbstractVector{UInt8}, delimiter::MultipartDelimiter, start::Int)::Tuple{Bool, Int, Int}
     n = length(bytes)
@@ -280,9 +280,8 @@ end
 # - with UCP, `\s` is Unicode white space plus U+180E, and `[:alnum:]` is a letter or number.
 #   Here that is `isletter`/`isnumeric`, whose tables are newer than PCRE's: a letter assigned
 #   after PCRE's Unicode version is a token byte here and not there.
-# The pair loop re-ran a regex at each offset of the disposition line, and each run checked the
-# rest of the line's UTF-8 again, so a long parameter list cost quadratic time; these readers make
-# one pass.
+# Do not go back to a regex per pair: a run at each offset of the disposition line checks the rest of
+# the line's UTF-8 again, so a long parameter list costs quadratic time; these readers make one pass.
 
 # The code point at `k` (no later than `last`) and its length, or `(0, 0)` for an invalid UTF-8
 # sequence: overlong, surrogate, past U+10FFFF or cut short.
@@ -527,8 +526,8 @@ end
 
 # ── The incremental parser ──────────────────────────────────────────────────────────────────────
 #
-# The same rules as `multipart_parts`, for a body that arrives in chunks (#1026). Nothing calls it
-# yet: its first caller will be the server's body read. `multipart_parts` is its oracle:
+# The same rules as `multipart_parts`, for a body that arrives in chunks (#1026): the parser behind
+# the streamed part reader (`src/core/partreader.jl`). `multipart_parts` is its oracle:
 # `test/multipart_parser_tests.jl` holds the two to the same parts, bytes and refusals for every way
 # of cutting a body.
 #

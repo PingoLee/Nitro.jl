@@ -92,22 +92,23 @@ end
 Whether a single path component would be treated as something other than a literal segment by the
 routing layer. Two distinct failures, both refused:
 
-- `*` and `**` are HTTP.jl wildcards. A file named `*` shadows its siblings — a request for any
-  unmatched path under the mount is answered with that file's body.
+- `*` and `**` are the router's wildcards. A route spelled `/static/*` answers every unmatched path
+  one level under `/static`, not one file.
 - A component containing `{` or `}` is read as a path parameter by `parse_func_params`
-  (`src/core/registration.jl`), whose brace test is `contains(value, r"({)|(})")` — deliberately broader than
-  HTTP.jl's own `isvariable`, so `{id}.txt` counts even though it is not a well-formed variable.
-  Registration then throws `ArgumentError` because a mount's handler takes no such parameter, which
-  means a single brace-named file made `serve()` fail to boot.
+  (`src/core/registration.jl`), whose brace test is `contains(value, r"({)|(})")` — deliberately
+  broader than the route tree's own variable rule, so `{id}.txt` counts even though it is not a
+  well-formed variable. Registering such a route throws `ArgumentError`, because a mount's handler
+  takes no such parameter.
 
 Applied to two things, by two callers with different consequences. [`mountable_files`](@ref) *skips*
 a filename that matches, because filenames arrive in bulk from the filesystem. `mount_segments`
 *throws* on a `mountdir` segment that matches, because that is one app-authored value with an obvious
-correction — and until #101 it was not checked at all, so a mount could claim URLs a file may not.
+correction (#101).
 
-This rule survived #121's route encoding, and has to. `*` and `**` are legal `pchar`, so
-`_route_encode` leaves them untouched: nothing but this refusal stops a file named `*` from
-shadowing every sibling URL under the mount. Braces *would* be encoded, but are caught here first,
+A mount registers its `mountdir` as a route but not its files (#221: one `/**` route and a table), so
+for a filename the rule guards the routes [`mountfolder`](@ref) returns, which must each name one
+file. Route encoding (#121) does not replace it: `*` and `**` are legal `pchar`, so `_route_encode`
+leaves them untouched. Braces *would* be encoded, but are caught here first,
 so `{id}.txt` stays skipped rather than becoming servable at `%7Bid%7D.txt`.
 """
 _is_route_pattern(component::AbstractString) =
@@ -131,10 +132,8 @@ Whether a byte or character may stand unencoded in a URL path segment: RFC 3986'
 
 Only ASCII qualifies, and that is load-bearing, not defensive. Julia's `isletter` is
 Unicode-aware, so `isletter('Ａ')` — the fullwidth `A` — is `true`, and a predicate built on it
-would accept a non-ASCII segment as a literal route. A *conforming* client percent-encodes it and
-the router compares raw path segments, so the two never meet; a client that sends raw bytes does
-reach such a route, which is why refusing it is a deliberate trade rather than a free win — see
-`mount_segments`. The letter and digit ranges are spelled out as ASCII for that reason.
+would let a non-ASCII byte through unencoded, into a route or a canonical request path that must
+spell it `%XX`. The letter and digit ranges are spelled out as ASCII for that reason.
 
 The answer is a lookup in a 128-entry table rather than `isletter`/`isdigit`, because the byte
 method runs on every byte of every request path (`_is_canonical_path`, under
@@ -186,28 +185,23 @@ becomes an uppercase `%XX` triplet. `name` is returned unchanged when every byte
 
 Triplets are **uppercase**. That is also the canonical form `OriginFormMiddleware` gives every
 request path ([#351](https://github.com/PingoLee/Nitro.jl/issues/351)) — `_canonical_segment` *is*
-this function applied to the decoded bytes — so a client sending `caf%c3%a9.txt` or raw `café.txt`
-reaches the same route.
+this function applied to the decoded bytes — so a client sending `caf%c3%a9.txt` reaches the same
+route.
 
-This is the filename half of the rule `mount_segments` enforces on `mountdir`. The router
-compared path segments byte for byte and never percent-decoded (true until HTTP 2.14, #868), so a
-file whose name needs encoding used to register a route that no conforming client could ever match — enumerated, registered,
-counted and logged as served, and a 404 in every browser
-([#121](https://github.com/PingoLee/Nitro.jl/issues/121)). Encoding the route is the only one of the
-available responses that *fixes* that rather than reporting it, and it is only expressible because
-`mountfolder` returns `route => filepath` pairs, so the route no longer has to equal the filesystem
-name ([#102](https://github.com/PingoLee/Nitro.jl/issues/102)).
+This is the filename half of the rule `mount_segments` enforces on `mountdir`: the route a mount
+emits for a file is the URL a client sends for it, which is the encoded one
+([#121](https://github.com/PingoLee/Nitro.jl/issues/121)). `mountfolder` returns `route => filepath`
+pairs, so the route does not have to equal the filesystem name
+([#102](https://github.com/PingoLee/Nitro.jl/issues/102)).
 
-Three properties are load-bearing; changing any of them changes which URLs a mount answers.
+Three properties are load-bearing; changing any of them changes which URLs a mount emits.
 
 **The safe set is [`_is_pchar`](@ref) exactly — not `URIs.escapeuri`'s.** `URIs.issafe` keeps only
 `A-Za-z0-9`, `-`, `.` and `_`, so it also encodes `~` and every sub-delim (`!`, `\$`, `&`, `'`, `(`,
 `)`, `*`, `+`, `,`, `;`, `=`) plus `:` and `@`. Those are all legal `pchar`, browsers send them raw,
-and measurement over a socket confirms `report(1).txt`, `a+b.txt`, `v1.2~beta.txt`, `a:b.txt` and
-`a@b.txt` serve today at their literal routes and 404 at the over-encoded ones. Using `escapeuri`
-here would therefore *break* five working shapes to fix three broken ones. With `_is_pchar`, a
-pchar-clean filename keeps its route byte for byte, so no route a *conforming* client could already
-reach moves — the sole exception being the literal-`%` case below.
+and the canonical request path `OriginFormMiddleware` produces leaves them raw, so `escapeuri` would
+emit `report%281%29.txt` for a file whose canonical URL is `report(1).txt`. With `_is_pchar`, a
+pchar-clean filename keeps its route byte for byte.
 
 **A literal `%` is always encoded, and that is the one place this deliberately disagrees with
 `mount_segments`.** A `mountdir` is *authored*, so `"my%20static"` is someone spelling a
@@ -215,12 +209,11 @@ space on purpose and the triplet is validated and passed through. A filename is 
 `my%20file.txt` contains the three characters `%`, `2`, `0`, and the URL that names it is
 `my%2520file.txt`. Passing the triplet through would make one URL mean two different files — the
 literal `my%20file.txt` and the encoded form of `my file.txt` — so `%` is not in `_PCHAR_PUNCT` and
-is encoded like any other non-`pchar` byte. This is the one case where a route that a *browser* could
-reach does move; it is recorded in the #121 upgrade-log entry.
+is encoded like any other non-`pchar` byte.
 
-**It does not replace the `_is_route_pattern` refusal, which still runs first.** `*` and `**`
-are perfectly legal `pchar`, so this function leaves them alone and a file named `*` would still
-shadow every sibling URL under the mount. `{` and `}` *would* be encoded here, but the refusal
+**It does not replace the `_is_route_pattern` refusal, which runs first.** `*` and `**` are perfectly
+legal `pchar`, so this function leaves them alone, and the route of a file named `*` would still be a
+wildcard. `{` and `}` *would* be encoded here, but the refusal
 catches them earlier and keeps `{id}.txt` skipped — encoding them instead would change *what* a
 mount serves rather than only where, which is a separate decision.
 
@@ -230,12 +223,11 @@ all 256 single bytes agree between the fast-path guard and the loop, and all 655
 produce 65536 distinct routes.
 
 Sweeping every **one-byte name** leaves exactly two whose output is not an inert literal *segment*,
-and neither needs a rule here — worth writing down, since the dot-segment half is the class #101's
-review found late for `mountdir`:
+and neither needs a rule here:
 
 - A name that **is** `"*"` (or `"**"`) is refused by `_is_route_pattern` before enumeration
   reaches encoding. Note that rule tests the *whole* segment, so an **embedded** `*` — `a*b.txt`,
-  the common case — does reach this function and is deliberately passed through: HTTP.jl gives `*`
+  the common case — does reach this function and is deliberately passed through: the router gives `*`
   meaning only as a complete segment, so `/x/a*b.txt` matches `/x/a*b.txt` and nothing else.
 - `"."` and `".."` can never *be* a name segment at all: `readdir` does not report them, and
   `relpath` runs both arguments through `normpath`, so a path `walkdir` produced under `root` cannot
@@ -243,7 +235,7 @@ review found late for `mountdir`:
 
 A change to either upstream guard would need a rule here.
 
-Iteration is over **bytes**, not `Char`s, for two reasons: it is the level the router compares at, so
+Iteration is over **bytes**, not `Char`s, for two reasons: percent-encoding is defined on bytes, so
 one non-ASCII character correctly yields one triplet per UTF-8 byte; and `readdir` can hand back a
 name that is not valid UTF-8, where `codepoint` on a malformed `Char` would throw.
 """
@@ -287,8 +279,8 @@ path params — can tell the two apart. What changes is that the spelling become
 what lets global middleware test `req.target` against one string.
 
 This goes further than RFC 3986 §6.2.2.2, which only equates escapes of *unreserved* characters. It
-has to: Nitro's decoders also decode sub-delims, so `%21` and `!` already name the same file, and a
-gate that saw them as different was bypassable.
+has to: Nitro's decoders also decode sub-delims, so `%21` and `!` name the same file, and a gate that
+saw them as different would be bypassable.
 
 It works on bytes rather than calling `URIs.unescapeuri`, so a raw byte that is not valid UTF-8 is
 encoded like any other rather than making the decode throw. A `.` or `..` result is returned as is;
@@ -450,13 +442,13 @@ function _mount_root_parts(root::String)::Vector{String}
     return splitpath(realpath(root))
 end
 
-# NOTE: enumeration here is deliberately mount-time only. An earlier revision also re-checked on
-# every request, to catch a file swapped for a symlink after startup. That was removed on purpose:
-# it could not close the race (the caller re-opens the unresolved path after the check, and a hard
-# link is undetectable either way), while costing a `realpath` + stat + `splitpath` allocation on
-# every `dynamicfiles` request. A partial in-app mitigation is the wrong tool for "an attacker can
-# write to the directory you are serving" — put a reverse proxy in front, or do not serve that
-# directory. See docs/design/static-serving-boundary.md.
+# NOTE: enumeration here is deliberately mount-time only. Do not re-check on every request to catch a
+# file swapped for a symlink after startup: that cannot close the race (the caller re-opens the
+# unresolved path after the check, and a hard link is undetectable either way), and it costs a
+# `realpath` + stat + `splitpath` allocation on every `dynamicfiles` request. A partial in-app
+# mitigation is the wrong tool for "an attacker can write to the directory you are serving" — put a
+# reverse proxy in front, or do not serve that directory. See
+# docs/design/static-serving-boundary.md.
 
 """
     mountable_files(root::String; include_hidden=false, allow_symlink_escape=false) -> Vector{String}
@@ -490,19 +482,18 @@ This is the single enumerator behind [`mountfolder`](@ref) and therefore behind 
   A symlinked **directory** is warned about **by name**, unlike the rest of that class
   ([#95](https://github.com/PingoLee/Nitro.jl/issues/95)). It is the one entry whose refusal hides a
   whole *subtree* rather than one file, and `dist/assets -> ../shared/assets` is an ordinary deploy
-  layout — so folded into a count, the only signal that a hundred files were dropped was the number
-  going up. Traversing it stays a non-goal (`docs/design/static-serving-boundary.md` §7):
+  layout — so folded into a count, the only signal that a hundred files were dropped would be the
+  number going up. Traversing it is a non-goal (`docs/design/static-serving-boundary.md` §7):
   `walkdir(follow_symlinks=true)` has no cycle detection, and every intermediate component would
   become checkable surface, voiding the "walkdir never descends a link, so testing the leaf is
   complete" invariant this function rests on. **Mount the target separately instead** —
-  `staticfiles("shared/assets", "assets")` works today and needs no new code — or serve it from the
-  proxy.
+  `staticfiles("shared/assets", "assets")` — or serve it from the proxy.
 
 A name that is not a legal URL path segment is **not** in that list: `café.txt` and `my file.txt` are
 enumerated and served, at their percent-encoded routes. That is [`mountfolder`](@ref)'s job via
 `_route_encode`, not a refusal here
-([#121](https://github.com/PingoLee/Nitro.jl/issues/121)) — the alternative was dropping a file a
-mount serves today, and refusals at this layer skip rather than throw, so it would have been silent.
+([#121](https://github.com/PingoLee/Nitro.jl/issues/121)): refusals at this layer skip rather than
+throw, so refusing it would drop the file silently.
 
 Every refusal fails closed: a `realpath` that throws — a dangling link, `ELOOP`, a permission error
 — skips the entry rather than propagating. An unreadable *subdirectory* is logged and skipped too,
@@ -585,15 +576,14 @@ function mountable_files(root::String;
                 # ([#95](https://github.com/PingoLee/Nitro.jl/issues/95)). `dist/assets ->
                 # ../shared/assets` is an ordinary deploy layout and `current -> releases/N` is
                 # the standard atomic-release shape, so someone will hit this; folded into the
-                # `not_a_regular_file` count below, the only signal was a number.
+                # `not_a_regular_file` count below, the only signal would be a number.
                 #
                 # Traversing it is a deliberate NON-GOAL (docs/design/static-serving-boundary.md
                 # §7): `walkdir(follow_symlinks=true)` has no cycle detection, so `a -> .`
                 # descends until the OS refuses, and every intermediate component would become
                 # checkable surface — the "walkdir never descends a link, so testing the leaf is
-                # complete" invariant this function rests on would be void. Naming the directory
-                # is the cheap half, and #95 says it is worth doing whether or not traversal ever
-                # lands.
+                # complete" invariant this function rests on would be void. So the directory is
+                # named instead.
                 #
                 # Capped at five like the route-pattern and percent-encoding warnings, for the
                 # same reason: a user-writable upload directory would otherwise be an
@@ -627,10 +617,9 @@ The canonical URL path segments a mount contributes, or an empty vector when it 
 
 This is the one place `mountdir` is normalized: `staticfiles`, `spafiles` and `dynamicfiles` strip
 nothing themselves, so `mountfolder` and `spafiles`' history-mode fallback derive their routes from
-the raw value through this function and cannot spell it differently. Keeping that single-source
-property is why an earlier all-whitespace `mountdir` bug — the mount registering `/index.html` while
-`spafiles` looked for `"/  /index.html"`, dropping the fallback behind a warning claiming no
-servable `index.html` existed — cannot recur.
+the raw value through this function and cannot spell it differently. Keep it single-source: two
+normalizations that disagree on, say, an all-whitespace `mountdir` leave `spafiles` looking for an
+index the mount registered under another name, and drop the fallback.
 
 Canonicalizing to *segments* rather than normalizing a string is what makes a whole class of route
 defect unrepresentable. Every spelling of the same mount reduces to the same value — `""`, `"/"` and
@@ -642,29 +631,17 @@ It normalizes **and** validates. A `mountdir` is judged by the same rule as a *f
 [`mountable_files`](@ref) — because a mount must not be able to claim URLs a file may not. Every
 surviving segment is refused, with an `ArgumentError` naming it, when it is either:
 
-- **a router pattern** (`_is_route_pattern`) — `staticfiles(dir, "*")` used to register
-  `/*/<file>` *and* a bare `/*`, so `GET /anything` was answered by the mount. `**` and `{id}` failed
-  loudly at registration; `*` was the one that did not, which is what made it worth refusing here
-  (#101); or
+- **a router pattern** (`_is_route_pattern`) — `staticfiles(dir, "*")` would register `/*/**`, so the
+  mount would answer URLs under every first segment. `**` and `{id}` fail loudly at registration
+  anyway; `*` does not, which is what makes it worth refusing here (#101); or
 - **not a legal URL path segment** ([`_first_unroutable`](@ref)) — anything outside RFC 3986 `pchar`.
-  A conforming client percent-encodes these characters before sending, and when this rule was
-  written the router compared raw path segments, so the registered route and the request could never
-  meet. Since #351 they do meet: registration and `OriginFormMiddleware` put the route and the
-  request path in one canonical spelling, so a raw `café` prefix would register as `caf%C3%A9` and
-  match. The refusal is now a policy, the one rule, judged like a filename, rather than a dead-mount
-  guard; whether to keep it is #874. Write the prefix pre-encoded
-  (`"my%20static"`, `"caf%C3%A9"`) and it mounts and serves.
+  This is a policy, not a dead-mount guard: one rule, a prefix judged like a filename (whether to
+  keep it is #874). Accepted, a raw `café` prefix would be canonicalized to `caf%C3%A9` like any
+  other and would match, since `OriginFormMiddleware` puts the request path in the same spelling
+  (#351). Write the prefix pre-encoded (`"my%20static"`, `"caf%C3%A9"`) and it mounts and serves.
 
-  Be precise about what this costs, because the two halves differ. `" "`, `"?"` and control
-  characters are **strictly** unmatchable — the request line cannot carry them, so such a mount was
-  always dead. The rest — `"café"`, `"a#b"`, `"a|b"`, `"a[b]"`, `"100%"` — *were* reachable by a client that
-  sends raw bytes rather than encoding them (curl does), so refusing them took a working mount away
-  from those callers. The encoded spelling answers them now: `OriginFormMiddleware` canonicalizes a
-  raw `café` to `caf%C3%A9` before routing (#351). That is a deliberate trade: one rule, judged like a filename, and a prefix no browser
-  can reach is a footgun whatever curl can do with it.
-
-A relative dot-segment (`.`, `..`) is refused for the same reason, separately: `.` is `unreserved`, so
-it passes the encoding test, and clients still strip it before sending.
+A relative dot-segment (`.`, `..`) is refused separately: `.` is `unreserved`, so it passes the
+encoding test, but clients strip a dot-segment before sending, so the mount could never be reached.
 
 Refusing is deliberate rather than warning: `mountdir` is a single app-authored value with an obvious
 correction, so failing at boot is cheaper than a dead mount nobody notices. **Filenames are handled
@@ -677,10 +654,8 @@ through, while a filename is *data*, so a file named `my%20file.txt` really does
 
 **Validated, then canonicalized** ([#351](https://github.com/PingoLee/Nitro.jl/issues/351)). A
 percent triplet is checked for well-formedness and then rewritten by [`_canonical_segment`](@ref):
-`"%2f"` becomes `"%2F"` and `"%7e"` becomes `"~"`. This used to be forbidden, because HTTP.jl
-matched path segments byte for byte and a rewritten prefix would stop matching a client that sent
-the other spelling. That reason is gone: `OriginFormMiddleware` puts every request path in the same
-canonical form before routing, so an un-canonicalized prefix is the one that would never match. A
+`"%2f"` becomes `"%2F"` and `"%7e"` becomes `"~"`, the form `OriginFormMiddleware` puts every request
+path in before routing, so global middleware sees the prefix in the one spelling it registers. A
 triplet that decodes to a pattern or a dot segment (`"%2A"`, `"%2E%2E"`) is refused like the raw
 character would be.
 
@@ -732,8 +707,8 @@ end
     mount_route(segments) -> String
 
 Join canonical mount segments into a route. The empty vector is the router root, spelled `"/"`
-rather than left as `""` — HTTP.jl happens to treat the two alike, but relying on that made the
-bare-directory route of a root mount correct only by accident.
+rather than left as `""`, so the bare-directory route of a root mount is a valid path by itself and
+does not lean on the router treating the two alike.
 """
 mount_route(segments::AbstractVector{<:AbstractString})::String =
     isempty(segments) ? "/" : "/" * join(segments, "/")
@@ -742,9 +717,9 @@ mount_route(segments::AbstractVector{<:AbstractString})::String =
 #
 # Origin-form (`/static/app.js`) is the overwhelmingly common case. Absolute-form targets
 # (`http://host/static/app.js`) are legal in a request line too; their path starts at the first
-# `/` after the authority -- the split HTTP.jl's router makes, so a mount sees the path the
-# router matched. The authority is never parsed: `URIs.URI` throws on a malformed one
-# (`http://h:abc/static/x`), which the router still routes, so the mount answered a 500 with a
+# `/` after the authority -- the split the router makes, so a mount sees the path the router
+# matched. The authority is never parsed: `URIs.URI` throws on a malformed one
+# (`http://h:abc/static/x`), which the router still routes, so the mount would answer a 500 with a
 # logged backtrace (#326).
 function _target_path(target::AbstractString)::SubString{String}
     s = String(target)
@@ -788,15 +763,14 @@ cannot name a mounted file at all.
 A target that stops at the prefix yields `""`, which is the key of the mount's bare route.
 
 The returned key is in the same alphabet as [`mountfolder`](@ref)'s table: the raw, `/`-separated,
-mount-relative filesystem path. So a file is reachable by **every** spelling a client can send —
-`café.txt` answers both `/static/caf%C3%A9.txt` and raw `/static/café.txt`, which per-file route
-registration could not do ([#121](https://github.com/PingoLee/Nitro.jl/issues/121),
-[#101](https://github.com/PingoLee/Nitro.jl/issues/101)) because the router compares bytes.
+mount-relative filesystem path. So a file is reachable by **every** encoding of its name: `a b.txt`
+and `café.txt` answer whichever escapes the client chose
+([#121](https://github.com/PingoLee/Nitro.jl/issues/121)).
 
-**Decoding here is not a new rule.** It is the boundary discipline
-[#70](https://github.com/PingoLee/Nitro.jl/issues/70) established — *percent-decoding happens
-exactly once, where the raw request becomes a value* — applied to the one path that never got it.
-`Types.pathparams` does the same for `{var}` routes, and for the same reasons this raises
+**Decoding here follows the boundary discipline** of
+[#70](https://github.com/PingoLee/Nitro.jl/issues/70): *percent-decoding happens exactly once, where
+the raw request becomes a value*. `Types.pathparams` does the same for `{var}` routes, and for the
+same reasons this raises
 `ValidationError` (a **400**) on a malformed escape or on bytes that are not valid UTF-8, rather
 than letting either reach a handler. Express's `send` also answers 400 here.
 
@@ -844,12 +818,11 @@ Discover the servable files under `folder` and hand each one to `addroute`, leav
 | `filepath` | raw filesystem path | opening the file |
 | `key` | raw, `/`-separated, mount-relative | the mount **table**, looked up by `mount_remainder` |
 
-**`route` and `key` are different alphabets on purpose.** Since
-[#221](https://github.com/PingoLee/Nitro.jl/issues/221) a mount registers one `/<prefix>/**` handler
-rather than a literal route per file, and that handler decodes the request before looking it up —
-so the table is keyed by the decoded name while the emitted URL stays encoded. Keying the table by
-`route` would 404 every name that needed encoding, which is the defect #121 fixed from the other
-side.
+**`route` and `key` are different alphabets on purpose.** A mount registers one `/<prefix>/**` handler
+rather than a literal route per file ([#221](https://github.com/PingoLee/Nitro.jl/issues/221)), and
+that handler decodes the request before looking it up — so the table is keyed by the decoded name
+while the emitted URL stays encoded. Keying the table by `route` would 404 every name that needs
+encoding.
 
 Returns `route => filepath` for everything it enumerated, in enumeration order. Callers need this
 rather than re-deriving paths from the filesystem: `spafiles` uses it to decide whether its
@@ -860,7 +833,7 @@ the mount rules and re-opening the hole they close.
 `index.html` contributes *two* pairs naming the *same* file — its own route and the bare directory
 route — so `/<prefix>/index.html` is the direct route of `<folder>/index.html` and *also* the bare
 route of `<folder>/index.html/index.html`. A caller that matches on the route string alone cannot
-tell those apart, which is how the fallback once came to be registered against a directory
+tell those apart, and could bind the fallback to a directory
 ([#94](https://github.com/PingoLee/Nitro.jl/issues/94)). Match on the filepath and the ambiguity is
 unrepresentable: a directory is never a `mountable_files` result
 ([#102](https://github.com/PingoLee/Nitro.jl/issues/102)).
@@ -870,7 +843,7 @@ unrepresentable: a directory is never a `mountable_files` result
 
 **File-derived segments are percent-encoded; the `mountdir` prefix is not.** A name that could not
 stand unencoded in a URL path is routed at its encoded spelling by `_route_encode`, so
-`café.txt` registers `/<prefix>/caf%C3%A9.txt` — the route a conforming client actually sends —
+`café.txt` yields `/<prefix>/caf%C3%A9.txt` — the route a conforming client actually sends —
 while the pair's second half stays the raw filesystem path
 ([#121](https://github.com/PingoLee/Nitro.jl/issues/121)). That is the other half of why both halves
 are load-bearing: for such a file the route is no longer *derivable* from the filename by joining,
@@ -895,10 +868,10 @@ function mountfolder(folder::String, mountdir::String, addroute;
         cleanedmountpath = replace(cleanedmountpath, separator => "/")
 
         # Build the route by joining canonical segments. Interpolating a prefix that might already
-        # carry a separator is what used to emit routes like `/static//app.js`.
+        # carry a separator would emit routes like `/static//app.js`.
         #
         # Every file-derived segment is percent-encoded (#121) — intermediate directories too, since
-        # a directory named `my assets/` is as unreachable as a file would be. `prefix_segments` is
+        # a directory named `my assets/` needs it as much as a file does. `prefix_segments` is
         # deliberately NOT re-encoded: `mount_segments` already validated it and it may legitimately
         # carry its own `%XX`, which encoding again would turn into `%25XX`.
         name_segments    = String.(split(cleanedmountpath, '/'; keepempty=false))
@@ -910,7 +883,7 @@ function mountfolder(folder::String, mountdir::String, addroute;
             n_encoded += 1
             # Capped like the route-pattern warning above, and for the same reason: these names can
             # come from a user-writable upload directory. `@info`, not `@warn` — the file IS served,
-            # and at the only route a conforming client can reach it by.
+            # and this is the URL to link to.
             n_encoded <= 5 && @info "mountfolder: serving a file at its percent-encoded route, because its name is not a legal URL path segment" name=cleanedmountpath route=mountpath
         end
 
@@ -924,18 +897,18 @@ function mountfolder(folder::String, mountdir::String, addroute;
         # also register file to the root of each subpath if this file is an index.html
         #
         # Tested against the *raw* leaf name, not the encoded one. `index.html` is pchar-clean so the
-        # two are identical today; comparing the raw name is what keeps `bare_path` and the direct
+        # two are identical; comparing the raw name is what keeps `bare_path` and the direct
         # route from drifting apart if `_route_encode`'s safe set is ever narrowed.
         if !isempty(name_segments) && last(name_segments) == "index.html"
 
             # /docs/metrics and /docs/metrics/ are the same path
             # when HTTP is considered.
 
-            # Drop the last segment rather than stripping a "/index.html" suffix off the route. The
-            # suffix form matched the *first* occurrence of the substring `/index.html`, so ANY
-            # directory whose name starts with `index.html`, at any depth, hijacked the route above
-            # it: `/assets/index.html.bak/index.html` yielded `/assets`, so `GET /assets` served a
-            # file from inside the backup directory. A root mount yielded `""` (#94).
+            # Drop the last segment rather than replacing "/index.html" in the route string. A string
+            # replacement matches the *first* occurrence, so ANY directory whose name starts with
+            # `index.html`, at any depth, would hijack the route above it:
+            # `/assets/index.html.bak/index.html` would yield `/assets`, and `GET /assets` would serve
+            # a file from inside the backup directory. A root mount would yield `""` (#94).
             bare_path = mount_route(segments[1:end-1])
             push!(routes, bare_path => filepath)
             # The bare route's key is the parent directory — `""` at the mount root, which is
@@ -945,9 +918,8 @@ function mountfolder(folder::String, mountdir::String, addroute;
     end
 
     # The per-file lines above stop at 5, so without this a mount with 40 encoded names reports 5
-    # and never says the other 35 exist -- and the upgrade-log entry points app authors at this
-    # log to find what moved. `mountable_files` solves the same problem the same way, with a
-    # trailing summary carrying the total.
+    # and never says the other 35 exist. `mountable_files` solves the same problem the same way,
+    # with a trailing summary carrying the total.
     n_encoded > 5 && @info "mountfolder: $n_encoded file(s) under $folder are mounted at a percent-encoded route" shown=5
 
     return routes

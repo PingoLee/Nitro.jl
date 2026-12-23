@@ -45,9 +45,9 @@ end
 Helper to convert SameSite string to standard string
 """
 function _samesite_to_mode(val::String) :: Union{String, Nothing}
-    # An ASCII fold, not `lowercase`, which cost 7 allocations on every cookie write (#563).
-    # `lowercase` also maps 'İ' to 'i', so a non-ASCII value keeps the old comparison and still
-    # reads "strİct" as Strict.
+    # An ASCII fold, not `lowercase`, which costs 7 allocations on every cookie write (#563).
+    # `lowercase` also maps 'İ' to 'i', so a non-ASCII value goes through it and "strİct" reads as
+    # Strict.
     mode = strip(val)
     return isascii(mode) ? _samesite_mode(mode) : _samesite_mode(lowercase(mode))
 end
@@ -192,12 +192,11 @@ end
 Internal helper to extract a single cookie value from a header string lazily.
 Works with SubString views to minimize allocations.
 
-Cookie names match **exactly** and the **first** occurrence wins (#329). Names are
-case-sensitive (RFC 6265 §4.1.1), and matching them case-insensitively let
-`__HOST-csrf_token=attacker` -- a name no prefix-checking browser protects -- shadow the real
-`__Host-csrf_token` sent after it (the "Cookie Crumbles" prefix bypass). First-wins follows
-RFC 6265 §5.4, which sends the most specific path first, and matches Go's `Request.Cookie` and
-npm `cookie`; `parse_cookies` agrees.
+Cookie names match **exactly** and the **first** occurrence wins (#329). Names are case-sensitive
+(RFC 6265 §4.1.1), and matching them case-insensitively would let `__HOST-csrf_token=attacker` -- a
+name no prefix-checking browser protects -- shadow the real `__Host-csrf_token` sent after it (the
+"Cookie Crumbles" prefix bypass). First-wins follows RFC 6265 §5.4, which sends the most specific
+path first, and matches Go's `Request.Cookie` and npm `cookie`; `parse_cookies` agrees.
 """
 function _extract_value_from_header(header_value::AbstractString, target_key::String) :: Union{SubString{String}, Nothing}
     for pair in eachsplit(header_value, ';')
@@ -227,7 +226,7 @@ Strips surrounding quotes from values according to RFC 6265.
 
 Reads the request `Cookie` header(s) only -- every one of them, since HTTP/2 may split the
 cookie list across several. A name sent twice keeps its **first** value, as `get_cookie` does
-(#329): this used to keep the last, so the two helpers disagreed on the same request.
+(#329), so the two helpers agree on the same request.
 """
 function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, Headers})
     cookies = Dict{SubString{String}, SubString{String}}()
@@ -318,10 +317,9 @@ function format_cookie(
 )
     _validate_cookie_name(name)
     _validate_cookie_value(value)
-    # The strict domain validator every other path uses (#329). This one used to reject only a
-    # space and `:`, so `domain = "evil.com; Secure"` injected attributes into the header.
-    # Titlecased, not `_samesite_to_mode`: `uppercasefirst` maps 'ſ' to 'S', and this spelling of
-    # the check has always read "ſtrict" as Strict. `set_cookie!` does not come through here.
+    # The strict domain validator every other path uses (#329): `domain = "evil.com; Secure"` must
+    # not inject attributes into the header. Titlecased, not `_samesite_to_mode`: `uppercasefirst`
+    # maps 'ſ' to 'S', so this reads "ſtrict" as Strict. `set_cookie!` does not come through here.
     ss = uppercasefirst(lowercase(strip(samesite)))
     return _write_cookie(name, value, _normalize_path(path),
                          isnothing(domain) ? nothing : _normalize_domain(domain), expires, maxage,
@@ -433,15 +431,14 @@ end
 """
 Internal lazy lookup for a cookie value across all headers.
 
-`set_cookie = false` -- a Request, or a bare header collection -- reads the `Cookie` header(s)
-only; `set_cookie = true` -- a Response -- reads `Set-Cookie` only (#329). A `Set-Cookie` on a
-REQUEST is not a cookie the client holds, but it used to be read as one, so any client could
-supply a "cookie" by sending the wrong header. Names match exactly, as in
-`_extract_value_from_header`.
+`set_cookie = false` -- a Request, or a bare header collection -- reads the `Cookie` header(s) only;
+`set_cookie = true` -- a Response -- reads `Set-Cookie` only (#329). A `Set-Cookie` on a REQUEST is
+not a cookie the client holds, and reading it as one would let any client supply a "cookie" by
+sending the wrong header. Names match exactly, as in `_extract_value_from_header`.
 
-Header names compare by ASCII case-folding, never `lowercase(k)`: that built a fresh String per
-header (7 allocations each), so a 15-header request paid ~90 allocations per `get_cookie` before
-the cookie was found -- and session, CSRF and auth each call it (#543, #542).
+Header names compare by ASCII case-folding, never `lowercase(k)`: that builds a fresh String per
+header (7 allocations each), so a 15-header request would pay ~90 allocations per `get_cookie`
+before the cookie is found -- and session, CSRF and auth each call it (#543, #542).
 """
 function _get_cookie_lazy(headers::Any, target_name::String; set_cookie::Bool = false) :: Union{SubString{String}, Nothing}
     # A Dict is never a Response's headers, so it is only ever read as a request's.
@@ -535,10 +532,10 @@ function get_cookie(
             throw(CookieError("Encrypted cookie access requires a non-empty secret_key"))
         end
         # A token that does not open is a cookie the client should not have -- the same as no
-        # cookie, which is what Rails and Plug answer too. It used to throw, so every client
-        # carrying a stale or junk cookie turned each request into a 500, and a format change
-        # would have done that to every client at once. `purpose` is the NAME: a token sealed
-        # for `language` does not open as `session_user`.
+        # cookie, which is what Rails and Plug answer too. Throwing would turn every request of a
+        # client carrying a stale or junk cookie into a 500, and a format change would do that to
+        # every client at once. `purpose` is the NAME: a token sealed for `language` does not open
+        # as `session_user`.
         try
             decrypt_payload(final_secret, raw_value; purpose = target_name)
         catch e
@@ -612,9 +609,9 @@ function set_cookie!(
     # 1. Resolve values (Explicit param > Dict > Config Default). An `attrs` entry wins over the
     # config even when it is `nothing`: that drops a configured Max-Age or Expires for one cookie.
     # The Dict is only built when `attrs` has entries; every framework write passes none, and
-    # used to pay a `Dict{Symbol,Any}` and a closure for it on every cookie (#563).
+    # would pay a `Dict{Symbol,Any}` and a closure for it on every cookie (#563).
     # Path before domain, in both branches: when both are invalid, the path's error is the one
-    # reported, as it always was.
+    # reported.
     if isempty(attrs)
         return _set_cookie_plain!(res, name, value, config, path, domain, expires, maxage, httponly,
                                   secure, samesite, encrypted, secret_key)
@@ -657,7 +654,7 @@ end
 
 `set_cookie!(res, name, value; config, encrypted, maxage)`, for Nitro's own writes: the session
 id, the CSRF token, the auth cookie. Each passes only those three, so this goes straight to the
-`attrs`-free path. Through `set_cookie!` the call also compiled its `attrs` branch, whose
+`attrs`-free path. Through `set_cookie!` the call would also compile its `attrs` branch, whose
 `Dict{Symbol,Any}` values a trimmed image cannot read (#748, docs/design/juliac-trim.md §3.11).
 `value` is a `String`, which `set_cookie!`'s refusal of a secret never applies to.
 """
@@ -712,7 +709,7 @@ function _set_cookie!(res::Union{Response, Headers}, name, value, config::Cookie
             throw(CookieError("Encrypted cookie writes require a non-empty secret_key"))
         end
         # The token carries the lifetime the browser is told, so the server enforces it too
-        # (#309): `Max-Age` alone is a hint, and a captured cookie used to decrypt forever.
+        # (#309): `Max-Age` alone is a hint, and a captured cookie would decrypt forever.
         # Max-Age wins over Expires, as it does in the browser. A cookie with neither has no
         # server-side expiry -- set `maxage` (per cookie, or in `configcookies`) to bound it.
         issued = Dates.now(Dates.UTC)
@@ -740,8 +737,8 @@ function _set_cookie!(res::Union{Response, Headers}, name, value, config::Cookie
         @warn "Set-Cookie header for '$name' exceeds 4096 bytes. Some browsers may reject it."
     end
     
-    # CORRECT WAY: Appending to the headers vector directly
-    # HTTP.setheader would replace all existing Set-Cookie headers, which is wrong for multiple cookies.
+    # Appended, never `setheader!`: that would replace every existing `Set-Cookie`, and a response
+    # may carry several.
     push!(_cookie_headers(res), "Set-Cookie" => cookie_str)
     return res
 end
@@ -833,16 +830,10 @@ Delegates to `cleanup_expired_sessions!`, which is an optional part of the
 support background cleanup needs nothing here.
 
 This runs **off** the request path (#36). `SessionMiddleware` and `SessionPruner` call it
-from a background janitor tied to server startup/shutdown; it used to run inline on a
-`prune_probability` fraction of requests, which made ~1 request in 100 pay a full O(N)
-store scan — under `MemoryStore`'s single lock, blocking every concurrent session read
-and write for the duration.
+from a background janitor tied to server startup/shutdown: a full O(N) store scan, under
+`MemoryStore`'s single lock, blocks every concurrent session read and write for its duration.
 
-This used to wrap the call in a `try`/`catch` that swallowed any `MethodError` whose
-`.f` was `cleanup_expired_sessions!`, which is how the optionality was expressed before
-the default existed. That rescue also swallowed a *genuine* `MethodError` raised inside a
-conforming store's own cleanup body, turning a real bug into a silent no-op. Errors from a
-store that does implement cleanup now propagate.
+Errors from a store that does implement cleanup propagate.
 """
 function prunesessions!(store::AbstractSessionStore)
     return cleanup_expired_sessions!(store)
@@ -859,9 +850,9 @@ the request's session id (`getsessionid(req)`), so that `SessionMiddleware` writ
 Works with any `AbstractSessionStore` backend.
 
 Returns the new session ID, or **`nothing` when the session was logged out while this request
-was running** (#361). A concurrent request deleted it, so there is nothing to rotate: the context
+was running** (#361). A concurrent request deleted it, so there is nothing to rotate: the request
 keeps the old id, `SessionMiddleware` drops this request's write, and no cookie is set. Rotating
-anyway used to copy the logged-out session, identity included, into a fresh id.
+anyway would copy the logged-out session, identity included, into a fresh id.
 
 A session `SessionMiddleware` created during this request has never been stored or sent to the
 client, so it gets a new ID with no store operation; the middleware saves it on the way out.
@@ -896,7 +887,7 @@ function regenerate_session!(req::Request, store::AbstractSessionStore{String, D
     # sent, so no other request can hold it. Asking the store to move it would find nothing and
     # read as a logout, so a first-time visitor's login would never rotate.
 
-    # Update the request context so middleware writes the new cookie
+    # Update the request so middleware writes the new cookie
     st.session_id = new_id
 
     return new_id

@@ -13,13 +13,13 @@ using Dates
 using Base: @kwdef
 using DataStructures: CircularDeque
 using ..Util
-# For `StreamedFileBody` (src/routeendpoint.jl): Nitro's own file body, `Res.SeekableFileBody`.
+# For `StreamedFileBody` (src/routeendpoint.jl), `Res.SeekableFileBody`.
 import ..Res
 using ..Util: BoundedLRU, _count_one, _locked, _trimmed_request_failure
 using ..Errors: ValidationError, StoreInterfaceError, ValidatorFault, SessionStoreFault,
     implements_contract_method, store_contract_error, is_unrecoverable, loggable, LoggedException, ErrorInfo
 using ..Crypto: SecretString, CookieKey, _cookie_secret
-# The state types `requeststate.jl` holds name a Reseau socket and the shutdown signal (#1049 step 5a).
+# The state types `requeststate.jl` holds name a Reseau socket and the shutdown signal.
 import Reseau
 import ..Constants
 using ..Util: HTTP1Limits
@@ -36,17 +36,16 @@ export Request, Nullable, Context,
 
 const Nullable{T} = Union{T, Nothing}
 
-# The supertype of Nitro's own HTTP/1.1 server, `H1Server{P}` (src/core/h1server.jl, #1021). Here,
-# not beside the server, because `AppContext` (src/context.jl) is included before `src/core/` and
-# its `ServerHandle` must name it. Internal, not exported; the one subtype is `H1Server`, the server
-# `serve` runs since #1021 step 9, and the handle's calls on it go through the trimmed build's shims
-# (docs/design/juliac-trim.md §3.3). (`Types.Server`, an alias of `HTTP.Server`, went with step 9.)
+# The supertype of Nitro's own HTTP/1.1 server, `H1Server{P}` (src/core/h1server.jl). Here, not
+# beside the server, because `AppContext` (src/context.jl) is included before `src/core/` and its
+# `ServerHandle` must name it. Internal, not exported; the one subtype is `H1Server`, and the
+# handle's calls on it go through the trimmed build's shims (docs/design/juliac-trim.md §3.3).
 abstract type AbstractH1Server end
 
 # The supertype of Nitro's own HTTP/1.1 connection, `H1Conn` (src/core/h1conn.jl), for the same
-# reason: a request's `_H1Peer` (src/core/request.jl, included before `H1Conn` is defined) carries
-# the connection a WebSocket upgrade takes (#1021 step 5). Internal; the one subtype is `H1Conn`, and
-# its one reader asserts it back (`_ws_transport`).
+# reason: a request's `_H1Peer` (src/requeststate.jl, included before `H1Conn` is defined) carries
+# the connection a WebSocket upgrade takes. Internal; the one subtype is `H1Conn`, and its one
+# reader asserts it back (`_ws_transport`).
 abstract type AbstractH1Conn end
 
 # The one router type an `App` holds: Nitro's own route tree (#966), concrete (#625;
@@ -59,7 +58,7 @@ include("routetree.jl")
 # Every miss answers with this one value, and every send reads the same body (the loop's write never
 # mutates what it sends, nitro-core §4), so a streaming body would be drained by the first miss and
 # every later one would send nothing against the stored `content_length`. `Response` is one concrete
-# type since #1049 step 5b, so the miss path stays resolvable (docs/design/juliac-trim.md §3.1).
+# type, so the miss path stays resolvable (docs/design/juliac-trim.md §3.1).
 const MissResponse = Response
 
 """
@@ -142,11 +141,6 @@ is deliberate: expiry here is enforced on the *read* path — `get_session` refu
 `expires` has passed — so a store that never prunes wastes rows but never serves a stale session.
 Implement it for any store whose rows outlive the process.
 
-(This paragraph used to cite `shutdown!` as the required worker-store method a backend could forget
-and thereby leak live tasks. That has not been true since #167 moved every running resource onto
-`WorkerRuntime`: a worker store owns nothing that runs, so there is no teardown method on it to
-require or to forget.)
-
 [`session_store_full`](@ref)`(store)` says whether the store has reached a size bound of its own,
 and **defaults to `false`**. `SessionMiddleware` asks it before saving a new *anonymous* session and
 skips the save when it answers `true` (#440); a session with a signed-in identity, an existing
@@ -218,8 +212,8 @@ Base.values(principal::Principal) = values(getfield(principal, :claims))
 # they cannot disagree about who is authenticated.
 #
 # Not an identity: `nothing`/`missing` (the documented "reject"); any `Bool`, because a
-# predicate's answer is not a user — `BearerAuth(t -> t == API_KEY)` authenticated a WRONG key
-# as `false` before #313, and `true` names nobody either; an empty string; and an empty dict,
+# predicate's answer is not a user — `BearerAuth(t -> t == API_KEY)` would authenticate a WRONG
+# key as `false`, and `true` names nobody either; an empty string; and an empty dict,
 # including a `Principal` with no claims AND no `id`. Everything else is, deliberately including
 # `0` (a real user id in some schemas), a non-empty `Principal` whose `id` is `nothing` (how a
 # service token authenticates), and a claim-less `Principal` that does carry an `id` (a
@@ -305,12 +299,12 @@ end
 # The app's `session_auth_hash` value for `marker`, as a plain `String` (#391), or `nothing` when
 # the user is gone. Any string will do -- a `SubString` from `split` included. The hook is
 # application code handed the session's identity, which is session data, and its most likely
-# accidental throw, a `MethodError`, renders its arguments; so did the `TypeError` of the result
-# assert this replaced, which held the returned value. Either reached the error boundary's `@error`
-# (#602), so a throw or a result that is neither a string nor `nothing` becomes a value-free
-# `ValidatorFault` -- still a 500, so a session is never accepted unchecked. The fault is raised
-# here, after `_call_auth_hash_hook` returns, never from inside its `catch`: that would leave the
-# original on the task's exception stack (#595).
+# accidental throw, a `MethodError`, renders its arguments, as the `TypeError` of a result assert
+# would render the returned value. Either would reach the error boundary's `@error` (#602), so a
+# throw or a result that is neither a string nor `nothing` becomes a value-free `ValidatorFault` --
+# still a 500, so a session is never accepted unchecked. The fault is raised here, after
+# `_call_auth_hash_hook` returns, never from inside its `catch`: that would leave the original on
+# the task's exception stack (#595).
 function _session_auth_hash_of(hook::Function, marker)::Nullable{String}
     ok, value = _call_auth_hash_hook(hook, marker)
     ok || throw(ValidatorFault(
@@ -350,10 +344,11 @@ if** that session still exists and has not expired. Returns `true` when it wrote
 there was nothing to update. On `false` the store is left unchanged; it never creates a row.
 
 This is the write `SessionMiddleware` uses for a session the request **loaded**. `set_session!`
-upserts, so a request that was still running when a concurrent logout deleted its session used to
-bring the session back: the stolen id survived the logout meant to kill it, and the browser was
-logged back in (#318). With update-only semantics that write is dropped, and the middleware does
-not re-set the cookie. This is Django's `UpdateError` → `SessionInterrupted`.
+upserts, so with it a request that was still running when a concurrent logout deleted its
+session would bring the session back: the stolen id would survive the logout meant to kill it,
+and the browser would be logged back in (#318). With update-only semantics that write is
+dropped, and the middleware does not re-set the cookie. This is Django's `UpdateError` →
+`SessionInterrupted`.
 
 The session keeps its `created` instant: an update slides the expiry, never the absolute lifetime
 (#362).
@@ -373,12 +368,10 @@ store `data` under `new_id` with a fresh expiry `ttl` seconds from now, and remo
 Returns `true` when it moved the session, and `false` when there was nothing to move. On `false`
 the store is left unchanged; it never creates `new_id`.
 
-This is what [`regenerate_session!`](@ref Nitro.Core.Cookies.regenerate_session!) uses. It used to be `set_session!(new_id, data)` then
-`delete_session!(old_id)`, which never checked that `old_id` was still there. A request that had
-loaded a session, and rotated it after a concurrent logout deleted it, copied the logged-out
-identity into a fresh id, and `SessionMiddleware` handed the client that new cookie (#361). That is
-the resurrection `update_session!` closed for the plain write-back (#318), reached through the
-rotation path instead.
+This is what [`regenerate_session!`](@ref Nitro.Core.Cookies.regenerate_session!) uses. A
+`set_session!(new_id, data)` followed by `delete_session!(old_id)` is not a rotation: it never checks
+that `old_id` is still there, so a request that rotates a session after a concurrent logout deleted
+it would copy the logged-out identity into a fresh id and hand the client that new cookie (#361).
 
 Required. The existence check, the write and the removal must be **one** atomic step, as for
 `update_session!`: one lock hold in memory; in SQL, one statement or a sequence whose single
@@ -387,9 +380,9 @@ guarded `DELETE … WHERE key = old AND expires > now` decides by its row count.
 The new id keeps the old session's `created` instant (#362): rotation renames a session, it does
 not start a new one, so the absolute lifetime `SessionMiddleware` enforces bounds the whole chain of
 ids. Restarting the clock would let any endpoint that rotates keep a stolen session alive for good.
-Return `false` only
-when the old session is gone or expired. A store failure must **throw**; `false` tells the caller
-the session was logged out, and it drops the rotation and the write.
+
+Return `false` only when the old session is gone or expired. A store failure must **throw**; `false`
+tells the caller the session was logged out, and it drops the rotation and the write.
 """
 @noinline function rotate_session!(store::AbstractSessionStore, old_id, new_id, data; ttl::Int = 3600)
     store_contract_error(rotate_session!, AbstractSessionStore, 1, store, old_id, new_id, data)
@@ -402,10 +395,11 @@ end
 # A store call that is handed the session id -- a bearer credential -- or the session data (#612).
 # Whatever it throws can hold either: the `MethodError` `store_contract_error` raises over the real
 # arguments, or a store's own error quoting the key. Reaching the error boundary's `@error`, that
-# wrote them to the log. So the exception is dropped here and `_store_call` raises a value-free
-# `SessionStoreFault` naming its type after `_try_store` returns, never from inside the `catch`,
-# which would leave the original on the task's exception stack (#595). A `StoreInterfaceError`
-# passes: it carries only types, and it is what tells a store author which method is missing.
+# would write them to the log. So the exception is dropped here and `_store_call` raises a
+# value-free `SessionStoreFault` naming its type after `_try_store` returns, never from inside the
+# `catch`, which would leave the original on the task's exception stack (#595). A
+# `StoreInterfaceError` passes: it carries only types, and it is what tells a store author which
+# method is missing.
 struct _StoreFaulted
     type::Symbol
 end
@@ -435,7 +429,7 @@ end
 # The session and its id as `SessionMiddleware` stores them, at their concrete types for the calls
 # that follow (docs/design/juliac-trim.md §3), and checked rather than asserted for the reason
 # `_store_bool` below gives: a `TypeError` would hold the session or the id (#612). Another value
-# is a `SessionStoreFault` naming its type only; it failed before as well, in the store call.
+# is a `SessionStoreFault` naming its type only.
 function _stored_session(x)::Dict{String,Any}
     x isa Dict{String,Any} && return x
     throw(SessionStoreFault("the request's session is a `$(nameof(typeof(x)))` other than the " *
@@ -470,11 +464,9 @@ const SESSION_STORE_INTERFACE = (Base.get, set_session!, update_session!, rotate
 
 Prune expired sessions. **Optional** — this default does nothing and returns `nothing`.
 
-Optionality used to be encoded in `prunesessions!` (`src/cookies.jl`), which called this and
-swallowed any `MethodError` whose `.f` was this function. That was two bugs in one: a conforming
-store whose cleanup body happened to raise such a `MethodError` internally had it silently
-discarded, and the contract's optionality was discoverable only by reading the rescuer. Stating it
-as a default method puts it in the type system, where `methods` and `which` can see it.
+The optionality is this default method, not a `MethodError` caught in `prunesessions!`
+(`src/cookies.jl`): that would also silently discard a `MethodError` raised inside a conforming
+store's own cleanup.
 
 See [`AbstractSessionStore`](@ref) for why this one is optional while every `AbstractWorkerStore`
 method is required.
@@ -707,8 +699,8 @@ end
 Normalize a cookie `Domain`: trimmed, lowercased, and only `[A-Za-z0-9.-]`. The ONE domain
 validator (#329): `CookieConfig`, `format_cookie`, `set_cookie!(domain = …)` and
 `load_cookie_settings!` all use it. It lives here rather than in `Cookies` because
-`CookieConfig`'s constructor needs it and `types.jl` loads first. Two of those paths used to
-reject only a space and `:`, so a `;` injected attributes into the `Set-Cookie` header.
+`CookieConfig`'s constructor needs it and `types.jl` loads first. Rejecting only a space and `:`
+is not enough: a `;` would inject attributes into the `Set-Cookie` header.
 """
 function _normalize_domain(val::Any) :: String
     if !isa(val, AbstractString)
@@ -778,7 +770,7 @@ struct CookieConfig
     # It exists for `juliac --trim` (#856). The general form above, called with `base`'s five
     # `Nullable` fields, has 2^5 combinations of argument types: past the compiler's union-split
     # limit, so the call is static only if the compiler happens to inline the constructor. Julia
-    # 1.13 did; 1.14 does not, and a trimmed `serve` then fails with a `MethodError`. Here `base`
+    # 1.13 does; 1.14 does not, and a trimmed `serve` would then fail with a `MethodError`. Here `base`
     # is concrete and only `secret_key` can be a `Union`, so the call is split statically on any
     # version. `test/cookies_tests.jl` pins that.
     function CookieConfig(base::CookieConfig, secret_key, httponly, secure, samesite)
@@ -873,9 +865,9 @@ id is looked up in the **app context**, which must be an
 `payload` is `nothing` when there is no cookie, no context, no entry, the entry has expired, the
 stored value is not a `T`, or the store throws an ordinary exception.
 
-**Any other context is not read**, and Nitro logs one warning naming its type. A plain `Dict` used
-to be indexed directly by the cookie's value, which let a client select any entry of a context
-that was really the app's configuration (#327).
+**Any other context is not read**, and Nitro logs one warning naming its type. A plain `Dict`
+is not indexed by the cookie's value, which would let a client select any entry of a context that is
+really the app's configuration (#327).
 
 This is the store-on-the-context shape. Behind `SessionMiddleware`, read the session with
 `getsession` instead. Without `SessionMiddleware` nothing prunes the store: add a `SessionPruner`.
@@ -921,11 +913,8 @@ Whether `payload` has expired as of `at`. **The boundary counts as expired**: a 
 `expires` is exactly `at` is refused, so a session is served only while `expires` is strictly in
 the future.
 
-This is the single definition of session expiry (#173). It used to be written out at six call
-sites -- five spelled `<=` and the `Session{T}` extractor spelled `<`, so a payload landing on
-exactly the current millisecond was served by the extractor and refused by every store. The
-window was one millisecond wide and nothing was exploitable, but expiry is a security-adjacent
-predicate and a seventh site would have drifted the same way.
+This is the single definition of session expiry (#173), so that no two readers can disagree about
+the boundary.
 
 Pass `at` explicitly when sweeping a whole store, so the clock is read once rather than once per
 entry -- [`cleanup_expired_sessions!`](@ref) does exactly this. It is also what makes the
@@ -951,12 +940,11 @@ tens of megabytes: enough headroom for any single-process deployment that should
 """
 const DEFAULT_MAX_SESSIONS = 100_000
 
-# A thread-safe, size-bounded in-memory store for sessions. `data` is an LRU (#317): it used to be
-# a plain `Dict` with no bound, which pruning shrank only by EXPIRED rows -- so a cookieless loop
-# grew it by one 24 h session per request until the process ran out of memory, and the janitor's
-# O(N) sweep then held `lock` for seconds per tick. `lock` is the store's ONE lock and guards every
-# access to `data`, single calls included: a `BoundedLRU` has no lock of its own (#850), and even a
-# read moves an entry in its recency list.
+# A thread-safe, size-bounded in-memory store for sessions. `data` is an LRU (#317), not a plain
+# `Dict` with no bound: pruning removes only EXPIRED rows, so a cookieless loop would grow it by one
+# 24 h session per request until the process ran out of memory. `lock` is the store's ONE lock and
+# guards every access to `data`, single calls included: a `BoundedLRU` has no lock of its own
+# (#850), and even a read moves an entry in its recency list.
 struct MemoryStore{K, V} <: AbstractSessionStore{K, V}
     data::BoundedLRU{K, SessionPayload{V}, typeof(_count_one)}
     lock::Base.ReentrantLock
@@ -1020,9 +1008,9 @@ function Base.get(store::MemoryStore, key, default)
 end
 
 # DEEP, not `copy` (#318). A shallow copy of a session dict still shares its nested values, so the
-# docs' own cart pattern -- `getsession(req)["cart"] = Int[]`, then `push!` -- had every concurrent
-# request of one session mutating ONE vector: lost appends, `ConcurrencyViolationError`, and a
-# nested `Dict` corrupted badly enough that every later request on the session threw. A stored
+# docs' own cart pattern -- `getsession(req)["cart"] = Int[]`, then `push!` -- would have every
+# concurrent request of one session mutating ONE vector: lost appends, `ConcurrencyViolationError`,
+# and a nested `Dict` corrupted badly enough that every later request on the session throws. A stored
 # value must never be reachable from a request, in either direction.
 #
 # A trimmed image cannot `deepcopy` a dict of `Any` values, so it copies the `Dict{String,Any}`
@@ -1053,8 +1041,8 @@ function get_session(store::MemoryStore{K, V}, key::K) where {K, V}
 end
 
 # Stores a deep copy (#318). `regenerate_session!` hands over the request's LIVE session dict and
-# the handler goes on mutating it, so storing it by reference let one request edit a stored
-# payload while another request was deep-copying it on load.
+# the handler goes on mutating it, so storing it by reference would let one request edit a stored
+# payload while another request is deep-copying it on load.
 function set_session!(store::MemoryStore{K, V}, key::K, value::V; ttl::Int = 3600) where {K, V}
     stored = _copy_session_value(value)
     full = lock(store.lock) do
@@ -1082,7 +1070,7 @@ end
 
 # Check, insert and delete in ONE lock hold (#361). A concurrent logout's `delete_session!` either
 # runs first -- and this finds nothing to move -- or after, when it deletes an id that no longer
-# exists. Never between, which is what used to copy a logged-out session into a fresh id.
+# exists. Never between, which would copy a logged-out session into a fresh id.
 #
 # Delete, then insert: at capacity, inserting first would make the LRU evict some OTHER visitor's
 # session to make room for a moment in which the store holds both ids. A rotation never grows the
@@ -1132,18 +1120,18 @@ function cleanup_expired_sessions!(store::MemoryStore{K, V}) where {K, V}
 end
 
 # ── Copy-on-write table (atomic publish, lock-free reads) ───────────────────────
-# A `String`-keyed table read on the request hot path and written rarely, off it. One
-# instantiation: `custommiddleware :: CopyOnWriteDict{RouteMiddleware}`, route key
-# ("METHOD|path", see `genkey`) → `(router middleware, route middleware)`. Written at route
-# registration via `publish!` (LAST-writer-wins): re-running `urlpatterns` for a path must
-# install the new middleware. "Registration" is not necessarily startup-only: under
-# `revise=:lazy`, `Revise.revise()` runs on a request-handling task (src/core/lifecycle.jl), so
-# re-registration can land while OTHER request tasks are inside `compose` reading this table.
+# A `String`-keyed table read on the request hot path and written rarely, off it. Two instantiations
+# on `Service`, both keyed on the route key ("METHOD|path", see `genkey`): `custommiddleware ::
+# CopyOnWriteDict{RouteMiddleware}`, `(router middleware, route middleware)`, and `route_chains ::
+# CopyOnWriteDict{RouteChainRecord}`, the chain folded from it (#718). What follows is about the
+# first, which every request reads. Written at route registration via `publish!` (LAST-writer-wins):
+# re-running `urlpatterns` for a path must install the new middleware. "Registration" is not
+# necessarily startup-only: under `revise=:lazy`, `Revise.revise()` runs on a request-handling task
+# (src/core/lifecycle.jl), so re-registration can land while OTHER request tasks are inside
+# `compose` reading this table.
 #
-# (There used to be a second instantiation, `middleware_cache :: CopyOnWriteDict{Function}`,
-# shared by every pipeline on the `App`. #255 replaced it with a per-pipeline
-# [`ChainCache`](@ref) below, which is why `cache!`, `cache_if_current!`, `delete!` and
-# `empty!` are gone from this type: nothing invalidates or clears this table any more.)
+# There is deliberately no `delete!` and no `empty!`: nothing invalidates or clears this table
+# (`compose`'s emptiness fast path depends on it never shrinking).
 #
 # Shape: copy-on-write behind an atomic reference, NOT a lock around the read. A reader
 # takes one acquire-load of `entries` and works on that snapshot; a writer copies the
@@ -1177,7 +1165,7 @@ end
 # table once at route-registration time, not to abandon copy-on-write.
 #
 # `entries` is `@atomic`, so a plain `d.entries = ...` raises ConcurrencyViolationError:
-# the type makes the unsynchronized publish that caused #68 unwritable. Bare *reads*
+# the type makes an unsynchronized publish (#68) unwritable. Bare *reads*
 # are still legal (and only `:monotonic`) — always go through `snapshot`.
 #
 # Deliberately NOT `<: AbstractDict`. Subtyping would inherit `AbstractDict`-generic
@@ -1193,16 +1181,10 @@ end
 # there is one reference and no gate, so atomicizing that reference directly is the whole
 # mechanism.
 #
-# The value type stays a parameter although one instantiation remains: `RouteMiddleware` is
-# defined further down this file (it names `Nullable`, and its docstring belongs with the other
-# route types), and the tests pin the container's semantics at a second `V` so they do not
-# silently depend on the one in use.
-#
-# The key type is fixed to `String`, and #250 considered and declined parameterizing it: the only
-# table keys on `genkey`, and a request reads it by key only on a chain-cache MISS (the hit path
-# reads nothing but the snapshot's identity and `isempty`), so a tuple key here would buy
-# nothing per request and would cost a wider signature everywhere. The per-request key that did
-# cost a `String` is `ChainCache`'s, and that one is a tuple — see `ChainKey`.
+# The key type is fixed to `String` (#250): both tables key on `genkey`, and a request reads one by
+# key only on a chain-cache MISS (the hit path reads nothing but the snapshot's identity and
+# `isempty`), so a tuple key here would buy nothing per request and would cost a wider signature
+# everywhere. The per-request key is `ChainCache`'s, and that one is a tuple — see `ChainKey`.
 mutable struct CopyOnWriteDict{V}
     @atomic entries :: Dict{String, V}
     const lock      :: Base.ReentrantLock
@@ -1437,8 +1419,8 @@ or `AccessLog` for the per-activation run struct.
 A hook that throws is logged and swallowed, and the rest of the sequence still runs — see
 [`startup`](@ref), [`shutdown`](@ref) and [`stopped`](@ref). Ctrl-C is the one throw that is not discarded: the
 sequence still runs to completion, and `serve()`/`terminate()` then re-raise the interrupt
-once (#185). A failure of Nitro's own hook runner, past the catch around the hook, no longer
-skips the hooks after it either (#892): the rest of the sequence runs (on the way down, the
+once (#185). A failure of Nitro's own hook runner, past the catch around the hook, does not
+skip the hooks after it either (#892): the rest of the sequence runs (on the way down, the
 listener close and every `on_stopped` too), and `serve()`/`terminate()` then raise the first such
 failure. If an interrupt is being re-raised, it is raised instead and the failure is logged.
 """
@@ -1462,8 +1444,7 @@ LifecycleMiddleware(; middleware::Function, on_startup::Union{Function,Nothing} 
                     on_shutdown::Union{Function,Nothing} = nothing,
                     on_stopped::Union{Function,Nothing} = nothing) =
     LifecycleMiddleware(middleware, on_startup, on_shutdown, on_stopped)
-# The three-field positional form the struct had before `on_stopped` (#161), so adding the hook
-# changes no existing constructor call.
+# The three-field positional form, without `on_stopped`.
 LifecycleMiddleware(middleware::Function, on_startup::Union{Function,Nothing},
                     on_shutdown::Union{Function,Nothing}) =
     LifecycleMiddleware(middleware, on_startup, on_shutdown, nothing)
@@ -1533,9 +1514,8 @@ function startup(lf::LifecycleMiddleware)::Union{Nothing,InterruptException}
         @error "Error in LifecycleMiddleware.on_startup: " exception=(loggable(error), catch_backtrace())
         _trimmed_failure("LifecycleMiddleware.on_startup", error)  # a trimmed build drops the record (#846)
     end
-    # NOT the hook's value. The docstring has always said it is discarded, but this frame used to
-    # return it anyway — `_janitor`'s `on_startup` hands back a `Task`, which leaked through here
-    # into a slot that now means "was this hook interrupted?".
+    # NOT the hook's value: `_janitor`'s `on_startup` hands back a `Task`, and this slot means "was
+    # this hook interrupted?".
     return nothing
 end
 
@@ -1601,12 +1581,10 @@ end
 
 # ─── Lazy Request Accessors ───────────────────────────────────────────
 
-# The request's own type is a parameter (#460): `Request` is a `UnionAll` over its body type,
-# so a field declared `::Request` was abstract, and every accessor below (`pathparams`,
-# `queryvars`, `headers`, the body readers) dispatched on it at run time. Julia 1.13 hid that
-# where it inlined the param binder's strategies into the parser and forwarded the concrete
-# request through the `LazyRequest` it had just built; where it did not inline, and on 1.14, the
-# call was dynamic, and `juliac --trim` rejects it. Every `::LazyRequest` signature still matches.
+# The request's own type is a parameter (#460): this file names only `AbstractRequest` at this point
+# (`Request` is defined below), and a field of that abstract type would make every accessor below
+# (`pathparams`, `queryvars`, `_header_map`, the body readers) dispatch on it at run time, which
+# `juliac --trim` rejects.
 struct LazyRequest{R<:AbstractRequest}
     req::R
 end
@@ -1622,15 +1600,12 @@ end
 
 # ── Per-request accessor cache (#38) ──────────────────────────────────────────
 #
-# `pathparams`, `queryvars` and `headers` were the only request accessors with no
-# memoization: each one re-decoded and rebuilt its whole `Dict` on every call, and the
-# param binder calls them once *per bound parameter*, so a handler with three query
-# params re-parsed the same unchanged target three times. `getjson`/`getform` have
-# been memoized all along; this closes the gap.
+# `pathparams`, `queryvars` and `_header_map` are memoized: the param binder calls them once *per
+# bound parameter*, so without it a handler with three query params would parse the same unchanged
+# target three times.
 #
-# Each cache is a field of the request's `RequestState` (#1049 step 5a; `requeststate.jl`), where it
-# used to be a key of HTTP.jl's request context: `nothing` means "not built yet", and every cached
-# value has a concrete type, so a hit needs no assertion.
+# Each cache is a field of the request's `RequestState` (`requeststate.jl`): `nothing` means "not
+# built yet", and every cached value has a concrete type, so a hit needs no assertion.
 #
 # `pathparams` is the one accessor that must NOT cache a `nothing`. It reads the router's
 # `params`, a slot the ROUTER fills -- and middleware runs *before* the router.
@@ -1663,32 +1638,26 @@ end
 #     decode. Pinned by `test/route_tree_differential_tests.jl`.
 #   - `URIs.queryparams` already decodes, so `queryvars` must NOT decode again (#70).
 #
-# `:params` is absent for a request that never went through the router, and
+# `params` is `nothing` for a request that never went through the router, and
 # callers (`Core.merge_request_input!`, `payload(req)`) rely on that passthrough — so the `nothing`
 # is preserved rather than normalized to an empty Dict.
 #
-# Inference NARROWS here: `:params` is read from a `Dict{Symbol,Any}` metadata table and infers
-# `Any`, while this returns `Union{Nothing,Dict{String,String}}`. `raw_pathparams[name]` in
-# `create_param_parser` therefore infers `String` instead of `Any` — one dynamic dispatch fewer
-# on the request path, not a new instability. Do not "restore" the old shape.
-#
-# The decode cannot be done in place, so a value that needs one costs a new Dict (see #558 below
-# for the values that do not) — but the map is built ONCE per request and cached by the
-# `pathparams` wrapper below (#38), which makes `getparams(req)` a live handle rather than a
-# snapshot: mutating it is visible to every later read. Treat it as read-only and
-# use `Nitro.extensions(req)` to pass values down a request. `getjson`/`getform` have always behaved
-# this way; this accessor and `queryvars` were the outliers.
+# The decode cannot be done in place, so a value that needs one costs a new Dict (see #558 below for
+# the values that do not) — but the map is built ONCE per request and cached by the `pathparams`
+# wrapper below (#38), which makes `getparams(req)` a live handle rather than a snapshot: mutating
+# it is visible to every later read. Treat it as read-only and use `Nitro.extensions(req)` to pass
+# values down a request. `getjson`/`getform` behave this way too.
 #
 # `URIs.unescapeuri` THROWS on a malformed escape (`EOFError` for a trailing "%", `ArgumentError`
-# for "%ZZ"). That is client input, so it must be a 400 -- and the decode now runs here, outside
-# `parseparam_checked`, which is what used to convert it. Wrapping it keeps #18's guarantee that
-# a malformed scalar param is a client error rather than a 500 with a logged backtrace.
+# for "%ZZ"). That is client input, so it must be a 400 -- and the decode runs here, outside
+# `parseparam_checked`, so it is wrapped here: a malformed scalar param is a client error, not a 500
+# with a logged backtrace (#18).
 # The offending value is deliberately not interpolated: `.msg` is app-reachable and a path
 # segment can carry a token.
 # The decode failure itself IS attached as `.cause`. Unlike the body and scalar wrap sites this one
 # carries almost nothing -- `unescapeuri` fails inside `parse(UInt8, "ZZ"; base=16)` (the two hex
-# digits) or as a message-free `EOFError` -- but the rule is uniform: since #130 none of `showerror`,
-# `show` or `JSON.lower` renders a cause by default, at any of the four sites that attach one.
+# digits) or as a message-free `EOFError` -- but the rule is uniform: none of `showerror`, `show`
+# or `JSON.lower` renders a cause by default (#130).
 #
 # Most segments carry no escape, and `unescapeuri` returns a value with no `%` unchanged, so for
 # them the decoded map has exactly the router's contents. That map is returned AS the decoded one
@@ -1700,10 +1669,7 @@ end
 # mutable handle if it ever were.
 #
 # The router's map is typed where it is stored: the state's `params` field holds a `PathParams` or
-# `nothing` (#1049 step 5a). It used to be read out of the context's `Dict{Symbol,Any}` and checked
-# with `isa PathParams`, and a map an application had written there was decoded through a dynamic
-# call (`_pathparams_foreign`, 36 `juliac --trim` errors before the check, docs/design/juliac-trim.md
-# §3.5); only the router writes the field now.
+# `nothing`, and only the router writes it.
 function _pathparams_uncached(req::AbstractRequest)
     raw = _state(req).params
     raw === nothing && return nothing
@@ -1720,11 +1686,11 @@ function _decode_pathparams(raw::PathParams)
             e isa InterruptException && rethrow()
             throw(ValidationError("Malformed percent-encoding in path parameter '$k'", e))
         end
-        # `unescapeuri` does not validate what the bytes decode TO: "%80" yields an invalid
-        # UTF-8 `String` with no error. Nothing downstream throws on it — it propagates all the
-        # way into the response, and `Res.json` will happily emit a body containing that raw byte -- an invalid
-        # UTF-8 body. Refusing it here is the boundary declining to admit a value the framework
-        # would go on to serialize incorrectly. `queryvars` applies the identical rule.
+        # `unescapeuri` does not validate what the bytes decode TO: "%80" yields an invalid UTF-8
+        # `String` with no error. Nothing downstream throws on it — it propagates all the way into
+        # the response, and `Res.json` will happily emit a body containing that raw byte -- an
+        # invalid UTF-8 body. Refusing it here is the boundary declining to admit a value the
+        # framework would go on to serialize incorrectly. `queryvars` applies the identical rule.
         isvalid(value) || throw(ValidationError("Invalid UTF-8 in path parameter '$k'"))
         decoded[k] = value
     end
@@ -1747,11 +1713,11 @@ end
 const MAX_QUERY_KEY_REPORT = 64
 
 # The raw (still percent-encoded) query of a request-target: everything after the first `?`, up
-# to a `#` -- RFC 3986's delimiting, which is what `URIs.URI(target).query` returned, but without
+# to a `#` -- RFC 3986's delimiting, which is what `URIs.URI(target).query` returns, but without
 # parsing the authority. An absolute-form target with a malformed authority
-# (`GET http://h:abc/items?a=1`) is ROUTED -- HTTP.jl's router never parses the authority -- yet
-# `URIs.URI` throws on it, so every route that read its query answered a 500 with a logged
-# backtrace (#326).
+# (`GET http://h:abc/items?a=1`) is ROUTED -- the router never parses the authority -- yet
+# `URIs.URI` throws on it, so with it every route that reads its query would answer a 500 with a
+# logged backtrace (#326).
 function _target_query(target::AbstractString) :: String
     i = findfirst(c -> c === '?' || c === '#', target)
     (i === nothing || target[i] === '#') && return ""
@@ -1761,8 +1727,7 @@ function _target_query(target::AbstractString) :: String
 end
 
 # Same guard, same reason: `URIs.queryparams` decodes internally and throws on a malformed
-# escape, so `?q=%ZZ` was a 500 here too (pre-existing -- this accessor's decode was never
-# inside `parseparam_checked` either). Both accessors now owe their caller a well-formed map
+# escape, so `?q=%ZZ` would be a 500 here too. Both accessors owe their caller a well-formed map
 # or a `ValidationError`; neither leaks a raw decode failure into the server-error path.
 # Same `.cause` rule as `pathparams` above (#130): attached, never rendered by default.
 function _queryvars_uncached(req::AbstractRequest)
@@ -1782,9 +1747,9 @@ function _queryvars_uncached(req::AbstractRequest)
     for (k, v) in vars
         isvalid(v) && continue
         # #132: unlike `pathparams`, whose `k` is a ROUTE-DECLARED name, this key is
-        # percent-decoded client input -- and `.msg` is on a log path since #72
+        # percent-decoded client input -- and `.msg` is on a log path
         # (`@debug "Request rejected (400 Bad Request)" message=error.msg`). Interpolating it
-        # raw let `?a%0AFAKE=%80` put a literal newline into a log field.
+        # raw would let `?a%0AFAKE=%80` put a literal newline into a log field.
         #
         # `repr` rather than `isvalid(k)`: a control character IS valid UTF-8, so a UTF-8 check
         # alone leaves the newline. `repr` escapes control characters and invalid bytes alike,
@@ -1797,7 +1762,7 @@ function _queryvars_uncached(req::AbstractRequest)
     end
     return vars
 end
-# HTTP.jl v2 canonicalizes header field names to Title-Case (e.g. "Content-Type").
+# The server's parser canonicalizes header field names to Title-Case (e.g. "Content-Type").
 # Header names are case-insensitive per RFC 9110, and downstream consumers (the
 # `Header` extractor's `struct_builder`, cookie lookups) match against lowercase
 # keys, so normalize to lowercase here for stable, case-insensitive access.
@@ -1825,8 +1790,8 @@ function queryvars(req::AbstractRequest) :: Dict{String,String}
     return vars
 end
 
-# The request's headers as a `Dict` of lowercased names, the `Header` extractor's input. Named
-# `_header_map` since #1049 step 5a: `Nitro.headers(m, key)` is the public header verb (`Messages`).
+# The request's headers as a `Dict` of lowercased names, the `Header` extractor's input. Not
+# named `headers`: `Nitro.headers(m, key)` is the public header verb (`Messages`).
 function _header_map(req::AbstractRequest) :: Dict{String,String}
     s = _state(req)
     cached = s.header_map
@@ -1839,11 +1804,11 @@ end
 jsonbody(req::AbstractRequest; kwargs...) = json(req; kwargs...)
 formbody(req::AbstractRequest)           = formdata(req)
 textbody(req::AbstractRequest)           = text(req)
-# Parsed once per request (#539) and shared by every reader: `getfiles`, `getpost`, `payload`,
-# and the `Files{…}` and `MultipartForm{T}` extractors -- so a handler binding two of them reads
-# and copies the upload once, not once per parameter. The parts' bytes are therefore shared
-# too; a binder, `getfiles` or `getpost` hands out its own containers, never the cached ones. `multipart(req)` stays
-# the uncached parser.
+# Parsed once per request (#539) and shared by every reader: `getfiles`, `getpost`, `payload`, and
+# the `Files{…}` and `MultipartForm{T}` extractors -- so a handler binding two of them reads and
+# copies the upload once, not once per parameter. The parts' bytes are therefore shared too; a
+# binder, `getfiles` or `getpost` hands out its own containers, never the cached ones.
+# `multipart(req)` stays the uncached parser.
 function multipartbody(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
     s = _state(req)
     cached = s.multipart
@@ -1958,16 +1923,8 @@ RouteDefinition(path::String, method::String, handler::Function, middleware::Vec
 One route's middleware, as `ctx.service.custommiddleware` stores it: `(router-level,
 route-level)`, each present or absent (#76).
 
-The field used to be declared `CopyOnWriteDict{Tuple}`. Unparameterized `Tuple` is **abstract**,
-so `buildmiddleware`'s destructure (src/routerhof.jl) inferred `Any` in both slots — followed by
-two `append!` calls on values of unknown type. At the time that was not a once-per-route cost:
-any pipeline with global middleware — `serve(middleware = [...])`,
-`internalrequest(...; middleware = [...])`, and every `revise=:lazy|:eager` session — ran
-`buildmiddleware` on **every request, forever** (#68). So it was steady-state dynamic dispatch
-on the hot path for the normal production configuration, which is what put it under the "no
-`Any` in the request hot path" rule rather than under cosmetics. (Since #255 every pipeline
-caches its chains, and since #718 `buildmiddleware` runs once per route, at registration — the
-narrowing still stands, it is just off the request path now.)
+Do not declare the table as `CopyOnWriteDict{Tuple}`: unparameterized `Tuple` is **abstract**, so
+`buildmiddleware`'s destructure (src/routerhof.jl) would infer `Any` in both slots.
 
 Exactly two shapes are ever stored, from the only two write sites, and both go through
 `publish_route_middleware!`:
@@ -1975,17 +1932,16 @@ Exactly two shapes are ever stored, from the only two write sites, and both go t
   - `register_route` (src/routing.jl)      → `(nothing, route middleware)`
   - `(inner::InnerRouter)` (src/routerhof.jl) → `(router middleware, route middleware)`
 
-Naming that type also **enforces the 2-arity**, which `Tuple` left entirely unchecked — a
-three-slot or one-slot write is now a conversion error at the publish site instead of a
+Naming that type also **enforces the 2-arity**, which `Tuple` leaves entirely unchecked — a
+three-slot or one-slot write is a conversion error at the publish site instead of a
 `MethodError` inside the destructure on some later request. That is a correctness property, and
 it is worth more here than the inference is.
 
-!!! note "What did NOT change: storage layout"
+!!! note "Not an inline-storage type"
     `RouteMiddleware` is itself non-concrete — `isconcretetype` and `Base.allocatedinline` are
-    both `false`, because each slot is a `Union` — so `Dict{String,RouteMiddleware}` still
-    stores boxed values, exactly as `Dict{String,Tuple}` did. The win is entirely at the
-    destructure, which is what the benchmark and `test/custommiddleware_tests.jl` measure. Do
-    not read this narrowing as an inline-storage change; it is not one.
+    both `false`, because each slot is a `Union` — so `Dict{String,RouteMiddleware}` stores boxed
+    values. The win is entirely at the destructure, which is what
+    `test/custommiddleware_tests.jl` measures.
 
 See [`NO_ROUTE_MIDDLEWARE`](@ref) for the lookup default.
 """
@@ -1996,20 +1952,11 @@ const RouteMiddleware = Tuple{Nullable{Vector{Function}}, Nullable{Vector{Functi
 
 The `get` default for a route absent from `custommiddleware` — "no middleware of either kind".
 
-!!! note "#76's issue body is wrong about why this exists, and the correction is worth keeping"
-    It argues that `get(table, key, (nothing, nothing))` would infer a `Union`, because
-    `Tuple{Nothing,Nothing}` "is not a subtype of the pair type". **Julia's tuple types are
-    covariant**, so `Tuple{Nothing,Nothing} <: RouteMiddleware` is in fact true, and a bare
-    literal default infers exactly the same
-    `Tuple{Union{Nothing,Vector{Function}}, Union{Nothing,Vector{Function}}}` this constant
-    does. Measured, not argued. The narrowing's real win is the other end — before #76 the
-    same destructure inferred `Tuple{Any, Any}`.
-
-What the constant is still worth: it pins the miss path to whatever
-[`RouteMiddleware`](@ref) is *declared* to be, rather than to a literal that happens to be a
-subtype of today's declaration. Narrow the pair further later — say, to non-optional slots —
-and a `(nothing, nothing)` literal would quietly widen the lookup's inferred type back out
-while every test stayed green; this cannot, because it would stop constructing.
+It pins the miss path to whatever [`RouteMiddleware`](@ref) is *declared* to be, rather than to a
+literal that happens to be a subtype of today's declaration. (Today a bare `(nothing, nothing)`
+would infer the same: Julia's tuple types are covariant.) Narrow the pair further later — say, to
+non-optional slots — and a `(nothing, nothing)` literal would quietly widen the lookup's inferred
+type back out while every test stayed green; this cannot, because it would stop constructing.
 """
 const NO_ROUTE_MIDDLEWARE = RouteMiddleware((nothing, nothing))
 
@@ -2019,16 +1966,16 @@ const NO_ROUTE_MIDDLEWARE = RouteMiddleware((nothing, nothing))
 A [`ChainCache`](@ref) key: `(method, route path)` — the same two strings `genkey` joins into
 `"METHOD|path"` for `custommiddleware`, kept apart (#250).
 
-Joining them was the one allocation a cache hit paid: a fresh `String` per request, on every
+Joining them would cost a cache hit its one allocation: a fresh `String` per request, on every
 app with per-route middleware. Both halves already exist as strings when `compose` needs the key
-— `req.method` (or the literal `"GET"` for an auto-`HEAD` leaf) and HTTP.jl's stored `Leaf.path`
-— so a tuple of them costs nothing to build, and hashing it hashes the same bytes the joined
+— `req.method` (or a `DeclaredMethodHandler` leaf's own method) and the leaf's stored `path` —
+so a tuple of them costs nothing to build, and hashing it hashes the same bytes the joined
 string would have.
 
-Not a collision fix, and not claimed as one: `("A|/b", "/c")` and `("A", "/b|/c")` are distinct
-here but join to the same `genkey`, and the chain cached under either is still *composed* from
-`custommiddleware[genkey(...)]`. That needs a method containing `|` — a legal HTTP token
-character that no real method uses — and it predates this key.
+Not a collision fix, and not claimed as one: `("A|/b", "/c")` and `("A", "/b|/c")` are distinct here
+but join to the same `genkey`, and the chain cached under either is still *composed* from
+`custommiddleware[genkey(...)]`. That needs a method containing `|` — a legal HTTP token character
+that no real method uses.
 """
 const ChainKey = Tuple{String, String}
 
@@ -2051,37 +1998,23 @@ One pipeline's looked-up route chains (#255). `compose` (src/routerhof.jl) creat
 pipeline, so it lives exactly as long as the pipeline does: the server's lifetime under `serve`,
 one call under `internalrequest`.
 
-Since #718 a chain is folded once, at registration, and shared by every pipeline (a
-`RouteEndpoint`, recorded in `service.route_chains`); a route with no middleware of its own caches
-`NO_ROUTE_CHAIN`. What this cache saves is the per-request lookup: the `genkey` string and two table
-reads. It was a cache of folds when each pipeline folded its own chains.
+A chain is folded once, at registration, and shared by every pipeline (a `RouteEndpoint`, recorded
+in `service.route_chains`, #718); a route with no middleware of its own caches `NO_ROUTE_CHAIN`.
+What this cache saves is the per-request lookup: the `genkey` string and two table reads.
 
-# Why per pipeline, and why that makes the key complete
+# Why the key is complete
 
-Before #718 a chain was `foldlayers(handler, router mw, route mw)`, with `handler` baking in
-`catch_errors`/`show_errors`/`serialize` for one pipeline's lifetime and the other two coming from
-one `custommiddleware` snapshot. So *(this pipeline, that snapshot, method, path)* determined the
-chain, and a cache owned by the pipeline and stamped with the snapshot was complete **by
-construction**. It still is: the recorded chain is now a function of *(that snapshot, method,
-path)* alone. (Global middleware is no longer part of a cached chain: since #291 it wraps route
-selection itself, folded once per pipeline.)
-
-The `App`-wide `middleware_cache` this replaced had to rebuild that completeness argument in its
-key, and could not: `cachetag` carried the three serializer booleans (#79), but global
-middleware has no stable identity to key on, so every pipeline *with* global middleware —
-`serve(middleware = [...])`, every `revise=:lazy|:eager` session — could not cache at all and
-rebuilt its chain on every request, forever. Per-call tokens in a shared key would have fixed that
-for `serve` and leaked an entry per `internalrequest` call; a pipeline-owned cache is thrown away
-with the pipeline instead.
+The recorded chain is a function of *(the `custommiddleware` snapshot, method, path)* alone, and
+the cache is stamped with the snapshot. Global middleware is not part of a cached chain: it wraps
+route selection itself, folded once per pipeline (#291). A pipeline-owned cache is thrown away with
+the pipeline, so an `internalrequest` call leaks no entry.
 
 # Invalidation is a read-time check, not a write-time one
 
 [`cached_chain`](@ref) returns a chain only when the stored generation's `source` is the **very
 object** (`===`) the request just snapshotted. Every `publish!` to `custommiddleware` allocates a
 new table, so after any registration no earlier chain can be served — there is nothing to
-delete, and no ordering between the registration and a racing warmup to get right. That replaced
-two mechanisms and a proof: publish-then-`delete!` in `publish_route_middleware!` (#71) and
-`cache_if_current!`'s lock-ordering argument (#81).
+delete, and no ordering between the registration and a racing warmup to get right (#81).
 
 The identity compare is sound because both sides are live when it runs: the state holds its
 `source`, and the request holds its snapshot, so neither address can be reused by a new table.
@@ -2091,18 +2024,10 @@ The identity compare is sound because both sides are live when it runs: the stat
 Composing a chain *calls* each middleware factory, so it is fair to ask whether a Revise edit to a
 factory — which redefines its method without re-running `urlpatterns` — needs to invalidate the
 cache. Under `serve` it cannot matter: a new task inherits its parent's world age, so every
-request task runs in the world the listener was started in, and `compose` dispatches factories in
-that fixed world whether it caches or not. Measured on the pre-#255 code, which recomposed on
-every request: an edited factory served the old middleware under `serve` all the same.
-(`ReviseHandler`'s `invokelatest` sits *inside* the chain, which is why edits to functions the
-middleware calls do take effect — and still do, since the chain calls them by name.)
-
-A world stamp was tried during #255's review and removed: it changed nothing under `serve`,
-recomposed on every world bump in REPL- and test-driven pipelines, and leaned on the internal
-`Base.tls_world_age`.
-
-`internalrequest` rebuilds its pipeline per call, so it no longer reuses a chain across calls. It
-already pays ~12 µs of pipeline construction per call; one fold on top is noise.
+request task runs in the world the listener was started in. (Edits to functions the middleware
+calls do take effect, since the chain calls them by name.) Do not add a world stamp: it changes
+nothing under `serve`, misses on every world bump in REPL- and test-driven pipelines, and leans on
+the internal `Base.tls_world_age`.
 """
 mutable struct ChainCache
     @atomic state :: ChainCacheState
@@ -2156,12 +2081,10 @@ generation nobody will match, and the next request replaces it.
 
 Takes the lock and, on the same-generation path, copies that generation's chain table.
 
-`chain::F`, not `chain::Function`, for `juliac --trim` (#861): this method only captures `chain`,
-so typed `::Function` it was compiled for the abstract type. Its closure's type was then a
-`UnionAll`, and a `lock(f, l)` that forwards to a keyword body (the 1.14 alpha nightlies', and
-1.15's: JuliaLang/julia#64651 moved the cancellation work off the 1.14 branch) left the call
-dynamic on every routed request's cache miss. With the closure concrete that call resolves;
-`_locked` is used here too, so the two sites a trimmed build reported lock the same way.
+`chain::F`, not `chain::Function`, for `juliac --trim` (#861): this method only captures `chain`, so
+typed `::Function` it would be compiled for the abstract type, its closure's type would be a
+`UnionAll`, and the call through `lock` would be dynamic on every routed request's cache miss.
+`_locked` for the reason src/utilities/locked.jl gives.
 """
 function cache_chain!(c::ChainCache, table::CopyOnWriteDict{RouteMiddleware},
                       source::Dict{String, RouteMiddleware}, key::ChainKey,
@@ -2211,8 +2134,8 @@ end
 # The one parser for both sides of the comparison — an allow-list entry at construction, and the
 # `Origin` header of each handshake — so the two cannot disagree about what "the same origin" is.
 # Strict and fail-closed: `(canonical, "")` or `(nothing, reason)`. Hand-rolled over the serialized
-# origin grammar, `scheme "://" host [":" port]`, because HTTP.jl exports no URL parser and the
-# lenient one it pulls in (`URIs`) neither lowercases nor refuses a path.
+# origin grammar, `scheme "://" host [":" port]`, because `URIs`' parser is lenient: it neither
+# lowercases nor refuses a path.
 function _parse_origin(raw::AbstractString)::Tuple{Nullable{String}, String}
     s = String(raw)
     s == "*" && return (nothing, "`*` would admit every site, which is exactly what the check " *
@@ -2365,8 +2288,8 @@ const PipelineHandler = Serializer{RouterEntry}
 What one pipeline's `compose` hands every request it stashes a [`RouteResolution`](@ref) for,
 built once per pipeline: `source`, the app's live `custommiddleware` table, for a rerouted leaf's
 entry (#291), and `next`, the pipeline's handler, where a route chain's [`RouteNext`](@ref)
-continues (#718). Mutable so the stash holds it by reference: carried by value, the handler was a
-48-byte box on every request, and the stash one size class larger.
+continues (#718). Mutable so the stash holds it by reference: carried by value, the handler
+would be a 48-byte box on every request, and the stash one size class larger.
 """
 mutable struct PipelineRoutes
     const source   :: CopyOnWriteDict{RouteMiddleware}
@@ -2393,20 +2316,18 @@ the pipeline (`_dispatch_resolved`, src/core/pipeline.jl) so the route is resolv
 (#80).
 
 `compose` has to resolve the route (`RouterHOF._gethandler`, the route tree's lookup with an
-exact-route fast path, #445) before it can build a middleware-cache key, and used to keep
-only `leaf.path` from it — discarding the handler and the `Params()` dict, which
-`(r::Router)(req)` then recomputed at the bottom of the chain. That is two
-`_router_request_path` + `split`, two trie walks and two `Dict{String,String}` per request, on
-every app that registers per-route middleware. This struct is what carries the first lookup down
-to where the second one used to happen.
+exact-route fast path, #445) before it can build a middleware-cache key. This struct carries that
+lookup, its handler and path parameters included, down to the bottom of the chain, which would
+otherwise repeat it: a second path split, tree walk and `Dict{String,String}` per request, on every
+app that registers per-route middleware.
 
 # The guard is `(router, method, target)` — every input the lookup read
 
 `_dispatch_resolved` honours this hand-off only when all three still match. That set is not a
-judgement call: the lookup (`_gethandler`, and upstream `gethandler` behind it) resolves from
-exactly `r.routes`, `req.method` and `req.target`, so re-checking those three is what makes "reuse the lookup" indistinguishable
-from "do the lookup again". A `router` mismatch falls through to a fresh lookup
-(`_route_unresolved`), which is always correct; a `method` or `target` mismatch is the rewrite case below, and is not.
+judgement call: the lookup (`_gethandler`) resolves from exactly `r.routes`, `req.method` and
+`req.target`, so re-checking those three is what makes "reuse the lookup" indistinguishable from "do
+the lookup again". A `router` mismatch falls through to a fresh lookup (`_route_unresolved`), which
+is always correct; a `method` or `target` mismatch is the rewrite case below, and is not.
 
 **`router`** — because the stash lives on the *request*, while the invariant that makes it safe
 lives on the *`App`*. A single `Request` object can be passed to `internalrequest` more
@@ -2416,39 +2337,34 @@ own router, so "the tables only grow" says nothing about them. Without this fiel
 resolution is honoured by App B: B serves A's handler, skipping B's own route middleware, and
 an `App` that never registered the path at all answers `200` instead of `404`.
 
-The identity check assumes **one `Router` per `App`**, which is how `Service` is constructed
-(`router = nitro_router()` per instance). `Service` is exported and its `router` field is still a
+The identity check assumes **one router per `App`**, which is how `Service` is constructed
+(`router = nitro_router()` per instance). `Service` is exported and its `router` field is a
 keyword, so two `App`s deliberately built around one shared router but separate
-`custommiddleware` tables would defeat it and reinstate the misroute. Nothing in `src/`, `test/` or `docs/` does that; it is
-recorded here so the assumption is written down rather than inferred. Found in review;
-regression: the cross-`App` items in test/custommiddleware_tests.jl, at both the
+`custommiddleware` tables would defeat it and reinstate the misroute. Nothing in `src/`, `test/` or
+`docs/` does that; it is recorded here so the assumption is written down rather than inferred.
+Pinned by the cross-`App` items in test/custommiddleware_tests.jl, at both the
 `_dispatch_resolved` and the `internalrequest` level. (The `resetstate()` variant is the same
 mechanism — the dispatching router is not the one that stashed — and is deliberately *not* a
 test; the note at that testset says why.)
 
-!!! note "`router` is the concrete `NitroRouter`, so `RouteResolution` needs no type parameter"
-    Until #625 this field was the `UnionAll` HTTP.jl router type. A `struct RouteResolution{R}` was
-    measured then and rejected: through a built `setupmiddleware` chain both shapes came out at
-    exactly 40 allocations and 1936 bytes per served request, because `Service.router` was
-    abstract too. Since #625 every `App` holds the one concrete `NitroRouter` (see its
-    definition at the top of this file), so this field is concrete without a parameter, and a
-    router of any other type does not fit in it.
+Every `App` holds the one concrete `NitroRouter` (#625), so this field is concrete without a type
+parameter, and a router of any other type does not fit in it.
 
-**`method`** and **`target`** — `gethandler` matches on both, and both are mutable fields. Since
-#291 `compose` resolves the route *after* global middleware, so a global
+**`method`** and **`target`** — `_gethandler` matches on both, and both are mutable fields.
+`compose` resolves the route *after* global middleware (#291), so a global
 `X-HTTP-Method-Override` or path-alias layer has already run by the time this is written and
 never trips the guard. Only **group-, router- and route-level** middleware sit between
 `compose`'s lookup and the terminal, so a mismatch here means one of those rewrote the request
 after its chain was chosen. (`PrefixStripMiddleware` and `OriginFormMiddleware` fold outside
 `compose` too, src/core/pipeline.jl.)
 
-A mismatch is **not** simply re-resolved, and that is the #291 fix. The chain that already ran
+A mismatch is **not** simply re-resolved (#291). The chain that already ran
 was chosen for the stashed route; the rewritten request may reach a different leaf whose own
 guards never ran. So the terminal re-resolves and serves the new leaf only when the entry the
 running chain was built from — `genkey(mw_method, route)` in `table` — is exactly what that leaf
 requires, or the leaf has no group, router or route middleware. Otherwise it refuses with a
 `500`. See `_route_rerouted` (src/core/pipeline.jl). The entry itself is not stashed: that would
-cost a `genkey` string on every matched request, which #250 removed from the cache-hit path, to
+cost a `genkey` string on every matched request, which the cache-hit path does not build (#250), to
 serve a case that is rare by construction.
 
 What the new leaf requires is read from a **fresh** snapshot of `pipeline.source`, the live
@@ -2475,27 +2391,14 @@ handled by construction, not by invalidation, which is why a pipeline's cached c
 ([`ChainCache`](@ref)) can stay cached while the handler it reaches changes.
 
 That leaves passes that write **no** stash, and those do not rely on an argument at all:
-`compose` calls `_clear_resolution!` (src/routerhof.jl) on every path that reached `gethandler`
-and did not stash — a 404 or a 405. (A non-`Function` leaf used to clear too; since #291 it
-stashes like any other match, see `compose`.) Ran the lookup ⟹ wrote or cleared,
-no third outcome, so a stale hand-off is structurally impossible rather than argued away.
+`compose` calls `_clear_resolution!` (src/routerhof.jl) on every path that reached the lookup
+and did not stash — a 404 or a 405. Ran the lookup ⟹ wrote or cleared, no third outcome, so a stale
+hand-off is structurally impossible. `_clear_resolution!`'s docstring says why the clear cannot be
+argued away, and why `compose`'s emptiness fast path, which returns before the lookup, need not
+clear.
 
-It was argued away, once, and the argument was wrong. The claim was that a pass writing no
-stash is unreachable after a match, because registering replaces a leaf rather than
-removing one. The tree's `_insert_route!` matches an existing leaf with
-`eq = (x, y) -> x == "*" || x == y`, so a method-specific registration **replaces a
-wildcard-method one**, removing the route for every other method — and `path(…; method = "*")`
-reaches it from ordinary Nitro code. `_clear_resolution!`'s docstring carries the reproduction.
-
-One invariant of that shape survives, because `compose`'s **emptiness fast path** returns before
-`gethandler` and so cannot clear: a request can only take it if every earlier pass took it too,
-since `custommiddleware` never shrinks — nothing in `src/` removes a key from it, and
-`CopyOnWriteDict` no longer has a `delete!` or `empty!` at all (#255). That one holds.
-
-**And all of it is scoped per router, which is the other half.** Reading the old version as
-unconditional is how the cross-`App` defect above got written; the `router` field is what
-confines a stash to the router this reasoning is about.
-
+All of it is scoped per router: the `router` field is what confines a stash to the router this
+reasoning is about.
 """
 struct RouteResolution
     router     :: NitroRouter
@@ -2515,7 +2418,7 @@ RouteResolution(router, method, target, handler, route, params, mw_method, table
     RouteResolution(router, method, target, handler, route, params, mw_method, table,
                     PipelineRoutes(source, nothing))
 
-# The request's state (#1049 step 5a) and `Request` (step 5b): after `RouteResolution` and
+# The request's state and `Request`: after `RouteResolution` and
 # `WebSocketOriginPolicy`, which the state's fields name, and before `routeendpoint.jl`, which reads
 # it. The request-reading functions above (`LazyRequest`, the caches) come earlier, so their
 # signatures name `AbstractRequest`, whose one concrete subtype is `Request`.
@@ -2526,7 +2429,7 @@ include("requeststate.jl")
 
 A router leaf that is reached by requests whose method is not the one its route was declared
 with. It calls `handler` unchanged and remembers the declared `method`, because the route's
-middleware is published under that method (`genkey(method, path)`) and HTTP.jl's `gethandler`
+middleware is published under that method (`genkey(method, path)`) and the lookup (`_gethandler`)
 returns the leaf's handler but not the leaf's own method. `compose` (src/routerhof.jl) reads
 `method` back from here after the lookup, and keys both the middleware table and the cached chain
 on it. Keyed on `req.method` instead, the lookup finds nothing and the route's guards never run.
@@ -2539,18 +2442,18 @@ Three leaves are registered this way:
 | `"*"` | any method | `*` |
 | `WEBSOCKET` | `GET` | `WEBSOCKET` |
 
-`WEBSOCKET` is not a method on the wire; `registerhandler` resolves it to `GET` (#282). Every other leaf is registered bare and keys on `req.method`, which then is
-its declared method.
+`WEBSOCKET` is not a method on the wire; `registerhandler` resolves it to `GET` (#282). Every other
+leaf is registered bare and keys on `req.method`, which then is its declared method.
 
 The auto-`HEAD` passes the request on as-is, still saying `req.method == "HEAD"`, and the write
-path drops the body (src/core/transport.jl). An explicit `HEAD` route replaces that leaf with a bare
-one and keys on `HEAD` as it always did.
+path drops the body (src/core/h1write.jl). An explicit `HEAD` route replaces that leaf with a bare
+one and keys on `HEAD`.
 
-`register_route!` stores this leaf as-is: the route tree wraps nothing (#625, #966). A wrapped leaf would hide this type, and with it the method
-`compose` keys on.
+`register_route!` stores this leaf as-is: the route tree wraps nothing. A wrapped leaf would hide
+this type, and with it the method `compose` keys on.
 
-Subtypes `Function` so the `RouteResolution` hand-off stores it as-is, without the wrapper
-closure `compose` gives a non-`Function` leaf. `method` is a `String` for every `F`, so `compose`
+Subtypes `Function` so the `RouteResolution` hand-off stores it as-is, not the `FOREIGN_LEAF`
+`compose` puts in for a non-`Function` leaf. `method` is a `String` for every `F`, so `compose`
 reads it without widening.
 """
 struct DeclaredMethodHandler{F<:Function} <: Function

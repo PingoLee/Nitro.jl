@@ -53,12 +53,11 @@ end
 # cookies (below), CSRF tokens (#350). It lives here rather than in `Auth` because `Auth` is
 # layered above `Core`, and the cookie and CSRF code below it need the same one.
 
-# Both directions are a single pass over the input into one pre-sized output (#432). They used
-# to go through the stdlib: encode was `base64encode` plus two `replace` passes, and decode
-# translated into an intermediate standard-alphabet buffer and handed it to `base64decode`,
-# whose `IOBuffer` + `Base64DecodePipe` cost ~20 allocations for a JWT segment of under 200
-# bytes. This runs three times per bearer-authenticated request, once per encrypted cookie,
-# and once per CSRF token, so the per-call machinery was the cost, not the bytes.
+# Both directions are a single pass over the input into one pre-sized output (#432), not the stdlib's
+# `base64encode`/`base64decode` with a translated alphabet: `base64decode`'s `IOBuffer` +
+# `Base64DecodePipe` cost ~20 allocations for a JWT segment of under 200 bytes. This runs three
+# times per bearer-authenticated request, once per encrypted cookie, and once per CSRF token, so the
+# per-call machinery is the cost, not the bytes.
 
 # Unpadded, URL-safe alphabet (RFC 4648 §5; RFC 7515 §2 for JWTs).
 const _BASE64URL_ALPHABET = Vector{UInt8}("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
@@ -105,24 +104,21 @@ function base64url_encode(data::AbstractVector{UInt8})
     return String(out)
 end
 
-# Strict: canonical base64url and nothing else (#321, #350). The lenient decoder this replaced
-# translated `-_` to `+/` and padded, so the standard alphabet, `=` padding, and -- in the last
-# character -- any of the 4 (or 16) letters differing only in bits the decoder discards all
-# decoded to the same bytes. One token then had many strings, and anything keyed on the raw
-# token (a denylist, a replay cache) could be walked around: a JWT signature in `Auth` until
-# #321, a sealed cookie here until #350. It also padded by `length` (characters) rather than
-# code units, so a non-ASCII input was padded wrongly before it was refused.
+# Strict: canonical base64url and nothing else (#321, #350). A lenient decoder, which translates
+# `-_` to `+/` and pads, decodes the standard alphabet, `=` padding, and -- in the last character --
+# any of the 4 (or 16) letters differing only in bits the decoder discards all to the same bytes.
+# One token then has many strings, and anything keyed on the raw token (a denylist, a replay cache)
+# can be walked around, for a JWT signature in `Auth` as for a sealed cookie here.
 #
 # Canonical means: the URL-safe alphabet only, no padding, a length that is not 1 mod 4, and
 # zero in the bits of the last character that fall past the final byte -- the low 4 bits when
 # 2 characters are left over, the low 2 when 3 are. That last rule is checked on the value
-# directly rather than by re-encoding and comparing, which did the same job at three times
+# directly rather than by re-encoding and comparing, which does the same job at three times
 # the cost on every segment of every request. The test suite holds it to the re-encoding
 # definition exhaustively over every 2- and 3-character input, so the two cannot drift.
 #
 # Throws ArgumentError, the one type its callers catch: `_decode_jwt`'s two sites map it to an
-# `AuthError`, and `decrypt_payload` to a `CookieError`. The three refusals are checked in the
-# order the translate-and-pad decoder checked them, so each input fails with the same message.
+# `AuthError`, and `decrypt_payload` to a `CookieError`.
 function base64url_decode(data::Union{String, SubString{String}})
     units = codeunits(data)
     count = length(units)
@@ -130,9 +126,8 @@ function base64url_decode(data::Union{String, SubString{String}})
     remainder == 1 && throw(ArgumentError("not base64url: impossible length"))
     # 6 bits per character; a leftover 2 or 3 characters carry 1 or 2 whole bytes, so this is
     # exactly the decoded length and every write below lands inside it. A plain vector, unlike
-    # the encoder's `StringVector`, which would cost an allocation here (#449). A JWT segment
-    # no longer goes on to `String(...)` at all -- the parser reads these bytes directly (#456)
-    # -- so there is no copy left for a `StringVector` to save.
+    # the encoder's `StringVector`, which would cost an allocation here (#449) and save no
+    # copy: the JWT parser reads these bytes directly, with no `String(...)` (#456).
     out = Vector{UInt8}(undef, (count * 3) >> 2)
     values = _BASE64URL_VALUES
     accumulator = UInt32(0)
@@ -196,8 +191,8 @@ function _empty_hmac_key(secret::AbstractString)
 end
 
 # HMAC-SHA256 through libcrypto, for the per-request MACs: every JWT signed or verified in `Auth`,
-# every CSRF token minted or checked (#449), and both HMACs of `_hkdf_sha256`. It replaced
-# `SHA.hmac_sha256`, which takes both arguments as `Vector{UInt8}` -- so each call copied the
+# every CSRF token minted or checked (#449), and both HMACs of `_hkdf_sha256`. Not
+# `SHA.hmac_sha256`, which takes both arguments as `Vector{UInt8}` -- so each call copies the
 # secret and the message first -- and then builds its padded keys and contexts by allocation:
 # 26 allocations / 1.5 KB per JWT. This reads the strings' bytes in place and allocates only
 # the 32-byte result and `_hmac_sha256!`'s 64-byte pad, and the output is byte-identical (the
@@ -229,8 +224,7 @@ _hmac_sha256(key::AbstractString, message::AbstractString) = _hmac_sha256(String
 # `OncePerProcess`, never a plain global, because the pointer belongs to the process that fetched
 # it. A precompile worker, or a juliac build, can run an HMAC (`src/precompile.jl` mints JWTs).
 # `OncePerProcess` resets the value when an image is serialized, so no stale pointer ships in the
-# cache. The handle holds no key material, and is never freed: it lives as long as the process,
-# like the static table it replaces.
+# cache. The handle holds no key material, and is never freed: it lives as long as the process.
 #
 # A fetch that fails falls back to `EVP_sha256()`, same algorithm, same output, and clears the error
 # it queued. It does not throw: a throwing initializer would leave the `OncePerProcess` failed for
@@ -312,11 +306,10 @@ function _hmac_sha256!(out::Vector{UInt8}, key::Ptr{UInt8}, keylen::Integer, mes
 end
 
 # PBKDF2-HMAC-SHA256 (RFC 8018) through libcrypto's `PKCS5_PBKDF2_HMAC`, for the password
-# hashers in `Auth` (#311). It replaced a pure-Julia loop that called `SHA.hmac_sha256` per
+# hashers in `Auth` (#311). Not a pure-Julia loop that calls `SHA.hmac_sha256` per
 # iteration: HMAC re-hashes a key longer than its 64-byte block on every call, so that loop
-# cost password length x iterations, and it ran several times slower than this at any length.
-# libcrypto keys the HMAC once per derivation, and the output is byte-identical, so every
-# stored hash still verifies.
+# costs password length x iterations, and it runs several times slower than this at any length.
+# libcrypto keys the HMAC once per derivation.
 #
 # `gc_safe = true` is load-bearing: at the default cost this call runs for ~0.1 s (#587), and a
 # ccall that is not GC-safe makes every other request thread wait for it at the next
@@ -362,7 +355,7 @@ bare, as a struct field, or nested inside a `Dict`, `Vector` or `Tuple` — whic
 covers `Res.json`, the automatic struct-to-JSON return path, and any structured
 logging that JSON-encodes a containing struct. A `SecretString` used as a `Dict`
 *key* throws instead (JSON routes keys through `StructUtils.lowerkey`, which has no
-method here); that is pre-existing and fails closed, so it never leaks.
+method here); that fails closed, so it never leaks.
 
 Serialization is one-way: there is no matching `lift`, so a struct holding a
 `SecretString` does not parse back from JSON. This is deliberate — reconstructing
@@ -430,12 +423,12 @@ Base.hash(s::SecretString, h::UInt) = hash(s.value, h)
 # the moment it arrives -- masked in every `show`, `repr` and captured closure -- and unwrapped
 # with `reveal` only at the cipher.
 #
-# It used to be `string(v)`, which is exactly wrong for the container the docs recommend:
-# `SecretString` is deliberately not an `AbstractString`, so `string` goes through its masking
-# `show` and every app passing one got the public key `SecretString("****")`. A
-# `Base.SecretBuffer` failed the same way. Anything that is not a string is now refused WITHOUT
-# being read, as `JWTKeyset` does (src/Auth/keyset.jl) -- `String(::Vector{UInt8})` would empty
-# the caller's buffer. Deliberately no `repr(value)` in any message.
+# Never `string(v)`, which is exactly wrong for the container the docs recommend: `SecretString` is
+# deliberately not an `AbstractString`, so `string` goes through its masking `show` and every app
+# passing one would get the public key `SecretString("****")`. A `Base.SecretBuffer` would fail the
+# same way. Anything that is not a string is refused WITHOUT being read, as `JWTKeyset` does
+# (src/Auth/keyset.jl) -- `String(::Vector{UInt8})` would empty the caller's buffer. Deliberately no
+# `repr(value)` in any message.
 _cookie_secret(::Nothing) = nothing
 function _cookie_secret(value)::SecretString
     wrapped = if value isa SecretString
@@ -452,7 +445,7 @@ function _cookie_secret(value)::SecretString
         "get(ENV, \"COOKIE_SECRET\", \"\") is the usual cause -- read it with a `nothing` " *
         "default and fail at startup instead"))
     # #309: HKDF assumes a high-entropy key, and one captured cookie is enough to test guesses
-    # against a short one offline. 32 bytes is the AES-256 key size and what the docs always said.
+    # against a short one offline. 32 bytes is the AES-256 key size.
     ncodeunits(reveal(wrapped)) >= MIN_COOKIE_SECRET_BYTES || throw(ArgumentError(
         "the cookie secret_key is $(ncodeunits(reveal(wrapped))) bytes; it must be at least " *
         "$MIN_COOKIE_SECRET_BYTES random bytes. Generate one once -- e.g. " *
@@ -463,11 +456,9 @@ end
 
 # ── Sealed tokens (#309) ────────────────────────────────────────────────────────
 #
-# What `set_cookie!` writes and `get_cookie` opens. The old format was AES-256-GCM under
-# `sha256(secret)` with nothing else: no associated data, so a ciphertext from ONE cookie opened
-# as ANY other (an attacker-influenced `language` cookie pasted into `session_user`); no
-# timestamp, so a captured cookie decrypted forever; and an unsalted fast hash of whatever key
-# the app passed, so one captured cookie let an attacker test guesses offline.
+# What `set_cookie!` writes and `get_cookie` opens. AES-256-GCM alone is not enough. Without
+# associated data a ciphertext from ONE cookie opens as ANY other (an attacker-influenced `language`
+# cookie pasted into `session_user`), and without a timestamp a captured cookie decrypts forever.
 #
 # Version 1, every piece of which is authenticated:
 #
@@ -496,9 +487,8 @@ expand it to `len` bytes bound to `info`. An empty `salt` is the RFC's all-zero 
 the key to its block size either way).
 
 Both HMACs go through libcrypto (`_hmac_sha256!`), reading `ikm` and `salt` in place, so the
-32-byte cookie key costs 11 small allocations: 9 (#545), plus each HMAC's 64-byte pad (#837). It
-used to run on `SHA.hmac_sha256`, which copies its arguments and allocates its padded keys and
-contexts: 59 allocations and ~3.6 µs, two thirds of every encrypted cookie read.
+32-byte cookie key costs 11 small allocations (#545, #837). On `SHA.hmac_sha256`, which copies its
+arguments and allocates its padded keys and contexts, it costs 59 and ~3.6 µs.
 """
 function _hkdf_sha256(ikm::AbstractVector{UInt8}, salt::AbstractVector{UInt8},
                       info::AbstractVector{UInt8}, len::Integer)
@@ -603,12 +593,10 @@ end
 #
 # The token cipher, owned here rather than taken from OpenSSL.jl's wrapper. Three reasons:
 # the wrapper's `EvpCipherContext` is freed by a finalizer, so the native context -- which holds
-# the AES key schedule derived from the cookie key -- lived until some later GC, one per token;
-# OpenSSL.jl's `__init__` was a `juliac --trim` row on every Julia version, for a package Nitro
-# used only for this; and the token path depended on the exact sizing behaviour of wrapper calls
-# that have changed under us before. What is here is the EVP sequence the wrapper ran, in order,
-# so a token sealed before opens after and the reverse (the golden vectors in
-# `test/cookies_tests.jl` hold both directions byte for byte).
+# the AES key schedule derived from the cookie key -- lives until some later GC, one per token;
+# OpenSSL.jl's `__init__` is a `juliac --trim` error on every Julia version; and the exact sizing
+# behaviour of the wrapper's calls has changed between versions. The golden vectors in
+# `test/cookies_tests.jl` hold the token format byte for byte, in both directions.
 #
 # Every failing libcrypto return in the cipher below clears the thread's error queue before
 # throwing, as `_hmac_sha256!` does: the queue is per OS thread, and an entry left behind would
@@ -647,7 +635,7 @@ function _with_cipher_ctx(f::F, alloc::A = LibcryptoCipherCtx()) where {F, A}
     end
 end
 
-# `EVP_aes_256_gcm()` returns libcrypto's static table directly; `EVP_get_cipherbyname` looked the
+# `EVP_aes_256_gcm()` returns libcrypto's static table directly; `EVP_get_cipherbyname` looks the
 # same table up by name, through a read-locked name map, on every token (#545). The default iv
 # length of GCM is 12 bytes, the token's, so no `EVP_CTRL_GCM_SET_IVLEN` is needed.
 function _gcm_init!(ctx::Ptr{Cvoid}, key::Ptr{UInt8}, iv::Ptr{UInt8}, encrypt::Bool, failure::String)
@@ -682,8 +670,8 @@ function _gcm_tag!(ctx::Ptr{Cvoid}, op::Cint, tag::Ptr{UInt8}, failure::String)
     return nothing
 end
 
-# `EVP_CipherFinal_ex`; for GCM it writes nothing, and on decryption it is the tag check. The
-# 16-byte scratch is what the wrapper passed; GCM leaves it untouched.
+# `EVP_CipherFinal_ex`; for GCM it writes nothing, and on decryption it is the tag check. GCM
+# leaves the 16-byte scratch untouched.
 function _gcm_final!(ctx::Ptr{Cvoid}, failure::String)
     scratch = Ref{NTuple{16, UInt8}}()
     written = Ref{Cint}(0)
@@ -793,7 +781,7 @@ configuration, not a bad token.
 function decrypt_payload(secret, token::AbstractString; purpose::AbstractString,
                          now::DateTime = Dates.now(Dates.UTC))
     key = _cookie_key(_cookie_secret(secret))
-    # Both rescues below turn a failure into a `CookieError`, which `get_cookie` now reads as an
+    # Both rescues below turn a failure into a `CookieError`, which `get_cookie` reads as an
     # absent cookie (#309) -- so a corrupted process must not pass through them: an interrupt or
     # an OOM is not a missing cookie (#254, `is_unrecoverable`).
     # Canonical spellings only (#350): a sealed token has exactly one string.

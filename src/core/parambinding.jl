@@ -5,22 +5,22 @@
 # ── Per-parameter binding strategies (#37) ────────────────────────────────────
 #
 # One concrete callable struct per parameter kind, built once at registration.
-# These were closures over `param`, a loop variable drawn from `info.sig::Vector{Param}`.
+# Not closures over `param`, a loop variable drawn from `info.sig::Vector{Param}`:
 # `Param` is a `UnionAll`, so that element type is abstract, so each closure's captured
-# field was abstract too — calling one cost a dynamic dispatch, and entering its
-# `where T` body cost a second. Carrying the parameter's type as the *struct's* type
+# field is abstract too — calling one costs a dynamic dispatch, and entering its
+# `where T` body costs a second. Carrying the parameter's type as the *struct's* type
 # parameter makes `param`, `param.type` and `param.default` concrete fields, so both
 # dispatches resolve statically and the whole strategy list can live in a concrete
 # `Tuple` (see `create_param_parser`). This is the shape `axum` reaches with
-# `FromRequestParts` + per-arity tuple impls; the abstract-vector-of-resolvers it
-# replaces is Spring's `HandlerMethodArgumentResolver`, which only survives on JIT
+# `FromRequestParts` + per-arity tuple impls; the alternative, an abstract vector of
+# resolvers, is Spring's `HandlerMethodArgumentResolver`, which only survives on JIT
 # devirtualization the Julia runtime does not do. nitro-core §7.
 #
 # The three scalar strategies below hand `parseparam_checked` that parameter `T`, never the
 # `param.type` field (#460). The field is declared `::Type{T}`, and a call that takes its value
 # as the type argument is static only while the compiler folds the read to a constant: Julia
-# 1.13 does, 1.14 does not (there `Type{T}` is not a dispatch type), so the call went dynamic
-# and the parser inferred `Any`. The static parameter is the same type known at compile time.
+# 1.13 does, 1.14 does not (there `Type{T}` is not a dispatch type), so the call goes dynamic
+# and the parser infers `Any`. The static parameter is the same type known at compile time.
 #
 # `App` is a concrete struct, so carrying it by value costs no indirection.
 
@@ -41,7 +41,7 @@ struct RouteOptions
 end
 RouteOptions() = RouteOptions(Dict{Symbol, String}(), nothing, nothing, nothing, false)
 
-# Carries no `App` (#31): the app context now travels on the request, so this
+# Carries no `App` (#31): the app context travels on the request, so this
 # strategy is stateless and reads the same carrier every other consumer does. Returns the
 # `Context{T}` WRAPPER, not the payload — the bound parameter is declared `ctx::Context{T}`
 # and the handler unwraps it itself.
@@ -71,9 +71,8 @@ end
     extract(s.param, lr, s.ctx.service.cookies[].cookie_key, request_app_context(lr.request), s.name)
 
 # The `Claims{T}` denial factories, resolved once at registration (`claims_strategy`, #988). Their
-# types are parameters, so the call to a factory on a denial stays static, as it was when a
-# parameter with no default folded them to constants; a `Function` field would make it dynamic,
-# which `juliac --trim` refuses (the #747 shape).
+# types are parameters, so the call to a factory on a denial stays static; a `Function` field would
+# make it dynamic, which `juliac --trim` refuses (the #747 shape).
 struct ClaimsStrategy{T, U, D}
     param::Param{T}
     unauthorized::U
@@ -130,8 +129,8 @@ struct RequiredQueryParamStrategy{T}
 end
 function (s::RequiredQueryParamStrategy{T})(lr::LazyRequest) where {T}
     raw_queryparams = Types.queryvars(lr)
-    # A required query parameter that was not sent is a client error. This used to be a
-    # bare `raw_queryparams[name]`, whose `KeyError` surfaced as a 500.
+    # A required query parameter that was not sent is a client error. A bare
+    # `raw_queryparams[name]` would throw a `KeyError`, which surfaces as a 500.
     haskey(raw_queryparams, s.name) ||
         throw(ValidationError("Missing required query parameter '$(s.name)'"))
     return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)

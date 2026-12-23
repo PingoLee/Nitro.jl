@@ -327,9 +327,9 @@ Refuse a value `url` must not substitute into `pattern` (#328), with the rule Dj
 applies: a value the route itself would not accept.
 
 - `""`, `"."` and `".."` are never a path segment. `/`, `?` and `#` are percent-escaped, but these
-  pass through escaping unchanged: an empty value at the front turned `/{org}/{page}` into
+  pass through escaping unchanged: an empty value at the front would turn `/{org}/{page}` into
   `//evil.example`, a scheme-relative URL and so an open redirect once handed to `Res.redirect`,
-  and `..` produced a dot-segment that a client or proxy resolves away.
+  and `..` would produce a dot-segment that a client or proxy resolves away.
 - Under a converter (`<int:id>`), the value must parse through `parseparam` as the converter's
   type — the parser the router binds that segment with. It is the *converter* that is checked,
   not the handler's annotation: a handler that narrows `<int:id>` to `id::UInt8`, or types a
@@ -360,8 +360,7 @@ function check_route_value(pattern::String, param_name::Union{Symbol, AbstractSt
 end
 
 # `pattern` split around its `{param}` placeholders, once, when the name registers (#557):
-# `literals[i]` precedes `params[i]` and `literals[end]` follows the last one. It matches with
-# `ROUTE_PARAM_REGEX`, so it finds exactly the placeholders the old per-call `replace` did.
+# `literals[i]` precedes `params[i]` and `literals[end]` follows the last one.
 function split_route_pattern(pattern::String)
     literals = String[]
     params = Symbol[]
@@ -385,14 +384,14 @@ function build_named_route(route::NamedRoute, kwargs)
         end
 
         # `string` hands any AbstractString back as is (an InlineString, a LazyString), and the
-        # check takes a `String`, as the old `Dict{String,String}` of the keywords made it.
+        # check takes a `String`.
         raw = convert(String, string(kwargs[param_name]))::String
         check_route_value(pattern, param_name, raw, route.type_hints)
         write(io, URIs.escapeuri(raw))
     end
     write(io, route.literals[end])
 
-    # Checked once every placeholder is filled, as before: a missing value outranks an extra one.
+    # Checked once every placeholder is filled: a missing value outranks an extra one.
     for key in keys(kwargs)
         key in route.params || throw_unknown_route_params(pattern, route.params, kwargs)
     end
@@ -447,10 +446,7 @@ function register_route(ctx::App, prefix::String, route_def::RouteDefinition)
     # `!isempty` matters as much as `!isnothing`: publishing a `(nothing, Function[])` entry for
     # `middleware=[]` contributes zero layers but makes `custommiddleware` permanently non-empty,
     # which disables `compose`'s per-request emptiness fast path for the WHOLE application —
-    # every request would then pay a `gethandler` and a chain-cache lookup for nothing — plus,
-    # on the first request for each route, the chain fold. (Before #80 it also paid a SECOND
-    # `gethandler`; the fast path is still worth defending without it.)
-    # `middleware=[]` means "this
+    # every request would then pay a chain-cache lookup for nothing. `middleware=[]` means "this
     # route adds none of its own", which is indistinguishable from omitting the kwarg.
     if _has_layers(route_def.middleware)
         processed_mw = process_middleware(ctx, route_def.middleware)

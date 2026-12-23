@@ -1,25 +1,24 @@
-# ── Nitro's HTTP/1.1 connection: the response write (#1021 step 2) ─────────────────────────────
+# ── Nitro's HTTP/1.1 connection: the response write ─────────────────────────────────────────────
 # Included into `module Core` by src/core.jl, after h1conn.jl. Reached from `_listen_h1`
-# (h1server.jl), which `serve` runs since #1021 step 9.
+# (h1server.jl), the server `serve` runs.
 #
 # The non-consuming write (nitro-core §4) over `H1Conn`, through `Types.with_body`'s closed
 # dispatch on the body: the bytes of a `String`, a `Vector{UInt8}`, an `EmptyBody` or a `RangeBody`
 # (`.data`, a view) are read as they are, never through a body reader, and nothing is written to the
 # response the pipeline returned, so a shared `const` response can be sent concurrently and again.
 #
-# The head is HTTP.jl 2.16's, for the same response and request, as `serve` wrote it through HTTP.jl's
-# server stream until #1021 step 9 (`_server_stream_write_mode`, `_write_server_stream_head!`,
-# `_suppressed_body_content_length!`, `_response_reason_phrase`, `_normalize_outgoing_headers!`,
-# src/http_server_streams.jl and src/http1.jl, MIT, notice in LICENSE.md), plus what Nitro's own
-# `_send_response!` did to a `HEAD`'s head. The differential test (test/h1server_tests.jl) holds the
-# bytes to HTTP.jl's server, kept as a test-only oracle. HTTP.jl writes no `Date` and no `Server` header,
-# so neither does this.
+# The head is HTTP.jl 2.16's, for the same response and request, ported (`_server_stream_write_mode`,
+# `_write_server_stream_head!`, `_suppressed_body_content_length!`, `_response_reason_phrase`,
+# `_normalize_outgoing_headers!`, src/http_server_streams.jl and src/http1.jl, MIT, notice in
+# LICENSE.md), except a `HEAD`'s `Content-Length` (`_h1_build_head!`). The differential test
+# (test/h1server_tests.jl) holds the bytes to HTTP.jl's server, a test-only oracle. No `Date` and no
+# `Server` header is written.
 
 using .Util: _h1_content_length, _h1_canonical_key, _H1_FORBIDDEN_TRAILERS
 
 # What the write needs to know about the request it answers, read from the parsed head, not from
 # the request the pipeline saw: a middleware that rewrites `req.method` must not change whether the
-# body is sent, as HTTP.jl keys its own suppression on the head (`stream.message.method`).
+# body is sent.
 struct _H1Request
     is_head::Bool
     http10::Bool
@@ -154,7 +153,7 @@ function _h1_valid_trailer_name(name::String)::Bool
 end
 
 # `_validate_declared_trailer_headers!`: every name a `Trailer` header lists is a valid trailer name.
-# Checked in every mode, as HTTP.jl checks it with the other outgoing headers.
+# Checked in every mode, not only for a chunked body.
 function _h1_declared_trailers_ok(headers::Headers)::Bool
     for (k, v) in headers
         Messages._eqfold(k, "Trailer") || continue
@@ -174,7 +173,7 @@ function _h1_has_header(headers::Headers, name::String)::Bool
 end
 
 # `_parse_content_length` on a response's own `Content-Length`: `-1` when absent, `-2` when it is
-# not a length or two of them disagree, which HTTP.jl refuses (a 500).
+# not a length or two of them disagree, which is refused (a 500).
 function _h1_response_content_length(headers::Headers)::Int64
     n = Int64(-1)
     for (k, v) in headers
@@ -195,8 +194,7 @@ function _h1_trim(s::String)::String
     return (lo == 1 && hi == length(u)) ? s : String(u[lo:hi])
 end
 
-# The response's framing, `_server_stream_write_mode`'s four modes.
-# The most one write hands Reseau for a body (#1021 step 2). On Windows Reseau gives a rooted buffer
+# The most one write hands Reseau for a body. On Windows Reseau gives a rooted buffer
 # to one overlapped `WSASend`, and Winsock accepts a stream send of any size whole while the socket
 # holds fewer than `SO_SNDBUF` unsent bytes: a 64 MiB body to a client that stopped reading returned
 # in about 30 ms on windows-latest, so the write never waited and `write_timeout` had nothing to
@@ -208,6 +206,7 @@ end
 # `serve` documents: it bounds the whole of an in-memory body.
 const _H1_WRITE_PIECE_BYTES = 1024 * 1024
 
+# The response's framing, `_server_stream_write_mode`'s four modes.
 const _H1_NONE = 0x00       # no body: a HEAD, or a 1xx/204/304 status
 const _H1_FIXED = 0x01      # `Content-Length`
 const _H1_CHUNKED = 0x02
@@ -218,14 +217,13 @@ const _H1_IDENTITY = 0x03   # HTTP/1.0 with no length: the body ends at the clos
 """
     _h1_send!(produced, conn, rq, opts) -> Bool
 
-Write `produced` (the pipeline's response, or `nothing` when it returned no response, answered `200`
-as the HTTP.jl-era `stream_handler` answered it) to the connection, on the request's task. Returns
-whether the connection stays open.
+Write `produced` (the pipeline's response, or `nothing` when it returned no response, answered with
+an empty `200`) to the connection, on the request's task. Returns whether the connection stays open.
 
 An in-memory body (`String`, `Vector{UInt8}`, `EmptyBody`, `RangeBody`) is written from its bytes,
-under one write deadline. The streamed ones (#1021 step 4: a streamed file, `Res.stream`'s and
-`Res.sse`'s bodies) go to `_h1_send_streamed!`. The body is reached through `Types.with_body`, the
-closed dispatch over `ResponseBody`, so each write is a static call (#1049 step 5b).
+under one write deadline. The streamed ones (a streamed file, `Res.stream`'s and `Res.sse`'s bodies)
+go to `_h1_send_streamed!`. The body is reached through `Types.with_body`, the closed dispatch over
+`ResponseBody`, so each write is a static call.
 """
 function _h1_send!(produced::Union{Nothing, Response}, conn::H1Conn, rq::_H1Request, opts::H1Options)::Bool
     try
@@ -276,10 +274,10 @@ const _H1_REFUSED_FRAMING = _H1Framing(_H1_REFUSED, true, Int64(-1), UInt8[])
 
 Build `resp`'s head into `conn.out`, HTTP.jl's framing for that response and request, ending with
 the empty line, and return the framing. `nbytes` is the length of an in-memory body, or `-1` for a
-streamed one, whose length is checked as it is written (`_h1_stream_fixed!`). A response HTTP.jl
-would refuse to send (a status outside 100–999, a control byte in the reason or a header, an
-invalid header name, an in-memory body whose length is not its `Content-Length`) is answered `500`
-and closes the connection, as it does: `_H1_REFUSED_FRAMING`.
+streamed one, whose length is checked as it is written (`_h1_stream_fixed!`). A response that cannot
+be sent (a status outside 100–999, a control byte in the reason or a header, an
+invalid header or trailer name, an in-memory body whose length is not its `Content-Length`) is
+answered `500` and closes the connection: `_H1_REFUSED_FRAMING`.
 """
 function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::Int)::_H1Framing
     status = resp.status
@@ -294,8 +292,8 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
         return _H1_REFUSED_FRAMING
     end
     status_allows = _h1_body_allowed(status)
-    # A `HEAD` gets the `Content-Length` its `GET` would (`_with_head_content_length`), and HTTP.jl
-    # is kept from setting one from `content_length`, which `_send_response!` sets to `-1`.
+    # A `HEAD` gets the `Content-Length` its `GET` would, when that is known and not zero. For an
+    # empty body it gets none (HTTP.jl writes `0`; test/h1server_tests.jl pins the difference).
     content_length = rq.is_head ? Int64(-1) : resp.content_length
     head_length = Int64(-1)
     if rq.is_head && resp.content_length > 0 && status >= 200 && status != 204 && status != 304 &&
@@ -323,12 +321,11 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
             return _H1_REFUSED_FRAMING
         end
     end
-    # A FIXED body must be exactly its length: HTTP.jl fails `closewrite` otherwise, and its error
-    # path answers 500, since the head was held with the body and not sent.
     if !_h1_declared_trailers_ok(headers)
         _h1_write_error!(conn, 500)
         return _H1_REFUSED_FRAMING
     end
+    # A FIXED body must be exactly its length. Nothing is on the wire yet, so a mismatch is a clean 500.
     if mode == _H1_FIXED && nbytes >= 0 && nbytes != content_length
         @error "Nitro: response body length does not match its Content-Length" status content_length body_bytes = nbytes
         _h1_write_error!(conn, 500)
@@ -395,8 +392,8 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
         end
         _h1_append!(out, "\r\n")
     end
-    # A HEAD's `Content-Length` is in the response's headers on `serve`'s path
-    # (`_with_head_content_length`) before HTTP.jl appends its `Connection: close`.
+    # A HEAD's `Content-Length` counts as one of the response's headers, so it goes before the
+    # `Connection: close` added here.
     if head_length >= 0
         _h1_append!(out, "Content-Length: ")
         _h1_append_int!(out, Int(head_length))
@@ -521,15 +518,14 @@ function _h1_write_pieces!(tcp::Reseau.TCP.Conn, root, ptr::Ptr{UInt8}, n::Int):
     return nothing
 end
 
-# ── Streamed bodies (#1021 step 4) ──────────────────────────────────────────────────────────────
+# ── Streamed bodies ─────────────────────────────────────────────────────────────────────────────
 #
-# `serve`'s `_write_response_body!` and `_write_fixed_body!` (src/core/transport.jl), over the
-# loop's connection, with HTTP.jl 2.16's framing for them (`_server_startwrite!`,
-# `_write_buffered_fixed_head!`, src/http_server_streams.jl, MIT, notice in LICENSE.md):
+# With HTTP.jl 2.16's framing for them, ported (`_server_startwrite!`, `_write_buffered_fixed_head!`,
+# src/http_server_streams.jl, MIT, notice in LICENSE.md):
 #
 # - the first chunk is read before anything is written, so a body that fails at once is answered
-#   with a clean `500`, and the head's timing is where serve's first `write` puts it: an SSE head
-#   reaches the wire with the first event (its first read blocks until one arrives);
+#   with a clean `500`, and an SSE head reaches the wire with the first event (its first read blocks
+#   until one arrives);
 # - a body with a declared length is FIXED, held to it, with HTTP.jl's 4 KiB hold: the head goes
 #   with the first 4 KiB of body, or alone once the body passes 4 KiB, then each chunk;
 # - any other is CHUNKED (one frame per read: an SSE stream's frame holds whatever events were
@@ -538,20 +534,19 @@ end
 #   SSE stream would be drained for ever. `_h1_send!`'s `finally` releases it, which ends a producer.
 #
 # `write_timeout` is armed before EVERY socket write here, so it bounds each 64 KiB chunk of a file
-# and each drained SSE read, as `serve` documents (HTTP.jl's `_write_server_stream_bytes!` re-arms it
-# per write). An in-memory body keeps its one deadline per response (`_h1_send_bytes!`, #1024).
-# A chunk is at most `_STREAM_CHUNK_BYTES` (64 KiB), below the 1 MiB write piece, so each is one
-# write that waits once the socket buffer is full, on Windows too.
+# and each drained SSE read, as `serve` documents. An in-memory body keeps its one deadline per
+# response (`_h1_send_bytes!`, #1024). A chunk is at most `_STREAM_CHUNK_BYTES` (64 KiB), below the
+# 1 MiB write piece, so each is one write that waits once the socket buffer is full, on Windows too.
 
 """
     _h1_send_streamed!(conn, resp, body, rq, opts) -> Bool
 
-Write `resp`, whose body is streamed, as HTTP.jl-era `_send_response!` wrote it (see above). Returns
-whether the connection stays open. A failure before the head is on the wire is answered `500`, and a
-failure after it closes the connection with no second status, which is how the client learns the
-body is truncated. Each failure is logged once, as `serve` logged it on HTTP.jl: a FIXED body's by
-`_streamed_body_failed`, any other body's as `_report_escaped!`'s record with `head_sent`, and a peer
-that left or a passed write deadline not at all.
+Write `resp`, whose body is streamed (see above). Returns whether the connection stays open. A body
+that fails before the head is on the wire is answered `500`, and a failure after it closes the
+connection with no second status, which is how the client learns the body is truncated. Each failure
+is logged once: a FIXED body's, past its first read, by `_streamed_body_failed`; any other by
+`_h1_report_escaped` with `head_sent`, except a peer that left or a passed write deadline, which is
+not logged.
 """
 function _h1_send_streamed!(conn::H1Conn, resp::Response, body::B, rq::_H1Request,
                             opts::H1Options)::Bool where {B<:AbstractBody}
@@ -587,7 +582,7 @@ function _h1_send_streamed!(conn::H1Conn, resp::Response, body::B, rq::_H1Reques
             return false
         end
         # CHUNKED: one frame per read. The head goes with the first frame when it is small, as the
-        # in-memory chunked body does; the bytes on the wire are serve's either way.
+        # in-memory chunked body does.
         if n > _H1_COALESCE_BYTES
             writing = true
             _h1_write_deadline!(conn, t)
@@ -621,13 +616,13 @@ function _h1_send_streamed!(conn::H1Conn, resp::Response, body::B, rq::_H1Reques
         err isa InterruptException && rethrow()
         if writing
             # The socket failed: a peer that left sends nothing more, and neither it nor a passed
-            # write deadline is logged, as under HTTP.jl's server (before #1021 step 9).
+            # write deadline is logged.
             gone = _h1_peer_gone(err)
             gone && (conn.quiet_close = true)
             (gone || _h1_timed_out(err)) || _h1_report_escaped(err, head_sent)
         else
-            # The body failed. Nothing on the wire yet: the clean `500` serve answers. Logged once,
-            # as the HTTP.jl-era `_report_escaped!` logged it, with whether the head was sent.
+            # The body failed. With nothing on the wire yet, a clean `500`. Logged once, with whether
+            # the head was sent.
             head_sent || _h1_write_error!(conn, 500)
             _h1_report_escaped(err, head_sent)
         end
@@ -638,14 +633,14 @@ end
 """
     _h1_stream_fixed!(conn, body, buffer, n, framing, rq, t) -> Bool
 
-A streamed body with a declared length, `serve`'s `_write_fixed_body!` over the loop's connection:
+A streamed body with a declared length:
 `buffer[1:n]` is the first chunk, already read, and the head is in `conn.out`. Each chunk is checked
 against the length BEFORE it is written, a short body is refused at its end, and a mismatch already
 certain from the first read is refused before anything is written. HTTP.jl's 4 KiB hold: while the
 body written so far is 4 KiB or less it is held after the head, so a small body goes out with its
 head in one write, and a failure inside the first 4 KiB is still answered `500`; past 4 KiB the head
 and what was held go out, then each chunk as it is read. Every failure is logged by
-`_streamed_body_failed` (as serve logs it) and closes the connection.
+`_streamed_body_failed` and closes the connection.
 """
 function _h1_stream_fixed!(conn::H1Conn, body::B, buffer::Vector{UInt8}, n::Int, framing::_H1Framing,
                            rq::_H1Request, t::H1Timeouts)::Bool where {B<:AbstractBody}
@@ -691,7 +686,7 @@ function _h1_stream_fixed!(conn::H1Conn, body::B, buffer::Vector{UInt8}, n::Int,
         if writing
             _h1_peer_gone(err) && (conn.quiet_close = true)
         elseif held
-            # The head was held, not sent: the clean `500` HTTP.jl's loop answers.
+            # The head was held, not sent: a clean `500`.
             _h1_write_error!(conn, 500)
         end
         return false

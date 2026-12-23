@@ -9,21 +9,19 @@
 # request. Runs before any other middleware, so the scope is there from the very first hook.
 #
 # The scope is built ONCE, here, outside the per-request closure, so the store is one pointer
-# write and allocates nothing. It used to be bound with `@with Constants.REQUEST_SCOPE => scope`
-# for the request's dynamic extent, which built a fresh dynamic scope per request (5 allocations),
-# and was the minimal trimmed app's two rows here: the `ScopedValue` insert hashes a key of the
-# abstract type `AbstractScopedValue`. Unlike the binding, the field is not restored when the
+# write and allocates nothing. Do not bind it as a `ScopedValue` instead: `@with` builds a fresh
+# dynamic scope per request (5 allocations), and its insert hashes a key of the abstract type
+# `AbstractScopedValue`, which `juliac --trim` cannot verify. The field is not restored when the
 # pipeline returns: a request is run by one pipeline, and `internalrequest`, the one entry that can
 # run a second pipeline on a request already in one, puts the outer scope back itself.
 #
 # The app context is the scope's CELL (`context_cell`), not a copy: the app's own
 # `App.app_context`, which `serve` writes once at startup, so a pipeline built before `serve` still
-# sees it (#993), or a cell `internalrequest(context = …)` made for its one call. It used to be
-# read here and stamped on every request, which cost the request's state a field (#1073).
+# sees it (#993), or a cell `internalrequest(context = …)` made for its one call.
 #
 # The closure captures the scope, which holds the `App` by reference, never the `App` by value
-# (#993): the `App` captured by value made the served path pay for the `App`'s size, and #989's two
-# denial-factory fields alone cost every request about 30 ns, with the same compiled code.
+# (#993): captured by value, the served path pays for the `App`'s size, about 30 ns per request for
+# two more fields, with the same compiled code.
 #
 # `_request_scope` is the one place an app's scope is built: here, once per pipeline, and in
 # `test_request`, which gives a request built for a handler's unit test the scope this pipeline
@@ -51,32 +49,29 @@ already did when there is one (#80).
 
 `compose` (src/routerhof.jl) must resolve the route (`_gethandler`) before it can key the
 middleware cache, so by the time a request reaches the bottom of the chain the route has already
-been resolved once. This used to call `(r::Router)(req)` regardless, which resolved it a second
-time — two `split`s of the target, two trie walks, two `Params()` dicts per request, for every
-app with per-route middleware. `compose` now leaves a [`Types.RouteResolution`](@ref) on the
-request and this reads it.
+been resolved once. `compose` leaves a [`Types.RouteResolution`](@ref) on the request and this reads
+it, rather than split the target and walk the tree a second time.
 
-**The three lines in the fast branch are `(r::Router)(req)`'s matched branch, deliberately
-verbatim** (HTTP.jl `http_handlers.jl`): set `:route`, set `:params` only when non-empty, call
-the handler. Keeping the *position* matters as much as the values — these land immediately
-before the handler, after every middleware layer has run, which is what
+**The fast branch does what `_route_call` does**: set `route`, set `params` only when
+non-empty, call the handler. Keeping the *position* matters as much as the values — these land
+immediately before the handler, after every middleware layer has run, which is what
 `request_input`/`pathparams` (src/core/request.jl, src/types.jl) build their
 "params appeared late" cache-invalidation rule on. A stash written by `compose` does not move
 that transition, because nothing reads it until here.
 
-The guard is `(router, method, target)` — every input `gethandler` reads — and
+The guard is `(router, method, target)` — every input the lookup reads — and
 `RouteResolution` documents why each one is there, including the cross-`App` misroute the
 `router` check exists to prevent. Three outcomes:
 
 - **All three match** — the fast branch.
-- **The router differs, or there is no stash** — [`_route_unresolved`](@ref), which is
-  `(r::Router)(req)` plus the `Allow` header (#281). Correct because no route middleware of
+- **The router differs, or there is no stash** — [`_route_unresolved`](@ref), which looks the route
+  up. Correct because no route middleware of
   *this* router was chosen for the request: the table was empty, the lookup missed, or the stash
   belongs to another `App`.
 - **Same router, but `method` or `target` changed** — group-, router- or route-level middleware
   rerouted the request after `compose` chose its chain. [`_route_rerouted`](@ref) decides
-  whether the new leaf may run under the chain that already ran (#291). This used to take the
-  fallback above, which ran the new leaf's handler without its guards.
+  whether the new leaf may run under the chain that already ran (#291). Never the fallback above
+  here: it would run the new leaf's handler without its guards.
 
 `r` doubles as the identity the stash is checked against, so this function needs nothing else
 to know which application it belongs to. `misses` is that application's `not_found` and
@@ -129,9 +124,8 @@ in a different position from the one it was written for.
 **What this does not cover: global middleware saw the request *before* the rewrite.** A
 method-sensitive global layer — `CSRFMiddleware` skips its check for safe methods — made its
 decision on the original method, and a route-level layer that then turns a `GET` into a
-`DELETE` has escaped it, onto either kind of leaf above. That is not a regression (the same
-held before #291); it is why a rewriting layer belongs in the global list, *before* anything
-that reads the method.
+`DELETE` has escaped it, onto either kind of leaf above. That is why a rewriting layer belongs in
+the global list, *before* anything that reads the method.
 
 The new leaf's entry is read from a fresh snapshot, not `res.table`; see `RouteResolution` for
 why. The log names both routes by their **patterns** and their **declared** methods — not
@@ -158,22 +152,21 @@ end
 """
     _route_unresolved(r, misses, req) -> response
 
-HTTP.jl's `(r::Router)(req)` (`http_handlers.jl`), the terminal Nitro's route tree replaced (#966),
-except that the lookup is [`RouterHOF._gethandler`](@ref), with its exact-route fast path (#445), that
-a miss is answered with the app's `misses` rather than the router's own `_404`/`_405` (#625), and
-for how it answers a method mismatch (#281):
+The terminal for a request with no usable stash: look the route up ([`RouterHOF._gethandler`](@ref),
+with its exact-route fast path, #445) and call its handler, or answer a miss with the app's
+`misses` (#625). A method mismatch is answered with two rules (#281):
 
-- **A `405` carries `Allow`**, which RFC 9110 §15.5.6 requires. HTTP.jl's `default405` sends a
-  bare `Response(405)`. See [`_method_not_allowed`](@ref).
+- **A `405` carries `Allow`**, which RFC 9110 §15.5.6 requires. See [`_method_not_allowed`](@ref).
 - **A method mismatch that the lookup reports as a miss is a `405`, not a `404`.** `_match_route`,
-  as HTTP.jl's `match` did, overwrites its `anymissing` flag on every branch it tries, so a later branch that finds nothing
-  hides an earlier one that found the path under another method. With `/users/me` (GET) and
-  `/users/{name}/posts` registered, `POST /users/me` came back `404`. A `nothing` from the lookup
+  whose matching rules are HTTP.jl's, overwrites its `anymissing` flag on every branch it tries, so a
+  later branch that finds nothing hides an earlier one that found the path under another method. With
+  `/users/me` (GET) and `/users/{name}/posts` registered, the lookup reports `POST /users/me` as a
+  plain miss. A `nothing` from the lookup
   is therefore re-checked against the route tree, and it is a `405` when the path has any method
   there. That costs one walk of the target's branches on each `404`, the same order of work as
   the lookup that produced it.
 
-The matched branch keeps HTTP.jl's order (`:route`, `:params` only when non-empty, then the
+The matched branch keeps its order (`route`, `params` only when non-empty, then the
 handler) for the reason `_dispatch_resolved`'s fast branch gives.
 """
 function _route_unresolved(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
@@ -183,12 +176,11 @@ function _route_unresolved(r::Types.NitroRouter, misses::Types.MissResponses, re
     return _route_call(req, handler, route, params, fmt)
 end
 
-# A miss is answered with the app's value itself, shared by every request it answers: the loop's
-# write never mutates what it sends (nitro-core §4; HTTP.jl's server needed a copy, #628). Until
-# #628 each miss copied it here (#625). The body is shared either way, which is why `App` holds
-# only the resendable ones (`Types.MissResponse`).
+# A miss is answered with the app's value itself, shared by every request it answers and not copied:
+# the loop's write never mutates what it sends (nitro-core §4). The body is shared too, which is why
+# `App` holds only the resendable ones (`Types.MissResponse`).
 #
-# `gethandler` found no leaf: `nothing` is a miss, `missing` a method mismatch. See
+# `_gethandler` found no leaf: `nothing` is a miss, `missing` a method mismatch. See
 # `_route_unresolved` for why a `nothing` can still be a 405.
 function _route_miss(r::Types.NitroRouter, misses::Types.MissResponses, req::Request,
                      handler::Union{Nothing,Missing})
@@ -210,7 +202,7 @@ end
 _leaf(e::Types.RouteEndpoint, req::Request, ::Val{true}) = Types.call_formatted(e, req)
 _leaf(e::Types.RouteEndpoint, req::Request, ::Val{false}) = e(req)
 
-# `(r::Router)(req)`'s matched branch: `route`, `params` only when non-empty, then the handler.
+# The matched branch: `route`, `params` only when non-empty, then the handler.
 # `@nospecialize`: the router hands the leaf back as `Any`, and a call that specializes on an `Any`
 # argument is a dynamic call (#718).
 function _route_call(req::Request, @nospecialize(handler), route::String, params,
@@ -345,7 +337,7 @@ follow a request through it (docs/design/juliac-trim.md §3.2):
 - the layers are nested by direct calls, not folded over a `Vector`, whose element type is `Any`;
 - every framework layer is always installed, and a flag that turns one off makes it a
   pass-through, one predictable branch per request, rather than leaving it out. Leaving it out
-  made the type depend on five runtime `Bool`s;
+  would make the type depend on five runtime `Bool`s;
 - user `middleware` is folded through a `Tuple`. A `Vector` is still accepted and converted once,
   here, which is dynamic. The `Tuple` form is the typed one.
 """
@@ -355,9 +347,7 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
     # PER CALL from `internalrequest`, so it must have no registration side effect. `serve`
     # registers explicitly, just before it calls this. (#68)
     #
-    # In list order, NOT reversed: `compose` owns the order now and runs every level
-    # top-down (#312). This `reverse` was the only thing that made the global list run
-    # top-down, and route/router lists had no such step, so they ran bottom-up.
+    # In list order, NOT reversed: `compose` owns the order and runs every level top-down (#312).
     #
     # A `Vector` becomes a `Tuple` here, once per pipeline. That conversion cannot be inferred,
     # so a `Vector` of middleware leaves the pipeline's type to runtime; only the `Tuple` form
@@ -375,45 +365,30 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
     # serializer's catch: `serialize=false` still means Nitro runs no error or format layer at
     # all, and with `catch_errors=false` it would only rethrow, so both leave it a pass-through.
     error_boundary = ErrorBoundary(catch_errors; show_errors, enabled = serialize && catch_errors)
-    # Accept `true` to enable; `nothing`/`false` (or the old logfmt value) disable it.
+    # Only `true` enables it; `nothing`, `false` or any other value does not.
     access_log_middleware = AccessLogMiddleware(; log_query=access_log_query, skip=access_log_skip,
                                                 enabled = access_log === true)
     # An empty `SecurityHeaders` adds nothing, and has the type a configured one has.
     security_layer = something(security_headers, NO_SECURITY_HEADERS)
 
-    # `compose` is installed UNCONDITIONALLY (#71). The old gate here — install it only if
-    # `custommiddleware` was already non-empty — was evaluated once, and `serve` calls this
-    # once, so an app whose first per-route middleware was registered AFTER the server started
-    # (Revise re-running `urlpatterns`, a runtime `include_routes`) never got `compose` at all
-    # and that middleware silently never ran. The emptiness test now lives inside `compose`,
-    # per request, where it also short-circuits straight to the handler — global middleware has
-    # already run around it (#291) — BEFORE `gethandler`, so an app with no per-route middleware does strictly less routing
-    # work here than the old compose branch did (one `gethandler`, not two). Since #80 the
-    # matched path resolves once as well, so that contrast is with the PRE-#80 compose branch,
-    # not with the other path through this pipeline today. Against the old
-    # non-compose branch it costs one closure call, one acquire-load and an `isempty` per
-    # request, and no extra allocation. (Deliberately no wall-clock figure: this comment already
-    # carried one that went stale the moment `router_entry` was added below.)
+    # `compose` is installed UNCONDITIONALLY (#71). Do not gate it on `custommiddleware` being
+    # non-empty here: `serve` calls this once, so an app whose first per-route middleware is
+    # registered AFTER the server started (Revise re-running `urlpatterns`, a runtime
+    # `include_routes`) would never get `compose`, and that middleware would silently never run.
+    # The emptiness test lives inside `compose`, per request, where it short-circuits straight to
+    # the handler before any lookup — global middleware has already run around it (#291). For an app
+    # with no per-route middleware that costs one closure call, one acquire-load and an `isempty`
+    # per request, and no allocation.
     #
     # `processed_middleware` travels SIDEWAYS into `compose` rather than being spliced into the
     # list below: `compose` folds it around its route-selection step (#291), which lands it
     # outside route middleware and outside the serializer — the same effective position it
     # would hold at `compose`'s slot in this list, with the route chosen only after it has run.
     # Do NOT do both, or every global middleware runs twice.
-    # A router was a *callable struct*, not a `Function` (HTTP.jl's was; `NitroRouter` is not
-    # callable at all). Three of the layers that can end up wrapping it are typed on `Function` and so
-    # reject it outright: `_app_context_seed` below, and `foldlayers`/`buildmiddleware` in
-    # src/routerhof.jl. (`DefaultSerializer`, `PrefixStripMiddleware`, `OriginFormMiddleware` and
-    # user middleware are untyped and accept it fine.) So start the fold from an adapter rather
-    # than the bare router.
     #
-    # `serialize=false` is what exposes this, because the serializer is otherwise the thing that
-    # wraps the router into a closure on the first fold step. On `serve` it used to survive by
-    # luck — `access_log` defaults to true, and `AccessLogMiddleware` accepts the raw router —
-    # while `internalrequest(...; serialize=false)`, which defaults `access_log` to false, threw
-    # a `MethodError` out of `_app_context_seed` even before #71. Now that `compose` is always
-    # installed it receives the accumulator directly, so without this adapter every
-    # `serialize=false` app would fail at pipeline-construction time, before any request.
+    # The fold starts from an adapter, not the bare router: a `NitroRouter` is not callable, and the
+    # adapter is a `Function`, as `_app_context_seed` below and `foldlayers`/`buildmiddleware` in
+    # src/routerhof.jl require of what they wrap.
     #
     # The router and the miss responses are fixed at construction (`Service` and `App` are
     # immutable), so the entry holds both values rather than `ctx`, which saves a field-load chain
@@ -422,17 +397,16 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
     # `Types.PipelineHandler` every route chain continues into (#718).
     router_entry = Types.RouterEntry(ctx.service.router, misses)
 
-    # Innermost first, each layer wrapping the chain built so far. This used to be
-    # `reduce(|>, [ … ])`: the same order, but over a `Vector` whose element type is `Any`, so
-    # neither inference nor `juliac --trim` could say what the pipeline was (#572).
+    # Innermost first, each layer wrapping the chain built so far. Direct calls, not
+    # `reduce(|>, [ … ])`: that `Vector`'s element type is `Any`, so neither inference nor
+    # `juliac --trim` could say what the pipeline is (#572).
     return router_entry |>
         serializer |>
         # A route's chain is folded once, at registration, and continues through `RouteNext`
         # into the serializer above, which `compose` hands it on every request (#718). So
         # `catch_errors`/`show_errors`/`serialize` stay with THIS pipeline without travelling
-        # into `compose` or into any cache key. Before #255 the cache lived on `ctx.service` and
-        # the three had to be in its key, or a second `internalrequest` with different kwargs was
-        # served the first one's chain (#79).
+        # into `compose` or into any cache key: the chain cache is per pipeline (#255), so a second
+        # `internalrequest` with different kwargs is never served the first one's chain (#79).
         compose(ctx.service, processed_middleware) |>
         global_prefix_middleware |>
         # Installed on every pipeline, prefix or not (#341): it makes `req.target` the path the
@@ -455,15 +429,15 @@ function setupmiddleware(ctx::App; middleware::Union{Tuple,Vector}=(), serialize
 end
 
 # NOTE on STREAMING response bodies (#41). This runs the whole pipeline *minus* the socket layer,
-# so it never reaches `_write_response_body!` — which is what drains and closes a streaming body.
+# so it never reaches the write (`_h1_send!`) — which is what drains and closes a streaming body.
 # A handler or mount that streams (`Res.file(req, path)` over 8 MiB or with `stream=true`, or a
-# mounted file above `stream_threshold`) therefore hands back a response whose body is an OPEN cursor, and the caller
-# owns it: drain it with `Messages.body_read!` until it reports 0, or call `Messages.body_close!`. Until
-# then the file handle stays open, which on Windows also blocks deleting the file. Over a real
-# socket none of this applies — the write path always closes.
+# mounted file above `stream_threshold`) therefore hands back a response whose body is an OPEN cursor,
+# and the caller owns it: drain it with `Messages.body_read!` until it reports 0, or call
+# `Messages.body_close!`. Until then the file handle stays open, which on Windows also blocks
+# deleting the file. Over a real socket none of this applies — the write path always closes.
 function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}=(), serialize::Bool=true, catch_errors=true, context=missing,
                          security_headers::Union{Nothing,SecurityHeaders}=nothing)::Response
-    # Loopback only when the request carries no address (#330). Overwriting one handed every
+    # Loopback only when the request carries no address (#330). Overwriting one would hand every
     # internal call the one address loopback-trusting checks accept, including a call made on
     # behalf of an outside client whose own address was already on the request.
     #
@@ -474,15 +448,11 @@ function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}
     ctx.service.streams_body[] && _mark_streamed!(ctx, req)
 
     # The per-call override goes in a cell of THIS CALL's own (#31), handed to the pipeline it
-    # builds, never into `ctx.app_context[]`.
-    #
-    # The old shape was save / overwrite the shared `Ref` / restore in a `finally`. Because
-    # `serve()` dispatches every request on `Threads.@spawn` and every request read that same
-    # cell, any live request entering the pipeline inside the window was seeded with THIS
-    # caller's context — `getcontext(req)` then returned the wrong tenant's object for that
-    # request's whole lifetime. Worse, `old_ctx` was snapshotted without synchronisation, so two
-    # overlapping calls clobbered the original permanently: the second `finally` wrote back
-    # whatever the first had installed. Regression: test/appcontext_race_tests.jl.
+    # builds. Never write it into `ctx.app_context[]` and restore it afterwards: every request
+    # reads that cell on a task of its own, so a live request running inside the window would get
+    # THIS caller's context — another tenant's object — and two overlapping calls would each restore
+    # what they found, leaving one's override in place for good. Regression:
+    # test/appcontext_race_tests.jl.
     #
     # The pipeline built below is this call's alone, and it stores its scope, with this cell, on
     # the request whatever the request already carried. So a request object re-run here never
@@ -499,9 +469,8 @@ function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}
     #
     # The same holds for the pipeline's scope (#1073): the pipeline below stores ITS scope on the
     # request, and a middleware that called this with its own `req` must get its own app, field
-    # cap, shutdown signal and app context back when its chain continues. That is what `@with` used to give by
-    # construction, with the scope bound for the call's extent; the field needs it put back. Done
-    # on both paths, so a request reused after the call reads what it read before it.
+    # cap, shutdown signal and app context back when its chain continues. Done on both paths, so a
+    # request reused after the call reads what it read before it.
     st = _state(req)
     outer = st.route_resolution
     outer_scope = st.scope
@@ -536,8 +505,8 @@ function _begin_internal_request!(req::Request)::Nothing
 end
 
 # The request is over (#662): a `cancel_token(req)` a task still holds reads `:completed` from now
-# on. Only for a request with no stream, whose end nothing else marks (a served request's is its
-# stream's `write_closed`), and only when no outer chain is still running on it: a middleware that
+# on. Only for a request with no peer, whose end nothing else marks (a served request's is its
+# peer's `ended`), and only when no outer chain is still running on it: a middleware that
 # re-runs its own request through `internalrequest` after routing takes the `outer` branch above,
 # which leaves the request alone. One that does it BEFORE routing (a global middleware) is not
 # told apart: its inner run ends the state, and the outer handler then reads only causes settled
@@ -548,10 +517,8 @@ function _end_internal_request!(req::Request)::Nothing
     return nothing
 end
 
-# The pipeline's call (#737). `Request` is one concrete type since #1049 step 5b, so every caller's
-# request is inferred concrete and the call is direct. (With HTTP.jl's `Request{B}`, a caller that
-# held the abstract type inferred every layer for it, 75-170 ms on first compile, and went through an
-# inference barrier here.)
+# The pipeline's call. `Request` is one concrete type, so every caller's request is inferred concrete
+# and the call is direct.
 _run_pipeline(pipeline, req::Request) = pipeline(req)::Response
 
 """
@@ -561,10 +528,9 @@ Build a request for a precompile workload: an `@compile_workload` block that run
 through `internalrequest`. The request is built by the same function the transport builds every
 served request with (`_transport_request`), so it is what a socket delivers, field for field.
 
-Since #1049 step 5b `Request` is one concrete type, so `Request(method, target, headers, body)`
-compiles the same code; this function remains the way to build a request exactly as the transport
-does (its body adopted as bytes, no trailers). Until then it was the only way to get the served
-request's type: HTTP.jl's `Request` was parametric on its body (#921).
+`Request` is one concrete type, so `Request(method, target, headers, body)` compiles the same code;
+this function builds the request exactly as the transport does (its body adopted as bytes, no
+trailers).
 
 `headers` is anything `Headers` accepts: a vector of pairs, a dict, or `Headers`.
 `body` is a string or bytes, and is copied, as are the headers, so the request shares nothing

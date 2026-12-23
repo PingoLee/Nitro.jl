@@ -205,7 +205,7 @@ function Base.show(io::IO, f::FormFile)
     print(io, "FormFile(", repr(f.name), ", ", repr(f.filename), ", ", repr(f.content_type), ", ",
           filesize(f), " bytes", f.spool === nothing ? ")" : ", on disk)")
 end
-# Without the path of a file on disk. One in memory keeps the form its fields always gave.
+# Without the path of a file on disk.
 JSON.lower(f::FormFile) = f.spool === nothing ?
     (; name = f.name, filename = f.filename, content_type = f.content_type, data = f.bytes) :
     (; name = f.name, filename = f.filename, content_type = f.content_type, size = filesize(f))
@@ -419,8 +419,8 @@ interns_client_strings(@nospecialize(T)) :: Bool = _interns(T, Base.IdSet{Any}()
 
 # `json(req, T)` asks once per request, and the walk allocates and costs tens of microseconds --
 # more than parsing a small body. So it is memoized per type, in a `TypeMemo` whose reads take no
-# lock (#498): this used to be an `IdDict` behind one process-wide lock, which every `json(req, T)`
-# request on every thread queued on to read an answer that never changes.
+# lock (#498): behind one process-wide lock, every `json(req, T)` request on every thread would
+# queue to read an answer that never changes.
 #
 # The memo's world-counter key is needed here too, not only for `hasmethod`: the walk calls
 # `keytype`, `valtype` and `eltype`, which an app's own `AbstractDict` or `AbstractArray` type may
@@ -488,15 +488,13 @@ function binds_from_text(@nospecialize(T)) :: Bool
     return isconcretetype(T) && hasmethod(parse, Tuple{Type{T}, String})
 end
 
-# A request's body is its bytes, a `Vector{UInt8}` (#1049 step 5b; HTTP.jl's `BytesBody` until
-# then). A response's is a `ResponseBody`: a `String` or bytes as given, `EmptyBody` or a `RangeBody` view,
-# which these read too, so a test can parse a response a handler built. A streamed body has no bytes
-# to read here.
+# A request's body is its bytes, a `Vector{UInt8}`. A response's is a `ResponseBody`: a `String` or
+# bytes as given, `EmptyBody` or a `RangeBody` view, which these read too, so a test can parse a
+# response a handler built. A streamed body has no bytes to read here.
 #
-# A VIEW of the body's bytes, never a copy (#327). Every reader used to start from its own
-# `Vector{UInt8}` copy, and `text` made a second, so `payload(req)` -- or CSRF reading the form
-# and then the JSON -- made about four transient copies: ~256 MB for one 64 MiB body. The
-# parsers now read this view in place and copy only what they hand out.
+# A VIEW of the body's bytes, never a copy (#327): the parsers read it in place and copy only what
+# they hand out. With a copy per reader, `payload(req)` -- or CSRF reading the form and then the
+# JSON -- makes about four transient copies: ~256 MB for one 64 MiB body.
 #
 # It must never reach `String(::Vector{UInt8})`: that constructor takes over the vector's memory
 # and leaves the vector EMPTY, which here would erase the request body for every later reader.
@@ -538,7 +536,7 @@ end
 # parameters follow `;`).
 #
 # Compared in place, byte by byte, folding ASCII only (#556): building the lowercased media type as
-# a `String` cost 3 allocations per check, and a body-bearing request runs several. A header value
+# a `String` costs 3 allocations per check, and a body-bearing request runs several. A header value
 # may carry obs-text (bytes >= 0x80) that is not valid UTF-8, and `lowercase(::String)` throws
 # `InvalidCharError` on such a string -- a 500 with a logged backtrace from every JSON accessor, for
 # one malformed header. Every literal compared against is lowercase ASCII, so such a byte simply
@@ -626,10 +624,8 @@ The `boundary` parameter of a `multipart/form-data` `Content-Type`, or `nothing`
 not multipart or names no usable boundary (#345). Parameters may come in any order, their names
 are case-insensitive, and the value may be a quoted-string (RFC 9110 §5.6.6, RFC 2046 §5.1.1).
 
-HTTP.jl's `parse_multipart_form` matched only the exact spelling
-`multipart/form-data; boundary=…` and took everything after `=` as the boundary, so
-`multipart/form-data;boundary=x`, a `charset` before `boundary`, or `boundary="x"` all reached the
-binder as an empty body. A boundary longer than 70 characters (RFC 2046's limit) is refused.
+So `multipart/form-data;boundary=x`, a `charset` before `boundary`, and `boundary="x"` are all read.
+A boundary longer than 70 characters (RFC 2046's limit) is refused.
 """
 function _multipart_boundary(content_type::AbstractString) :: Union{String, Nothing}
     is_multipart_form_media_type(content_type) || return nothing
@@ -877,12 +873,12 @@ end
 # this a million-element `Vector{Float64}` result is a million closure calls that add no depth.
 #
 # A CLOSED list of concrete types, never an abstract one like `Number`, because the shortcut
-# judges the element TYPE without lowering an element. `Number` was wrong both ways (#367
-# review): JSON.jl lowers `Complex` to `(re=, im=)` and `Rational` to `(num=, den=)`, and an
-# app's own `Number` can lower to anything. `[1+2im]` measured 1 where the writer writes 2, and a
-# `Vector{<:Number}` whose `JSON.lower` returns a deep payload skipped the bound entirely. By
+# judges the element TYPE without lowering an element. `Number` would be wrong both ways (#367):
+# JSON.jl lowers `Complex` to `(re=, im=)` and `Rational` to `(num=, den=)`, and an app's own
+# `Number` can lower to anything. `[1+2im]` would measure 1 where the writer writes 2, and a
+# `Vector{<:Number}` whose `JSON.lower` returns a deep payload would skip the bound entirely. By
 # dispatch on the type parameter rather than an `isa` against a `UnionAll`: that runtime subtype
-# query on every node was the walk's hottest line.
+# query on every node would be the walk's hottest line.
 const _JSONLeafType = Union{Bool, Base.BitInteger, Base.IEEEFloat, BigInt, BigFloat,
                             String, SubString{String}, Nothing, Missing, Symbol}
 _flat_json_container(x) = false
@@ -979,7 +975,7 @@ end
 #
 # Twice, and the order is the point. `JSON.json` recurses once per level, so a value deep enough
 # to overflow it -- thousands of levels, which only the app can build, since request JSON stops
-# at 512 -- used to raise `StackOverflowError` from inside the serializer before any check of its
+# at 512 -- would raise `StackOverflowError` from inside the serializer before any check of its
 # output could run (#367). `_check_value_depth` walks the VALUE first, non-recursively and
 # mirroring the writer, and refuses it with the same `ArgumentError`. The scan of the text stays
 # as the final word: a `JSONText` is written verbatim, and only the text shows its depth.
@@ -1094,8 +1090,8 @@ Read the html form data from the body of a Request
 function formdata(req::AbstractRequest) :: Dict{String,String}
     _refuse_streamed(req)
     # Only a body that says it is a form, or says nothing, is parsed as one (#345). `payload(req)`
-    # reads the form of every request, so any other body that happened to hold `=` -- JSON whose
-    # strings carry HTML (#327), `application/xml`, `text/plain`, `text/html` -- used to merge its
+    # reads the form of every request, so any other body that happens to hold `=` -- JSON whose
+    # strings carry HTML (#327), `application/xml`, `text/plain`, `text/html` -- would merge its
     # `&`-separated pieces into it as junk "form" keys, and with the field cap would answer 400
     # for a body full of HTML entities. Multipart has its own parser: `getfiles(req)` /
     # `getpost(req)` (or `multipart(req)`).
@@ -1170,10 +1166,9 @@ function json(req::AbstractRequest; kwargs...)
         # document nested past `MAX_JSON_DEPTH` is one of those: `_parse_json_bounded`
         # rejects it with an `ArgumentError` before `JSON.parse` can recurse into it (#314).
         #
-        # Before that bound, 3 KB of `[[[[…` blew the stack here, and a bare catch served
-        # the handler a normal 200 off a worker Julia called possibly corrupt (#254). The
-        # rethrow stays for what the bound does not cover -- `OutOfMemoryError`, an
-        # `InterruptException`, or a regression in the bound itself.
+        # The rethrow is for what the bound does not cover -- `OutOfMemoryError`, an
+        # `InterruptException`, or a regression in the bound itself: a bare catch would serve
+        # the handler a normal 200 off a worker Julia calls possibly corrupt (#254).
         is_unrecoverable(e) && rethrow()
         # Too many keys (#327) is a refusal, not malformed input: let it answer 400.
         e isa ValidationError && rethrow()
@@ -1205,8 +1200,8 @@ Read the body of a Request as JSON with additional arguments for the read/serial
 
 Throws a `ValidationError` -- a `400` when raised in a handler -- when the body does not bind as
 a `T`: not JSON, nested deeper than 512 arrays/objects (#314), or the wrong shape (#326). Its
-message never quotes the body; the parse error is kept on `.cause`. Calling this on an
-`Response` is unchanged and rethrows the parse error itself: a response is not client input.
+message never quotes the body; the parse error is kept on `.cause`. Calling this on a
+`Response` rethrows the parse error itself: a response is not client input.
 
 The body is client input, so it is always parsed with Nitro's read style, which never interns a
 client string as a `Symbol` (#306): an enum field binds by name or by integer. A float field
@@ -1232,9 +1227,9 @@ function json(req::AbstractRequest, class_type::Type{T}; kwargs...) where {T}
                                    max_fields = json_field_cap(req), kwargs...)
     catch e
         # A body that does not bind is client input: a `ValidationError` (a 400), like the
-        # `Json{T}` extractor answers the same body (#326). Rethrown raw it was a 500, and the
-        # log line quoted the payload -- a parse `ArgumentError` echoes the offending bytes, so a
-        # submitted password landed in the error log. The message here is value-free; the
+        # `Json{T}` extractor answers the same body (#326). Rethrown raw it would be a 500, and the
+        # log line would quote the payload -- a parse `ArgumentError` echoes the offending bytes, so a
+        # submitted password would land in the error log. The message here is value-free; the
         # original is kept on `.cause`, which no Nitro output path renders (#130).
         is_unrecoverable(e) && rethrow()
         e isa ValidationError && rethrow()
@@ -1286,15 +1281,14 @@ Returns an empty `Dict` if the request is not `multipart/form-data` or has no bo
 Throws a `ValidationError`, which a handler answers with a `400`, for a body that is not
 well-formed `multipart/form-data` (a missing closing boundary, a part with no blank line after its
 headers, …), for one with more parts than the field cap (`serve(max_fields = …)`), and for a part
-whose header section is over 32 lines or 16 KiB (#965). Before #965 a malformed body returned an
-empty `Dict`, the same answer as a form with no fields.
+whose header section is over 32 lines or 16 KiB (#965).
 
 # Examples
 
 ```julia
 # Inside a handler
 function upload_handler(req)
-    files = multipart(req.request)
+    files = multipart(req)
     # Single file field
     file = files["document"]  # => FormFile
     file.filename             # => "report.xlsx"
@@ -1315,8 +1309,7 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
     mode == BODY_ON_CONNECTION && return streamed_multipart(req)::MultipartFields
     mode == BODY_IN_MEMORY && claim_streamed_fields!(req)
 
-    # The boundary is read here rather than by `HTTP.parse_multipart_form`, whose pattern accepts
-    # only one spelling of the header (#345) -- see `_multipart_boundary`.
+    # Every legal spelling of the header (#345) -- see `_multipart_boundary`.
     boundary = _multipart_boundary(Messages.header(req, "Content-Type", ""))
     isnothing(boundary) && return MultipartFields()
     bytes = _body_view(req.body)
@@ -1327,7 +1320,8 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
     # is built, and `0` lifts both. A body HTTP.jl's parser rejects is a 400 here, never "no
     # fields", so a handler cannot read a broken form as an empty one; so is a part over the
     # header cap. The one body HTTP.jl rejects and this parser accepts is a closing delimiter
-    # that ends the body with no CRLF after it, which RFC 2046 allows (#981). Any other exception is a bug, and propagates.
+    # that ends the body with no CRLF after it, which RFC 2046 allows (#981). Any other exception
+    # is a bug, and propagates.
     cap = field_cap(req)
     parts = try
         multipart_parts(bytes, boundary, cap)
@@ -1340,7 +1334,7 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
     # keeps the per-field vectors correctly typed (`Vector{FormFile}` /
     # `Vector{String}`) and, crucially, prevents a field name that anomalously
     # carries both a file part and a text part from collapsing into a
-    # `Vector{Any}` — which the typed result Dict cannot hold and which used to
+    # `Vector{Any}` — which the typed result Dict cannot hold, so it would
     # throw a `MethodError` (a client-triggerable 500 via `getfiles`/`getpost`).
     files = Dict{String, Vector{FormFile}}()
     texts = Dict{String, Vector{String}}()

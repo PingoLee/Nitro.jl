@@ -1,9 +1,8 @@
 # ── Transport: the request type, the peer, the disconnect probe, the WebSocket upgrade ─────────
-# Shared vocabulary of Nitro's own HTTP/1.1 server (src/core/h1*.jl), which is what `serve` runs
-# since #1021 step 9: the one function that builds a request from its bytes, the peer address, the
-# disconnect probe behind `cancel_reason(req)`, the request cap's permits and the WebSocket handshake.
-# Included into `module Core` by src/core.jl, not a submodule; see the hub for why. HTTP.jl's server,
-# its `HTTP.Stream` and the stream handler that served it until step 9 are gone from src/.
+# Shared vocabulary of Nitro's own HTTP/1.1 server (src/core/h1*.jl), the one `serve` runs: the
+# functions that build a served request, the peer address, the disconnect probe behind
+# `cancel_reason(req)`, the request cap's permits and the WebSocket handshake.
+# Included into `module Core` by src/core.jl, not a submodule; see the hub for why.
 
 # Every failure this file logs happens on a request's path, and a streamed body is often the
 # application's own, so each is logged as `loggable(err)`, never the live exception (#648, the
@@ -22,10 +21,10 @@ const _STREAM_CHUNK_BYTES = 64 * 1024
     _transport_request(method, target, headers, trailers, body_bytes, host,
                        proto_major, proto_minor, close) -> Request
 
-The one place a served request is built. The server (`_h1_request!`) builds every request through
-it, and so does `Nitro.precompile_request` (#921), which is how a workload's request has the served
-type by construction rather than by convention. Since #1049 step 5b there is one request type, so
-what this decides is only the body: an empty one is the shared `EMPTY_BODY`.
+The one place a served request is built from its bytes. The server (`_h1_request!`) builds every
+request through it, except one whose handler reads the body (`_streamed_request`), and so does
+`Nitro.precompile_request` (#921), so a workload's request is what a socket delivers by construction.
+An empty body is the shared `EMPTY_BODY`.
 
 Every argument is stored as given — `headers`, `trailers` and `body_bytes` are adopted, not
 copied — so each caller passes values that nothing else will mutate. `trailers` is `nothing` for a
@@ -52,7 +51,7 @@ _streamed_request(method::String, target::String, headers::Headers, host::Union{
                   proto_major::UInt8, proto_minor::UInt8, close::Bool)::Request =
     Request(method, target, headers, host, proto_major, proto_minor, close, RequestState())
 
-# ── The WebSocket Origin rule (#374, ported in #1049 step 2) ─────────────────────────────────────
+# ── The WebSocket Origin rule (#374) ─────────────────────────────────────────────────────────────
 #
 # The browser same-origin rule over (scheme, host, port), with the server's scheme supplied by the
 # caller instead of read off the transport (#374). Ported from HTTP.jl 2.16's
@@ -286,19 +285,19 @@ end
 
 # ── Has the client gone? (#466) ──────────────────────────────────────────────────────────────────
 #
-# Nothing reads the socket while a handler runs (HTTP.jl's server did not, and Nitro's loop does not:
-# the request's body is read before the pipeline, #1021), so nothing would notice a client leave. So
+# The loop does not read the socket while a handler runs, so nothing would notice a client leave. So
 # `cancel_reason(req)` asks the kernel, on the caller's own task, only when a handler asks:
 #
 #   recv(fd, 1 byte, MSG_PEEK) on the already non-blocking socket
 #     0                          → the peer sent FIN                  → gone
 #     ECONNRESET and friends     → the peer reset it                  → gone
 #     EAGAIN                     → nothing to read, still connected   → here
-#     > 0                        → a pipelined next request's bytes   → here (cannot see past them)
+#     > 0                        → bytes not read yet                 → here (cannot see past them)
 #
 # Why it is safe beside the connection task:
-#   - The whole request body is read before the middleware runs (`_h1_request!`), so the
-#     only bytes a peek can meet belong to a next request, and `MSG_PEEK` consumes none of them.
+#   - `MSG_PEEK` consumes nothing. The bytes it can meet are a pipelined next request's, or, on a
+#     `stream_body` route, the rest of the body its handler reads (#1026): the body of any other
+#     request is read before the middleware runs (`_h1_request!`).
 #   - It takes no read lock. Reseau's own `eof` peek blocks while holding the fd read lock, which
 #     would stall the connection task's next read past the end of the handler.
 #   - `_with_fd_ref` holds a lifetime reference on the descriptor, so a concurrent close cannot
@@ -315,7 +314,7 @@ end
 # Nitro serves plaintext HTTP/1.1 only (#375), so the socket is the request's: no TLS record and no
 # HTTP/2 stream shares it.
 #
-# The request's socket, until its response is written (#1021 step 3). After that the connection may
+# The request's socket, until its response is written. After that the connection may
 # already carry the next request, whose bytes or FIN are not this request's to report.
 _peer_gone(peer::_H1Peer)::Bool = !(@atomic :acquire peer.ended) && _peer_gone(peer.tcp)
 
@@ -350,19 +349,17 @@ end
 # `::ffff:0:0/96` block when a dual-stack AF_INET6 listener reports an IPv4 client. Without
 # demoting the second, one host occupies two `getip`/`getpeerip` values — two access-log
 # spellings, and a split in any application that keys off `getip` (#66). Nitro's own rate
-# limiter was already immune: `_bucket_key` folds the mapped form itself via `_norm`. This
-# closes the gap for everyone else.
+# limiter does not depend on it: `_bucket_key` folds the mapped form itself.
 #
 # Demoting HERE, where the OS's bytes first become a Julia value, is what keeps the choice a
 # *representation* decision at the transport boundary rather than a rewrite of an
-# observation. `ExtractIP()` keeps its property of never touching the peer, and
-# `getip == getpeerip` keeps holding when no forwarding header was read — the two things
-# option (b) in #66 would have cost. It is the same rule as `_canonical`/`_norm` in
-# src/middleware/extract_ip.jl, applied one layer earlier and to raw bytes rather than a
-# parsed address; that copy still owns the header-derived half, and the two are deliberately
-# not shared (Core must not depend upward on a middleware module for a one-line predicate).
-# `test/reseau_internals_contract_tests.jl` asserts the two agree, which is what makes keeping
-# them separate safe.
+# observation. `ExtractIP()` never touches the peer, and `getip == getpeerip` holds when no
+# forwarding header was read; demoting in the middleware would cost both. It is the same rule as
+# `_canonical`/`_norm` in src/middleware/extract_ip.jl, applied one layer earlier and to raw bytes
+# rather than a parsed address; that copy still owns the header-derived half, and the two are
+# deliberately not shared (Core must not depend upward on a middleware module for a one-line
+# predicate). `test/reseau_internals_contract_tests.jl` asserts the two agree, which is what makes
+# keeping them separate safe.
 #
 # The deprecated IPv4-COMPATIBLE form (`::a.b.c.d`, no `ffff`) is deliberately NOT demoted,
 # matching `_norm`: it is not a reliable indicator of an IPv4 peer.
@@ -376,10 +373,10 @@ function _ipaddr_from_bytes(bytes)::Union{IPv4, IPv6}
 end
 
 # The peer address bytes from what Reseau's `TCP.remote_addr` returns (`H1Conn`, h1conn.jl). That is
-# declared as the abstract `Reseau.TCP.SocketAddr`, so `getfield(addr, :ip)` infers `Any`; the two `isa` arms narrow it to
-# the concrete octet tuples of `SocketAddrV4`/`SocketAddrV6` without naming a Reseau type (a
-# transitive dep that must not leak into `src/`), which keeps `_ipaddr_from_bytes` statically
-# dispatched (nitro-core §7). Any other shape is a structural break, and raises.
+# declared as the abstract `Reseau.TCP.SocketAddr`, so `getfield(addr, :ip)` infers `Any`; the two
+# `isa` arms narrow it to the concrete octet tuples of `SocketAddrV4`/`SocketAddrV6`, which keeps
+# `_ipaddr_from_bytes` statically dispatched (nitro-core §7). Any other shape is a structural break,
+# and raises.
 function _socketaddr_ip(addr)::Union{IPv4, IPv6}
     ip = getfield(addr, :ip)
     ip isa NTuple{4, UInt8}  && return _ipaddr_from_bytes(ip)
@@ -388,17 +385,19 @@ function _socketaddr_ip(addr)::Union{IPv4, IPv6}
 end
 
 # The address recorded when the peer's cannot be read: it FAILS CLOSED to the unspecified address
-# `0.0.0.0` (#404). The fallback used to be loopback, the single most trusted value there is:
+# `0.0.0.0` (#404). Never fall back to loopback, the single most trusted value there is:
 # `trusted_proxies = [ip"127.0.0.1"]` is the configuration every `ExtractIP` example recommends, so an
-# unreadable peer had `X-Forwarded-For` trusted from every client. No connection has `0.0.0.0` as its
-# peer, and `ExtractIP`'s `_is_trusted` refuses an unspecified address whatever `trusted_proxies`
-# says. Nitro's loop reads the peer off Reseau's accepted connection (`H1Conn`, h1conn.jl).
+# unreadable peer would have `X-Forwarded-For` trusted from every client. No connection has
+# `0.0.0.0` as its peer, and `ExtractIP`'s `_is_trusted` refuses an unspecified address whatever
+# `trusted_proxies` says. Nitro's loop reads the peer off Reseau's accepted connection (`H1Conn`,
+# h1conn.jl).
 const _UNKNOWN_PEER = IPv4(0)
 
-# The record of a streamed body with a declared length that failed (`_h1_stream_fixed!`, h1write.jl,
-# #1021 step 4). A failed socket write (almost always the client going away) at debug level; a
-# producer error or a length mismatch, a server-side defect, as a warning. Neither carries body bytes, the request target or the live exception (#613, #648). Called from
-# inside the `catch`, so `catch_backtrace()` is the failure's.
+# The record of a streamed body with a declared length that failed (`_h1_stream_fixed!`, h1write.jl).
+# A failed socket write (almost always the client going away) at debug level; a producer error or a
+# length mismatch, a server-side defect, as a warning. Neither carries body bytes, the request target
+# or the live exception (#613, #648). Called from inside the `catch`, so `catch_backtrace()` is the
+# failure's.
 @noinline function _streamed_body_failed(@nospecialize(err), writing::Bool, written::Int64, declared::Int64,
                                          head_sent::Bool)::Nothing
     if writing
@@ -431,7 +430,7 @@ function _release_response_body!(resp::Response)::Nothing
 end
 
 # How much of a refused body to read and discard before closing, so the client can actually
-# receive its 413.
+# receive its 413 (or 503).
 #
 # Closing a socket that still holds unread received data sends a **RST**, and an RST discards
 # whatever is sitting in the send buffer — including the 413 we just wrote. The client then sees a
@@ -444,33 +443,32 @@ end
 # it a courtesy rather than a second denial-of-service vector — past it, a client sending gigabytes
 # has already declared its intent, and eating an RST is the correct outcome for it.
 #
-# What it covers, measured (#780, Linux loopback): since HTTP.jl 2.12 HTTP drains an unread body
-# itself AFTER the response, up to 1 MiB for 500 ms (JuliaWeb/HTTP.jl#1494), so this swallow, which
-# reads BEFORE the response, earns its place only for a client that writes its whole body before
-# reading, with a body between the two budgets: past HTTP's 1 MiB at full speed, or sent over longer
-# than its 500 ms, but within this 2 MiB and 5 s. Without it those cells ended in a reset; with it,
-# a clean 413. What it skips: an `Expect: 100-continue` client, which has sent nothing (reading
-# would invite the body), and a declared length past `_SWALLOW_SKIP_ABOVE_BYTES`, whose close is
-# usually a reset however much this reads (#894). A chunked body declares no length and keeps the
-# swallow.
+# What it covers, measured (#780, Linux loopback): the lingering close already drains an unread body
+# AFTER the response, up to 1 MiB for 500 ms (`Constants.H1_LINGER_BYTES`, `Constants.H1_LINGER_NS`),
+# so this swallow, which reads BEFORE the response, earns its place only for a client that writes its
+# whole body before reading, with a body between the two budgets: past the linger's 1 MiB at full
+# speed, or sent over longer than its 500 ms, but within this 2 MiB and 5 s. Without it those cells
+# end in a reset; with it, a clean 413. What it skips: an `Expect: 100-continue` client, which has
+# sent nothing (reading would invite the body), and a declared length past
+# `_SWALLOW_SKIP_ABOVE_BYTES`, whose close is usually a reset however much this reads (#894). A
+# chunked body declares no length and keeps the swallow.
 const _MAX_SWALLOW_BYTES = 2 * 1024 * 1024
 
 # ...and the declared length past which reading it buys too little to hold the refusal open
-# (#894). Nitro reads at most `_MAX_SWALLOW_BYTES` before answering; HTTP.jl then drains at most
-# 1 MiB more after it (a literal in its `_drain_before_close!`, JuliaWeb/HTTP.jl#1494;
-# test/reseau_internals_contract_tests.jl watches that literal). A client that writes a body
-# declaring more than the two together before it reads has bytes unread at the close, so the close
-# is usually a reset whatever the swallow did. #780 measured 4 MiB on Linux loopback, where `main`
-# read for up to 4.2 s per refusal when the body was sent over 8 s. At full speed, the raw
+# (#894). A refusal reads at most `_MAX_SWALLOW_BYTES` before answering, and the lingering close then
+# drains at most 1 MiB more (`Constants.H1_LINGER_BYTES`). A client that writes a body declaring more
+# than the two together before it reads has bytes unread at the close, so the close is usually a
+# reset whatever the swallow did. #780 measured 4 MiB on Linux loopback, where a swallow held the
+# refusal for up to 4.2 s when the body was sent over 8 s. At full speed, with the swallow, the raw
 # write-then-read client's write still failed on a reset in 7 of 10 runs across the 413 and the
 # 503, and with `HTTP.request` the machine's reset counter moved in 4 of 10, against 10 of 10 for
 # both with no swallow. Presumably the kernel's receive buffer absorbed the rest in the runs that
 # closed cleanly. Those clean closes are what skipping gives up, in exchange for answering at once
-# and not holding the refusal open; a client that gets a reset
-# can still read its status on Linux, though not reliably on Windows. 4 MiB is the only size
-# measured above this line, and the line itself is the arithmetic of the two budgets. The
-# comparison is on a client's claim, and that is safe in this direction only: a claim can make the
-# refusal read nothing, never more than the byte budget and the deadline above already bound.
+# and not holding the refusal open; a client that gets a reset can still read its status on Linux,
+# though not reliably on Windows. 4 MiB is the only size measured above this line, and the line
+# itself is the arithmetic of the two budgets. The comparison is on a client's claim, and that is
+# safe in this direction only: a claim can make the refusal read nothing, never more than the byte
+# budget and the deadline above already bound.
 const _SWALLOW_SKIP_ABOVE_BYTES = _MAX_SWALLOW_BYTES + 1024 * 1024
 
 # Whether a refused request with this declared length is swallowed at all. `-1` (chunked) and `0`
@@ -478,36 +476,37 @@ const _SWALLOW_SKIP_ABOVE_BYTES = _MAX_SWALLOW_BYTES + 1024 * 1024
 _swallow_declared(declared::Int64)::Bool = declared <= _SWALLOW_SKIP_ABOVE_BYTES
 
 # ...and how long to spend on it (#298). The byte budget bounds how much a refusal reads, not how
-# long it waits: a client that declares a body and then sends it slowly, or never, held the refusal
-# open for as long as it liked, since no deadline is armed once the head has been parsed (#316).
+# long it waits: without a deadline of its own, a client that declares a body and then sends it
+# slowly, or never, would hold the refusal open for as long as it liked, since with `serve`'s
+# defaults no deadline is armed once the head has been parsed (#316).
 # Five seconds is nginx's `lingering_timeout` default, its name for this same wait. Past it the
 # close goes ahead, and a client with unread data in flight eats an RST, as it does past the byte
 # budget. (After the response the loop's lingering close drains up to `Constants.H1_LINGER_BYTES`
-# more, #1027.) A 413 used to hold its `max_concurrent_requests` slot for this whole wait, before
-# authentication; it gives the slot back before the swallow now (#894, `_h1_request!`).
+# more, #1027.) A 413 gives its `max_concurrent_requests` slot back before the swallow (#894,
+# `_h1_request!`): held through this wait, before authentication, it would cost the server a slot.
 const _SWALLOW_TIMEOUT_NS = Int64(5_000_000_000)
 
-# ...and how much to read at a time (#894): 16 KiB, HTTP.jl's after-response drain buffer, which is 128
+# ...and how much to read at a time (#894): 16 KiB, the connection's read buffer, which is 128
 # reads for a whole 2 MiB budget. The reads go into the connection's own buffer, so a refusal waiting
 # on a slow client holds no memory of its own for them.
 const _SWALLOW_READ_BYTES = 16 * 1024
 
-# ── The WebSocket upgrade (#374, #1021 step 5) ─────────────────────────────────────────────────
+# ── The WebSocket upgrade (#374) ────────────────────────────────────────────────────────────────
 #
 # A route whose handler takes a `WebSocket` reaches `_upgrade_websocket!` from `select_handler`
 # (src/handlers.jl), inside the middleware chain. Nitro answers the handshake itself and runs the
 # handler on its own `WebSocket` (`src/websockets.jl`), over the request's `H1Conn`. The
-# handshake's rules are HTTP.jl 2.16's `_upgrade_response` (MIT, notice in LICENSE.md); Nitro
-# supplies the one input HTTP.jl cannot know, which scheme the CLIENT used.
+# handshake's rules are HTTP.jl 2.16's `_upgrade_response`, ported (MIT, notice in LICENSE.md), plus
+# one input HTTP.jl does not have: which scheme the CLIENT used.
 #
-# The Origin check is the browser same-origin rule, with the server's scheme read off the
-# transport. Behind a proxy that terminates TLS that is the wrong half of the connection: the
-# browser on `https://app` sends `Origin: https://app`, the proxy reaches Nitro over plain TCP, and
-# every upgrade was refused 403 — with the obvious workaround, stripping `Origin` at the proxy,
-# switching off the only defense against cross-site WebSocket hijacking. So a scheme reported by a
+# The Origin check is the browser same-origin rule, which needs the server's scheme. Behind a proxy
+# that terminates TLS the transport's is the wrong half of the connection: the browser on
+# `https://app` sends `Origin: https://app`, the proxy reaches Nitro over plain TCP, and every
+# upgrade would be refused 403 — and the obvious workaround, stripping `Origin` at the proxy,
+# switches off the only defense against cross-site WebSocket hijacking. So a scheme reported by a
 # TRUSTED proxy (`ExtractIP(forwarded_proto = …)`, which alone writes the state's `forwarded_proto`)
-# replaces the transport's. With no such report the transport decides, and the comparison itself
-# is HTTP.jl's rule, ported (`_origin_allowed_default`, #1049 step 2).
+# replaces the transport's. With no such report the transport decides
+# (`_origin_allowed_default` is the comparison).
 #
 # A refused handshake is logged like the 413 and the capacity 503: one first-sighting warning and
 # debug detail, never an application error with a backtrace.
@@ -520,7 +519,7 @@ function _ws_transport(req::Request)
     return nothing
 end
 
-# The scheme the Origin is compared against, as HTTP.jl's `server_secure`: a trusted proxy's report,
+# Whether the scheme the Origin is compared against is `https`: a trusted proxy's report,
 # else the transport's. Nitro's loop serves plain TCP only, so the transport's is always `false`.
 function _ws_secure(req::Request)::Bool
     forwarded = _state(req).forwarded_proto
@@ -597,10 +596,10 @@ function _log_ws_refusal(head::Request, secure::Bool, status::Int)
 end
 
 # `max_upgraded_connections` is full (#376): answered 503 BEFORE the handshake, so no 101 is sent
-# and the client sees an ordinary refusal it can retry. It is a fresh response (it is written, and
-# HTTP sets fields on what it writes), `Retry-After: 1` for the capacity 503's reason — a slot frees
-# the moment any one socket closes — and `Connection: close`, because a server at its socket budget
-# is better off with the descriptor back than with an idle keep-alive connection.
+# and the client sees an ordinary refusal it can retry. `Retry-After: 1` for the capacity 503's
+# reason — a slot frees the moment any one socket closes — and `Connection: close`, because a server
+# at its socket budget is better off with the descriptor back than with an idle keep-alive
+# connection.
 #
 # Unlike the capacity 503 it comes from inside the middleware chain — the WebSocket branch is the
 # route's handler — so it does get an access-log line, and a request that auth refuses never takes
@@ -618,9 +617,9 @@ end
 
 # ── A request to a WebSocket route that is not an upgrade (#384) ────────────────────────────────
 #
-# It used to return `false`, which the serializer answered as `200 "false"`: a proxy that dropped
+# Always an error status, never a value for the serializer to turn into a `200`: a proxy that drops
 # `Upgrade`/`Connection` — the most common WebSocket proxy misconfiguration — a malformed handshake
-# and a browser tab all looked like success to every layer, the access log included.
+# and a browser tab would then all look like success to every layer, the access log included.
 # `_ws_is_upgrade` is the judge of what a VALID handshake is; this only classifies a request it
 # rejected.
 #
@@ -673,7 +672,7 @@ end
 """
     _upgrade_websocket!(f, req) -> Union{Nothing, Response}
 
-Upgrade `req` to a `Nitro.WebSocket` and run `f(ws)` on it, on either server, with a proxy-aware
+Upgrade `req` to a `Nitro.WebSocket` and run `f(ws)` on it, with a proxy-aware
 Origin check (#374, #382) and, under `serve(max_upgraded_connections = n)`, a budget of its own
 (#376). A request that is not a valid upgrade gets a 426 or a 400 from `_not_an_upgrade` (#384),
 and an `internalrequest`, which has no socket, a 501. A refused handshake returns the
@@ -697,8 +696,7 @@ function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
         head = _ws_head_request(transport)
         secure = _ws_secure(req)
         # The cross-origin pages a `WebSocketOrigins` layer admits (#382) — the one closest to the
-        # route, since each layer replaces the key — consulted only after same-origin said no, so an
-        # app without the middleware does exactly what it did.
+        # route, since each layer replaces the field — consulted only after same-origin said no.
         listed = st.ws_origins
         origin_allowed = _origin_allowed_default(head, secure) ||
             (listed !== nothing && Types._origin_listed(listed, Messages.header(head, "Origin", "")))
@@ -713,7 +711,7 @@ function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
                 err isa InterruptException && rethrow()
             end
             _log_ws_refusal(head, secure, status)
-            # Never written — the refusal is already on the wire, and neither server writes once
+            # Never written — the refusal is already on the wire, and the loop writes nothing once
             # the connection is taken — but every middleware on the way out sees the real status.
             return Response(status)
         end
@@ -721,10 +719,10 @@ function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
         buffered = _ws_buffered!(transport)
         # The 101 is out: switch budgets. From here the socket counts against
         # `max_upgraded_connections` alone and gives its request slot back for the rest of its life
-        # (#376). Without that budget it keeps the slot, as it always has — a socket released from
-        # both caps would be bounded by neither.
+        # (#376). Without that budget it keeps the slot — a socket released from both caps would be
+        # bounded by neither.
         #
-        # Unless the handshake carried a BODY. Nothing in a handshake reads one, but the server has
+        # Unless the handshake carried a BODY. Nothing in a handshake reads one, but the loop has
         # buffered it (up to `max_body_bytes`), and the request holding it stays reachable for the
         # socket's whole life. Handing the slot back then would let `max_upgraded_connections` idle
         # sockets each pin a full body — body memory the request cap exists to bound. Such a socket
@@ -741,10 +739,9 @@ function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
     finally
         # Every way out — refused, the handler returned or threw, the peer vanished.
         adm === nothing || Threads.atomic_sub!(adm.upgraded, one(Int64))
-        # The socket's life is the request's (#662): an upgraded stream's `write_closed` is set
-        # before the handler runs, so `_ended` does not read it, and this is where a WebSocket
-        # request ends. A token a task the handler spawned still holds reads `:completed` from here.
-        # On the handler's task, so the read of the request's state is the handler's own.
+        # The socket's life is the request's (#662): this is where a WebSocket request ends. A token
+        # a task the handler spawned still holds reads `:completed` from here. On the handler's
+        # task, so the read of the request's state is the handler's own.
         _end_websocket_request!(req)
     end
     return nothing
@@ -764,15 +761,12 @@ _is_streaming_body(body::ResponseBody)::Bool =
     body isa Types.StreamedFileBody || body isa Types.SSEBody || body isa Types.StreamBody
 
 # Whether a response may hand its `max_concurrent_requests` slot back before it is written (#298):
-# a streaming body with NO declared length, and nothing else. HTTP.jl 2.7 writes such a body to the
-# socket live, one chunk at a time, so it holds one chunk however long it runs — an SSE stream, with
-# no end the server controls. A streamed `Res.file` has a length (`Res._servecontent` gives it one), and
-# since #377 it is ALSO written live, one chunk at a time (`_write_fixed_body!`) — until then
-# HTTP/1.1 buffered it whole, and releasing early would have freed the slot while the file sat in
-# memory. It keeps its slot anyway: a download is bounded work that ends when the file does, and the
-# slot is what bounds how many open descriptors a burst of downloads can hold. An in-memory body
-# with a length (`RangeBody`, bytes, a string) is not streaming and still reaches HTTP/1.1's socket
-# whole at `closewrite`.
+# a streaming body with NO declared length, and nothing else. Such a body is written live, one chunk
+# at a time (`_h1_send_streamed!`), so it holds one chunk however long it runs — an SSE stream, with
+# no end the server controls. A streamed `Res.file` is written the same way, but it has a length
+# (`Res._servecontent` gives it one) and keeps its slot: a download is bounded work that ends when the
+# file does, and the slot is what bounds how many open descriptors a burst of downloads can hold. An
+# in-memory body (`RangeBody`, bytes, a string) is not streaming.
 _releases_slot_early(resp::Response)::Bool =
     _is_streaming_body(resp.body) && resp.content_length < 0 && !Messages.hasheader(resp, "Content-Length")
 
@@ -805,7 +799,7 @@ end
 # is written to the request, and no timer or task is started: a check compares the clock with
 # `deadline_ns` (`_request_reason`).
 #
-# `peer` is what the disconnect probe asks: the request's `_H1Peer` (#1021 step 3).
+# `peer` is what the disconnect probe asks: the request's `_H1Peer`.
 function _arm_deadline!(req::Request, peer::_H1Peer,
                         shutting_down::Constants.ShutdownSignal, deadline_ns::UInt64)::CancelToken
     state = CancelToken(shutting_down, peer, deadline_ns)

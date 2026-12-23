@@ -10,8 +10,8 @@
 #
 # The three walks below (`_json_equal`, `_json_copy`, `_json_dicts`) recurse into containers, and
 # each is ONE unspecialized method that calls itself, with its own chain of `isa` tests rather than
-# `with_json_value`. Recursion that ran back through `with_json_value`'s `f` was a cycle of method
-# instances the trim verifier left unresolved: the trimmed image threw where the first one did.
+# `with_json_value`. Recursion that runs back through `with_json_value`'s `f` is a cycle of method
+# instances the trim verifier leaves unresolved, and the trimmed image throws there.
 
 """
     with_json_value(f, v, args...)
@@ -22,8 +22,8 @@
 call.
 
 Any other value (a `BigInt` from a huge JSON integer, a `Symbol` an application stored in a
-`MemoryStore` session) takes one dynamic call under the JIT, as every value did before, and a
-trimmed image refuses it with an `ArgumentError` that names only its type.
+`MemoryStore` session) takes one dynamic call under the JIT, and a trimmed image refuses it with an
+`ArgumentError` that names only its type.
 """
 function with_json_value(f::F, @nospecialize(v), args::Vararg{Any,N}) where {F,N}
     v isa String && return f(v, args...)
