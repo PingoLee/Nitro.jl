@@ -132,7 +132,8 @@ _default_consumer_id() = string(first(gethostname(), 128), ":", getpid(), ":", f
 """
     consume!(app::App; store, queues, lease = Second(60), consumer_id = <host:pid:random>,
              drain_timeout = WORKER_DRAIN_TIMEOUT_SECONDS, poll_interval = Second(1),
-             max_runs = nothing, max_rss_mb = nothing, exit_when_idle = false) -> Symbol
+             max_runs = nothing, max_rss_mb = nothing, exit_when_idle = false,
+             log_runs = false) -> Symbol
 
 Run `app`'s `External(…)` queues in **this** process, until it is told to stop
 ([#514](https://github.com/PingoLee/Nitro.jl/issues/514)). It is the consumer's entry point: the
@@ -222,6 +223,11 @@ supervisor starts a fresh process. A stop request during that wait drains as abo
 `consume!(app; …, max_runs = 1, exit_when_idle = true)` is the **one-shot** consumer an external
 scheduler starts for rare heavy jobs: it runs one, or none if there is nothing to run, and exits.
 
+**Seeing what it ran.** `log_runs = true` writes one `@info` line per run it finishes, with the queue,
+the job name, the status, the wait and the run time ([`WorkerRuntime`](@ref) lists the fields). A
+consumer serves no HTTP, so this line is how its runs are seen: [`queue_metrics`](@ref) in the web
+process counts only what the web process finished. A run it hands back to its queue has no line.
+
 It returns why it ended: `:max_runs`, `:max_rss`, `:idle`, or `:stopped` for a stop request,
 which includes one that cut a recycle short.
 
@@ -235,12 +241,13 @@ function consume!(app::App; store::AbstractWorkerStore, queues::AbstractVector,
                   poll_interval::Union{Real, Dates.Period} = Dates.Second(1),
                   max_runs::Union{Nothing, Integer} = nothing,
                   max_rss_mb::Union{Nothing, Real} = nothing,
-                  exit_when_idle::Bool = false)
+                  exit_when_idle::Bool = false,
+                  log_runs::Bool = false)
     # The keywords are named, not forwarded (#607): `_start_consumer`'s `require_interactive =
     # false` turns off the interactive-thread refusal, and only the tests and the heartbeat bench
     # may reach it.
     c = _start_consumer(app; store, queues, lease, consumer_id, drain_timeout, poll_interval,
-                        max_runs, max_rss_mb, exit_when_idle)
+                        max_runs, max_rss_mb, exit_when_idle, log_runs)
     # A supervisor's SIGTERM, and a SIGINT outside a REPL, end the process through `exit`, which
     # runs the `atexit` hooks but never returns to the wait below (probed on 1.12 and 1.13: a hook
     # can still spawn and wait on tasks on other threads). So the drain is registered here, at call
@@ -346,6 +353,7 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
                          max_runs::Union{Nothing, Integer} = nothing,
                          max_rss_mb::Union{Nothing, Real} = nothing,
                          exit_when_idle::Bool = false,
+                         log_runs::Bool = false,
                          require_interactive::Bool = true)
     isempty(queues) && throw(ArgumentError(
         "consume! needs at least one queue to run, like `queues = [\"heavy\" => 4]`"))
@@ -384,7 +392,10 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
                             "without running anything. Raise it above the process's floor"))
     end
 
-    c = ConsumerHandle(app, WorkerRuntime(store), String(consumer_id), specs, placements,
+    # Not declared on it, since this runtime submits nothing, but its rows are there from the start.
+    runtime = WorkerRuntime(store; log_runs)
+    _seed_metrics!(runtime.metrics, first.(specs))
+    c = ConsumerHandle(app, runtime, String(consumer_id), specs, placements,
                        Dict{String, LeasePolicy}(name => p.policy for (name, p) in declared),
                        lease_seconds, poll_seconds, Float64(drain_timeout),
                        max_runs === nothing ? nothing : Int(max_runs),
@@ -643,7 +654,13 @@ function _hand_back!(c::ConsumerHandle, info::TaskInfo, queue::String)
     t0 = time()
     try
         # Outside `lock_tasks`, as every claim operation must be (workers §2).
-        released = release_claim!(c.runtime.store, info.id, info.run_id; policy = c.placements[queue].policy)
+        policy = c.placements[queue].policy
+        run_seconds = _run_seconds(info)
+        released = release_claim!(c.runtime.store, info.id, info.run_id; policy)
+        # A hand-back at the queue's attempt bound is recorded FAILED, so it finished here (#10). Any
+        # other goes back to its queue, and whoever finishes it counts it.
+        released && _release_bound_error(queue, policy, info.attempt) !== nothing &&
+            _record_run!(c.runtime, _finished(info, FAILED, run_seconds))
         @debug "Nitro.Workers: consumer hand-back" consumer_id = c.consumer_id task_id = info.id released elapsed_s = round(time() - t0; digits = 3) at = Dates.now(Dates.UTC)
     catch e
         _is_interrupt(e) && throw(InterruptException())
@@ -917,7 +934,7 @@ end
 
 function _consumer_requeue!(c::ConsumerHandle, now::DateTime = current_time_utc())
     try
-        tally = requeue_expired!(c.runtime.store, now; policies = c.policies)
+        tally = _requeue_and_record!(c.runtime, now; policies = c.policies)
         @atomic c.adjudicated = true
         if tally.requeued + tally.failed > 0
             @info "Nitro.Workers: expired leases adjudicated" consumer_id = c.consumer_id requeued = tally.requeued failed = tally.failed unknown_queue = tally.unknown_queue

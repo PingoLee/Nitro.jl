@@ -1183,6 +1183,10 @@ The startup hook still does the running part: the zombie sweep, each queue's pro
 as its declared concurrency), and the retention scheduler. The shutdown hook drains and uninstalls, and a later
 `serve` reinstalls the same runtime. Passing both `store` and `runtime` throws here.
 
+`log_runs = true` writes one line per run this process finishes, and `false` turns that off. Left out,
+a runtime passed as `runtime = …` keeps what it was built with. The fields are on
+[`WorkerRuntime`](@ref Nitro.Workers.WorkerRuntime).
+
 Because building it installs, **build it once**. Calling `worker_startup(app; store = s2)` again
 while `app` is serving with another store replaces the running runtime at that moment: the old one
 is shut down and drained, even if the `serve` you meant to pass it to never happens. Rebuilding

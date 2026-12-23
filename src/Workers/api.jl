@@ -202,6 +202,22 @@ _check_zombie_min_age(age) =
     age === nothing || age >= zero(age) ||
         throw(ArgumentError("`zombie_min_age` must not be negative, got $age"))
 
+# Count a run the sweep just failed (#10). The ref has no queue, so the record is read back; a read
+# that fails, or that finds another run by now, leaves the run under the row for the rest. It ran in
+# a process that is gone, so there is no run time.
+function _record_zombie!(runtime::WorkerRuntime, ref)
+    record = try
+        get_task_info(runtime.store, String(ref.id))
+    catch e
+        e isa InterruptException && rethrow()
+        nothing
+    end
+    ours = record !== nothing && record.run_id == ref.run_id
+    _record_run!(runtime, ours ? _finished(record, FAILED, nothing) :
+        _FinishedRun(_OTHER_QUEUES, nothing, ref.run_id, FAILED, nothing, nothing, :none, :none))
+    return nothing
+end
+
 # One batch. Its transitions move rows out of `RUNNING` at ids at or below the cursor, so they
 # cannot disturb the next page, which starts strictly past it.
 function _recover_zombie_page!(tally::_ZombieTally, runtime::WorkerRuntime, page::AbstractVector,
@@ -250,6 +266,7 @@ function _recover_zombie_page!(tally::_ZombieTally, runtime::WorkerRuntime, page
             tally.spared_live += 1
         elseif verdict === :recovered
             tally.recovered += 1
+            _record_zombie!(runtime, task)
         else
             tally.lost_race += 1
         end
@@ -592,6 +609,7 @@ function startup(ctx::App;
     store::Union{Nothing, AbstractWorkerStore}=nothing,
     runtime::Union{Nothing, WorkerRuntime}=nothing,
     drain_timeout::Real=WORKER_DRAIN_TIMEOUT_SECONDS,
+    log_runs::Union{Nothing, Bool}=nothing,
 )
     # Refused here, where the middleware is built, not from the startup hook once serving began.
     # Every check runs BEFORE the install below, so a refused call leaves nothing installed. A
@@ -611,6 +629,8 @@ function startup(ctx::App;
     # from a hook whose exception is only logged. Only the INSTALL is here: the zombie sweep, the
     # queue processors and the scheduler start in `on_startup`.
     installed = _start_runtime_for!(ctx, key, store, runtime, drain_timeout)
+    # `nothing` leaves alone what a runtime the caller built was built with.
+    log_runs === nothing || (@atomic installed.metrics.log_runs = log_runs)
     # Declared now too, not only by `start!` in the hook (#324): a submit made before the hook
     # runs -- from an earlier startup hook, or before `serve()` -- would otherwise be refused as an
     # undeclared queue.
@@ -1307,7 +1327,7 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
     queue = _start_queue_processor(runtime, queue_id)
     run_id = _register_or_watch!(runtime, key, owner; queue_name=queue_id, grants=watchers, queue, job_name, job_args)
     if run_id !== nothing
-        item = QueueItem(key, run_id, callback, options, parent)
+        item = QueueItem(key, run_id, callback, options, parent, queue_id, job_name)
 
         # A teardown landing between resolving the queue and handing it the item makes this
         # `put!` throw, and the record written a moment ago by `_register_or_watch!` is then
@@ -1330,7 +1350,7 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
             _release_capacity!(runtime, queue, run_id)
             error isa InvalidStateException || rethrow()
             try
-                _abandon_queued_item!(runtime, item)
+                _abandon_queued_item!(runtime, item) && _record_abandoned!(runtime, item)
             catch abandon_error
                 # Never let bookkeeping replace the caller's exception: the `put!` failure is
                 # what they must see, and a store that is also down would otherwise mask it.
@@ -1390,7 +1410,8 @@ one, with `:status => "NOT_FOUND"` ([#323](https://github.com/PingoLee/Nitro.jl/
 """
 function cancel_task(task_id::AbstractString, authority::TaskAuthority; runtime::WorkerRuntime=default_runtime())
     id = String(task_id)
-    return lock_tasks(runtime, id) do
+    cancelled = Ref{Union{Nothing, _FinishedRun}}(nothing)
+    answer = lock_tasks(runtime, id) do
         # Several rounds, only for an EXTERNAL submission a consumer process claimed, released or
         # requeued between this read and the claim below (#514). Each of those publishes a new
         # run of the same submission under a fresh `run_id`, so the fenced claim loses -- and the
@@ -1400,12 +1421,16 @@ function cancel_task(task_id::AbstractString, authority::TaskAuthority; runtime:
         # `run_id` against this, so for a submission this process runs itself there is only ever
         # one round.
         for _ in 1:_CANCEL_CLAIM_ROUNDS
-            outcome = _cancel_once(runtime, authority, id)
+            outcome = _cancel_once(runtime, authority, id, cancelled)
             outcome === nothing || return outcome
         end
         return Dict{Symbol, Any}(
             :error => "Task is being claimed by consumers faster than it can be cancelled; try again")
     end
+    # The cancel wrote the final status, so it is what counts the run. Outside the stripe (`metrics.jl`).
+    run = cancelled[]
+    run === nothing || _record_run!(runtime, run)
+    return answer
 end
 
 # How many times `cancel_task` re-reads a submission whose run changed under it (#514).
@@ -1419,8 +1444,10 @@ const _CANCEL_CLAIM_ROUNDS = 8
 _same_submission(read::TaskInfo, latest::TaskInfo) =
     read.external && latest.external && read.created_at == latest.created_at
 
-# One round of `cancel_task`: its answer, or `nothing` to go round again on a newer run.
-function _cancel_once(runtime::WorkerRuntime, authority::TaskAuthority, task_id::String)
+# One round of `cancel_task`: its answer, or `nothing` to go round again on a newer run. A round that
+# cancels leaves the run in `cancelled`, for the caller to count.
+function _cancel_once(runtime::WorkerRuntime, authority::TaskAuthority, task_id::String,
+                      cancelled::Base.RefValue{Union{Nothing, _FinishedRun}})
     # The record served here is the one the fenced claim below addresses: when a live
     # predecessor and a durable successor disagree, `_visible_record` hands back the run the
     # caller is authorized on, so the claim can never cancel a run on another run's grant.
@@ -1483,7 +1510,11 @@ function _cancel_once(runtime::WorkerRuntime, authority::TaskAuthority, task_id:
     # for a task that is still producing it. `_finish_task!` tears them down whether or
     # not it wins its CAS, so nothing leaks.
     live = get_active_task_info(runtime, task_info.id)
-    if live !== nothing && live.run_id == task_info.run_id
+    here = live !== nothing && live.run_id == task_info.run_id
+    # The live object, when there is one: the run can have started since `task_info` was read.
+    cancelled[] = here ? _finished(live, CANCELLED, _run_seconds(live), :user) :
+                         _finished(task_info, CANCELLED, nothing, :user)
+    if here
         # AFTER the durable claim above, which is why that write renders `:user` directly
         # rather than reading the token back. The two can legitimately disagree: if a drain
         # had already asked (`:shutdown`) without claiming anything, this CAS loses and the
@@ -1813,6 +1844,44 @@ runtime_status(ctx::App, authority::System; key::Symbol=DEFAULT_EXTENSION_KEY,
     runtime_status(authority; runtime=_resolve_runtime(ctx; key, runtime))
 
 """
+    queue_metrics(app, ::System; key=:workers, runtime=nothing) -> Vector{QueueMetrics}
+    queue_metrics(::System; runtime=default_runtime()) -> Vector{QueueMetrics}
+
+What this process's finished runs added up to, per queue, as [`QueueMetrics`](@ref) rows sorted by
+name ([#10](https://github.com/PingoLee/Nitro.jl/issues/10)): how many completed, failed and were
+cancelled, and how long they waited and ran.
+
+- **The numbers start at zero with the process**, and each process has its own. They are counters: a
+  monitoring system sums them over processes and takes rates.
+- **It never reads the store**, so it answers while the database is down. The backlog is in the
+  store, and is not here: see [`admin_routes`](@ref).
+- It takes `System()` only: these are facts about the process, not about one user.
+
+A run is counted once, by the process that recorded its final status, whatever its retries. So a run
+a consumer process finishes is counted in the consumer, and is not in the web process's rows. A
+consumer has no route to read them by; `log_runs = true` on [`consume!`](@ref) writes a line per run.
+
+Every declared queue has a row from the start. The runs of [`submit_task`](@ref) are the row
+`"$(_SUBMIT_TASK_RUNS)"`. At most $(_MAX_UNDECLARED_ROWS) undeclared queues get a row, and the runs of the rest are
+the row `"$(_OTHER_QUEUES)"`, with those whose queue is not known.
+
+There is no wait or run time for a run that never started, and no run time for one that ran in
+another process. No row holds a task id, an owner, an argument, a result or an error.
+
+Throws a `WorkerUnavailableError` (a `503`) when the app has no runtime installed.
+"""
+function queue_metrics(::System; runtime::WorkerRuntime=default_runtime())
+    m = runtime.metrics
+    return lock(m.lock) do
+        QueueMetrics[_snapshot(name, m.rows[name]) for name in sort!(collect(String, keys(m.rows)))]
+    end
+end
+
+queue_metrics(ctx::App, authority::System; key::Symbol=DEFAULT_EXTENSION_KEY,
+              runtime::Union{Nothing, WorkerRuntime}=nothing) =
+    queue_metrics(authority; runtime=_resolve_runtime(ctx; key, runtime))
+
+"""
     start_cleanup_scheduler(; interval_hours=24, retain_days=7, zombie_min_age=nothing,
                             runtime=default_runtime()) -> CleanupScheduler
 
@@ -2009,6 +2078,20 @@ function _cleanup_scheduler_loop(runtime::WorkerRuntime, stop_signal::Channel{No
     return nothing
 end
 
+# `requeue_expired!`, with the runs it failed counted (#10): this process wrote their final status. In
+# a `finally`, because a sweep that throws half-way has already failed the runs before that.
+function _requeue_and_record!(runtime::WorkerRuntime, now::DateTime; policies::AbstractDict{String, LeasePolicy},
+                              on_unknown_queue::Symbol = :fail)
+    failed = _ExpiredRun[]
+    try
+        return _requeue_expired_runs!(failed, runtime.store, now; policies, on_unknown_queue)
+    finally
+        for r in failed
+            _record_run!(runtime, _FinishedRun(r.queue, r.job_name, r.run_id, FAILED, r.wait, nothing, :none, :none))
+        end
+    end
+end
+
 # One `requeue_expired!` over this runtime's external queues, logged like the retention pass:
 # `@info` only when it adjudicated something. It throws on a read failure; the caller's `try` owns
 # that, as it does for the other two passes. `:skip`, not the consumer's fail-closed `:fail`: a
@@ -2017,7 +2100,7 @@ end
 function _requeue_expired_tick!(runtime::WorkerRuntime)
     policies = _external_policies(runtime)
     (isempty(policies) || !supports_claims(runtime.store)) && return nothing
-    tally = requeue_expired!(runtime.store, current_time_utc(); policies, on_unknown_queue = :skip)
+    tally = _requeue_and_record!(runtime, current_time_utc(); policies, on_unknown_queue = :skip)
     if tally.requeued + tally.failed > 0
         @info "Nitro.Workers: expired leases adjudicated" requeued = tally.requeued failed = tally.failed unknown_queue = tally.unknown_queue lost_race = tally.lost_race
     else

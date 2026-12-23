@@ -76,9 +76,11 @@ end
 function _finish_task!(runtime::WorkerRuntime, task_info::TaskInfo, to::TaskStatus;
                        error::Union{Nothing, String}=nothing,
                        result=UNSUPPLIED,
-                       progress::Union{Nothing, Real}=nothing)
+                       progress::Union{Nothing, Real}=nothing,
+                       exception_type::Symbol=:none)
     finished_at = current_time_utc()
-    return lock_tasks(runtime, task_info.id) do
+    run_seconds = _run_seconds(task_info)
+    record, counted = lock_tasks(runtime, task_info.id) do
         # `run_id` is what makes this write ADDRESSED rather than merely atomic: a compare-and-set
         # on the status alone names only a task id, and a task id outlives the run writing under
         # it (#108).
@@ -93,7 +95,12 @@ function _finish_task!(runtime::WorkerRuntime, task_info::TaskInfo, to::TaskStat
             # Someone else reached a terminal state first — a cancellation, here or in
             # another process. Their record stands; report it rather than ours.
             latest = get_task_info(runtime.store, task_info.id)
-            return latest === nothing ? task_info : latest
+            latest === nothing && return task_info, nothing
+            # A record of THIS run that is already COMPLETED: only the run writes that status, so an
+            # earlier write of its own committed and then threw (#1015). It was not counted then, and
+            # it is the outcome that stands, whatever this write was going to say.
+            ours = latest.run_id == task_info.run_id && latest.status == COMPLETED && to != CANCELLED
+            return latest, ours ? COMPLETED : nothing
         end
 
         # Mirror onto the caller's object so an in-process reader holding it agrees with
@@ -103,8 +110,14 @@ function _finish_task!(runtime::WorkerRuntime, task_info::TaskInfo, to::TaskStat
         progress === nothing || (@atomic task_info.progress = Float64(progress))
         task_info.completed_at = finished_at
         task_info.status = to
-        return task_info
+        return task_info, to
     end
+    # After the write and outside the stripe (`metrics.jl`). The raw token, not `cancel_reason`,
+    # which would probe the linked request's connection.
+    counted === nothing || _record_run!(runtime, _finished(task_info, counted, run_seconds,
+        counted == CANCELLED ? (@atomic task_info.cancel_reason) : :none,
+        counted == FAILED ? exception_type : :none))
+    return record
 end
 
 # Claim the start of a run: read the record durably, verify it still belongs to the run the caller
@@ -200,8 +213,10 @@ _complete_task!(runtime::WorkerRuntime, task_info::TaskInfo, result) =
 # Carry the progress the task had reached. A serializing store writes only the columns it
 # is given, so omitting it would reset a failed job's "got to 47% and died" to zero there
 # while the in-memory store kept it — a store-parity gap and a diagnostic loss.
-_fail_task!(runtime::WorkerRuntime, task_info::TaskInfo, message::String) =
-    _finish_task!(runtime, task_info, FAILED; error=message, progress=task_info.progress)
+#
+# `exception_type` is the name of what was thrown, for the log line of `log_runs` alone.
+_fail_task!(runtime::WorkerRuntime, task_info::TaskInfo, message::String, exception_type::Symbol=:none) =
+    _finish_task!(runtime, task_info, FAILED; error=message, progress=task_info.progress, exception_type)
 
 # The message is RENDERED from the run's own token, never passed in: a `message` parameter is what
 # would let the async and the queued path record two strings for one event (#183).
@@ -253,6 +268,11 @@ function _abandon_queued_item!(runtime::WorkerRuntime, item::QueueItem)
                            error=_cancel_message(:shutdown),
                            completed_at=current_time_utc())
 end
+
+# Count an item `_abandon_queued_item!` recorded. Its callers do it, once they are out of the stripe.
+_record_abandoned!(runtime::WorkerRuntime, item::QueueItem) =
+    _record_run!(runtime, _FinishedRun(item.queue_name, item.job_name, item.run_id, CANCELLED,
+                                       nothing, nothing, :shutdown, :none))
 
 function _execute_queued_task(runtime::WorkerRuntime, item::QueueItem)
     # The durable read, the #191 identity check against the ITEM's carried `run_id`, and the
@@ -397,6 +417,7 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
                         on_cancel::Function = info -> _cancel_task!(runtime, info),
                         on_complete_failed::Function = (info, e) -> _record_unstored_outcome!(runtime, info, e))
     max_attempts = options.retry_on_failure ? options.max_retries : 0
+    @atomic task_info.run_clock = time_ns()       # one run, whatever the attempts (#10)
     for retry_count in 0:max_attempts
         local result
         try
@@ -461,11 +482,11 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
             # or arguments this process cannot bind (`JobError`, #514): every retry would bind
             # the same text against the same registry and fail the same way.
             if unwrapped isa TaskTimeoutError || unwrapped isa JobError || is_unrecoverable(unwrapped)
-                return _fail_task!(runtime, task_info, _store_error_text(runtime.store, unwrapped))
+                return _fail_task!(runtime, task_info, _store_error_text(runtime.store, unwrapped), nameof(typeof(unwrapped)))
             end
 
             if retry_count == max_attempts
-                return _fail_task!(runtime, task_info, _store_error_text(runtime.store, unwrapped))
+                return _fail_task!(runtime, task_info, _store_error_text(runtime.store, unwrapped), nameof(typeof(unwrapped)))
             end
 
             # Cancellation-aware backoff. The check above reads CANCELLED before the wait and never
@@ -574,7 +595,7 @@ function _record_unstored_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, 
                                    left_for::String = "the zombie sweep")
     @error "Nitro.Workers: a run's callback returned, but its outcome could not be stored; recording it FAILED" task_id = task_info.id exception = (loggable(error), catch_backtrace())
     try
-        return _fail_task!(runtime, task_info, _unstored_outcome_message(error))
+        return _fail_task!(runtime, task_info, _unstored_outcome_message(error), nameof(typeof(error)))
     catch failure
         process_exiting() && return task_info
         @error "Nitro.Workers: a run's outcome could not be stored, nor its failure; leaving it RUNNING for $left_for" task_id = task_info.id exception = (loggable(failure), catch_backtrace())
@@ -689,7 +710,7 @@ function _spawn_queue_processor(runtime::WorkerRuntime, queue::WorkerQueue, queu
                 # abandoners cannot fight over one item.
                 if (@atomic queue.draining)
                     try
-                        _abandon_queued_item!(runtime, item)
+                        _abandon_queued_item!(runtime, item) && _record_abandoned!(runtime, item)
                     catch error
                         @error "Worker queue item abandoned but not recorded during teardown" exception=(loggable(error), catch_backtrace()) queue_name=queue_name task_key=item.task_key
                     end

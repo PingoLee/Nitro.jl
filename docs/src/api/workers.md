@@ -55,6 +55,10 @@ Nitro.Workers.get_all_tasks
 Nitro.Workers.get_queue_status
 Nitro.Workers.runtime_status
 Nitro.Workers.RuntimeStatus
+Nitro.Workers.queue_metrics
+Nitro.Workers.QueueMetrics
+Nitro.Workers.DurationHistogram
+Nitro.Workers.RUN_TIME_BUCKETS
 Nitro.Workers.admin_routes
 Nitro.Workers.update_progress!
 Nitro.Workers.cancel_requested(::Nitro.Workers.TaskInfo)

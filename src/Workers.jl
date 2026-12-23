@@ -33,6 +33,7 @@ using ..Core: path, RouteDefinition, Request, Res, ApiError
 const DEFAULT_EXTENSION_KEY = :workers
 
 include("Workers/types.jl")
+include("Workers/metrics.jl")
 include("Workers/registry.jl")
 include("Workers/runtime.jl")
 include("Workers/jobs.jl")
@@ -57,6 +58,7 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
     checkpoint!, TaskCancelledError,
     get_all_tasks, cleanup_old_tasks,
     start_cleanup_scheduler, stop_cleanup_scheduler!, get_queue_status, runtime_status, RuntimeStatus,
+    queue_metrics, QueueMetrics, DurationHistogram, RUN_TIME_BUCKETS,
     admin_routes,
     format_error, MAX_STORED_ERROR_CHARS, WORKER_DRAIN_TIMEOUT_SECONDS, ZOMBIE_SWEEP_BATCH,
     scoped_task_key, owner_of, DEFAULT_QUEUE_NAME,
