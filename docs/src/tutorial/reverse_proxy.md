@@ -881,7 +881,8 @@ neither is treated as a non-browser client and let through.
 - [ ] Dotfiles are denied explicitly — nginx does not do it for you.
 - [ ] A request body cap is set at the proxy (`client_max_body_size` / `request_body max_size`),
       and it is **not larger** than Nitro's own `serve(max_body_bytes = …)` — otherwise the proxy
-      forwards uploads that Nitro will only reject after buffering them.
+      forwards uploads that Nitro will only reject after buffering them. A route with a larger cap of
+      its own needs a larger one at the proxy too: see [Uploads on disk](@ref stream-body-disk).
 - [ ] SSE routes disable response buffering; WebSocket routes pass `Upgrade`/`Connection`.
 - [ ] Behind TLS termination, WebSocket routes have `ExtractIP(forwarded_proto = …)` configured,
       the proxy forwards the public `Host`, and nothing strips `Origin`.

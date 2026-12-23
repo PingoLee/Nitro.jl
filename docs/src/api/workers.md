@@ -53,6 +53,9 @@ Nitro.Workers.cancel_task
 Nitro.Workers.release_task!
 Nitro.Workers.get_all_tasks
 Nitro.Workers.get_queue_status
+Nitro.Workers.runtime_status
+Nitro.Workers.RuntimeStatus
+Nitro.Workers.admin_routes
 Nitro.Workers.update_progress!
 Nitro.Workers.cancel_requested(::Nitro.Workers.TaskInfo)
 Nitro.Workers.cancel_reason(::Nitro.Workers.TaskInfo)

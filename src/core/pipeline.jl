@@ -471,6 +471,7 @@ function internalrequest(ctx::App, req::Request; middleware::Union{Tuple,Vector}
     # object keeps the address a previous call left on it. That cannot raise privilege: loopback
     # is the most trusted value it could otherwise have had.
     getip(req) === nothing && setip!(req, IPv4("127.0.0.1"))
+    ctx.service.streams_body[] && _mark_streamed!(ctx, req)
 
     # The per-call override goes in a cell of THIS CALL's own (#31), handed to the pipeline it
     # builds, never into `ctx.app_context[]`.

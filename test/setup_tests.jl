@@ -916,3 +916,80 @@ end
     wrap(x::Int) = Wrapped(x)
     @test constructs(wrap, (Int,), Wrapped)
 end
+
+# A server for the `stream_body` tests (#1026), used by `stream_body_tests.jl` and `multipart_parser_tests.jl`.
+@testsetup module StreamBodyFixtures
+using Nitro
+using Sockets
+using Test
+
+export NC, C, with_server, head_for, exchange, read_response, chunked, file_part, text_part, form,
+       spooled_files, eventually, B
+
+const NC = Nitro.Core
+const C = NC.Constants
+const B = "XbOuNdArYx"
+
+"Wait for `f()`, up to `seconds`; returns its last value."
+function eventually(f; seconds = 10)
+    deadline = time() + seconds
+    while time() < deadline
+        f() && return true
+        sleep(0.01)
+    end
+    return f()
+end
+
+# The files (not the directories) below the spool directory.
+spooled_files(dir) = String[joinpath(root, f) for (root, _, files) in walkdir(dir) for f in files]
+
+"`f(port, dir, server)` against `app`; afterwards the spool directory must be empty."
+function with_server(f, app; kwargs...)
+    mktempdir() do dir
+        server = serve(app; host = "127.0.0.1", port = 0, async = true, show_banner = false, access_log = nothing,
+                       show_errors = false, spool_dir = dir, kwargs...)
+        try
+            f(Int(server.port), dir, server)
+        finally
+            terminate(app)
+        end
+        @test isempty(readdir(dir))
+    end
+end
+
+function head_for(target, framing; method = "POST", extra = "", type = "multipart/form-data; boundary=$B")
+    return "$method $target HTTP/1.1\r\nHost: x\r\nContent-Type: $type\r\n$extra$framing\r\n\r\n"
+end
+head_for(target, n::Integer; kwargs...) = head_for(target, "Content-Length: $n"; kwargs...)
+
+text_part(name, value) = "--$B\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"
+file_part(name, bytes; filename = "f.bin") =
+    "--$B\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\n" *
+    "Content-Type: application/octet-stream\r\n\r\n$bytes\r\n"
+form(parts...) = join(parts) * "--$B--\r\n"
+chunked(body; size = 10_000) =
+    join(string(string(length(p), base = 16), "\r\n", String(p), "\r\n")
+         for p in Iterators.partition(codeunits(body), size)) * "0\r\n\r\n"
+
+"One response framed by its Content-Length: `(status, body, head)`; `(0, \"\", \"\")` when the server closed."
+function read_response(sock)
+    head = try readuntil(sock, "\r\n\r\n") catch e; e isa Base.IOError || rethrow(); "" end
+    isempty(head) && return 0, "", ""
+    n = match(r"(?i)content-length: *(\d+)", head)
+    return parse(Int, split(head, ' ')[2]), n === nothing ? "" : String(read(sock, parse(Int, n[1]))), head
+end
+
+function exchange(port, pieces...)
+    sock = Sockets.connect("127.0.0.1", port)
+    try
+        try
+            foreach(p -> write(sock, p), pieces)
+        catch e
+            e isa Base.IOError || rethrow()     # the server answered and closed before the end
+        end
+        return read_response(sock)
+    finally
+        close(sock)
+    end
+end
+end # module StreamBodyFixtures

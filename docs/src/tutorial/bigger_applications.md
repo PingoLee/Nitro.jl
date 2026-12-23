@@ -323,10 +323,10 @@ at least 32 bytes; keyword arguments go to `serve` (tests pass `async = true`).
 directory: in a JuliaC executable `pkgdir` names the folder it was built from.
 """
 function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)
-    config = load_config()    # here, not in the module body, which runs only at precompile time
-    # PormG reads `root`/db/connection.yml in the environment `PORMG_ENV` names,
-    # else `NITRO_ENV` (or `GENIE_ENV`), else "dev"
+    # The environment `PORMG_ENV` names, else `NITRO_ENV` (or `GENIE_ENV`), else "dev": the
+    # config's, and the block PormG reads in `root`/db/connection.yml
     env = something(sync_pormg_env!(), current_env())
+    config = load_config(env)    # here, not in the module body, which runs only at precompile time
     PormG.Configuration.load_many(["db"]; root, env)
     # Once the models are included above, bind them to that connection:
     #   PormG.Models.set_models(models, joinpath(root, "db"))
@@ -425,7 +425,7 @@ Line by line:
 - `const app = App(mod = @__MODULE__)`: the application handle that every routing and serving call
   takes. `mod = @__MODULE__` is what `serve(revise = …)` tracks.
 - `env = something(sync_pormg_env!(), current_env())` is the environment PormG reads
-  `connection.yml` in. [`sync_pormg_env!`](@ref) publishes `NITRO_ENV` (or `GENIE_ENV`) to
+  `connection.yml` in, and the config's `env`. [`sync_pormg_env!`](@ref) publishes `NITRO_ENV` (or `GENIE_ENV`) to
   `PORMG_ENV` when one is set, and returns `PORMG_ENV`, so a `PORMG_ENV` the deployment set
   still wins. With none of the three set, it is [`current_env`](@ref)'s `"dev"`. It has to be
   named, because outside a REPL PormG refuses a `load` with no environment rather than guess one,
@@ -446,7 +446,7 @@ Line by line:
   stored in the database, on the same connection. See [Workers](workers.md).
 - `urlpatterns(app, "", Routes.urlpatterns())` registers the routes. The prefix comes first, and
   `""` is the root.
-- `config = load_config()` reads `HOST` (default `127.0.0.1`) and `PORT` (default `8000`). It runs in
+- `config = load_config(env)` reads `HOST` (default `127.0.0.1`) and `PORT` (default `8000`). It runs in
   `main` because a module body runs only while the package precompiles, on whichever machine does
   that. A `PORT` that is no port number stops the start-up with a message that names the variable.
   Add your own fields to `AppConfig`; [Application Config Example](app_config.md) shows a full one.

@@ -137,6 +137,8 @@ One route of an app, as [`Nitro.describe`](@ref Nitro.Core.Describe.describe) re
 - `head::Bool`: whether this `GET` route also answers `HEAD`.
 - `max_body_bytes::Union{Nothing, Int}`: the route's own body cap, `0` for none, or `nothing` when it
   uses the server's.
+- `stream_body::Bool`: whether the route was declared `stream_body = true`, so its handler reads the
+  body, which must be `multipart/form-data`.
 
 Public, not exported.
 """
@@ -151,6 +153,7 @@ struct RouteInfo
     body::Symbol
     head::Bool
     max_body_bytes::Union{Nothing, Int64}
+    stream_body::Bool
 end
 
 function Base.show(io::IO, r::RouteInfo)
@@ -161,6 +164,7 @@ function Base.show(io::IO, r::RouteInfo)
     r.other_layers == 0 || print(io, " +", r.other_layers, " other middleware")
     cap = r.max_body_bytes
     cap === nothing || print(io, cap == 0 ? " (no body cap)" : " (body up to $cap bytes)")
+    r.stream_body && print(io, " (streamed body)")
     return nothing
 end
 
@@ -235,14 +239,14 @@ function _route_info(record::RouteRecord, head::Bool)
     end
     parameters, body = _parameters(record, access)
     return RouteInfo(record.method, record.pattern, definition.name, _handler_doc(definition.handler),
-                     access, other, parameters, body, head, definition.max_body_bytes)
+                     access, other, parameters, body, head, definition.max_body_bytes, definition.stream_body)
 end
 
 # What the handler binds, read the way registration read it. A `Claims{T}` is pushed on `access`.
 function _parameters(record::RouteRecord, access::Vector{AccessRule})
     definition = record.definition
     options = RouteOptions(definition.cookie_names, definition.claims_unauthorized, definition.claims_denied,
-                           definition.max_body_bytes)
+                           definition.max_body_bytes, definition.stream_body)
     details = parse_func_params(record.pattern, definition.handler; type_hints = definition.type_hints, options)
     out = ParameterInfo[]
     for p in details.info.sig

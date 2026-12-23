@@ -265,6 +265,14 @@ end
     @test info(two, "/x/<id>").body === :unknown
 end
 
+@testset "a route that streams its body says so" begin
+    r = info((_, b::MultipartForm{Upload}) -> "x"; stream_body = true, max_body_bytes = 5)
+    @test r.stream_body && r.body === :declared && map(row, r.parameters) == [("b", :multipart, Upload, true, false)]
+    @test sprint(show, r) == "POST /x <multipart b::$Upload> (body up to 5 bytes) (streamed body)"
+    @test info(req -> "x"; stream_body = true).stream_body
+    @test !info(req -> "x").stream_body
+end
+
 @testset "a bearer layer that reads another header or scheme says so" begin
     text_of(; kw...) = only(info(req -> "x"; middleware = [BearerAuth(t -> nothing; kw...)]).access).text
     @test text_of(header = "authorization", scheme = "bearer") == "bearer token"
