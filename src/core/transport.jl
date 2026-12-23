@@ -9,6 +9,7 @@
 # application's own, so each is logged as `loggable(err)`, never the live exception (#648, the
 # #613 rule).
 using .Errors: loggable
+using .Util: _h1_hex, _h1_unreserved, _h1_sub_delim
 
 # Size of one transfer chunk, used in both directions: a streamed response body is read and written
 # in pieces of this size (h1write.jl), and a declared-length request body is read in them (h1conn.jl).
@@ -65,15 +66,6 @@ _streamed_request(method::String, target::String, headers::Headers, host::Union{
 
 @inline _origin_lower(b::UInt8)::UInt8 = 0x41 <= b <= 0x5a ? b + 0x20 : b
 
-# Whether `a` and `b` are equal under ASCII case folding (HTTP.jl's `_ascii_equal_fold`).
-function _origin_equal_fold(a::String, b::String)::Bool
-    ncodeunits(a) == ncodeunits(b) || return false
-    @inbounds for i in 1:ncodeunits(a)
-        _origin_lower(codeunit(a, i)) == _origin_lower(codeunit(b, i)) || return false
-    end
-    return true
-end
-
 # Whether bytes `lo:hi` of `bytes` spell `literal`, ASCII case folded.
 function _origin_equal_fold_literal(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int,
                                     literal::String)::Bool
@@ -99,30 +91,17 @@ function _origin_find_last(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::In
     return 0
 end
 
-@inline _origin_hex(b::UInt8)::Bool = 0x30 <= b <= 0x39 || 0x41 <= b <= 0x46 || 0x61 <= b <= 0x66
-
-# RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~".
-@inline _origin_unreserved(b::UInt8)::Bool =
-    (UInt8('A') <= b <= UInt8('Z')) || (UInt8('a') <= b <= UInt8('z')) ||
-    (UInt8('0') <= b <= UInt8('9')) || b == UInt8('-') || b == UInt8('.') || b == UInt8('_') ||
-    b == UInt8('~')
-
-@inline _origin_sub_delim(b::UInt8)::Bool =
-    b == UInt8('!') || b == UInt8('$') || b == UInt8('&') || b == UInt8('\'') || b == UInt8('(') ||
-    b == UInt8(')') || b == UInt8('*') || b == UInt8('+') || b == UInt8(',') || b == UInt8(';') ||
-    b == UInt8('=')
-
 # RFC 3986 §3.2.1 userinfo, plus `@` and non-ASCII bytes, with well-formed percent escapes.
 function _origin_userinfo_ok(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int)::Bool
     i = lo
     while i <= hi
         b = @inbounds bytes[i]
         if b == UInt8('%')
-            (i + 2 <= hi && _origin_hex(bytes[i + 1]) && _origin_hex(bytes[i + 2])) || return false
+            (i + 2 <= hi && _h1_hex(bytes[i + 1]) && _h1_hex(bytes[i + 2])) || return false
             i += 3
             continue
         end
-        (b >= 0x80 || b == UInt8(':') || b == UInt8('@') || _origin_unreserved(b) || _origin_sub_delim(b)) ||
+        (b >= 0x80 || b == UInt8(':') || b == UInt8('@') || _h1_unreserved(b) || _h1_sub_delim(b)) ||
             return false
         i += 1
     end
@@ -157,7 +136,7 @@ function _origin_ends_in_number(bytes::AbstractVector{UInt8})::Bool
     isempty(label) && return false
     all(b -> UInt8('0') <= b <= UInt8('9'), label) && return true
     return length(label) >= 2 && label[1] == UInt8('0') && (label[2] | 0x20) == UInt8('x') &&
-        all(_origin_hex, @view label[3:end])
+        all(_h1_hex, @view label[3:end])
 end
 
 # A URL host as written: a bracketed IPv6 address (with an optional zone), or a reg-name of
@@ -168,13 +147,13 @@ function _origin_host_ok(host::SubString{String}, bracketed::Bool)::Bool
         zone = findfirst(==(UInt8('%')), bytes)
         stop = zone === nothing ? length(bytes) : zone - 1
         return stop > 0 &&
-            all(b -> _origin_hex(b) || b == UInt8(':') || b == UInt8('.'), @view(bytes[1:stop])) &&
+            all(b -> _h1_hex(b) || b == UInt8(':') || b == UInt8('.'), @view(bytes[1:stop])) &&
             Reseau.HostResolvers._parse_ipv6_literal(SubString(host, 1, stop)) !== nothing &&
             (zone === nothing || (zone < length(bytes) &&
-                all(b -> _origin_unreserved(b) || b == UInt8('%'), @view(bytes[(zone + 1):end]))))
+                all(b -> _h1_unreserved(b) || b == UInt8('%'), @view(bytes[(zone + 1):end]))))
     end
     for b in bytes
-        (b >= 0x80 || _origin_unreserved(b) || _origin_sub_delim(b)) || return false
+        (b >= 0x80 || _h1_unreserved(b) || _h1_sub_delim(b)) || return false
     end
     return !(_origin_ends_in_number(bytes) && !_origin_dotted_decimal_ipv4(host))
 end
@@ -302,7 +281,7 @@ function _origin_allowed_default(req::Request, server_secure::Bool)::Bool
     server = _origin_split_host(String(request_host), server_secure ? 443 : 80)
     server === nothing && return false
     req_host, req_port = server
-    return _origin_equal_fold(origin_host, req_host) && origin_port == req_port
+    return Messages._eqfold(origin_host, req_host) && origin_port == req_port
 end
 
 # ── Has the client gone? (#466) ──────────────────────────────────────────────────────────────────
