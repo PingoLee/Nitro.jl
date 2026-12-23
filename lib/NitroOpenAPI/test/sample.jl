@@ -17,6 +17,17 @@ end
     category::Union{Category, Nothing}
 end
 
+@kwdef struct Product
+    id::Int
+    name::String
+    size::Size = small
+    category::Union{Category, Nothing}
+end
+
+struct Problem
+    message::String
+end
+
 @kwdef struct Page
     after::Union{Int, Nothing}
     limit::Int = 20
@@ -46,15 +57,16 @@ function build()
     app = App()
     staff = [BearerAuth(token -> nothing), GuardMiddleware(role_required("staff"))]
     urlpatterns(app, "/api",
-        path("/products", list; method = "GET", name = "products"),
-        path("/products", create; method = "POST", name = "new-product", middleware = staff),
+        path("/products", list; method = "GET", name = "products", returns = Vector{Product}),
+        path("/products", create; method = "POST", name = "new-product", middleware = staff,
+             returns = (201 => Product, 409 => Problem)),
         path("/products/<int:id>", show_product; method = "GET", name = "product"),
-        path("/products/<int:id>/photo", photo; method = "PUT", middleware = staff),
+        path("/products/<int:id>/photo", photo; method = "PUT", middleware = staff, returns = 204 => Nothing),
         path("/watch", watch; method = "WEBSOCKET"))
     return app
 end
 
-const OPTIONS = (title = "Products", version = "1.0.0", servers = ["https://example.com"],
+const OPTIONS = (title = "Products", version = "1.0.0", servers = ["https://example.com"], error_body = Problem,
     responses = Dict("product" => Dict("200" => Dict("description" => "The product"),
                                        "404" => Dict("description" => "No such product"))))
 write_to(path) = NitroOpenAPI.write(path, build(); OPTIONS...)
