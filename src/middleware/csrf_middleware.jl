@@ -21,11 +21,11 @@ export CSRFMiddleware, csrf_token!, issue_csrf_token!, validate_csrf_token
 
 const SAFE_METHODS = Set(("GET", "HEAD", "OPTIONS", "TRACE"))
 
-# Is `method` in `SAFE_METHODS`, case-insensitively? HTTP.jl stores the request-line method as
-# sent -- `get` stays `get` -- so the fold is needed, but `uppercase(String(method))` built a
+# Is `method` in `SAFE_METHODS`, case-insensitively? The parser keeps the request-line method as
+# sent -- `get` stays `get` -- so the fold is needed, and `uppercase(String(method))` would build a
 # String on every request to answer it (#562). Only A-Z fold: a method is an ASCII token on the
-# wire, and a non-ASCII spelling that Unicode uppercasing would have admitted -- `optıons`, with a
-# dotless `ı`, uppercases to `OPTIONS` -- is unsafe.
+# wire, and a non-ASCII spelling that Unicode uppercasing would admit -- `optıons`, with a dotless
+# `ı`, uppercases to `OPTIONS` -- is unsafe.
 _is_safe_method(method::AbstractString)::Bool = any(m -> _eqfold(method, m), SAFE_METHODS)
 
 # `__Host-` by default: the cookie is deliberately readable by JS (the SPA has to echo the
@@ -37,8 +37,8 @@ const DEFAULT_COOKIE_NAME = "__Host-csrf_token"
 # The cookie's default `Max-Age`: seven days, `SessionMiddleware`'s default `absolute_max_age`, so
 # the cookie never expires before a default session can (#441). A longer lifetime protects nothing
 # less: the token verifies only under the session it was minted for (#23), so a cookie that
-# outlives its session is inert, and the next request on the new session gets a fresh one. It used
-# to be one hour, which sent an idle single-page app down the 403-and-retry path every hour.
+# outlives its session is inert, and the next request on the new session gets a fresh one. A shorter
+# one sends an idle single-page app down the 403-and-retry path each time it lapses.
 # This layer cannot read the session middleware's lifetimes; a test pins the two defaults equal.
 const DEFAULT_TTL = 7 * 86400
 
@@ -50,7 +50,7 @@ const DEFAULT_TTL = 7 * 86400
 # `token * sep * binding` is ambiguous the moment either half can contain `sep`, and on the
 # verification path `token` is the attacker-controlled half of the cookie: given a server-minted
 # signature over `T|X|S`, an attacker re-slices it as token=`T|X`, binding=`S` and it verifies for
-# session `S` -- the cross-client bypass this whole change exists to close. Nitro's own session
+# session `S` -- the cross-client bypass the binding exists to close. Nitro's own session
 # ids are UUIDs and cannot contain a separator, but `binding` is a public parameter of
 # `issue_csrf_token!`/`validate_csrf_token`, so the encoding has to guarantee this, not the caller.
 function _csrf_signature(secret::String, token::AbstractString, binding::AbstractString)
@@ -152,7 +152,7 @@ accepted:
   compared with the raw token;
 - **raw** -- the cookie's part before the first `.`, which a single-page app can read from
   `document.cookie`. It never appears in a body Nitro writes, so accepting it reopens no BREACH;
-- **the whole signed cookie value**, as before.
+- **the whole signed cookie value**.
 """
 function _presented_matches(presented::AbstractString, raw_token::AbstractString,
                             cookie_value::AbstractString)
@@ -181,8 +181,8 @@ function _verify_signed_token(secret::String, cookie_value::AbstractString, bind
     raw_token, signature = _parse_signed_token(cookie_value)
     raw_token === nothing && return nothing
     # Only the shape this module mints: `_mask_token` decodes the result, and a verified token of
-    # any other shape would make it throw -- a 500 on every request carrying the cookie (#436
-    # review). The length is public, so checking it first leaks nothing.
+    # any other shape would make it throw -- a 500 on every request carrying the cookie (#436).
+    # The length is public, so checking it first leaks nothing.
     ncodeunits(raw_token) == _RAW_LENGTH || return nothing
     _constant_time_equals(signature, _csrf_signature(secret, raw_token, binding)) || return nothing
     return String(raw_token)
@@ -195,9 +195,8 @@ It is the only identifier present on *every* request, anonymous first visits inc
 id is not (`Principal.id` is nullable, and a session-only app never populates `getuser(req)`).
 `nothing` means the pipeline cannot bind, and every caller here fails closed on that.
 """
-# The state's `session_id` is a `String` or `nothing` (#1049 step 5a): what `SessionMiddleware` and
-# `regenerate_session!` store. Any other string type an application stored used to be converted
-# here, or refused in a trimmed image (`_foreign_binding`); nothing else can write the field now.
+# The state's `session_id` is a `String` or `nothing`: what `SessionMiddleware` and
+# `regenerate_session!` store, so nothing is converted here.
 _binding(req::Request)::Nullable{String} = _state(req).session_id
 
 function _warn_unbound()
@@ -247,8 +246,8 @@ end
 
 # `Bearer <token68>` (RFC 6750 §2.1): one scheme, one token. The scheme and separator are
 # `_auth_credential`'s, the parser `BearerAuth` uses too (#470). A token68 holds no whitespace
-# and no comma, which also refuses two ADJACENT `Authorization` lines: HTTP.jl folds those into
-# one value joined with `,` (`HTTP.appendheader`). Non-adjacent lines stay separate;
+# and no comma, which also refuses two ADJACENT `Authorization` lines: the request parser folds
+# those into one value joined with `,` (`_h1_headers`). Non-adjacent lines stay separate;
 # `_bearer_only` checks each.
 function _is_bearer_credential(value::AbstractString)::Bool
     token = _auth_credential(value, "bearer")
@@ -267,8 +266,8 @@ value the client echoes in the `X-CSRF-Token` header, safe to put in a response 
 different on every call, so a compressed body that carries it cannot leak it through its length
 (BREACH). The cookie keeps the raw token, and the raw token verifies too.
 
-`binding` is required and has no default on purpose: an unbound token is the defect this
-function used to have, so there must be no way to ask for one by omission.
+`binding` is required and has no default on purpose: an unbound token verifies for any client that
+presents it, so there must be no way to ask for one by omission.
 
 Throws `ArgumentError` when `secret` is empty or equivalent to the empty HMAC key (a run of
 up to 64 NUL bytes) -- a token signed under it is one anyone can sign.
@@ -291,9 +290,9 @@ function _set_token_cookie!(res::Union{Response, Headers}, secret::String, raw_t
     return nothing
 end
 
-# The request state's CSRF fields (#1049 step 5a; they were `req.context` keys). `csrf_token` is
-# long-standing and read by handlers (`getcsrftoken`): the client's token, MASKED (#436), or
-# `nothing`. The others are the middleware's private handshake with `csrf_token!`.
+# The request state's CSRF fields. `csrf_token` is read by handlers (`getcsrftoken`): the client's
+# token, MASKED (#436), or `nothing`. The others are the middleware's private handshake with
+# `csrf_token!`.
 #   csrf_raw           -- the raw token behind `csrf_token`. Never put it in a body: it is the
 #                         fixed secret a BREACH length oracle recovers. Only the cookie carries it.
 #   csrf_active        -- set by the middleware before the handler: `csrf_token!` may be called.
@@ -371,7 +370,7 @@ function csrf_token!(req::Request)::String
     token = st.csrf_raw
     # The client's own token is reused only while the session it is bound to is still the
     # session. After a rotation it is the pre-login token, and re-binding it to the new session
-    # would let whoever knew it before the login keep using it after (#431 review).
+    # would let whoever knew it before the login keep using it after (#431).
     minted_here = st.csrf_minted_here
     stale = !minted_here && st.csrf_binding != _binding(req)
     if token === nothing || stale
@@ -388,12 +387,12 @@ end
 
 # Will the session outlive this response without CSRF's help? Then a token costs no extra store
 # row, and the middleware mints one unasked (#431). Otherwise only `csrf_token!` makes it mint:
-# keeping a session just to bind a token to it is what turned every cookieless GET into a store
+# keeping a session just to bind a token to it would turn every cookieless GET into a store
 # write under a global `CSRFMiddleware`, undoing #317.
 #
 # An unset `session_new` counts as an existing session. Only `SessionMiddleware` sets it; a
 # pipeline that supplies the session id some other way saves nothing on CSRF's behalf, so there is
-# no growth to avoid, and minting as before keeps it working.
+# no growth to avoid, and minting unasked keeps it working.
 function _session_persists(req::Request, binding_before::Nullable{String},
                            binding_after::String)::Bool
     st = _state(req)
@@ -450,8 +449,8 @@ function _field_token(@nospecialize(body), field::String)::Nullable{String}
     return _foreign_field_token(body, field)
 end
 
-# Any other parsed body: read as before under the JIT, a `String` or `Symbol` key and the value as a
-# string; a trimmed image, which has no code for it, finds no token there.
+# Any other parsed body: under the JIT, a `String` or `Symbol` key and the value as a string; a
+# trimmed image, which has no code for it, finds no token there.
 @noinline function _foreign_field_token(@nospecialize(body), field::String)::Nullable{String}
     (_trimmed() || !(body isa AbstractDict)) && return nothing
     haskey(body, field) && return string(body[field])
@@ -491,8 +490,8 @@ end
 
 # A token going out in this response is bound to the session id, so that session must outlive the
 # response. `SessionMiddleware` saves a NEW session only when something marks it modified (#317).
-# Without this, an anonymous visitor's token was bound to an id nobody stored: the next request
-# got a fresh id, the token no longer verified, and every POST was a 403. Called only when a token
+# Without this, an anonymous visitor's token is bound to an id nobody stored: the next request
+# gets a fresh id, the token does not verify, and every POST is a 403. Called only when a token
 # actually goes out -- never just because a safe request passed through (#431).
 _keep_session!(req::Request) = (_state(req).session_modified = true; nothing)
 
@@ -536,8 +535,8 @@ function validate_csrf_token(req::Request, secret::String; cookie_name::String=D
 end
 
 # The cookie's raw token if its signature verifies under `binding`, else `nothing` -- including
-# when there is no cookie or nothing to bind to. The middleware computes it once per request and
-# every check reuses it: an HMAC per call, and it used to run twice on every GET (#544).
+# when there is no cookie or nothing to bind to. It costs an HMAC per call, so the middleware
+# computes it once per request and every check reuses it (#544).
 _verified_token(secret::String, cookie_value::Nullable{String}, binding::Nullable{String}) =
     (binding === nothing || cookie_value === nothing) ? nothing :
         _verify_signed_token(secret, cookie_value, binding)
@@ -590,8 +589,7 @@ nothing extra (#431):
 
 A cookieless request nobody asked a token for, such as a health check, a bearer-token API call or
 a scanner, gets no token and no session. So the middleware can sit in the global pipeline
-without creating a session per request. That is Django's model. It used to mint on every safe
-response and keep a session for each one, which made every cookieless `GET` a store write.
+without creating a session per request. That is Django's model.
 
 The cookie is re-issued whenever the client's token would not verify on the next request,
 including after the handler rotates the session with `regenerate_session!`. A rejected request
@@ -639,7 +637,7 @@ every unsafe request.
 """
 function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::String=DEFAULT_COOKIE_NAME, header_name::String="X-CSRF-Token", form_field::String="_csrf", ttl::Int=DEFAULT_TTL, config::CookieConfig=CookieConfig(httponly=false, secure=true, samesite="Lax", path="/", maxage=ttl), exempt_bearer::Bool=true)
     # The closures below capture `sealed`, never the raw key: `repr` of a closure prints its
-    # captures, so a plain `String` here was published by any `@info … middleware = mw` (#307).
+    # captures, so any `@info … middleware = mw` would publish a plain `String` here (#307).
     # The unwrap happens per request, into a local the closure does not hold.
     sealed = key isa SecretString ? key : SecretString(key)
     _check_csrf_secret(reveal(sealed))
@@ -701,8 +699,7 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
             # after a POST hands back the same token (under a new mask, #436).
             #
             # The mask is drawn here, before anyone knows whether the handler reads it: the token is
-            # documented as set before the handler runs (#431, #436). `getcsrftoken` could draw it
-            # lazily now that it is a field behind an accessor; that change is left for later.
+            # documented as set before the handler runs (#431, #436).
             _set_context_token!(req, verified)
             st = _state(req)
             st.csrf_active = true
@@ -768,10 +765,10 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
             _set_token_cookie!(headers, secret, raw_token, binding, cookie_name, ttl, config)
             # One visitor's credential in a Set-Cookie (and, when the handler asked, often in the
             # body): never storable by a shared cache. A refresh sends it with no session write,
-            # so `SessionMiddleware` would not mark it (#431 review).
+            # so `SessionMiddleware` would not mark it (#431).
             _mark_private!(headers)
             response = _rebuild_with_headers(response, headers)
-            # `given` is already the context's token; `:csrf_token` keeps the mask handed out.
+            # `given` is already the request's token; `csrf_token` keeps the mask handed out.
             raw_token === given || _set_context_token!(req, raw_token)
             # A refresh of a still-valid token needs nothing kept: its session already exists.
             needs_token && _keep_session!(req)

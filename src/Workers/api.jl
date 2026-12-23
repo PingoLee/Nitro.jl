@@ -1,11 +1,9 @@
-# No fallback (#322). This used to answer `default_runtime()` whenever `ctx` had nothing
-# installed, and that runtime carries none of the app's policy: no queue authorizer, no error
-# redactor, no retention. It was reachable in three ordinary ways -- a request in the window
-# between `serve()` opening its listener and the startup hook installing the runtime (a window
-# #799 closed too: the hooks now run before the listener opens), the tutorial's bare
-# `worker_startup` paired with App-first calls, and a `start!` that threw before installing --
-# and in each one a submission silently skipped the app's authorization. An App with no runtime
-# is now refused; `worker_startup(app)` installs one when it is BUILT.
+# No fallback to `default_runtime()` (#322): it carries none of the app's policy -- no queue
+# authorizer, no error redactor, no retention -- so an App-first call on an App with nothing
+# installed would silently skip the app's authorization. That state is reachable in ordinary ways:
+# a bare `worker_startup()` paired with App-first calls, or a `start!` that threw before
+# installing. An App with no runtime is refused; `worker_startup(app)` installs one when it is
+# BUILT.
 function _resolve_runtime(ctx::App; key::Symbol=DEFAULT_EXTENSION_KEY, runtime::Union{Nothing, WorkerRuntime}=nothing)
     if !isnothing(runtime)
         return runtime
@@ -33,8 +31,7 @@ than an hour ago** (`started_at` older than `now - zombie_min_age`). Younger one
 `RUNNING` for a later sweep. A record with no `started_at` is always considered: nothing shows
 it is recent, and Nitro's own claims always stamp one.
 
-`nothing`, the default, bounds nothing, which is exactly what this sweep did before
-([#239](https://github.com/PingoLee/Nitro.jl/issues/239)).
+`nothing`, the default, bounds nothing ([#239](https://github.com/PingoLee/Nitro.jl/issues/239)).
 
 **Set it in a multi-process deployment.** The liveness check below is process-local, so a node
 that boots while another node's task is genuinely mid-run sees that task as a zombie and marks it
@@ -93,16 +90,14 @@ otherwise, and `@error` on a failure, which costs that tick and nothing else.
 
 Reads the **durable** records, not the live-overlaid listing: this is a decision about durable
 state, and `get_active_task` is the whole liveness criterion either way. It reads them through
-[`list_running_task_refs`](@ref), which asks only for the id, run id and start time of each
-`RUNNING` record, never through the listing API. The listing deserializes every record in full,
-and on `PormGWorkerStore` it swallowed a read error into an empty result. So one record with a
-malformed `result` blob used to make this sweep see no candidates at all
-([#236](https://github.com/PingoLee/Nitro.jl/issues/236)).
+[`list_running_task_refs`](@ref), which asks only for the id, run id, start time and claimant of each
+`RUNNING` record, never through the listing API. The listing deserializes every record in full, so
+going through it would cost the whole backlog's results, and a record whose `result` no longer
+decodes would never be recovered ([#236](https://github.com/PingoLee/Nitro.jl/issues/236)).
 
-Since #176 that criterion is *correct* rather than conditionally correct: `shutdown!` drains, and
-keeps the handle of a run it could not finish, so a teardown no longer manufactures zombies out of
-tasks that are still executing. The window is narrower, not gone — handles never cross runtimes, so
-a restart that builds a **new** `WorkerRuntime` over the same store still sees the previous
+A teardown does not manufacture zombies out of tasks that are still executing: `shutdown!` drains,
+and keeps the handle of a run it could not finish (#176). One window is left: handles never cross
+runtimes, so a restart that builds a **new** `WorkerRuntime` over the same store sees the previous
 runtime's abandoned runs as dead. That is also what makes a genuine process crash recoverable, and
 why this stays process-local rather than trying to be authoritative.
 
@@ -131,10 +126,10 @@ function _recover_zombie_tasks!(runtime::WorkerRuntime, zombie_min_age::Union{No
     cutoff = zombie_min_age === nothing ? nothing : current_time_utc() - zombie_min_age
 
     # First, before any read (#238). The boot sweep runs at every `start!`, AFTER the banner has
-    # announced the server and before the first request can be served, so a hang here used to read
-    # as a server that said it was up and then went silent. The sweep holds no lock across the
-    # listing since #711 -- each verdict takes its own key's stripe -- so this line now separates
-    # "never started" from "working through the backlog".
+    # announced the server and before the first request can be served, so without this line a hang
+    # here reads as a server that said it was up and then went silent. The sweep holds no lock
+    # across the listing (#711), so this line separates "never started" from "working through the
+    # backlog".
     if periodic
         @debug "Nitro.Workers: scanning for zombie tasks" zombie_min_age batch_size
     else
@@ -143,10 +138,8 @@ function _recover_zombie_tasks!(runtime::WorkerRuntime, zombie_min_age::Union{No
     tally = _ZombieTally()
     cursor = nothing
     while true
-        # A failed read costs this sweep, never the boot that runs it: before #236 the PormG
-        # listing swallowed the error into an empty result, so startup carried on regardless,
-        # and that stays true. What changes is that it now says so -- and that batches already
-        # adjudicated keep their outcome.
+        # A failed read costs this sweep, never the boot that runs it. It is logged, and batches
+        # already adjudicated keep their outcome (#236).
         page = try
             list_running_task_refs(runtime.store; after=cursor, limit=batch_size)
         catch e
@@ -157,10 +150,9 @@ function _recover_zombie_tasks!(runtime::WorkerRuntime, zombie_min_age::Union{No
         try
             _recover_zombie_page!(tally, runtime, page, cutoff)
         catch e
-            # A WRITE that throws still escapes, exactly as before #238. Unlike a failed read,
-            # it leaves the sweep not knowing whether that transition landed, which is not a
-            # state to boot past quietly. What it no longer does is escape without the tally,
-            # so the log shows how far the sweep got.
+            # A WRITE that throws escapes. Unlike a failed read, it leaves the sweep not knowing
+            # whether that transition landed, which is not a state to boot past quietly. The tally
+            # is logged first, so the log shows how far the sweep got (#238).
             e isa InterruptException && rethrow()
             @error "Nitro.Workers: zombie recovery failed mid-sweep" _tally_kwargs(tally)... exception=(loggable(e), catch_backtrace())
             # The periodic sweep stops here instead (#266). The rethrow exists so a boot does
@@ -173,7 +165,7 @@ function _recover_zombie_tasks!(runtime::WorkerRuntime, zombie_min_age::Union{No
         # nothing is left. A LONGER page is the default method's whole remainder, and the
         # next read past it comes back empty.
         if length(page) < batch_size
-            # UNCONDITIONAL, `recovered = 0` included: silence must stop being ambiguous
+            # UNCONDITIONAL, `recovered = 0` included: silence must not be ambiguous
             # between "ran and found nothing" and "never got there" (#238). Counts only --
             # never a task's `result` or `error`, which are application data. The periodic
             # re-sweep (#266) is the exception, and says so only when it recovered something.
@@ -203,7 +195,7 @@ _tally_kwargs(t::_ZombieTally) = (candidates=t.candidates, recovered=t.recovered
                                   spared_live=t.spared_live, too_recent=t.too_recent,
                                   lost_race=t.lost_race, leased=t.leased)
 
-# A ref built before `claimed_by` existed has no such field; it describes an unleased run.
+# A ref from a store that leaves out `claimed_by` has no such field; it describes an unleased run.
 _ref_claimed_by(ref) = hasproperty(ref, :claimed_by) ? ref.claimed_by : nothing
 
 _check_zombie_min_age(age) =
@@ -235,8 +227,8 @@ function _recover_zombie_page!(tally::_ZombieTally, runtime::WorkerRuntime, page
         # The verdict and its write under the key's stripe, one key at a time (#711). That is
         # what keeps this process's own runs safe: `_claim_run!` publishes a run's handle under
         # the same stripe before its RUNNING claim, so a row this sweep reads as RUNNING either
-        # has its handle by now or belongs to no run here. A sweep-wide lock bought nothing
-        # more, and it held every submit in the process for the length of the backlog.
+        # has its handle by now or belongs to no run here. A sweep-wide lock would buy nothing
+        # more, and would hold every submit in the process for the length of the backlog.
         verdict = lock_tasks(runtime, String(task.id)) do
             isnothing(get_active_task(runtime, task.id)) || return :spared_live
             # `get_active_task` is process-local, so in a multi-process deployment this
@@ -244,7 +236,7 @@ function _recover_zombie_page!(tally::_ZombieTally, runtime::WorkerRuntime, page
             # transition rather than saving a decision means that if the task finishes
             # (or is cancelled) between the read and the write, the real outcome stands
             # and this sweep writes nothing — the same rule every other terminal write
-            # now follows (#88).
+            # follows (#88).
             # Addressed to the run this sweep actually inspected. Between the read above
             # and this write the key may have been re-run (#108), and declaring someone else's
             # live run dead is the same defect as clobbering its result.
@@ -614,12 +606,10 @@ function startup(ctx::App;
 
     # Installed NOW, when the middleware is built, not in `on_startup` (#322), so App-first calls
     # made before `serve()` -- installing a queue authorizer on `worker_store(app)`, above all --
-    # find it. They used to find nothing and fall back to the process-wide runtime, skipping the
-    # app's queue authorizer. (`serve()` used to open its listener before the startup hooks,
-    # which left a request the same window; since #799 the hooks run first.)
+    # find it.
     # `_start_runtime_for!` also refuses `store` + `runtime` together here, at boot, instead of
-    # from a hook whose exception is only logged. Only the INSTALL moves: the zombie sweep, the
-    # queue processors and the scheduler still start in `on_startup`.
+    # from a hook whose exception is only logged. Only the INSTALL is here: the zombie sweep, the
+    # queue processors and the scheduler start in `on_startup`.
     installed = _start_runtime_for!(ctx, key, store, runtime, drain_timeout)
     # Declared now too, not only by `start!` in the hook (#324): a submit made before the hook
     # runs -- from an earlier startup hook, or before `serve()` -- would otherwise be refused as an
@@ -706,15 +696,14 @@ function scoped_task_key(task_key::AbstractString, owner::Owner; scope::Symbol=:
         throw(ArgumentError("scope must be :user or :global, got :$scope"))
     end
 
-    # The owner half needs no check here: `Owner` validated it on construction, which is
-    # also what closed the hole where the `:global` branch above returned before the
-    # owner was ever validated, admitting an id no `Owner` could later be built from.
+    # The owner half needs no check here, in either scope: `Owner` validated it on construction, so
+    # no id is admitted that no `Owner` could later be built from.
     return string(owner.user_id, TASK_KEY_DELIMITER, task_key)
 end
 
 function _authorize_queue!(store::AbstractWorkerStore, queue_name::String, owner::Owner)
     authorizer = get_queue_authorizer(store)
-    # The hook's `(queue_name, user_id)::Bool` contract is app-facing and unchanged.
+    # The hook's `(queue_name, user_id)::Bool` contract is app-facing.
     if authorizer !== nothing && !(Base.invokelatest(authorizer, queue_name, owner.user_id)::Bool)
         throw(AuthorizationError("User '$(owner.user_id)' is not authorized to submit tasks to queue '$queue_name'"))
     end
@@ -731,9 +720,9 @@ function _watch_allowed(store::AbstractWorkerStore, task_key::String, watchers::
 end
 
 # What a caller who may not see a task is told, and what a caller asking for a task that does not
-# exist is told -- ONE value for both (#323). They used to differ: a missing id answered this, a
-# foreign one raised `AuthorizationError`, and the difference let any authenticated user probe
-# `"<victim>::<key>"` ids (usually derived from resource ids, so guessable) and learn who ran what.
+# exist is told -- ONE value for both (#323). Any difference, such as an `AuthorizationError` for a
+# foreign id, lets an authenticated user probe `"<victim>::<key>"` ids (usually derived from
+# resource ids, so guessable) and learn who ran what.
 _not_found() = Dict{Symbol, Any}(:error => "Task not found", :status => "NOT_FOUND")
 
 # The record `authority` may be served for `task_id`, or `nothing` -- which the callers answer with
@@ -747,17 +736,17 @@ _not_found() = Dict{Symbol, Any}(:error => "Task not found", :status => "NOT_FOU
 # **The durable record authorizes only ITS OWN run.** The live object can be a predecessor still
 # executing after a re-run replaced the record (cancellation is cooperative), and re-running a key
 # resets its watcher list. Authorizing the predecessor's object against the successor's watchers
-# served one identity's run on another identity's grant, which is the Info item of #323. So when
-# the runs differ, the durable record is what gets served; the live object is served only when it
-# is the same run, which keeps a cross-process grantee's progress bar live, as #96 requires.
+# would serve one identity's run on another identity's grant (#323). So when the runs differ, the
+# durable record is what gets served; the live object is served only when it is the same run, which
+# keeps a cross-process grantee's progress bar live, as #96 requires.
 #
 # **One durable read on every refusal path.** A missing id and a foreign id both reach the store
 # exactly once and stop there, so they do not differ in ROUND-TRIPS -- a second read only on the
-# "exists but not yours" path would have put the oracle back as a gross timing difference.
+# "exists but not yours" path would be the same oracle, as a gross timing difference.
 #
 # **Authorized before it is decoded** (#565). A full read decodes the row, `result` included, so a
-# foreign id with a large result used to cost a decode a missing id does not: measurable over many
-# probes, and a foreign row whose stored `result` no longer decodes threw where a missing id
+# foreign id with a large result would cost a decode a missing id does not: measurable over many
+# probes, and a foreign row whose stored `result` no longer decodes would throw where a missing id
 # answers NOT_FOUND. `_may_read_durable` refuses first where the store can tell cheaply -- the
 # PormG store reads the watcher column alone -- so a refusal reads that projection and stops, for a
 # foreign id and a missing one alike. A caller the id does not name pays the projection and then
@@ -796,10 +785,10 @@ end
 # Returns the new run's `run_id` when the caller should START it, and `nothing` when the caller
 # merely joined an existing one as a watcher.
 #
-# It returned a `Bool` until #182. **This is the only place a run's identity is known for certain,
-# because it is where the run is minted**, so every fence downstream carries it from here rather
-# than re-deriving it. Both submit paths do: `submit_queued_task` puts it on the `QueueItem`,
-# `submit_task` hands it to `_execute_task_async`.
+# **This is the only place a run's identity is known for certain, because it is where the run is
+# minted**, so every fence downstream carries it from here rather than re-deriving it. Both submit
+# paths do: `submit_queued_task` puts it on the `QueueItem`, `submit_task` hands it to
+# `_execute_task_async`.
 #
 # Three writes depend on that. A teardown abandoning the backlog records a terminal state
 # ADDRESSED TO THE RUN that queued the item rather than to its key (#182, workers §6), and both
@@ -841,19 +830,15 @@ function _register_or_watch!(runtime::WorkerRuntime, task_key::String, owner::Ow
             end
         end
 
-        # Snapshot the watcher list ONCE, before anything is written, and show every
-        # grant the same value. Reading it live instead made the app's authorizer hook
-        # see a different `watchers` argument per backend and per timing: the in-memory
-        # store's `add_watcher!` mutated the very object we hold, while the database store's
-        # only patched a live copy when the task was already registered as active. Both now take
-        # the single `add_watcher!(runtime, ·)` store-then-mirror path, so that particular
-        # divergence is gone -- but the snapshot stays, because a hook written as
-        # `all(w -> same_org(w, uid), watchers)` must see one value per call regardless.
+        # Snapshot the watcher list ONCE, before anything is written, and show every grant the
+        # same value: a hook written as `all(w -> same_org(w, uid), watchers)` must not see the list
+        # change between one grant and the next, nor differ per backend because one store hands out
+        # the record it mutates.
         #
         # And the value is the list the record WILL have once the submitter is in it, never an
-        # empty one (#323). A new `:global` key used to be authorized against `String[]`, so an
-        # `all(...)` hook was vacuously true and the documented `ORG_OF[first(watchers)]` threw
-        # `BoundsError` -- a 500. Which list that is follows the same status test as the branch
+        # empty one (#323). Against `String[]`, an `all(...)` hook is vacuously true and the
+        # documented `ORG_OF[first(watchers)]` throws `BoundsError` -- a 500. Which list that is
+        # follows the same status test as the branch
         # below: joining a live run keeps its watchers and adds the submitter; a new or replaced
         # record starts from the submitter alone, because `replace_task!` resets the list.
         joining = task_info !== nothing && task_info.status in (RUNNING, PENDING)
@@ -868,10 +853,9 @@ function _register_or_watch!(runtime::WorkerRuntime, task_key::String, owner::Ow
         end
 
         if joining
-            # Atomic and idempotent in the store. Composing this out of
-            # get + push! + set_task! under `lock_tasks` is what #88 was: that lock is
-            # process-local for a database-backed store, so the read-modify-write was
-            # last-write-wins across processes.
+            # Atomic and idempotent in the store. Never compose this out of get + push! +
+            # set_task! under `lock_tasks` (#88): that lock is process-local for a
+            # database-backed store, so the read-modify-write is last-write-wins across processes.
             add_watcher!(runtime, task_key, uid)
             for grant in grants
                 add_watcher!(runtime, task_key, grant.user_id)
@@ -965,31 +949,23 @@ function _admit_external!(runtime::WorkerRuntime, placement::External, queue_nam
     return nothing
 end
 
-# `Threads.@spawn`, not `@async` (#30). `@async` creates a **sticky** task, pinned for life to
-# the thread that created it -- here, a request-handling thread. A CPU-bound callback that never
-# yields therefore starved every other coroutine on that thread, including the requests
+# A migratable task on the `:default` pool, not `@async` (#30). `@async` creates a **sticky** task,
+# pinned for life to the thread that created it -- here, a request-handling thread -- so a CPU-bound
+# callback that never yields would starve every other task on that thread, including the requests
 # the server's per-request spawn had scheduled there, which is exactly the stall workers exist to
-# prevent. `Threads.@spawn` creates a migratable task on the `:default` pool, which is the model
-# nitro-core §2 asks for and the one the server already uses per request (#39).
+# prevent. This is the model nitro-core §2 asks for and the one the server uses per request (#39).
 #
-# What made this unlandable before was not thread affinity but exception injection: cancellation
-# and timeout used to `schedule(…, error=true)` into this task, which is undefined behaviour
-# against a task executing on another thread and aborted the process. #127 removed both
-# injections, and that -- not any property of this function -- is what makes migration safe. Note
-# the criterion is "does anything inject into this task?", not "is this the request path": with
-# nothing injecting anywhere, `start_cleanup_scheduler` could migrate too -- and since #369 it has,
-# because a sticky task parked on thread 1 is where a REPL's Ctrl-C lands.
+# What makes migration safe is that nothing injects an exception into this task (#127):
+# `schedule(…, error=true)` against a task executing on another thread aborts the process.
 #
-# Nothing in `src/Workers/` depends on thread affinity: no `Threads.threadid()`, no task-local
-# storage, no `SpinLock`. Every lock here is a `ReentrantLock`, which keys on `current_task()`, so
-# a migrating task keeps what it holds, and `TaskInfo.progress` is `@atomic`. An **app** callback
-# using the `buffers[Threads.threadid()]` pattern was already unsound under `@async` and is now
-# visibly so.
+# Nothing in `src/Workers/` that runs here depends on thread affinity. Every lock is a
+# `ReentrantLock`, which keys on `current_task()`, so a migrating task keeps what it holds, and
+# `TaskInfo.progress` is `@atomic`. An **app** callback using the `buffers[Threads.threadid()]`
+# pattern is unsound.
 #
-# The cost this adds, stated plainly: a cancelled or timed-out callback that never polls
-# `cancel_requested` now holds one of `Threads.nthreads()` `:default`-pool slots -- the same pool
-# serving HTTP -- until it returns, instead of starving one thread's coroutines. See the timeout
-# warning in `docs/src/tutorial/workers.md`.
+# The cost, stated plainly: a cancelled or timed-out callback that never polls `cancel_requested`
+# holds one of `Threads.nthreads()` `:default`-pool slots -- the same pool serving HTTP -- until it
+# returns. See the timeout warning in `docs/src/tutorial/workers.md`.
 #
 # `run_id` is POSITIONAL and REQUIRED, never a defaulted keyword: the unfenced call must not be
 # the shorter one to write (#48, #108). It is the identity `_register_or_watch!` minted for this
@@ -1009,16 +985,16 @@ function _execute_task_async(runtime::WorkerRuntime, task_key::String, callback:
         # `current_task()`.
         #
         # This path is DIFFERENTLY exposed to a supersede than the queued one, not simply
-        # less: its window is shorter in wall-clock -- a lock release, a `Threads.@spawn`
-        # scheduling hand-off, and on `PormGWorkerStore` a database round-trip, against a queued
-        # item that can sit in a `Channel(100)` behind a long job for minutes -- but its
-        # CONSEQUENCE is worse. Where a concurrency-1 queue serializes a stale item against its
-        # successor on its single processor, here both runs are spawned tasks by construction, so
-        # nothing serializes them and the interleaving in which one stole the other's handles was
-        # the ordinary case rather than an edge. A queue with concurrency `k > 1` (#513) is in the
-        # same position, since two of its processors can hold the two items at once. A concurrent
-        # `cancel_task` plus re-submit needs only the key's `lock_tasks` stripe -- which is exactly
-        # why the claim takes it (#191, #198).
+        # less: its window is shorter in wall-clock -- a lock release, a scheduling hand-off, and
+        # on `PormGWorkerStore` a database round-trip, against a queued item that can sit in a
+        # `Channel(100)` behind a long job for minutes -- but its CONSEQUENCE is worse. Where a
+        # concurrency-1 queue serializes a stale item against its successor on its single
+        # processor, here both runs are spawned tasks by construction, so nothing serializes them
+        # and the interleaving in which one steals the other's handles is the ordinary case rather
+        # than an edge. A queue with concurrency `k > 1` (#513) is in the same position, since two
+        # of its processors can hold the two items at once. A concurrent `cancel_task` plus
+        # re-submit needs only the key's `lock_tasks` stripe -- which is exactly why the claim
+        # takes it (#191, #198).
         #
         # Every way out gives back the run's capacity reservation (#324) exactly once, except a
         # timed-out callback, which keeps it until it actually returns (`_RunHandoff`).
@@ -1034,32 +1010,16 @@ function _execute_task_async(runtime::WorkerRuntime, task_key::String, callback:
         handoff = Ref(_RunHandoff(() -> _release_run!(runtime, run_id),
                                   () -> _mark_async_abandoned!(runtime, run_id)))
 
-        # Starting is a CLAIMED transition, not an unconditional write. `set_task!` has no
-        # precondition, so a `cancel_task` that already claimed PENDING -> CANCELLED was simply
-        # overwritten here a moment later; the callback then ran and `_complete_task!`'s own CAS
-        # succeeded from RUNNING, reporting COMPLETED for a task whose caller had been told
-        # "Task cancelled". Silent, and not fixable by locking -- the two writes are strictly
-        # sequential (#142). The CAS *is* the write, so there is no `set_task!` after it.
-        #
-        # In the ASYNC path this was masked, not absent: `cancel_task` also interrupted the worker
-        # task, and a task that had not started yet never ran its body at all. The queued path
-        # had no such cover -- its processor is already `Threads.@spawn`ed, and a cancel can land
-        # between its `get_task_info` and its start write. Removing the interrupt (#127) uncovers
-        # the async path too, which is why this lands FIRST.
+        # Starting is a CLAIMED transition, never an unconditional `set_task!` (#142):
+        # `_execute_queued_task` (`queue.jl`) says why.
         started = current_time_utc()
 
         # The handles are already published -- `_claim_run!` did it BEFORE this claim of RUNNING,
         # not after; `_execute_queued_task` says why that order matters to `recover_zombie_tasks!`.
         #
-        # `try`/`finally`, so this run's handles are released on EVERY exit -- including the
-        # two that no terminal write covers: a store exception escaping the claim below (the
-        # spawned task simply fails), and the `0:max_attempts` loop falling through when
-        # `retry_on_failure=true` with a negative `max_retries`, which `TaskOptions` does not
-        # reject. Both leaked a registration nothing ever removed. `shutdown!` used to sweep
-        # those up by accident with `empty!(active_tasks)`; now that it drains and deliberately
-        # KEEPS live handles, a leaked one can never settle -- so every later teardown on this
-        # runtime would burn its whole `drain_timeout` and then warn about a run that ended long
-        # ago (#176).
+        # `try`/`finally`, so this run's handles are released on EVERY exit, including the ones no
+        # terminal write covers; `_execute_queued_task` names them and what a leaked handle costs
+        # (#176). Here a store exception escaping the claim below simply fails the spawned task.
         #
         # `_deregister_run!` is fenced on `run_id` and idempotent, so this is a no-op on every
         # path `_finish_task!` already covered.
@@ -1082,23 +1042,21 @@ function _execute_task_async(runtime::WorkerRuntime, task_key::String, callback:
             _deregister_run!(runtime, task_info)
             # Drop the request link once the run is over. On `InMemoryWorkerStore` the claimed run
             # object IS the stored record, kept until the retention sweep, and the token holds the
-            # request's peer (its connection, under HTTP.jl its whole stream), so a finished linked run
-            # pinned one request per record. Any cause the link delivered is already settled on
+            # request's peer, which is its connection, so a finished linked run would pin one
+            # connection per record. Any cause the link delivered is already settled on
             # `task_info.cancel_reason`, so `cancel_reason(task_info)` reads the same after this.
             parent === nothing || (@atomic task_info.parent = nothing)
             _handed_off(handoff[]) || _release_run!(runtime, run_id)
         end
     end
 
-    # No handle registration here. The body registers `current_task()` -- the very same Task
-    # object -- as part of claiming its start (through `register_run!`), so this was always a
-    # duplicate write of an identical value; under `@async` it merely happened first, because
-    # the parent could not yield between the spawn and this line. Under `Threads.@spawn` the
-    # body may complete and deregister BEFORE this line runs, re-registering a finished task that nothing will ever
-    # clean up. Its one non-duplicate effect was on the early-return path above, where it
-    # registered a handle for a key with no record at all -- a permanent leak that makes
-    # `recover_zombie_tasks!` skip a later genuinely-dead run under the same key, since that
-    # sweep asks only whether an entry exists.
+    # No handle registration here, and none may be added. The body registers `current_task()` --
+    # the very same Task object -- as part of claiming its start (through `register_run!`), and it
+    # may complete and deregister BEFORE this line runs: registering here would then publish a
+    # finished task that nothing will ever clean up. On the early-return path above it would
+    # register a handle for a run that never started. Either is a permanent leak that makes
+    # `recover_zombie_tasks!` skip a later genuinely-dead run under the same key, since that sweep
+    # asks only whether an entry exists.
     return task
 end
 
@@ -1202,12 +1160,10 @@ function _submit_task(runtime::WorkerRuntime, task_key::AbstractString, work, ow
     key = scoped_task_key(task_key, owner; scope)
     callback, job_name, job_args = _prepare_run(work)
     # The run identity is PLUMBED here, exactly as `submit_queued_task` plumbs it onto the
-    # `QueueItem`. This used to read "the async path does not carry the run identity ... only a
-    # QUEUED item needs it, because it may sit in a buffer long enough for the record to move
-    # on", and both halves were wrong (#191). A durable read is a LOOKUP, not a fence -- #167
-    # says which record to read, never that reading it authenticates the reader. And "long
-    # enough" is not a correctness criterion: the window here is a lock release plus a `@spawn`
-    # scheduling hand-off, not a buffer wait, and it is unbounded under thread pressure.
+    # `QueueItem`, and is needed just as much (#191). A durable read is a LOOKUP, not a fence --
+    # #167 says which record to read, never that reading it authenticates the reader. And a short
+    # window is no argument: it is a lock release plus a scheduling hand-off, not a buffer wait,
+    # and it is unbounded under thread pressure.
     run_id = _register_or_watch!(runtime, key, owner; grants=watchers, job_name, job_args)
     if run_id !== nothing
         try
@@ -1245,8 +1201,6 @@ work, where [`submit_task`](@ref)'s runtime-wide `max_concurrent_runs` is sized 
 Identical to [`submit_task`](@ref) in how `scope` namespaces `task_key` and in what the
 return value is for; the difference is the queue's bound and order, and that the queue
 authorizer sees the real `queue_name`.
-
-This was `submit_sequential_task` until #513, which gave a queue a concurrency.
 
 # Linking a run to the request that submitted it
 
@@ -1302,10 +1256,10 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
 
     key = scoped_task_key(task_key, owner; scope)
 
-    # Only a DECLARED queue name gets a queue (#324). Every name used to mint a queue plus a
-    # processor task that lives as long as the runtime, so a handler taking the name from request
-    # data minted one per distinct name. Checked before `_start_queue_processor`, so a refused name
-    # never mints anything; after `scoped_task_key`, so a malformed key still reports as that.
+    # Only a DECLARED queue name gets a queue (#324). Minting one per name would give every name
+    # a processor task that lives as long as the runtime, so a handler taking the name from request
+    # data would mint one per distinct name. Checked before `_start_queue_processor`, so a refused
+    # name never mints anything; after `scoped_task_key`, so a malformed key still reports as that.
     if !_queue_declared(runtime, queue_id)
         _warn_undeclared_queue(runtime, queue_id)
         throw(AuthorizationError(
@@ -1338,14 +1292,13 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
 
     callback, job_name, job_args = _prepare_run(work)
 
-    # One lookup, not two -- and it now comes BEFORE the record is written, because the new run
-    # reserves its slot in THIS queue's buffer while the record is claimed (#324). A second
-    # `_get_or_create_queue` could return a DIFFERENT object: `shutdown!` empties the registry, so
-    # a teardown landing between the two lookups would mint a fresh queue with an open channel and
-    # no processor. The `put!` would then succeed and the task would sit PENDING with nothing
-    # draining it -- a silent hang in place of the loud `InvalidStateException` a closed channel
-    # raises. Resolving it first widens the window a teardown can land in (it now spans the
-    # record write), but it stays loud: the `put!` below still hits the closed channel.
+    # One lookup, not two, and BEFORE the record is written, because the new run reserves its slot
+    # in THIS queue's buffer while the record is claimed (#324). A second `_get_or_create_queue`
+    # could return a DIFFERENT object: `shutdown!` empties the registry, so a teardown landing
+    # between the two lookups would mint a fresh queue with an open channel and no processor. The
+    # `put!` would then succeed and the task would sit PENDING with nothing draining it -- a silent
+    # hang in place of the loud `InvalidStateException` a closed channel raises. A teardown landing
+    # while the record is written stays loud: the `put!` below hits the closed channel.
     #
     # Outside `lock_tasks`, deliberately: `queue_lock` is never taken inside a stripe (`TaskLocks`),
     # because `get_queue_status` holds `queue_lock` across a store listing.
@@ -1357,15 +1310,13 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
         # A teardown landing between resolving the queue and handing it the item makes this
         # `put!` throw, and the record written a moment ago by `_register_or_watch!` is then
         # `PENDING` with nothing that will ever run it -- the same orphan #182 removes from the
-        # buffered backlog, arriving through the one door closing the channel leaves open. Before
-        # #324 it was not rare -- `close` raised in every submitter blocked on a full queue --
-        # but no submitter blocks any more, so now it takes a teardown landing in that window.
+        # buffered backlog, arriving through the one door closing the channel leaves open.
         #
         # The exception still propagates -- the caller has to learn the submission failed, which
-        # is the whole argument for the loud close over a silent hang -- but the record is now
-        # terminal rather than abandoned.
+        # is the whole argument for the loud close over a silent hang -- but the record is made
+        # terminal rather than left behind.
         #
-        # The `put!` itself can no longer BLOCK: the slot reserved above guarantees room in the
+        # The `put!` itself cannot BLOCK: the slot reserved above guarantees room in the
         # buffer (#324). A full queue refuses the submit instead of parking the request here.
         try
             put!(queue.channel, item)
@@ -1402,7 +1353,7 @@ The task `task_id` as `authority` may see it.
 A task that does not exist and a task `authority` may not see get the **same** answer,
 `Dict(:error => "Task not found", :status => "NOT_FOUND")`, so a route should turn that into a
 `404` either way ([#323](https://github.com/PingoLee/Nitro.jl/issues/323)). It never raises
-`AuthorizationError`: that difference let any authenticated user probe another user's task ids.
+`AuthorizationError`: that difference would let any authenticated user probe another user's task ids.
 """
 function get_task_status(task_id::AbstractString, authority::TaskAuthority; runtime::WorkerRuntime=default_runtime())
     task_info = _visible_record(runtime, authority, String(task_id))
@@ -1461,8 +1412,8 @@ const _CANCEL_CLAIM_ROUNDS = 8
 # Is `latest` a later run of the SAME submission `read` was a run of -- claimed, handed back or
 # requeued -- rather than a re-submit of the key? Only an external submission gets new runs
 # without a new submission, and a re-submit is a new `TaskInfo` with its own `created_at`. Gating on
-# `external` keeps every submission an app runs in-process on the pre-#514 answer, whatever the
-# clock resolution.
+# `external` keeps a submission an app runs in-process out of the retry: there a changed `run_id` is
+# always a re-submit, whatever the clock resolution says.
 _same_submission(read::TaskInfo, latest::TaskInfo) =
     read.external && latest.external && read.created_at == latest.created_at
 
@@ -1478,13 +1429,14 @@ function _cancel_once(runtime::WorkerRuntime, authority::TaskAuthority, task_id:
         return Dict{Symbol, Any}(:error => "Task already finished with status $(task_info.status)")
     end
 
-    # Claim the transition *before* interrupting anything. The status precondition
+    # Claim the transition *before* asking anything to stop. The status precondition
     # and the write are one atomic step in the store, so a task finishing
     # concurrently — in this process or another one sharing the database — either
     # loses the race and stays cancelled, or wins it and we report the truth.
-    # Doing this with a read, a decision, and a full-record save under `lock_tasks`
-    # was #88: that lock does not span processes.
-    # Fencing this on `run_id` is an AUTHORIZATION fix, not merely bookkeeping.
+    # A read, a decision, and a full-record save under `lock_tasks` would not do (#88):
+    # that lock does not span processes.
+    #
+    # Fencing this on `run_id` is an AUTHORIZATION rule, not merely bookkeeping.
     # `_visible_record` above decided against the watcher list of the run we read,
     # and re-running a finished key RESETS that list (`replace_task!`). Cancelling the
     # successor on the predecessor's grant would be an authorization the app never issued
@@ -1513,21 +1465,19 @@ function _cancel_once(runtime::WorkerRuntime, authority::TaskAuthority, task_id:
         return Dict{Symbol, Any}(:error => "Task already finished with status $(latest.status)")
     end
 
-    # Ask the callback to stop. This replaces
-    # `schedule(worker_task, InterruptException(), error=true)`, which was only ever safe
-    # while worker tasks were thread-pinned: `schedule(t, exc; error=true)` does not
-    # check whether `t` is running, and injecting into a task executing on another
-    # thread aborts the process in `jl_finish_task` (#127, blocking #30).
+    # Ask the callback to stop, through its token. Never `schedule(worker_task,
+    # InterruptException(), error=true)`: that does not check whether the task is running, and
+    # injecting into a task executing on another thread aborts the process in
+    # `jl_finish_task` (#127).
     #
-    # `get_active_task_info`, NOT `get_task_info`: the latter falls back to a database
-    # read for a database-backed store and hands back a throwaway object the callback
+    # `get_active_task_info`, NOT `get_task_info(runtime, ·)`: the latter falls back to the
+    # store's record, which for a database-backed store is a throwaway object the callback
     # does not hold, so the write would be a silent no-op. The `run_id` guard keeps the
     # request off a successor run (#108).
     #
-    # Nothing is deregistered here any more. That used to mean "this process is done
-    # running it", which was true a moment later under the old model and is false now --
-    # the callback keeps going. Leaving the handles in place keeps `get_active_task`
-    # honest for `recover_zombie_tasks!` and keeps `get_task_info` serving live progress
+    # Nothing is deregistered here: the callback keeps going until it polls the token.
+    # Leaving the handles in place keeps `get_active_task` honest for
+    # `recover_zombie_tasks!` and keeps `get_task_info(runtime, ·)` serving live progress
     # for a task that is still producing it. `_finish_task!` tears them down whether or
     # not it wins its CAS, so nothing leaks.
     live = get_active_task_info(runtime, task_info.id)
@@ -1540,18 +1490,15 @@ function _cancel_once(runtime::WorkerRuntime, authority::TaskAuthority, task_id:
         # it -- and the claim is the half an operator reads.
         _request_cancel!(live, :user)
 
-        # Mirror the claim onto the live record, which is a REQUIREMENT now that this
-        # function no longer deregisters it. `PormGWorkerStore.try_transition!` writes
-        # only the database row, and its `get_task_info` prefers the live object -- so
-        # without this a cancelled task kept reporting RUNNING until its callback
-        # returned: `get_task_status` lied, a second `cancel_task` answered "already
-        # finished with status RUNNING", and `_register_or_watch!` saw RUNNING and
-        # silently refused to re-run the key. `InMemoryWorkerStore` never had the
-        # problem because its CAS mutates the very object the registry holds, so
-        # leaving this out made the two backends disagree.
+        # Mirror the claim onto the live record. This is a REQUIREMENT, because the live object
+        # stays registered: `PormGWorkerStore.try_transition!` writes only the database row,
+        # while `_visible_record` and `get_task_info(runtime, ·)` serve the live object -- so
+        # without this `get_task_status` would keep reporting RUNNING for a cancelled task
+        # until its callback returned. `InMemoryWorkerStore` needs no mirror, because its CAS
+        # mutates the very object the registry holds, so leaving this out would make the two
+        # backends disagree.
         #
-        # It also makes the `task_info.status == CANCELLED` poll that the tutorial has
-        # always documented actually work under PormG, which it never did.
+        # It also makes a callback's own `task_info.status == CANCELLED` poll work under PormG.
         live.status = CANCELLED
         live.error = _cancel_message(:user)
         live.completed_at = cancelled_at
@@ -1689,13 +1636,12 @@ Queue-wide introspection: depth, whether its processors are running, its concurr
 it is executing, and the ids of everything pending on `queue_name`.
 
 `:current_tasks` is a `Vector{String}` with one entry per busy processor, so at most
-`:concurrency` of them. It was a single `:current_task` id until #513 gave a queue more than one
-processor.
+`:concurrency` of them.
 
 **This is an admin surface, and it takes `System()` only.** Queue depth and `:current_tasks`
 are global facts about a queue, not facts about any one user, and `:pending_tasks`
-enumerates ids that — since [#19](https://github.com/PingoLee/Nitro.jl/issues/19) — carry
-their owner in the `"<owner>::<key>"` prefix. Handing it an `Owner` and filtering the id
+enumerates ids that carry their owner in the `"<owner>::<key>"` prefix
+([#19](https://github.com/PingoLee/Nitro.jl/issues/19)). Handing it an `Owner` and filtering the id
 list would produce something that *looks* user-scoped while still reporting another
 tenant's queue depth, which is the shape [#87](https://github.com/PingoLee/Nitro.jl/issues/87)
 exists to stop. An `Owner` is a `MethodError` here on purpose.
@@ -1905,41 +1851,39 @@ function start_cleanup_scheduler(; interval_hours::Real=24, retain_days::Int=7,
     stop_signal = Channel{Nothing}(1)
     wake = Base.Event(true)
     interval_seconds = max(interval_hours * 3600, 0.01)
-    # `_spawn_detached` -- the `:default` pool, NOT sticky -- and that placement is the #369 fix,
-    # more than the wait below is. With `exit_on_sigint(false)` (every REPL) Julia throws SIGINT
-    # into whichever task PARKED LAST on thread 1, and under the default layout (since 1.12)
-    # thread 1 is the interactive thread, which a `:default`-pool task never runs on. Probed on
-    # 1.12.7: a sticky task parked there takes the interrupt even when it does not poll, the
-    # moment it is the last to park; a `:default`-pool one never does. This used to be `_schedule_detached`
-    # (sticky, `@async`-shaped) on the argument that it "runs no user code" -- but its sweep is
-    # `cleanup_tasks!` on a caller-supplied store, a database DELETE for `PormGWorkerStore`, which
-    # is exactly the shape src/middleware/janitor.jl already refuses to pin to a request thread.
-    # Nothing injects into this task (#127), so migrating it is free.
+    # `_spawn_detached` -- the `:default` pool, NOT sticky -- and that placement is what keeps a
+    # Ctrl-C away (#369), more than the wait below is. With `exit_on_sigint(false)` (every REPL)
+    # Julia throws SIGINT into whichever task PARKED LAST on thread 1, and under the default layout
+    # (since 1.12) thread 1 is the interactive thread, which a `:default`-pool task never runs on.
+    # Probed on 1.12.7: a sticky task parked there takes the interrupt even when it does not poll,
+    # the moment it is the last to park; a `:default`-pool one never does. Do not pin it on the
+    # argument that it "runs no user code": its sweep is `cleanup_tasks!` on a caller-supplied
+    # store, a database DELETE for `PormGWorkerStore`, which is exactly the shape
+    # src/middleware/janitor.jl refuses to pin to a request thread. Nothing injects into this task
+    # (#127), so migrating it is free.
     #
     # Idle, it is parked in ONE `wait(wake)` per tick, woken once by the tick's `Timer` or by
-    # `stop_cleanup_scheduler!`. It used to sit in `timedwait`, which POLLS at its 0.1s default --
-    # 864,000 wake-ups a day for a daily job, and each one re-parked it on thread 1, which is what
-    # kept making it the last task to park there. The `Timer` callback inherits this task's
-    # non-stickiness and pool (`Timer(cb, t)` copies the creator's `sticky`), so it is off
+    # `stop_cleanup_scheduler!`. Not `timedwait`, which POLLS at its 0.1s default -- 864,000
+    # wake-ups a day for a daily job, each one re-parking it. The `Timer` callback inherits this
+    # task's non-stickiness and pool (`Timer(cb, t)` copies the creator's `sticky`), so it is off
     # thread 1 as well. It is stopped by closing `stop_signal` and notifying `wake`, never by an
     # interrupt.
     #
-    # This is Nitro's fourth background janitor, and it stays hand-rolled rather than going
-    # through `_janitor` (src/middleware/janitor.jl) on purpose: it is channel-signalled and
-    # waited-on (`stop_cleanup_scheduler!` joins it, with no deadline), which is the second
-    # shape #190 explicitly refused to fold into that helper. What it must share with the other
-    # three is the discipline, not the helper -- and before #195 it shared none of it:
+    # It stays hand-rolled rather than going through `_janitor` (src/middleware/janitor.jl) on
+    # purpose: it is channel-signalled and waited-on (`stop_cleanup_scheduler!` joins it, with no
+    # deadline), which is the second shape #190 explicitly refused to fold into that helper. What
+    # it must share with that helper's callers is the discipline (#195):
     #
     #   * `errormonitor`, because nothing waits on this task until teardown. Without it a throw
-    #     that escapes the loop is stored in the `Task` and surfaces HOURS later, as a
-    #     `TaskFailedException` out of `shutdown!` (#193) -- causally unrelated-looking to the
-    #     03:00 fault that actually killed the sweep.
+    #     that escapes the loop is stored in the `Task` and surfaces HOURS later, out of the
+    #     teardown's `wait` (#193) -- causally unrelated-looking to the 03:00 fault that actually
+    #     killed the sweep.
     #   * the `try` INSIDE the `while`. `cleanup_old_tasks` is `cleanup_tasks!` on a
     #     caller-supplied store -- for `PormGWorkerStore` a database DELETE -- so a connection
     #     blip, a lock timeout or a migration running against the table all throw. A throw must
     #     cost one tick, never the scheduler: this is the component whose entire job is bounding
-    #     the task table, and with the `try` hoisted out (or absent, as it was) one transient
-    #     error left rows accumulating for the life of the process (#169, #190, #195).
+    #     the task table, and with the `try` hoisted out (or absent) one transient error leaves
+    #     rows accumulating for the life of the process (#169, #190).
     #   * detached, not a bare `Threads.@spawn` (#209). The scheduler is started from `start!`,
     #     which an app may well call inside its own bootstrap transaction, and it then issues a
     #     store DELETE on every tick for the life of the process. The inherited dynamic scope is
@@ -1959,23 +1903,23 @@ end
 #
 # ── An interrupt that lands here anyway (#369) ──
 #
-# Only reachable when there IS no interactive thread (`julia -t 1`, `JULIA_NUM_THREADS=1`): then
-# every task shares thread 1, and whichever parked last takes the Ctrl-C. The answer is to STOP,
-# say so, and return normally. Each alternative was ruled out:
+# Only reachable when there IS no interactive thread (`julia -t 1`, `julia -t N,0`): then thread 1
+# runs background tasks too, and whichever parked on it last takes the Ctrl-C. The answer is to
+# STOP, say so, and return normally. Each alternative was ruled out:
 #
-#   * Rethrow (the old behavior): the task dies with an `Unhandled Task ERROR`, `serve` keeps
+#   * Rethrow: the task dies with an `Unhandled Task ERROR`, `serve` keeps
 #     running, and teardown logs "already died". The interrupt reaches nobody who can act on it.
 #   * Swallow and keep looping: the loop re-parks, is the last task to park again, and takes the
 #     NEXT Ctrl-C too -- probed, three presses in a row were all eaten and the main task never saw
 #     one. Ctrl-C could then never stop the server.
 #   * Forward it to the task blocked in `serve`: that is `schedule(t, exc; error=true)`, the
-#     injection #127 removed because it aborts the process when `t` is running on another thread,
+#     injection #127 forbids because it aborts the process when `t` is running on another thread,
 #     and a runtime does not know which `App`'s serve task, if any, it belongs to.
 #
 # Ending the task means it is no longer parked anywhere, so the next press goes elsewhere.
-# Retention stops until the scheduler is started again, and the `@warn` says so -- the one thing
-# the old rethrow did right was not being silent about it. The per-tick `rethrow` guards below
-# stay: they route an interrupt that lands INSIDE a sweep to this same handler.
+# Retention stops until the scheduler is started again, and the `@warn` says so. The per-tick
+# `rethrow` guards below stay: they route an interrupt that lands INSIDE a sweep to this same
+# handler.
 function _cleanup_scheduler_loop(runtime::WorkerRuntime, stop_signal::Channel{Nothing},
                                  wake::Base.Event, interval_seconds::Real, retain_days::Int,
                                  zombie_min_age::Union{Nothing, Dates.Period})
@@ -2075,11 +2019,10 @@ end
 
 function stop_cleanup_scheduler!(scheduler::CleanupScheduler)
     # `close`, not `put!`. Nothing ever `take!`s this signal -- the scheduler only checks `isopen`
-    # on it -- so a `Channel(1)` that already holds the token blocks the next `put!` forever, and
-    # the `isopen && !isready` guard is a check-then-act that two concurrent teardowns can both
-    # pass. That race was previously hard to reach; `shutdown!` is now called for every backend,
-    # from both `uninstall!` and `reset_runtime!`, so it is not. Closing is idempotent and needs no
-    # guard, and so is the `notify`.
+    # on it -- so a `Channel(1)` that already holds the token would block the next `put!` forever,
+    # and an `isopen && !isready` guard is a check-then-act that two concurrent teardowns can both
+    # pass (`uninstall!` and `reset_runtime!` both reach here through `shutdown!`). Closing is
+    # idempotent and needs no guard, and so is the `notify`.
     #
     # Close THEN notify, in that order: the loop re-checks `isopen` after every wake, so the
     # notify only has to get it out of `wait` once the close is already visible (#369). A notify
@@ -2087,15 +2030,13 @@ function stop_cleanup_scheduler!(scheduler::CleanupScheduler)
     close(scheduler.stop_signal)
     notify(scheduler.wake)
     # `wait` on a task that has already FAILED rethrows its exception as a `TaskFailedException`,
-    # and before #193 that escaped here -- straight out of `shutdown!`, whose first step this is,
-    # ahead of the queue close, the #182 backlog abandon and the #176 drain. A scheduler that had
-    # died at 03:00 therefore made the 17:00 teardown throw, skip the entire drain, and leave the
-    # slot populated so the next `start_cleanup_scheduler` respawned over a runtime that was never
-    # torn down. Since #195 the loop cannot die from a sweep failure, so this is a backstop; but a
-    # teardown propagating a scheduler fault ahead of the drain is the wrong order of priorities
-    # whatever killed it. Only `TaskFailedException` is caught -- it is the one that means "the
-    # task was already dead". An `InterruptException` delivered to the WAITING task is not that,
-    # and still propagates.
+    # and it must not escape (#193): `shutdown!` calls this first, ahead of the queue close, the
+    # #182 backlog abandon and the #176 drain, so a scheduler that had died at 03:00 would make the
+    # 17:00 teardown throw, skip the entire drain, and leave the slot populated for the next
+    # `start_cleanup_scheduler` to respawn over a runtime that was never torn down. The loop does
+    # not die from a sweep failure (#195), so this is a backstop. Only `TaskFailedException` is
+    # caught -- it is the one that means "the task was already dead". An `InterruptException`
+    # delivered to the WAITING task is not that, and still propagates.
     try
         wait(scheduler.task)
     catch e

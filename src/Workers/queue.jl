@@ -38,20 +38,17 @@ end
 # (`api.jl`), so an unfenced teardown makes a live successor look dead and the next sweep marks
 # it FAILED — a worse outcome than the stale write `run_id` was added to stop (#108).
 #
-# `get_active_task_info` is now one mechanism rather than a per-backend one: the runtime publishes
-# the object the executing run itself registered, so the probe answers with whichever run currently
-# owns the key. It used to be an alias for the in-memory registry and a private PormG cache, which
-# looked equivalent and was not (#167).
+# `get_active_task_info` answers with the object the executing run itself registered, on every
+# backend, so the probe reads whichever run currently owns the key (#167).
 #
-# **Probe and delete in ONE critical section.** Three separate `active_lock` acquisitions let a
-# successor register between the probe and the deletes, so the predecessor deleted handles it had
-# just been told it did not own.
+# **Probe and delete in ONE critical section.** With separate `active_lock` acquisitions a
+# successor could register between the probe and the deletes, and the predecessor would delete
+# handles it had just been told it did not own.
 #
 # The `live === nothing` branch is safe because of [`register_run!`](@ref), not because of any
 # ordering convention: a handle and its info are published together, so that branch cannot find a
 # handle to delete. There is deliberately no "register the info first" rule to remember — the
-# window is not observable from outside the runtime, so a convention could not be tested and the
-# next refactor would silently reintroduce it.
+# window is not observable from outside the runtime, so no test could hold such a convention.
 #
 # The `live.run_id == task_info.run_id` branch is honest for a second reason from the same
 # function: `register_run!` refuses to publish over a foreign run (#198), and `_claim_run!` only
@@ -73,19 +70,18 @@ end
 # gets there first wins and the losers write nothing.
 #
 # Reading the status and then deciding does NOT work across processes, and reading it via
-# `get_task_info` does not work even in principle: for a database-backed store that serves
-# the live in-memory object of the very task being finished, so the "was I cancelled?"
-# guard would be inspecting this process's own copy and could never observe a cancellation
-# recorded elsewhere (#88).
+# `get_task_info(runtime, ·)` does not work even in principle: that prefers the live in-memory
+# object of the very task being finished, so the "was I cancelled?" guard would be inspecting this
+# process's own copy and could never observe a cancellation recorded elsewhere (#88).
 function _finish_task!(runtime::WorkerRuntime, task_info::TaskInfo, to::TaskStatus;
                        error::Union{Nothing, String}=nothing,
                        result=UNSUPPLIED,
                        progress::Union{Nothing, Real}=nothing)
     finished_at = current_time_utc()
     return lock_tasks(runtime, task_info.id) do
-        # `run_id` is what makes this write ADDRESSED rather than merely atomic: #88 made
-        # terminal transitions compare-and-set, but they still named only a task id, and a task
-        # id outlives the run writing under it (#108).
+        # `run_id` is what makes this write ADDRESSED rather than merely atomic: a compare-and-set
+        # on the status alone names only a task id, and a task id outlives the run writing under
+        # it (#108).
         claimed = try_transition!(runtime.store, task_info.id, (PENDING, RUNNING), to;
                                   run_id=task_info.run_id,
                                   error, completed_at=finished_at, result, progress)
@@ -113,12 +109,11 @@ end
 
 # Claim the start of a run: read the record durably, verify it still belongs to the run the caller
 # carries, and publish the run's handles -- as ONE critical section under the key's stripe of the
-# store's `TaskLocks`. Returns
-# the run's `TaskInfo` when the handles were published and `nothing` when this run must not start.
-# The contract callers rely on: `try`/`finally _deregister_run!` is entered if and only if
-# `register_run!` succeeded.
+# store's `TaskLocks`. Returns the run's `TaskInfo` when the handles were published and `nothing`
+# when this run must not start. The contract callers rely on: `try`/`finally _deregister_run!` is
+# entered if and only if `register_run!` succeeded.
 #
-# Three decisions, each of which was a defect once:
+# Four decisions, none of which may be undone:
 #
 # **The DURABLE read** (`get_task_info(runtime.store, ·)`, never the live-preferring one). A run
 # start is a CLAIMING call. Re-running a key whose record is terminal while its previous run is
@@ -130,10 +125,10 @@ end
 # **The identity check, fenced on the CARRIED `run_id`** (#191). Reading durably does not
 # authenticate the reader: a queued item can outlive its run (`cancel_task` makes the record
 # terminal while the item is still buffered, a re-submit replaces it with a fresh run), and a
-# stale item that read the SUCCESSOR's record ran the superseded callback against it -- storing
-# its value as the successor's result while the successor's own item lost its `(PENDING,)` claim.
-# The identity therefore comes in from `_register_or_watch!`, which minted it, and is compared
-# BEFORE the publish: `register_run!` makes `task_info` the oracle for every fence this run
+# stale item that reads the SUCCESSOR's record would run the superseded callback against it --
+# storing its value as the successor's result while the successor's own item loses its `(PENDING,)`
+# claim. The identity therefore comes in from `_register_or_watch!`, which minted it, and is
+# compared BEFORE the publish: `register_run!` makes `task_info` the oracle for every fence this run
 # performs afterwards (`_deregister_run!`, `_finish_task!`, `_cancel_task!`, `_snapshot_runs`,
 # `_run_settled`), so a run that registers a record it does not own has ADOPTED the successor's
 # identity for all of them.
@@ -143,24 +138,24 @@ end
 # a successor exists whose own submit will run it -- or, if its `put!` lost a teardown race, will
 # record it terminal instead, or failing both is logged as an orphan (#182 territory).
 #
-# **Everything under the key's `lock_tasks` stripe** (#198). The check and the publish used to be
-# two steps with no lock between them, and a supersede landing in that gap -- `cancel_task` plus a
-# re-submit, which need only that stripe, free by then -- let a run that had just verified its ownership
-# publish over the LIVE SUCCESSOR's entries. Its `finally` then deleted them on a fence that now
-# matched, leaving a genuinely-running job with no handle: `recover_zombie_tasks!` reads exactly
+# **Everything under the key's `lock_tasks` stripe** (#198). With the check and the publish as two
+# steps and no lock between them, a supersede can land in the gap -- `cancel_task` plus a
+# re-submit, which need only that stripe -- and a run that had just verified its ownership then
+# publishes over the LIVE SUCCESSOR's entries. Its `finally` deletes them on a fence that now
+# matches, leaving a genuinely-running job with no handle: `recover_zombie_tasks!` reads exactly
 # that as death and writes FAILED over it, and `cancel_task` can no longer reach its live object.
-# The window was nanoseconds and the safety argument was an ordering coincidence.
 #
 # Every supersede holds the key's stripe (`_register_or_watch!`), and the eviction that makes the
 # successor own the slot -- `replace_task!(runtime, ·)` -- happens under it. So a run that reads
 # and verifies its ownership under the same stripe finds the slot empty or its own BY
 # CONSTRUCTION; no supersede can interleave. The slot, the record and the supersede are all about
-# ONE key, which is why a per-key stripe is enough (#711). This is the process-local half of what workers §6 says about that
-# lock: it cannot make a read-then-durable-write atomic across processes, which is why the run's
-# durable write (`try_transition!`, below in each caller) stays a `run_id`-fenced CAS outside
-# this section. What it CAN do is serialise this process's run-handle caches against this
-# process's supersede path -- and those caches have no other writer for the key. The lock order it
-# adds, stripe -> `active_lock`, is the one `_finish_task!` -> `_deregister_run!` already uses.
+# ONE key, which is why a per-key stripe is enough (#711). This is the process-local half of what
+# workers §6 says about that lock: it cannot make a read-then-durable-write atomic across
+# processes, which is why the run's durable write (`try_transition!`, below in each caller) stays a
+# `run_id`-fenced CAS outside this section. What it CAN do is serialise this process's run-handle
+# caches against this process's supersede path -- and those caches have no other writer for the
+# key. The lock order it adds, stripe -> `active_lock`, is the one `_finish_task!` ->
+# `_deregister_run!` already uses.
 #
 # `register_run!` being a compare-and-set as well is the guard on that argument: under this lock a
 # refusal is unreachable in production, so a hit means out-of-band state (the test-only
@@ -171,11 +166,10 @@ end
 # **The `PENDING` pre-check.** The only status a record can hold under this run's `run_id` before
 # the run starts, other than `PENDING`, is `CANCELLED` -- a `cancel_task` or an abandoned queue
 # item (#182) that claimed it first. Declining here rather than at the start CAS means a cancelled
-# run never publishes handles at all. The queued path always checked this; the async path used
-# to register, lose its CAS, and deregister, which was correct but published for nothing.
+# run never publishes handles at all, on either path.
 #
 # `nothing` on every decline, never the record: handing the caller the SUCCESSOR's record under
-# this run's name is the same "a value escapes under the wrong run's identity" error #191 fixed.
+# this run's name would let a value escape under the wrong run's identity (#191).
 # No caller reads the return except to test it against `nothing`.
 function _claim_run!(runtime::WorkerRuntime, task_key::String, run_id::UUID)
     return lock_tasks(runtime, task_key) do
@@ -209,17 +203,12 @@ _complete_task!(runtime::WorkerRuntime, task_info::TaskInfo, result) =
 _fail_task!(runtime::WorkerRuntime, task_info::TaskInfo, message::String) =
     _finish_task!(runtime, task_info, FAILED; error=message, progress=task_info.progress)
 
-# The message is RENDERED from the run's own token, never passed in. Until #183 this took a
-# `message::String="Cancelled"`, and the two execution paths disagreed about it: `api.jl` passed
-# `"Cancelled by user"` at all three of its call sites while `queue.jl` took the default. Same
-# event, two strings, decided by which submit function the caller happened to use.
+# The message is RENDERED from the run's own token, never passed in: a `message` parameter is what
+# would let the async and the queued path record two strings for one event (#183).
 #
-# Worse, the string that named a user was the one no user could produce. A real `cancel_task`
-# claims CANCELLED *before* setting the token, so the run's own write here loses its CAS and
-# stores nothing; likewise a timeout (terminal FAILED) and a supersede (fails the `run_id` fence).
-# The one cause that writes nothing of its own is a teardown drain -- so `"Cancelled by user"` was
-# reachable only when no user had cancelled anything. Reading the reason off the task removes the
-# parameter that made the two paths differ, rather than asking both to remember one string.
+# In practice the text this stores is a drain's, or a linked request's. A real `cancel_task` claims
+# CANCELLED *before* setting the token, so the run's own write here loses its CAS and stores
+# nothing; likewise a timeout (terminal FAILED) and a supersede (fails the `run_id` fence).
 #
 # The reason is read through `_settled_cause`, not `cancel_reason` (#909): the attempt loop reaches
 # here from a durable read that found the record CANCELLED (a `cancel_task`, which claims the record
@@ -231,17 +220,17 @@ _cancel_task!(runtime::WorkerRuntime, task_info::TaskInfo) =
 
 # Record a queued task that a teardown will never run (#182).
 #
-# Closing a queue's channel stops new SUBMISSIONS; it does not stop the processor, which keeps
-# `take!`-ing whatever is already buffered until the channel raises. So before this, a teardown
-# could START runs that were never in the drain's snapshot: no cancellation token, no wait, and a
-# `RUNNING` record published into a runtime that was being torn down. Discarding the backlog
+# Closing a queue's channel stops new SUBMISSIONS; it does not stop the processor, which would keep
+# `take!`-ing whatever is already buffered until the channel raises. Left at that, a teardown
+# would START runs that were never in the drain's snapshot: no cancellation token, no wait, and a
+# `RUNNING` record published into a runtime that is being torn down. Discarding the backlog
 # silently is not the alternative -- those records strand at `PENDING`, and `recover_zombie_tasks!`
 # only ever looks at `RUNNING`, so nothing would reap them. Sidekiq and River both stop FETCHING
 # first and then settle what is left; this is the settling half.
 #
 # CANCELLED rather than FAILED: nothing failed, and `FAILED` is what the zombie sweep writes, so
-# reusing it would merge two causes under one status again -- the defect #183 just removed. The run
-# never started, so there is no handle, no `register_run!`, and no token to set.
+# reusing it would merge two causes under one status. The run never started, so there is no handle,
+# no `register_run!`, and no token to set.
 #
 # **Fenced on the ITEM's `run_id`, and a CAS from `PENDING` only.** This is a terminal write, so
 # workers §6 addresses it to a RUN, never to a task id. Re-reading the record and fencing on what
@@ -296,44 +285,34 @@ function _execute_queued_task(runtime::WorkerRuntime, item::QueueItem)
     # very object the registry holds, on `PormGWorkerStore` a fresh deserialization of its row.
     # A snapshot, not the record: `progress` and `watchers` can move on before the claim below.
     # Progress is harmless -- the run overwrites it itself. A concurrent grant lands on this
-    # object through `add_watcher!`'s mirror, now that the handles are already published; before
-    # the claim was atomic there was a window in which it wrote to nothing. Authorization
-    # survives either way, because `_visible_record` re-reads the durable record whenever the
-    # cached one denies.
+    # object through `add_watcher!`'s mirror, since the handles are already published.
+    # Authorization survives either way, because `_visible_record` re-reads the durable record
+    # whenever the cached one denies.
 
-    # Starting is a CLAIMED transition, not an unconditional write. `set_task!` has no
-    # precondition, so a `cancel_task` that already claimed PENDING -> CANCELLED was simply
-    # overwritten here a moment later; the callback then ran and `_complete_task!`'s own CAS
-    # succeeded from RUNNING, reporting COMPLETED for a task whose caller had been told
-    # "Task cancelled". Silent, and not fixable by locking -- the two writes are strictly
-    # sequential (#142). The CAS *is* the write, so there is no `set_task!` after it.
-    #
-    # In the ASYNC path this was masked, not absent: `cancel_task` also interrupted the worker
-    # task, and a task that had not started yet never ran its body at all. The queued path
-    # had no such cover -- its processor is already `Threads.@spawn`ed, and a cancel can land
-    # between its `get_task_info` and its start write. Removing the interrupt (#127) uncovers
-    # the async path too, which is why this lands FIRST.
+    # Starting is a CLAIMED transition, never an unconditional write (#142). `set_task!` has no
+    # precondition, so it would overwrite a `cancel_task` that already claimed PENDING ->
+    # CANCELLED; the callback would then run and `_complete_task!`'s own CAS succeed from RUNNING,
+    # reporting COMPLETED for a task whose caller had been told "Task cancelled". Silent, and not
+    # fixable by locking -- the two writes are strictly sequential. The CAS *is* the write, so
+    # there is no `set_task!` after it.
     started = current_time_utc()
 
     # The handles are already published -- `_claim_run!` did it BEFORE this claim of RUNNING,
-    # not after. `recover_zombie_tasks!` decides a run is dead from exactly
+    # not after, and the order matters. `recover_zombie_tasks!` decides a run is dead from exactly
     # `status == RUNNING && isnothing(get_active_task(id))` and does not hold anything that
     # excludes this function, so a store that reads RUNNING before the handle exists is a window
     # in which a sweep marks a genuinely-live run FAILED -- and the run's real result is then
-    # discarded by its own losing CAS. The old unconditional `set_task!` wrote the store LAST and
-    # so never opened that window; claiming the start (#142) reversed the order, and publishing
-    # first restores it. Registering while the record is still PENDING is harmless: that sweep
-    # only looks at RUNNING.
+    # discarded by its own losing CAS. Registering while the record is still PENDING is harmless:
+    # that sweep only looks at RUNNING.
     #
     # `try`/`finally`, so this run's handles are released on EVERY exit -- including the two
     # that no terminal write covers: a store exception escaping the claim below (the processor
-    # logs it and drops the item, `_start_queue_processor`), and the `0:max_attempts` loop
+    # logs it and drops the item, `_spawn_queue_processor`), and the `0:max_attempts` loop
     # falling through when `retry_on_failure=true` with a negative `max_retries`, which
-    # `TaskOptions` does not reject. Both leaked a registration nothing ever removed.
-    # `shutdown!` used to sweep those up by accident with `empty!(active_tasks)`; now that it
-    # drains and deliberately KEEPS live handles, a leaked one can never settle -- so every
-    # later teardown on this runtime would burn its whole `drain_timeout` and then warn about a
-    # run that ended long ago (#176).
+    # `TaskOptions` does not reject. `shutdown!` deliberately KEEPS the handles of runs that have
+    # not settled, so a leaked registration could never settle: every later teardown on this
+    # runtime would burn its whole `drain_timeout` and then warn about a run that ended long
+    # ago (#176).
     #
     # `_deregister_run!` is fenced on `run_id` and idempotent, so this is a no-op on every path
     # `_finish_task!` already covered.
@@ -393,10 +372,9 @@ function _execute_queued_task(runtime::WorkerRuntime, item::QueueItem)
     end
 end
 
-# The attempt loop of a run that is already RUNNING and owns its handles: the queued executor and
-# the async one below, and a consumer process's run of a claimed row (#514), whose outcome differs
-# only in what "complete" and "cancelled" write. Before #514 it was two identical copies, one in
-# each executor; a third for the consumer is what this replaces.
+# The attempt loop of a run that is already RUNNING and owns its handles, shared by the queued
+# executor, the async one, and a consumer process's run of a claimed row (#514), whose outcome
+# differs only in what "complete" and "cancelled" write.
 #
 # `handoff` is a `Ref` because each attempt mints a fresh `_RunHandoff` (a timed-out attempt keeps
 # its own) and the caller's `finally` must read the LAST one. `on_complete(task_info, result)` and
@@ -404,15 +382,15 @@ end
 # the in-process terminal writes. Every other outcome -- a terminal failure, the last failed
 # attempt -- is `_fail_task!` for both.
 #
-# The attempt's `try` covers the CALLBACK ONLY (#918). The completing write used to sit inside it,
-# so a store that threw there read as the callback failing, and `retry_on_failure` ran a callback
+# The attempt's `try` covers the CALLBACK ONLY (#918). With the completing write inside it, a store
+# that threw there would read as the callback failing, and `retry_on_failure` would run a callback
 # that had already returned again: its email, charge or file once per attempt. A callback that
 # returned is never run again by this loop; `_record_outcome!` writes its outcome under its own
 # catch, and `on_complete_failed(task_info, exception)` is the third outcome a caller redirects.
 # Both paths record `FAILED` once (`_record_unstored_outcome!`): the default here, and a consumer's
-# redirect since #1007, which differs only in what a row is left to when that write throws too (the
-# consumer's lease, not the zombie sweep). Before #1007 a consumer rethrew, leaving the row to its
-# lease, and an `on_lease_expiry = :requeue` queue then ran the callback again.
+# redirect (#1007), which differs only in what a row is left to when that write throws too (the
+# consumer's lease, not the zombie sweep). A consumer must not rethrow and leave the row to its
+# lease: an `on_lease_expiry = :requeue` queue would then run the callback again.
 function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::Function,
                         options::TaskOptions, handoff::Base.RefValue{_RunHandoff};
                         on_complete::Function = (info, result) -> _complete_task!(runtime, info, result),
@@ -428,8 +406,8 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
             # A callback woken by the process's EXIT is not a failed run (#807). Exit runs every
             # finalizer, live `Timer`s included, and a `Timer`'s wakes a callback parked in `sleep`
             # with `EOFError` (#772) -- on the spawned path, the direct `timeout = 0` path and a
-            # consumer's run alike, since all three end up here. Recording that FAILED was wrong
-            # twice over: the run did not fail, the process ended under it, and the record was a
+            # consumer's run alike, since all three end up here. Recording that FAILED would be wrong
+            # twice over: the run did not fail, the process ended under it, and the record is a
             # store write (a database one, on PormG) while thread 1 tears the process down.
             #
             # So write nothing, read nothing and log nothing: checked FIRST, before the store read
@@ -447,11 +425,9 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
             # branch a cancelled task with `retry_on_failure` falls through to the
             # backoff `sleep` and RE-RUNS. This is what short-circuits the retry loop.
             #
-            # `unwrapped isa InterruptException` used to be an arm of this test, back when
-            # cancellation was delivered by injecting one. Nothing injects any more, so
-            # the only way one arrives is that the callback itself threw it -- and nothing
-            # set a cancel reason for it, so recording it as a cancellation would be a lie
-            # about who stopped the job (#127).
+            # An `InterruptException` is NOT a cancellation here. Nitro injects none, so one only
+            # arrives when the callback itself threw it -- and nothing set a cancel reason for it,
+            # so recording it as a cancellation would be a lie about who stopped the job (#127).
             latest_info = get_task_info(runtime, task_info.id)
             if latest_info !== nothing && latest_info.status == CANCELLED
                 return on_cancel(task_info)
@@ -492,15 +468,15 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
                 return _fail_task!(runtime, task_info, _store_error_text(runtime.store, unwrapped))
             end
 
-            # Cancellation-aware backoff. The catch above checks CANCELLED before sleeping and
-            # never after, and the interrupt that used to abort this sleep is gone (#127) -- so a
-            # cancel landing inside a 2/4/8s window re-invoked the user callback on a task that was
-            # already cancelled. The wait ends at the deadline or when the token is set, whichever
-            # comes first. It parks rather than polls (#568).
+            # Cancellation-aware backoff. The check above reads CANCELLED before the wait and never
+            # after, and nothing interrupts a plain `sleep`, so a cancel landing inside a 2/4/8s
+            # window would re-invoke the user callback on a task that was already cancelled. The
+            # wait ends at the deadline or when the token is set, whichever comes first. It parks
+            # rather than polls (#568).
             _backoff_wait(task_info, 2.0 ^ (retry_count + 1))
 
             # The token is process-local, so a cancel issued on another node sets nothing here. One
-            # durable read per ATTEMPT (not per poll) covers that without a round-trip every 50ms.
+            # durable read per ATTEMPT covers that.
             if _settled_cause(task_info) !== :none
                 return on_cancel(task_info)
             end
@@ -530,23 +506,23 @@ const _COMPLETING_WRITE_WAITS = (0.1, 1.0)
 # - `process_exiting()` first, for the reason `_run_attempts!`'s catch gives (#807): no write, no
 #   retry, no log, and the record stays `RUNNING` as a crash would leave it.
 # - The three `is_unrecoverable` exceptions are recorded `FAILED` and never rethrown, on every path,
-#   the consumer's included: #367's terminal arm, which is what reached them when this write sat
-#   inside the attempt's `try`. See that function's site table (src/errors.jl). Never retried.
+#   the consumer's included, as `_run_attempts!`'s terminal arm does for a callback's (#367). See
+#   that function's site table (src/errors.jl). Never retried.
 # - Anything else is tried again, up to `_COMPLETING_WRITE_WAITS` more times, after a wait that a
 #   cancel or a drain ends early (`_backoff_wait`). The most common cause is a store that blinked (a
 #   dropped connection, a failover), which a second write gets through. A deterministic failure (a
-#   result the store cannot serialize) costs those waits and ends where it ended before the retry:
-#   core cannot tell the two apart without naming the store's types, and a bounded retry need not.
+#   result the store cannot serialize) costs those waits and ends the same way: core cannot tell the
+#   two apart without naming the store's types, and a bounded retry need not.
 #   One `Warn` line per retried write, with the attempt and the exception type's NAME, as the stored
 #   message has it (`_unstored_outcome_message`): not `loggable(e)`, whose text is the exception's
 #   message, which a store's error can fill with stored values. The last failure is logged in full
-#   by `on_complete_failed`, as before.
+#   by `on_complete_failed`.
 # - A retry after a write that committed and THEN threw loses `_finish_task!`'s `run_id`-fenced CAS
 #   from `(PENDING, RUNNING)`. Every store answers a lost CAS with `false` (the contract's
 #   `try_transition!`), and `_finish_task!` then returns the stored record without throwing, so the
 #   retry returns the `COMPLETED` record that stands, and nothing is logged as a failure.
 # - What is left after the last attempt, or after a cancel or a drain cut the wait short, is
-#   `on_complete_failed`'s to decide. It runs inside the `catch`, as before: the unstored-outcome
+#   `on_complete_failed`'s to decide. It runs inside the `catch`, because the unstored-outcome
 #   path reads `catch_backtrace()`. That is also why the wait is inside the `catch`.
 function _record_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, result,
                           on_complete::Function, on_complete_failed::Function)
@@ -606,11 +582,11 @@ function _record_unstored_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, 
     end
 end
 
-# Park for `seconds`, or until `task_info`'s cancellation token is set (#568). This used to poll the
-# token every 50 ms, twenty wake-ups a second per run backing off, for up to 14 s per run at the
-# default retries. Now it parks once on an `Event` woken by a `Timer` at the deadline and by
-# `_request_cancel!` through `cancel_waker` (see that field for why a cancel cannot slip between
-# the publish and the wait).
+# Park for `seconds`, or until `task_info`'s cancellation token is set (#568). It parks once on an
+# `Event`, woken by a `Timer` at the deadline and by `_request_cancel!` through `cancel_waker` (see
+# that field for why a cancel cannot slip between the publish and the wait). Do not poll the token
+# instead: every 50 ms is twenty wake-ups a second per run backing off, for up to 14 s per run at
+# the default retries.
 #
 # Both checks read a linked request through `_settled_cause` (#909), like the attempt loop it serves.
 function _backoff_wait(task_info::TaskInfo, seconds::Float64)

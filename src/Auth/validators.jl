@@ -11,7 +11,7 @@ _validator_takes_request(validator::F, built::Bool) where {F} =
 # Through the field constructor, not `Principal(claims; id, kid, source)`: every input is
 # already in the normalized form that keyword constructor would produce -- the claims are the
 # `Dict{String, Any}` `_decode_jwt` parsed, `id` and `kid` are `Nullable{String}` -- and its
-# keyword call cost two allocations per token for nothing (#456).
+# keyword call costs two allocations per token for nothing (#456).
 function _principal(claims::Dict{String, Any}, kid::Nullable{String}, identity_from::Symbol, identity_claim::String)
     id::Nullable{String} = if identity_from === :kid
         kid
@@ -50,7 +50,7 @@ const _WARN_SEEN_CAP = 64
 #
 # The report is diagnostic, so it must never refuse a token the validator accepted. A trimmed image
 # cannot `string` a JSON array or object (`_claim_string` refuses one), so there it reports the
-# value's type instead, `"(Vector)"`; the JIT prints the value as it always did.
+# value's type instead, `"(Vector)"`; the JIT prints the value.
 function _warn_iss(@nospecialize(value))::Nullable{String}
     value === nothing && return nothing
     _trimmed() && !(value isa Union{String, Int64, Float64, Bool}) &&
@@ -100,9 +100,9 @@ end
 
 # What the `jwt_validator` closure holds: a `JWTKeyset`, or a single secret as a `SecretString`.
 # A plain string is wrapped here, because `repr` of a closure prints its captures -- an
-# exception holding the middleware chain printed the JWT key in clear beside a masked CSRF key
-# (#751, the #307 rule `CSRFMiddleware` follows). One method per shape, so the capture is
-# concrete and assigned once (#265).
+# exception holding the middleware chain would print the JWT key in clear (#751, the #307 rule
+# `CSRFMiddleware` follows). One method per shape, so the capture is concrete and assigned
+# once (#265).
 _validator_key(keyset::JWTKeyset) = keyset
 _validator_key(keymap::AbstractDict) = JWTKeyset(keymap)
 # At construction, which is app startup: an empty string secret -- typically an unset env var
@@ -263,11 +263,10 @@ function jwt_validator(secret_or_keyset;
         throw(ArgumentError("jwt_validator: max_lifetime must be a positive Int number of seconds, or nothing; got $(repr(max_lifetime))"))
 
     # Lift a Dict ONCE, here, so every keyset check runs at app startup and the closure
-    # holds a snapshot: mutating the caller's Dict afterwards no longer changes which keys
-    # verify under a running server -- a change the checks could never have seen (#260).
-    # `JWTKeyset` owns those checks now (distinct kids, distinct HMAC keys, string-or-
-    # SecretString values refused before they are read), so a direct `decode_jwt` caller
-    # gets them too.
+    # holds a snapshot: mutating the caller's Dict afterwards does not change which keys
+    # verify under a running server -- a change the checks could never see (#260).
+    # `JWTKeyset` owns those checks (distinct kids, distinct HMAC keys, a value of another
+    # type refused before it is read), so a direct `decode_jwt` caller gets them too.
     keyset = _validator_key(secret_or_keyset)
 
     # Only a keyset-resolved kid is verified; `decode_jwt` with a single string secret
@@ -335,7 +334,7 @@ function jwt_validator(secret_or_keyset;
     # Concrete NamedTuple capture — all profile resolution happens here, once, at
     # construction; the per-request closure does no configuration branching. Assigned
     # exactly ONCE: a captured variable that is reassigned anywhere in the enclosing
-    # function is captured in a `Core.Box`, which made every request dispatch `decode_jwt`
+    # function is captured in a `Core.Box`, which would make every request dispatch `decode_jwt`
     # dynamically and infer `claims`/`kid` as `Any` (#265).
     decode_kwargs = profile === :strict ? merge(values(kwargs), (require_exp = true,)) : values(kwargs)
 
@@ -383,8 +382,11 @@ under `user_key`.
 
 ```julia
 store = MemoryStore()
-session_auth = CookieAuthMiddleware(Auth.session_user_validator(store); cookie_name = "nitro_session")
+session_auth = CookieAuthMiddleware(Auth.session_user_validator(store); cookie_name = "__Host-nitro_session")
 ```
+
+`cookie_name` is the session cookie's name: `"__Host-nitro_session"` is `SessionMiddleware`'s
+default, and `"nitro_session"` its default when `secure = false`.
 
 It returns `nothing` — which the auth middleware answers with a `401` — when the session does not
 exist, when it has no `user_key` entry, or when that entry is `nothing`. The session existing is
@@ -412,7 +414,7 @@ directly and would keep authenticating a session that `SessionMiddleware` refuse
 hook = uid -> string(find_user(uid).session_version)
 SessionMiddleware(; store, session_auth_hash = hook)
 CookieAuthMiddleware(Auth.session_user_validator(store; session_auth_hash = hook);
-                     cookie_name = "nitro_session")
+                     cookie_name = "__Host-nitro_session")
 ```
 
 The check applies only when the validator reads the session from `store` itself. When
@@ -427,10 +429,9 @@ function session_user_validator(store::AbstractSessionStore; user_key::String="u
         # middleware passes the `Request` there, which is not session data.
         from_store = session_data === nothing || session_data isa Request
         resolved = from_store ? get_session(store, session_id) : session_data
-        # Only the login marker is an identity (#310). This used to fall through to
-        # `return resolved` — the whole session — whenever `user_key` was absent, and
-        # `SessionMiddleware` gives every visitor a session, so every anonymous visitor
-        # authenticated as their own cart.
+        # Only the login marker is an identity (#310). Never return `resolved` — the whole
+        # session — when `user_key` is absent: `SessionMiddleware` gives every visitor a
+        # session, so every anonymous visitor would authenticate as their own cart.
         resolved isa AbstractDict || return nothing
         marker = haskey(resolved, user_key) ? resolved[user_key] :
                  get(resolved, Symbol(user_key), nothing)

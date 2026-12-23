@@ -35,7 +35,7 @@ using Nitro.Workers    # the contract names are not re-exported from `Nitro`
 id ([#237](https://github.com/PingoLee/Nitro.jl/issues/237)): ids strictly greater than `after`,
 **in id order**, at most `limit`. Paging is applied **after** the authority gate, so a page holds
 fewer than `limit` records only when nothing is left. Neither keyword set means the whole listing,
-in any order, exactly as before.
+in any order.
 
 A database backend pages **in SQL** and must not re-sort in Julia. Its `ORDER BY id` and its
 `id > after` use the column's collation, which is not Julia's codepoint order on, say, an
@@ -43,7 +43,7 @@ A database backend pages **in SQL** and must not re-sort in Julia. Its `ORDER BY
 cursor and skip rows.
 
 The paging keywords are opt-in for a backend too. [`WorkerRuntime`](@ref) forwards them only when
-the caller set one, so a store written before them keeps serving every unpaged call.
+the caller set one, so a store without them still serves every unpaged call.
 
 **A failed read must throw, paged or not** ([#267](https://github.com/PingoLee/Nitro.jl/issues/267)).
 A caller reads an empty listing as "no tasks" and a short page as the end, so a store that
@@ -79,8 +79,8 @@ two runtimes over one store contend on it — while two sections on different id
 Nothing here runs, schedules, or holds a handle to a live `Task`. The declared queues and their
 processor tasks, the cleanup scheduler, and the process-local run handles belong to
 [`WorkerRuntime`](@ref) ([#167](https://github.com/PingoLee/Nitro.jl/issues/167)) — so a backend
-cannot leak them by forgetting a teardown method, which is what
-[#29](https://github.com/PingoLee/Nitro.jl/issues/29) was. There is no `shutdown!` to implement.
+cannot leak them by forgetting a teardown method
+([#29](https://github.com/PingoLee/Nitro.jl/issues/29)). There is no `shutdown!` to implement.
 
 Two optional methods exist, and neither is in the table above because each has a working default:
 
@@ -151,11 +151,10 @@ function get_task_info end
 Persist a task's **volatile runtime state**: status, progress, result, error, timestamps.
 
 **It must not write `watchers` or `run_id`.** Neither is volatile state, and a store that
-carries them along on every state transition loses them: `PormGWorkerStore` rewrote the whole row
-on each save, so a task completing in one process clobbered a watcher another process had
-appended since that process last read the row
-([#88](https://github.com/PingoLee/Nitro.jl/issues/88)). State transitions are far more
-frequent than watcher appends, so this was the dominant way a grant went missing.
+carries them along on every state transition loses them: if each save rewrote the whole row, a task
+completing in one process would clobber a watcher another process had appended since that process
+last read the row ([#88](https://github.com/PingoLee/Nitro.jl/issues/88)). State transitions are far
+more frequent than watcher appends, so grants would go missing routinely.
 
 `run_id` is excluded for a second, sharper reason: it is the precondition
 [`try_transition!`](@ref) fences terminal writes with, so a `set_task!` that carried it would let a
@@ -202,11 +201,10 @@ Grant `user_id` watch access to `task_id`. Returns `true`, or `false` when no su
 exists. Idempotent.
 
 **This is an atomic intent operation, and implementing it as read + `push!` + `set_task!`
-defeats its purpose.** `_register_or_watch!` used to compose it exactly that way under
-`lock_tasks`, which for a database-backed store is a *process-local* `ReentrantLock`: two
-processes sharing one database each took their own and neither saw the other, so the
-read-modify-write was last-write-wins and an append could vanish
-([#88](https://github.com/PingoLee/Nitro.jl/issues/88)). A backend must make this a single
+defeats its purpose.** `lock_tasks` does not make that composition safe: for a database-backed
+store it is a *process-local* `ReentrantLock`, so two processes sharing one database each take
+their own and neither sees the other, the read-modify-write is last-write-wins, and an append can
+vanish ([#88](https://github.com/PingoLee/Nitro.jl/issues/88)). A backend must make this a single
 atomic step against its own storage — a compare-and-set, a conditional update, or a lock
 the storage engine itself honours.
 
@@ -223,9 +221,9 @@ Move `task_id` from any status in `from` to `to`, atomically. Returns `true` if 
 made the transition, `false` if the task was absent, had already left `from`, or belongs to a
 run other than `run_id` — in which case **nothing was written**.
 
-The compare-and-set counterpart to `set_task!` for the one write where losing the race
-matters: cancellation. `cancel_task` used to read the status, decide, and then save the
-whole record under `lock_tasks`; against a shared database that lock does not span
+The compare-and-set counterpart to `set_task!` for the writes where losing the race
+matters, cancellation above all. Reading the status, deciding, and then saving the whole record
+under `lock_tasks` is not equivalent: against a shared database that lock does not span
 processes, so a task completing in one process could overwrite a cancellation another
 process had just recorded ([#88](https://github.com/PingoLee/Nitro.jl/issues/88)).
 
@@ -252,23 +250,22 @@ ran, and stamps its stale result onto the new run
 ([#108](https://github.com/PingoLee/Nitro.jl/issues/108)).
 
 `run_id` is therefore **required, with no default**. Passing `nothing` is legal and means "no run
-precondition — write whichever run owns the record", but you have to write it. A default would
-rebuild the shape [#48](https://github.com/PingoLee/Nitro.jl/issues/48) removed: the unfenced call
-would be the *shorter* one, and a new terminal-write call site that merely forgot the keyword would
-be indistinguishable in review from one that meant to skip the fence.
+precondition — write whichever run owns the record", but you have to write it. With a default, the
+unfenced call would be the *shorter* one, and a new terminal-write call site that merely forgot the
+keyword would be indistinguishable in review from one that meant to skip the fence
+([#48](https://github.com/PingoLee/Nitro.jl/issues/48)).
 
-A store that accepts `run_id` and ignores it is **not a conforming store** — it reintroduces #108
-for its own backend, exactly as a store that reads the status and then saves reintroduces #88. An
-un-updated third-party store fails loudly instead — but by a different route than you might expect,
-so it is worth stating exactly.
+A store that accepts `run_id` and ignores it is **not a conforming store** — it has the #108 defect
+for its own backend, exactly as a store that reads the status and then saves has #88. A store whose
+method does not take `run_id` fails loudly instead, by one of two routes.
 
-A stale store whose `try_transition!` still takes the *other* keywords wins dispatch normally and
-rejects `run_id` itself, with Julia's "does not support all of the given keyword arguments". A
-stale store whose method has **no keyword parameters at all** is invisible to keyword dispatch —
-Julia only considers methods that accept keywords — so the call reaches the contract fallback
-instead. `store_contract_error` recognizes that the store did implement the method and raises a
-`MethodError` carrying the positional arguments rather than mislabelling the backend as
-unimplemented. Both routes throw; neither silently accepts a call that would reintroduce #108.
+If its `try_transition!` takes the *other* keywords, it wins dispatch normally and rejects `run_id`
+itself, with Julia's "does not support all of the given keyword arguments". If its method has **no
+keyword parameters at all**, it is invisible to keyword dispatch — Julia only considers methods that
+accept keywords — so the call reaches the contract fallback instead. `store_contract_error`
+recognizes that the store did implement the method and raises a `MethodError` carrying the
+positional arguments rather than mislabelling the backend as unimplemented. Both routes throw;
+neither silently accepts an unfenced call.
 
 The second route's message is the one to be careful with. It cannot name `run_id`, because a
 `MethodError` built from positional arguments has no keywords to report — and Julia appends *"This
@@ -311,10 +308,10 @@ What zombie recovery needs to know about one `RUNNING` record, and nothing more:
 it at (`nothing` when the record carries none), and the `claimed_by` of a run a consumer process
 holds under a lease (`nothing` for a run some process is executing as its own).
 
-`claimed_by` was added by [#514](https://github.com/PingoLee/Nitro.jl/issues/514): a leased run's
-liveness is its lease, not a handle in any process, so the sweep must leave it alone. Build a ref
-by name, `RunningTaskRef((id = …, run_id = …, started_at = …, claimed_by = …))`; the sweep still
-accepts a ref without the field, as an unleased run.
+A leased run's liveness is its lease, not a handle in any process
+([#514](https://github.com/PingoLee/Nitro.jl/issues/514)), so the sweep must leave it alone. Build a
+ref by name, `RunningTaskRef((id = …, run_id = …, started_at = …, claimed_by = …))`; the sweep also
+accepts a ref without the `claimed_by` field, as an unleased run.
 """
 const RunningTaskRef = @NamedTuple{id::String, run_id::UUID, started_at::Union{Nothing, DateTime},
                                    claimed_by::Union{Nothing, String}}
@@ -354,10 +351,10 @@ The `RUNNING` records, as [`RunningTaskRef`](@ref)s: the scan behind
 **Optional.** The default below derives the refs from `get_all_tasks(store, System();
 status=RUNNING)`, so a backend that does not implement this still recovers its zombies. It just
 pays for the listing API to do it, and the listing materializes every record in full.
-Recovery asks a three-column question, and a serializing store answering it through the listing
+Recovery asks a four-column question, and a serializing store answering it through the listing
 deserializes each row's `result` and `watchers` only to throw them away
 ([#236](https://github.com/PingoLee/Nitro.jl/issues/236)). A backend that serializes should
-implement this as a projection of those three columns.
+implement this as a projection of those four columns.
 
 # Paging
 
@@ -712,8 +709,8 @@ What they order is **in-process, per task id**: one in-process writer of a recor
 a time, a run's live handle registered against the record it was claimed from, and no zombie
 verdict between a claim and its handle. Those are per-id facts, so the locks are a fixed set of
 `ReentrantLock` stripes picked by the id's hash: two sections on the same id serialize, and two
-on different ids serialize only when the ids share a stripe (one chance in 64 per pair). A
-store-wide lock here capped one process at one database round trip at a time, whatever its
+on different ids serialize only when the ids share a stripe (one chance in 64 per pair). One
+store-wide lock would cap a process at one database round trip at a time, whatever its
 connection pool.
 
 One more lock covers what is not per id: an external queue's submit-time bounds count every
@@ -741,9 +738,9 @@ struct TaskLocks
 end
 
 # A power of two, so a stripe is a mask of the hash. With 64, two of 4 concurrent keys share a
-# stripe 9% of the time, of 8 37%, of 16 87% -- which costs throughput only: those two serialize,
-# as every key did before #711. 256 stripes measured no faster at 16 and 32 clients on SQLite or
-# PostgreSQL, where the database, not the stripe, is the ceiling (#717).
+# stripe 9% of the time, of 8 37%, of 16 87% -- which costs throughput only: those two serialize.
+# 256 stripes measured no faster at 16 and 32 clients on SQLite or PostgreSQL, where the database,
+# not the stripe, is the ceiling (#717).
 const TASK_LOCK_STRIPES = 64
 
 TaskLocks() = TaskLocks([ReentrantLock() for _ in 1:TASK_LOCK_STRIPES], ReentrantLock())
@@ -784,7 +781,7 @@ function lock_tasks(callback::Function, store::AbstractWorkerStore, task_id::Str
             return callback()
         finally
             # Overwritten, never deleted: a delete and re-insert per section churns the task's
-            # `IdDict` into rehashing, which cost every section ~150 ns and an allocation.
+            # `IdDict` into rehashing, which costs every section ~150 ns and an allocation.
             tls[_HELD_TASK_ID] = nothing
         end
     finally
@@ -986,7 +983,7 @@ mutable struct InMemoryWorkerStore <: AbstractWorkerStore
     task_registry::Dict{String, TaskInfo}
     # Guards `task_registry` alone, around each operation's own reads and writes: a leaf, taken
     # under a task's stripe and never across a callback. The ordering of a task's sections is
-    # `locks`' job (#711); before that one lock did both.
+    # `locks`' job (#711).
     registry_lock::ReentrantLock
     locks::TaskLocks
     queue_authorizer::Ref{Any}
@@ -1034,11 +1031,9 @@ function set_task!(store::InMemoryWorkerStore, task_id::String, task_info::TaskI
         # object would let a stale run adopt the current run's identity (#108).
         # `cancel_reason` is worse: a stale object still carrying `:none` would ERASE a
         # cancel already requested, which is the #88 watcher clobber with the sign flipped
-        # (#127). (It was `cancel_requested::Bool` until #183; the field carries the cause
-        # now, and the exclusion rule is unchanged.) The caller's object is left untouched,
-        # so both backends agree on that too; a rule honoured by only one of them is a store
-        # that silently behaves differently, which for this pair means a different security
-        # posture.
+        # (#127). The caller's object is left untouched, so both backends agree on that too; a
+        # rule honoured by only one of them is a store that silently behaves differently, which
+        # for this pair means a different security posture.
         existing.status = task_info.status
         @atomic existing.progress = task_info.progress
         existing.result = task_info.result
@@ -1147,10 +1142,10 @@ function get_all_tasks(store::InMemoryWorkerStore, authority::TaskAuthority;
 end
 
 function _in_memory_listing(store::InMemoryWorkerStore, authority::TaskAuthority, status, queue_name)
-    # Snapshot under the lock, filter OUTSIDE it (#324). The scan used to run while holding
-    # the store's one lock -- which every submit, claim, finish and cancel then needed -- so one owner
-    # listing a 200k-record registry stalled the whole worker subsystem for its duration. Copying the
-    # values is a pointer copy; the per-record work below then contends with nothing.
+    # Snapshot under the lock, filter OUTSIDE it (#324). Do not scan while holding it: every submit,
+    # claim, finish and cancel needs that lock, so one owner listing a 200k-record registry would
+    # stall the whole worker subsystem for its duration. Copying the values is a pointer copy; the
+    # per-record work below then contends with nothing.
     #
     # Reading a record outside the lock is the same thing `get_task_status` already does with a
     # live object: `status` is a plain field written whole, and `watchers` is swapped

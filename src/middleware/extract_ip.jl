@@ -3,7 +3,7 @@ module ExtractIPMiddleware
 using ...Messages: _eqfold
 using ...Types: Request
 using Sockets
-# `getpeerip` is not called here — this middleware writes `:peer_ip` and `getpeerip` reads it —
+# `getpeerip` is not called here — this middleware writes `peer_ip` and `getpeerip` reads it —
 # but importing it lets the `@ref` cross-references in the docstrings below resolve.
 using ...Core: getip, setip!, getpeerip, header_name_isequal
 using ...Types: Nullable, _state
@@ -189,7 +189,7 @@ end
 function _extract!(handle::H, req::Request, policy::_TrustPolicy,
                   peer::Union{IPv4, IPv6, Nothing}) where {H}
     # Recorded once, by the first extractor, while `ip` still is the socket peer. A
-    # later one used to re-record whatever `ip` held by then (#330), which made a
+    # later one must not re-record whatever `ip` holds by then (#330): that makes a
     # forwarded address the "socket peer" an audit trail relies on to spot a forged
     # header. A global `ExtractIP` plus a `RateLimiter` at its default
     # `auto_extract_ip = true` is exactly that chain.
@@ -269,9 +269,9 @@ still supplies its `proto=`, so a proxy that writes only `Forwarded: proto=https
 
 An address resolved *out of a header* is canonicalized (an IPv4-mapped `::ffff:203.0.113.7`
 becomes `203.0.113.7`), so one host cannot occupy several buckets. The **peer is returned exactly
-as the server observed it** — this function never rewrites what `serve` seeded. Since #66 it does
-not need to: `serve` seeds an already-canonical address, so a direct client and the same host
-arriving through a proxy key the same way, and `getip` and [`getpeerip`](@ref) still agree when no
+as the server observed it** — this function never rewrites what `serve` seeded, and does not need
+to: `serve` seeds an already-canonical address (#66), so a direct client and the same host
+arriving through a proxy key the same way, and `getip` and [`getpeerip`](@ref) agree when no
 header was read.
 
 See [`ExtractIP`](@ref) for configuration and [`getpeerip`](@ref) for the preserved socket peer.
@@ -328,7 +328,7 @@ function _walk_chain(raw::AbstractString, policy::_TrustPolicy, peer::IPAddr)::I
 end
 
 # Record the scheme a trusted proxy reports (#374), for the WebSocket upgrade's Origin check.
-# Only ever WRITES the key: an extractor that does not trust its hop leaves an earlier one's
+# Only ever WRITES the field: an extractor that does not trust its hop leaves an earlier one's
 # answer alone, exactly as `_resolve` leaves `getip` alone.
 function _record_forwarded_proto!(req::Request, policy::_TrustPolicy, peer)::Nothing
     peer isa IPAddr || return nothing
@@ -424,8 +424,8 @@ end
 #
 # Why from the right: a quoted-string carries state, so a left-to-right split lets whatever comes
 # first decide how everything after it is read. A client that sends `Forwarded: for="` -- an
-# unterminated quote -- would swallow the element your proxy appends, and HTTP.jl folds ADJACENT
-# duplicate lines into one value (`appendheader`), so sending it as a separate line does not
+# unterminated quote -- would swallow the element your proxy appends, and the request parser folds
+# ADJACENT duplicate lines into one value (`_h1_headers`), so sending it as a separate line does not
 # isolate it. Scanning from the right, the proxy's well-formed suffix is split first and exactly:
 # inside a quoted-string a `"` is escaped iff an odd number of backslashes precede it, so the
 # backward split agrees with the forward grammar on any well-formed text.
@@ -528,17 +528,17 @@ end
 # Resolve a header to a single value, in one pass.
 #
 # RFC 9110 §5.3: repeated field lines are equivalent to the single comma-joined value, in order.
-# HTTP.jl only folds duplicates that are ADJACENT (`appendheader`, http_core.jl:953 — it compares
-# against `entries[end]`), so a client-sent `X-Forwarded-For` separated from the proxy-appended
-# one by any other field survives as its own entry. Reading only the first would hand the client
-# control of the result, which is the very bug #16 is about; HAProxy's `option forwardfor` appends
-# a new header line rather than rewriting, so this is a live configuration, not a theoretical one.
+# The request parser only folds duplicates that are ADJACENT (`_h1_headers` compares against the
+# entry kept last), so a client-sent `X-Forwarded-For` separated from the proxy-appended one by any
+# other field survives as its own entry. Reading only the first would hand the client control of the
+# result (#16); HAProxy's `option forwardfor` appends a new header line rather than rewriting, so
+# this is a live configuration, not a theoretical one.
 #
 # For a chain header every instance is kept, joined in order, so the right-to-left walk sees the
 # whole path. For a single-valued header the LAST instance wins: proxies append or replace, so
 # the last one present is the one written closest to us.
 #
-# `HTTP.header` is not usable here: it returns the FIRST instance only, and this needs every
+# `Messages.header` is not usable here: it returns the FIRST instance only, and this needs every
 # instance joined, or the last one.
 function _header_value(req::Request, name::String, join_all::Bool)::Nullable{String}
     val = nothing
@@ -615,14 +615,13 @@ _norm(a::IPv4) = (false, UInt128(a.host))
 
 function _norm(a::IPv6)
     h = a.host
-    # ::ffff:0:0/96 — IPv4-mapped. DO NOT DELETE THIS BRANCH. Since #66 the socket peer
-    # arrives already demoted from `_ipaddr_from_bytes` (src/core/transport.jl), so the case
-    # this comment used to cite — a dual-stack listener whose mapped peer failed to match
-    # `trusted_proxies=[ip"127.0.0.1"]` — can no longer arise from the transport. Three live
-    # callers still depend on the fold, and none of them sees a transport-seeded address:
-    #   * `_walk_chain` (:196) — a hop a proxy wrote into X-Forwarded-For as `::ffff:10.0.0.8`;
-    #   * `_parse_prefix` (:368/:379/:387) — a mapped literal or CIDR in `trusted_proxies`;
-    #   * `_resolve` (:171) — a peer a custom middleware wrote with `setip!`.
+    # ::ffff:0:0/96 — IPv4-mapped. DO NOT DELETE THIS BRANCH. The socket peer arrives already
+    # demoted from `_ipaddr_from_bytes` (src/core/transport.jl, #66), but these callers depend on
+    # the fold for addresses the transport did not seed:
+    #   * `_walk_chain` and `_walk_forwarded` — a hop a proxy wrote into the header as
+    #     `::ffff:10.0.0.8`;
+    #   * `_parse_prefix` — a mapped literal or CIDR in `trusted_proxies`;
+    #   * `_resolve` — a peer a custom middleware wrote with `setip!`.
     # Removing it would stop `_is_trusted` recognizing a mapped hop, so the walk would fall
     # back to the proxy's own address and collapse every client behind it into one bucket.
     # The deprecated IPv4-compatible `::a.b.c.d` form is NOT demoted — it is not a reliable
@@ -637,9 +636,9 @@ _full_mask(v6::Bool) = v6 ? typemax(UInt128) : UInt128(typemax(UInt32))
 
 function _trust_policy(forwarded_header::Symbol, trusted_proxies, trust_forwarded,
                        forwarded_proto::Symbol = :none)::_TrustPolicy
-    # Security: `trust_forwarded=true` honored forwarding headers from ANY peer, with the header
-    # guessed from a fixed priority list — which let a direct client pick its own IP. It has no
-    # replacement mode; naming the proxies is now the only way to enable header parsing.
+    # Security: a `trust_forwarded=true` that honors forwarding headers from ANY peer lets a direct
+    # client pick its own IP, so it is refused by name and has no replacement mode; naming the
+    # proxies is the only way to enable header parsing.
     if trust_forwarded !== nothing
         throw(ArgumentError(
             "ExtractIP misconfiguration: `trust_forwarded` was removed. It trusted forwarding " *

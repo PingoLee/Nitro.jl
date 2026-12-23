@@ -31,8 +31,7 @@ pathology. And the two budgets **add** — `terminate` runs every `LifecycleMidd
 plus the HTTP timeout. Five seconds keeps that sum inside a default container stop grace period.
 
 Override per teardown with `shutdown!(runtime; drain_timeout = …)`, or for a served app with
-`worker_startup(...; drain_timeout = …)`. `0` restores the pre-#176 behaviour: release the handles
-and return without waiting.
+`worker_startup(...; drain_timeout = …)`. `0` drops the handles and returns without waiting.
 """
 const WORKER_DRAIN_TIMEOUT_SECONDS :: Float64 = 5.0
 
@@ -96,10 +95,9 @@ const UNSUPPLIED = _Unsupplied()
 """
     TaskAuthority
 
-Who is asking, and with what rights. Read and manage APIs dispatch on this instead
-of accepting an optional `user_id` whose *absence* meant "skip the ownership check"
-— the shape that made the unsafe call the shorter one
-([#48](https://github.com/PingoLee/Nitro.jl/issues/48)).
+Who is asking, and with what rights. Read and manage APIs dispatch on this and never take an
+optional `user_id`: if its *absence* meant "skip the ownership check", the unsafe call would be
+the shorter one ([#48](https://github.com/PingoLee/Nitro.jl/issues/48)).
 
 Two implementations: [`Owner`](@ref), a validated task identity, and [`System`](@ref),
 the explicit bypass.
@@ -144,10 +142,10 @@ end
 
 The explicit authorization bypass: every read or action it accompanies is unscoped.
 
-It is deliberately something you have to name. The previous bypass was an *omitted*
-argument, so the unsafe call was also the shortest one, and a call site that had simply
-forgotten to scope was indistinguishable from one that meant not to. Passing `System()`
-is greppable in review and in a security audit; forgetting an argument is not.
+It is deliberately something you have to name. If *omitting* an argument were the bypass, the
+unsafe call would also be the shortest one, and a call site that had simply forgotten to scope
+would be indistinguishable from one that meant not to. Passing `System()` is greppable in review
+and in a security audit; forgetting an argument is not.
 """
 struct System <: TaskAuthority end
 
@@ -163,7 +161,7 @@ injective. So the **first** `$(TASK_KEY_DELIMITER)` is always the delimiter and
 everything before it is the owner, even when the key itself contains more of them.
 
 A `:global` id is stored verbatim and therefore has no owner half. For those tasks
-`watchers` remains the whole gate, exactly as before.
+`watchers` is the whole gate.
 """
 function owner_of(task_id::AbstractString)
     id = String(task_id)
@@ -237,7 +235,7 @@ mutable struct TaskInfo
     # A named job (#514): the name it was registered under and its arguments as JSON text, fixed at
     # submit, `nothing` for a closure. Submission identity like `external`, so a claim, a hand-back
     # and a requeue carry them and `set_task!` never writes them. This process runs its own named
-    # submissions from the queue item's copy; the row is what a consumer process will read.
+    # submissions from the queue item's copy; the row is what a consumer process reads.
     job_name::Union{Nothing, String}
     job_args::Union{Nothing, String}
     # The cancellation token, and the CAUSE of the cancellation in one field. Process-local and
@@ -245,13 +243,10 @@ mutable struct TaskInfo
     # is what carries a cancellation between processes. Read it with `cancel_requested` /
     # `cancel_reason`; write it only through `_request_cancel!`.
     #
-    # `:none` means "not cancelled", so the flag and the reason cannot disagree. This was
-    # `@atomic cancel_requested::Bool` until #183, with the reason nowhere — four different causes
-    # all rendered as one of two strings, neither of which named the cause. Keeping them as two
-    # fields was the obvious shape and is the worse one: a reader that observed the flag could
-    # observe a reason not yet written, so every setter would owe a write ORDER, enforced by
-    # review across four sites and every future one. One field makes a set token with no cause
-    # unrepresentable instead.
+    # `:none` means "not cancelled", so the flag and the reason cannot disagree (#183). Do not
+    # split them into a `Bool` and a reason: a reader that observed the flag could observe a reason
+    # not yet written, so every setter would owe a write ORDER that only review could enforce. One
+    # field makes a set token with no cause unrepresentable.
     #
     # Excluded from `set_task!`'s field copy for the same reason `watchers` is: a stale
     # caller object carrying `:none` would ERASE a cancel that had already been requested,
@@ -268,7 +263,7 @@ mutable struct TaskInfo
     # `submit_queued_task(…; parent)` (#906), or `nothing`. Set once, on the run object the callback
     # receives, before the callback starts (`_execute_task_async`, `_execute_queued_task`), and
     # cleared when the run ends, so a record kept until the retention sweep does not keep the
-    # request's stream alive; `cancel_reason` reads it. Process-local like
+    # request's connection alive; `cancel_reason` reads it. Process-local like
     # the token, never persisted, never copied by `set_task!` or `_successor_run`: it names a
     # request in THIS process, and a successor run is a claim, which only an external queue makes.
     # Never shown: `TaskInfo`'s `show` prints whether it is set, not the token.
@@ -303,9 +298,10 @@ mutable struct TaskInfo
 end
 
 # The record's state, never what the application handed it or what it links to. The default `show`
-# walked every field: `parent` holds the request's stream, whose headers carry the client's cookies
-# and `Authorization` (#662), and `result`, `error` and `job_args` are the application's values,
-# which a log line that only wanted the status should not copy out. Same rule as `App`'s `show`.
+# would walk every field: `parent` reaches the request's connection, whose buffer can hold the
+# client's cookies and `Authorization` (#662), and `result`, `error` and `job_args` are the
+# application's values, which a log line that only wanted the status should not copy out. Same rule
+# as `App`'s `show`.
 function Base.show(io::IO, t::TaskInfo)
     print(io, "TaskInfo(", repr(t.id), ", status = ", t.status, ", progress = ", @atomic(t.progress))
     t.queue_name === nothing || print(io, ", queue = ", repr(t.queue_name))
@@ -374,7 +370,7 @@ LeasePolicy(on_expiry::Symbol; max_attempts::Int = 3) = LeasePolicy(on_expiry, m
 
 # Authority comes from the id; `watchers` is a list of ADDITIONAL grants layered on top
 # of it. For a `:global` id `owner_of` is `nothing`, so the first disjunct is always
-# false and `watchers` remains the whole gate there — unchanged from before.
+# false and `watchers` is the whole gate there.
 _is_authorized(::System, ::TaskInfo) = true
 
 function _is_authorized(authority::Owner, task_info::TaskInfo)
@@ -389,7 +385,7 @@ function _owns(authority::Owner, task_id::String)
     return owner !== nothing && owner == authority.user_id
 end
 
-# There is deliberately no raising `_authorize_task!` any more (#323). The read and cancel paths
+# There is deliberately no authorization check that raises here (#323). The read and cancel paths
 # answer a task the caller may not see exactly as a missing one, so a denial there is a
 # `nothing` from `_visible_record`, never an exception. `AuthorizationError` is left to the
 # SUBMIT paths -- queue, join, grant -- where the caller already named the task and learns nothing.
@@ -432,8 +428,8 @@ settled a cause (`:client_disconnected`, `:timeout` or `:shutdown`), the item is
 `CANCELLED` with that reason **without starting**, and its callback never runs (#906).
 
 That last column is why the reason exists. Most causes have already decided the record by the
-time the callback notices, so only a drain leaves the run to write its own terminal state — and
-before #183 it wrote `"Cancelled by user"` for a shutdown no user asked for. A job on an external
+time the callback notices, so only a drain leaves the run to write its own terminal state, and
+the reason is what lets that record name the shutdown rather than a user. A job on an external
 queue reads `:lease_lost` as *stop, and assume the run will happen again*, never as a person's
 cancel: a cancel a person asked for always reads `:user`. See [`cancel_reason`](@ref cancel_reason(::TaskInfo)).
 """
@@ -461,8 +457,8 @@ function _request_cancel!(task_info::TaskInfo, reason::Symbol)
 end
 
 # One renderer, so no call site can invent a string. `_cancel_task!` reads the reason off the
-# `TaskInfo` rather than taking a message, which is what structurally closed the api.jl/queue.jl
-# split -- there is no longer a parameter to pass differently on the two paths (#183).
+# `TaskInfo` and takes no message: a message parameter is what would let the two execution paths
+# record different text for one event (#183).
 #
 # `:none` is reachable here: the durable-read branches of the retry loop cancel on a record that
 # another process wrote, so nothing set a local token. Those writes always lose their CAS, so the
@@ -484,8 +480,8 @@ end
 # Exact, because `_cancel_message` is the ONLY renderer of a CANCELLED record's `error`: every
 # write that claims CANCELLED passes its text straight through (`cancel_task`, `_cancel_task!`,
 # `_abandon_queued_item!`), and the error redactor and truncation reach only the FAILED path
-# (`_store_error_text`). A text it does not recognise -- `nothing`, or a record written before
-# #183 -- answers `:none`.
+# (`_store_error_text`). A text it does not recognise -- `nothing`, or a record written by a
+# version that rendered it differently -- answers `:none`.
 function _cancel_reason_from_error(err::Union{Nothing, AbstractString})
     err === nothing && return :none
     for reason in CANCEL_REASONS
@@ -513,7 +509,7 @@ submit_task("import", task_info -> begin
 end, Owner("user-1"))
 ```
 
-Nitro used to throw an `InterruptException` into the worker task as well. That is what Java's
+Nitro never throws an exception into the worker task to stop it. That is what Java's
 `Thread.stop()` and .NET's `Thread.Abort()` did, and both were withdrawn as unfixable; in Julia
 `schedule(t, exc; error=true)` against a task that is *already executing* aborts the process in
 `jl_finish_task`. Go's `context.Context`, Sidekiq and River are all cooperative for the same
@@ -526,12 +522,9 @@ round-trip. Re-running a key builds a fresh `TaskInfo`, so the token starts unse
 construction rather than by being cleared; see [`TaskInfo`](@ref).
 
 `true` on a `FAILED` task means the deadline fired, mirroring Go's `ctx.Err() ==
-DeadlineExceeded` — and [`cancel_reason`](@ref cancel_reason(::TaskInfo)) now says so outright rather than leaving it to
-be inferred from the status.
+DeadlineExceeded`; [`cancel_reason`](@ref cancel_reason(::TaskInfo)) says so outright.
 
-**This is a function, not a field read.** It was `task_info.cancel_requested` until #183, which
-replaced the `Bool` field with `@atomic cancel_reason::Symbol`; the accessor is unchanged in
-name and meaning, the field is gone.
+**This is a function, not a field read.** `TaskInfo` has no `cancel_requested` field.
 """
 cancel_requested(task_info::TaskInfo) = cancel_reason(task_info) !== :none
 
@@ -598,11 +591,11 @@ end
 # `TaskCancelledError` test, `_backoff_wait`, the check after the backoff), and the cancel message
 # `_cancel_task!` renders all read the request through here.
 #
-# Escaping instead stranded the record: from the dequeue check it reached the processor's catch-all
-# and left the record `PENDING`, which no sweep reaps; from the attempt loop, the record stayed
-# `RUNNING` until a zombie sweep marked it `FAILED`. The run's own outcome is the truth about the
-# run, so a broken socket is not recorded as a failure of it. The callback's OWN check is the
-# public `cancel_reason`, which still throws: that is an attempt failing, and the loop records it.
+# Escaping instead would strand the record: from the dequeue check it would reach the processor's
+# catch-all and leave the record `PENDING`, which no sweep reaps; from the attempt loop, the record
+# would stay `RUNNING` until a zombie sweep marked it `FAILED`. The run's own outcome is the truth
+# about the run, so a broken socket is not recorded as a failure of it. The callback's OWN check is
+# the public `cancel_reason`, which still throws: that is an attempt failing, and the loop records it.
 #
 # `is_unrecoverable` rethrows, as everywhere (`src/errors.jl`'s site table). `read` exists for the
 # test that needs a reader which raises one of those three, which no real probe can on demand.
@@ -625,10 +618,9 @@ A task callback outran its `TaskOptions(timeout=…)`.
 Distinct from a plain `ErrorException` because it is the one callback failure that must **not**
 be retried: nothing can stop the attempt that timed out, so retrying would run a second copy of
 the callback beside the first, against the same `task_info` and the same external state. (The
-executor does not retry `StackOverflowError`, `OutOfMemoryError` or `InterruptException` either,
-since #367, but those are reports on the process, not failures of the callback.) Its
-`showerror` text is unchanged from the message this used to throw, so anything matching on the
-rendered string still matches.
+executor does not retry `StackOverflowError`, `OutOfMemoryError` or `InterruptException` either
+(#367), but those are reports on the process, not failures of the callback.) It renders as
+`Timeout of <n>s exceeded`.
 """
 struct TaskTimeoutError <: Exception
     timeout::Int
@@ -782,14 +774,12 @@ mutable struct QueueItem
     # to the key rather than to the run is the #108/#167 defect, and workers §6 forbids it
     # outright; `_abandon_queued_item!` fences on this ([#182](https://github.com/PingoLee/Nitro.jl/issues/182)).
     #
-    # `_execute_queued_task` fences on it too, and the comment here used to say the opposite --
-    # that run-start "deliberately does NOT use it" because re-reading the record durably is the
-    # correct claiming read (#167). That was #191, a bug recorded as design. The two rules are
-    # ORTHOGONAL: the durable read decides WHICH RECORD to consult, this value decides WHOSE RUN
-    # is consulting it. Claiming from whatever the read finds agrees with whoever currently owns
-    # the key -- precisely the successor the fence exists to distinguish this run from -- so a
-    # superseded item ran its callback against the successor's record and stored the result
-    # under it, silently.
+    # `_execute_queued_task` fences on it too (#191), although run-start also re-reads the record
+    # durably (#167). The two rules are ORTHOGONAL: the durable read decides WHICH RECORD to
+    # consult, this value decides WHOSE RUN is consulting it. Claiming from whatever the read finds
+    # would agree with whoever currently owns the key -- precisely the successor the fence exists to
+    # distinguish this run from -- so a superseded item would run its callback against the
+    # successor's record and store the result under it, silently.
     #
     # The identity therefore has to be CARRIED from where it was minted, which is the general
     # rule workers §6 states: a fence value must come from before the window it guards, never
@@ -799,13 +789,13 @@ mutable struct QueueItem
     const options::TaskOptions
     const created_at::DateTime
     # The request this item was submitted under with `submit_queued_task(…; parent =
-    # cancel_token(req))` (#906), or `nothing`. The token holds the request's peer (its connection;
-    # under HTTP.jl's server, until #1021 step 9, the whole stream), so the item lets go of it the moment it leaves the buffer, by
-    # whichever way it leaves: `_execute_queued_task` takes it (`_take_parent!`) before anything
-    # else, handing it to the run object only for the run's duration; `_abandon_queued_item!` and a
-    # failed `put!` clear it. A buffered item must not keep the stream alive for longer than it
-    # waits, the same rule as the run-end clear of #900's round 2. The token is never shown or
-    # logged: `show` says only whether it is set.
+    # cancel_token(req))` (#906), or `nothing`. The token holds the request's peer, which is its
+    # connection, so the item lets go of it the moment it leaves the buffer, by whichever way it
+    # leaves: `_execute_queued_task` takes it (`_take_parent!`) before anything else, handing it to
+    # the run object only for the run's duration; `_abandon_queued_item!` and a failed `put!` clear
+    # it. A buffered item must not keep the connection alive for longer than it waits, the same rule
+    # as the clear at a run's end. The token is never shown or logged: `show` says only whether it
+    # is set.
     @atomic parent::Union{Nothing, CancelToken}
 
     function QueueItem(task_key::String, run_id::UUID, callback::Function, options::TaskOptions,
@@ -840,17 +830,17 @@ _take_parent!(item::QueueItem)::Union{Nothing, CancelToken} = @atomicswap item.p
 # the queues hold their next item once they fill it (#324); `checkpoint!` is what makes the deadline
 # actually stop such a callback.
 #
-# `k = 1` is the strict FIFO queue this type used to be (`SequentialQueue`). With `k > 1` items still
-# START in FIFO order, since every processor `take!`s from the one channel, but they finish in
-# whatever order they finish. Nothing else changes with `k`: each processor runs its item through
-# the same `_execute_queued_task`, so the claim, the `run_id` fences, cancellation, deadlines and the
-# teardown drain hold per item exactly as they do for one. A stale item and its successor can now
-# execute side by side on two processors of one queue, which is the async path's ordinary case and
-# is what `_claim_run!` takes the key's `lock_tasks` stripe for (#191, #198).
+# `k = 1` is a strict FIFO queue. With `k > 1` items still START in FIFO order, since every
+# processor `take!`s from the one channel, but they finish in whatever order they finish. Nothing
+# else changes with `k`: each processor runs its item through the same `_execute_queued_task`, so
+# the claim, the `run_id` fences, cancellation, deadlines and the teardown drain hold per item
+# exactly as they do for one. A stale item and its successor can execute side by side on two
+# processors of one queue, which is the async path's ordinary case and is what `_claim_run!` takes
+# the key's `lock_tasks` stripe for (#191, #198).
 #
-# There used to be an `exec_lock` held around each execution. With one processor it serialized
-# nothing that the processor loop did not already serialize, and with `k` it would serialize the
-# processors back into one, so it is gone.
+# There is deliberately no lock held around an execution: with one processor it would serialize
+# nothing the processor loop does not already serialize, and with `k` it would serialize the
+# processors back into one.
 mutable struct WorkerQueue
     channel::Channel{QueueItem}
     const concurrency::Int
@@ -877,8 +867,8 @@ mutable struct WorkerQueue
     @atomic draining::Bool
     # Slots handed out to submissions that have not yet been TAKEN by the processor (#324).
     # Reserved before the record is written and released at `take!`, so it bounds the buffer
-    # exactly and `put!` can never block: a full queue refuses the submit instead of parking the
-    # submitting request in `put!` with no timeout, which let one owner hang everyone else.
+    # exactly and `put!` can never block: a full queue refuses the submit. Parking the submitting
+    # request in `put!`, which has no timeout, would let one owner hang everyone else.
     # `capacity` is stored rather than read back off the `Channel`'s internals.
     capacity::Int
     @atomic reserved::Int

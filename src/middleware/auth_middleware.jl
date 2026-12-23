@@ -19,7 +19,7 @@ const EXPIRED_TOKEN = Response(401, "Unauthorized: Invalid or expired token")
 const MISSING_COOKIE = Response(401, "Unauthorized: Missing or invalid authentication cookie")
 
 # The default `unauthorized` factories (#515) answer with the consts above, so an app that passes
-# none gets the same bytes it always did, and no allocation. Two reasons, and only two:
+# none pays no allocation. Two reasons, and only two:
 # `:missing_credentials` -- no usable credential could be extracted -- and `:invalid_credentials`
 # -- one was, and the validator refused it. Deliberately no finer: "expired" against "bad
 # signature" is exactly what an app must not be able to leak into a body.
@@ -38,10 +38,10 @@ Util._nitro_refusal(::Union{typeof(_bearer_unauthorized), typeof(_cookie_unautho
 # A 2-tuple whose user half is not an identity is ALSO a 401: a nil user is no user, which is
 # what `jwt_validator` already means when its `user_validator` returns nothing (#24).
 #
-# `Bool` is the case that bit (#313). A predicate validator — `t -> t == API_KEY`, which is
-# what `false` means in Passport — returned `false` for a WRONG key, this layer stored it as
-# the user, and the handler ran. `true` is rejected too: it answers "is this key valid?", it
-# does not say who is calling.
+# `Bool` must stay on that list (#313). A predicate validator — `t -> t == API_KEY`, which is
+# what `false` means in Passport — returns `false` for a WRONG key; stored as the user, it would
+# let the handler run. `true` is rejected too: it answers "is this key valid?", it does not say who
+# is calling.
 # Auth error contract: 401 = unauthenticated (this layer), 403 = authenticated but not
 # authorized (guards), 302 = browser redirect (`login_required`). A validator that throws is a
 # 401 — because a failed credential lookup is exactly what this layer exists to turn into a
@@ -50,20 +50,18 @@ Util._nitro_refusal(::Union{typeof(_bearer_unauthorized), typeof(_cookie_unautho
 # chooses is still only a response — whether the request is refused is decided here, not there.
 #
 # THE ONE CARVE-OUT, and it is the same at both catch sites below (#254): the three types
-# `is_unrecoverable` (`src/errors.jl`) names are rethrown instead. A bare `catch` also ate
+# `is_unrecoverable` (`src/errors.jl`) names are rethrown instead. A bare `catch` would also eat
 # `StackOverflowError`, which Julia reports as "program state may be corrupted, so further
-# execution might be unreliable". The request came back 401 and the worker carried on
-# authenticating people.
+# execution might be unreliable", answer 401, and carry on authenticating people from that process.
 #
-# Measure the reach before citing it — an earlier version of this comment got it wrong. On a
-# `Threads.@spawn` task `JSON.parse` overflows at nesting depth ~3100, and an UNCLOSED `[[[…`
-# gets there in ~3.1 KB: a 4,149-byte `Authorization` header once base64url-encoded into a JWT
-# header segment. That is inside nginx's 8k and Apache's 8190-byte header defaults, and a
-# hand-built request is not bound by a browser's 4 KB cookie cap, so neither a proxy nor
-# `CookieAuthMiddleware` stopped it. The fix is not here: `decode_jwt` caps the header segment
-# at 1 KB, depth-bounds every JSON parse, and decodes the claims only after the signature
-# verifies (#314), so such a token is an ordinary `AuthError` and a 401. The rethrow stays for
-# what that does not cover — above all the application's own `validate_token`.
+# A small request can reach one. On a `Threads.@spawn` task `JSON.parse` overflows at nesting depth
+# ~3100, and an UNCLOSED `[[[…` gets there in ~3.1 KB: a 4,149-byte `Authorization` header once
+# base64url-encoded into a JWT header segment. That is inside nginx's 8k and Apache's 8190-byte
+# header defaults, and a hand-built request is not bound by a browser's 4 KB cookie cap, so neither
+# a proxy nor `CookieAuthMiddleware` stops it. `decode_jwt` does: it caps the header segment at
+# 1 KB, depth-bounds every JSON parse, and decodes the claims only after the signature verifies
+# (#314), so such a token is an ordinary `AuthError` and a 401. The rethrow here is for what that
+# does not cover — above all the application's own `validate_token`.
 #
 # It is a deny-list, where `decode_jwt` one layer down uses an allow-list, and the difference
 # is the guarded expression rather than taste: that one guards Nitro's own code, a closed set;
@@ -80,10 +78,9 @@ function _set_auth_claims!(req::Request, claims)
     return nothing
 end
 
-#
 # `L` is a type parameter so the method specializes on the layer, and through it on the factory: Julia
 # does not specialize on a function argument a method only passes on, and `_deny(unauthorized::Function,
-# …)` was then a dynamic call, which `juliac --trim` rejects (#747).
+# …)` would then be a dynamic call, which `juliac --trim` rejects (#747).
 function _handle_validated(handle::Function, req::Request, user_info, layer::L) where {L}
     if !_is_identity(user_info)
         return _refuse(layer, req, :invalid_credentials)
@@ -249,7 +246,7 @@ is not a valid token, and none is added to what `unauthorized` returns.
 `InterruptException`, `StackOverflowError` and `OutOfMemoryError` are the exception, and
 **propagate** rather than becoming a `401` (#254): Julia reports a stack overflow as *"program
 state may be corrupted"*, which is not an authentication outcome and must not be served as one.
-They arrive at the server's error path as a `500`. A crafted token no longer produces one:
+They arrive at the server's error path as a `500`. A crafted token does not produce one:
 `decode_jwt` and `jwt_validator` bound the JSON they parse and decode the claims only after
 the signature verifies, so a bearer token of base64url `[[[[…` is an ordinary `401` (#314).
 

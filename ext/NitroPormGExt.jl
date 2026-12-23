@@ -39,7 +39,7 @@ import Nitro: pormg_nitro_worker, pormg_nitro_pools
 export PormGWorkerStore, pormg_nitro_worker
 
 # ============================================================================
-# SECTION 1: Password Field Hooks (existing)
+# SECTION 1: Password Field Hooks
 # ============================================================================
 
 """
@@ -49,18 +49,19 @@ Hook for PormG's `normalize_field_value` on `PasswordField` with `auto_hash=true
 
 - A non-blank string is **always** hashed with `make_password`, including one that already
   looks like an encoded hash (#311). The value comes from user input, and a pass-through keyed
-  on the hash *prefix* let a user register the password `pbkdf2_sha256\$9223372036854775807\$s\$h`
-  and have it stored verbatim, as a hash whose cost the next login would pay.
+  on the hash *prefix* would let a user register the password
+  `pbkdf2_sha256\$9223372036854775807\$s\$h` and have it stored verbatim, as a hash whose cost the
+  next login would pay.
 - To store a hash you computed yourself, declare the field `auto_hash=false`; PormG then stores
   the string as given. That is the explicit route for pre-hashed values — and an app that
-  hashes with `make_password` before saving must declare it now, or once the seam lands its
+  hashes with `make_password` before saving must declare it already, or once the seam lands its
   hashes get hashed again (PormG's default is `auto_hash=true`).
 - A blank string, or a value that is not a string (e.g. `nothing`), passes through untouched:
   type validation is PormG's responsibility, not Nitro's.
 - A password longer than `Nitro.Auth.MAX_PASSWORD_BYTES` (4096) bytes throws `ArgumentError`
   out of the save, as `make_password` does. Validate the length before assigning it.
 
-Contract for PormG's side of the seam, which does not exist yet (PormG, as of 0.8, has no
+Contract for PormG's side of the seam, which does not exist yet (PormG, as of 0.12, has no
 `register_field_hook`, so this hook is registered only when it appears): the hook must run on
 values the **application assigns**, never on a value read back from the database, or saving
 a loaded row would hash its hash.
@@ -102,9 +103,7 @@ connection key, through `PormG.Models.bind!` (PormG 0.9, PingoLee/PormG.jl#1230)
 **What `bind!` checks.** It resolves the key first, so a key a connection resolver serves is
 registered on the spot, and then refuses a key that is still not loaded, with an
 `InvalidConfigurationError` that names it (#791). The factories build the model before they
-look the connection up, so a misnamed `db_key` fails here, before any SQL runs. Before #791 this
-function assigned `connect_key` itself and accepted any string; the lookup that followed then
-failed with a bare `KeyError`, and a resolver-served key was never resolved.
+look the connection up, so a misnamed `db_key` fails here, before any SQL runs.
 
 **Why not `set_models`.** That is PormG's application binder, and it does far more than bind:
 it writes the `REGISTERED_MODULES` global, `Core.eval`s a `const __pormg_init_path__` into
@@ -123,14 +122,11 @@ session and task query — scanning `REGISTERED_MODULES` and `Base.loaded_module
 loaded package carrying a `__pormg_init_path__` marker (what `@models_module` injects), logging
 an `@info "Self-healing: …"` and re-running `set_models` on that package. It then returns
 `false`, which `getproperty` ignores, so nothing fails and the query still runs; it is just a
-per-request log line and model re-registration nobody asked for (#532) — on PormG 0.8 it costs
+per-request log line and model re-registration nobody asked for (#532) — measured on PormG 0.8,
 milliseconds per query where the bound fast path is effectively free.
 
-The binding was introduced for a different reason, which no longer holds. Before PormG 0.8 the
-transaction-scope check gated on the **model's** `connect_key` and never consulted the query's
-`.db()` override, so an unbound model threw `InvalidConfigurationError` for every query issued
-while any transaction was open on the calling task (#202). PormG 0.8 (PormG#838) checks the
-pool the query *runs* on, which for the stores is what `.db(store.db_key)` resolves.
+The binding is not what PormG's transaction-scope check reads: that checks the pool the query
+*runs* on (PormG#838), which for the stores is what `.db(store.db_key)` resolves.
 
 **Why the model is per store and never a process-wide singleton.** `connect_key` names
 exactly one connection. Two stores on different keys sharing one model object would
@@ -292,23 +288,22 @@ session_store_full(store::PormGSessionStore) =
 
 # Route every session query to the store's configured connection, exactly as `_task_objects`
 # does for the worker store. Without this the query falls back to the model's own
-# `connect_key`, and before #199 that was `nothing` -- PormG then either used the sole loaded
-# connection or threw `InvalidConfigurationError` when several were loaded. Both outcomes
-# ignored `db_key`, and the throw is swallowed by the read paths below, so sessions silently
-# stopped persisting (#199).
+# `connect_key`, and when that is `nothing` PormG either uses the sole loaded connection or
+# throws `InvalidConfigurationError` when several are loaded. Both outcomes ignore `db_key`, and
+# the throw is swallowed by the read paths below, so sessions would silently stop persisting (#199).
 #
-# Since #202 a model the store builds carries `connect_key == store.db_key` too (see
-# `_bind_model!` for what that binding is for now), so this call is redundant for ROUTING on that
-# path and is kept anyway. A `model=` the caller supplies is used as given and need not be
-# bound. It is the only thing the mock in `test/extensions/pormg_worker_tests.jl` can pin
-# (#203). And since PormG 0.8 (PormG#838) the `.db()` key is the one PormG's transaction-scope
-# check reads: inside a transaction, a query whose pool has none open raises `TransactionError`
-# instead of running in autocommit. A source guard in `test/extensions/pormg_session_tests.jl`
-# pins that every `.objects` in this file goes through `.db(` (#532).
+# A model the store builds carries `connect_key == store.db_key` too (see `_bind_model!` for what
+# that binding is for), so this call is redundant for ROUTING on that path. Keep it anyway. A
+# `model=` the caller supplies is used as given and need not be bound. It is the only thing the
+# mock in `test/extensions/pormg_worker_tests.jl` can pin (#203). And the `.db()` key is the one
+# PormG's transaction-scope check reads (PormG#838): inside a transaction, a query whose pool has
+# none open raises `TransactionError` instead of running in autocommit. A source guard in
+# `test/extensions/pormg_session_tests.jl` pins that every `.objects` in this file goes through
+# `.db(` (#532).
 _session_objects(store::PormGSessionStore) = store.model.objects.db(store.db_key)
 
 # The session store's statements, one function each (#1055). The store runs each with the default,
-# `show_query = :execute`, which calls the terminal exactly as before, with no keyword; the
+# `show_query = :execute`, which calls the terminal with no keyword; the
 # extension's precompile workload (`_offline_store_workload`) passes `:sql` on an offline key, so the
 # statement a request runs is compiled into this extension's image, with no database. Both branches
 # are compiled with the method. Keep the stores going through these: a statement written inline is
@@ -416,8 +411,7 @@ const _READ_RETRY_BACKOFF = 0.05
 function Base.get(store::PormGSessionStore, session_id::String, default)
     # Both catches below follow #254: an interrupt, a stack overflow or an out-of-memory is not
     # "no session" -- reported as one, it would log the visitor out and carry on in a process
-    # that may be corrupted. They propagate; everything else still reads as `default`. Read as
-    # "no session", a Ctrl-C used to log the visitor out (#904).
+    # that may be corrupted (#904). They propagate; everything else reads as `default`.
     #
     # The read is retried on a transient failure first (`_read_retrying`, #791), so a dropped
     # connection does not log the visitor out. The catch stays: the retry covers `OperationalError`
@@ -434,9 +428,9 @@ function Base.get(store::PormGSessionStore, session_id::String, default)
     # Decoding is a separate `try` so it can log differently from the query above (#267). A JSON
     # parse error quotes the stored text around the failure, and that text is a session payload,
     # so this warning carries the exception TYPE only. It never carries the session key either,
-    # because the key is the credential. The query failure above used to keep its full exception,
-    # on the belief that a driver error quotes no payload. On PostgreSQL it can (#646), so it logs
-    # through `_db_fault`, which keeps PormG's value-free text for diagnosing an outage.
+    # because the key is the credential. The query failure above must not log its full exception
+    # either: on PostgreSQL a driver error can quote a payload (#646), so it logs through
+    # `_db_fault`, which keeps PormG's value-free text for diagnosing an outage.
     try
         expires_at = _parse_db_datetime(result[:expires_at])
         created_at = _parse_db_datetime(result[:created_at])
@@ -455,12 +449,12 @@ function _parse_db_datetime(val)::DateTime
     # from SQLite when the stored value contains a timezone offset.
     if val isa Dates.AbstractDateTime
         # To UTC, not merely stripped of its zone. Every `DateTime` Nitro compares these against
-        # is UTC, and copying the wall-clock fields read a `ZonedDateTime` from a non-UTC session
-        # as off by the offset. LibPQ pins the session to UTC by default, so this was latent, but
-        # `PGTZ` or a session TimeZone option would shift every stored instant: session
-        # `expires_at`, and the `started_at` that `zombie_min_age` judges a claim's age by (#239).
-        # `utc_datetime` is TimeZones' field for exactly this, read here without importing
-        # TimeZones into the ext. Whole seconds, as before, so a UTC session reads unchanged.
+        # is UTC, and copying the wall-clock fields would read a `ZonedDateTime` from a non-UTC
+        # session as off by the offset. LibPQ pins the session to UTC by default, but `PGTZ` or a
+        # session TimeZone option would shift every stored instant: session `expires_at`, and the
+        # `started_at` that `zombie_min_age` judges a claim's age by (#239). `utc_datetime` is
+        # TimeZones' field for exactly this, read here without importing TimeZones into the ext.
+        # Whole seconds.
         u = hasproperty(val, :utc_datetime) ? getproperty(val, :utc_datetime) : val
         return DateTime(Dates.year(u), Dates.month(u), Dates.day(u),
                         Dates.hour(u), Dates.minute(u), Dates.second(u))
@@ -512,11 +506,11 @@ function set_session!(store::PormGSessionStore, session_id::String, data::Dict{S
     serialized = _serialize_session(data)
 
     # One upsert, never a probe SELECT and then an INSERT or UPDATE (#567). The id is almost always
-    # fresh, so the probe found nothing nearly every time and cost a round trip on every new
-    # session. Two writers of one id could also both see it absent, and the second INSERT then
-    # failed. `update_or_create` is one `INSERT … ON CONFLICT DO UPDATE` on PostgreSQL, and on
+    # fresh, so a probe would find nothing nearly every time and cost a round trip on every new
+    # session. Two writers of one id could also both see it absent, and the second INSERT would
+    # then fail. `update_or_create` is one `INSERT … ON CONFLICT DO UPDATE` on PostgreSQL, and on
     # SQLite one `BEGIN IMMEDIATE` transaction. Both measured about 45% faster than the pair. Its
-    # `created` flag is what the count follows, as the create branch alone used to.
+    # `created` flag is what the count follows.
     try
         _, created = _session_upsert(_session_objects(store), session_id, serialized, expires_at, now_utc)
         created && _capped(store) && Threads.atomic_add!(store.count, 1)
@@ -621,7 +615,7 @@ function cleanup_expired_sessions!(store::PormGSessionStore)
         _capped(store) && _recount_sessions!(store)
     catch e
         # A Ctrl-C leaves bare (#904), so the janitor's `e isa InterruptException` stops on it;
-        # swallowed into the warning below, it made Ctrl-C during a prune a no-op.
+        # swallowed into the warning below, it would make Ctrl-C during a prune a no-op.
         is_unrecoverable(e) && rethrow()
         @warn "PormGSessionStore: failed to cleanup expired sessions" _db_fault(e)...
     end
@@ -632,8 +626,8 @@ function storesession!(store::PormGSessionStore, key::String, value::Dict{String
     return set_session!(store, key, value; ttl=ttl)
 end
 
-# No `prunesessions!` override: the generic `AbstractSessionStore` method in `src/cookies.jl` is
-# now exactly this body, so a copy here is duplication that can only drift.
+# No `prunesessions!` override: the generic `AbstractSessionStore` method in `src/cookies.jl`
+# already calls `cleanup_expired_sessions!`, so a copy here is duplication that can only drift.
 
 # ============================================================================
 # SECTION 4: Table Bootstrap & Convenience Constructor
@@ -650,9 +644,8 @@ Safe on every boot. Returns what `ensure_table!` reported, `:created` or `:exist
 advisory lock, so two instances booting together create it once. `force = true`, because the
 table is Nitro's infrastructure, kept out of the application's migrations, and not part of the
 schema `change_db` governs: without it, `ensure_table!` refuses on a `change_db: false` connection,
-which is PormG's production posture and what `register_connection` builds. The factory always
-created the table whatever `change_db` said, and still does. Like any `ensure_table!` call, it
-raises `TransactionError` inside an open transaction on that connection.
+which is PormG's production posture and what `register_connection` builds. Like any
+`ensure_table!` call, it raises `TransactionError` inside an open transaction on that connection.
 
 **An existing table** is left to `_upgrade_session_table!`, because `ensure_table!` never alters
 one.
@@ -673,14 +666,12 @@ end
 
 What a `nitro_session` table created by an older Nitro needs, and nothing a current one lacks: the
 `created_at` column (#362), probed first, and the expiry index, under the name the table has always
-had. These are the statements the boot ran before `ensure_table!` (#791), minus the
-`CREATE TABLE IF NOT EXISTS`, so a pre-existing table gets the same DDL as before. (Not the same
-locking: `ensure_table!`'s existence check runs first, inside a write transaction on SQLite. That
-waits behind another process's write transaction up to the busy timeout, then raises
+had. On locking: `ensure_table!`'s existence check runs first, inside a write transaction on SQLite.
+That waits behind another process's write transaction up to the busy timeout, then raises
 `OperationalError`, and behind another task's in this process, on the pool's write lock, with no
-timeout. The #791 upgrade entry says more.) The index name is the
-one PormG derives for `expires_at`'s `db_index` (`<table>_<column>_idx`, PormG #1341), so a table
-`ensure_table!` created and one this upgraded hold the same index.
+timeout. The #791 upgrade entry says more. The index name is the one PormG derives for
+`expires_at`'s `db_index` (`<table>_<column>_idx`, PormG #1341), so a table `ensure_table!` created
+and one this upgraded hold the same index.
 """
 function _upgrade_session_table!(conn)
     _ensure_session_created_at_column!(conn)
@@ -855,7 +846,7 @@ struct PormGWorkerStore <: AbstractWorkerStore
     model::Any
     db_key::String
     # Process-local, per task id (#711): no data method here takes them. One store-wide lock held
-    # across every statement capped a process at one round trip at a time.
+    # across every statement would cap a process at one round trip at a time.
     locks::TaskLocks
     queue_authorizer::Ref{Any}
     watch_authorizer::Ref{Any}
@@ -880,14 +871,14 @@ end
 
 # Route every task query to the store's configured connection. PormG's query manager always
 # supports `.db(key)`, so we call it directly rather than silently falling back to the model's
-# default connection (which would write tasks to the wrong database). Since #202 the model is
+# default connection (which would write tasks to the wrong database). A model the store builds is
 # bound to the same key, and the reasoning for keeping both is on `_session_objects` above.
 _task_objects(store::PormGWorkerStore) = store.model.objects.db(store.db_key)
 
 # The worker store's statements on its boot path and its hot path, one function each (#1055), as
-# the session store's are (`_session_get` and the rest): `:execute` calls the terminal as before,
-# the precompile workload passes `:sql`. Each is reached only from inside its store method's policy
-# catch (#917).
+# the session store's are (`_session_get` and the rest): `:execute` calls the terminal with no
+# keyword, the precompile workload passes `:sql`. Each is reached only from inside its store
+# method's policy catch (#917).
 function _task_get(objects, task_id::String; show_query::Symbol = :execute)
     q = objects.filter("id" => task_id)
     return show_query === :execute ? q.first() : q.first(; show_query)
@@ -910,7 +901,7 @@ end
 
 # -- Serialization Helpers --
 
-# PormG refuses a NUL in any bound text parameter since 0.8 (PormG#951): PostgreSQL text cannot
+# PormG refuses a NUL in any bound text parameter (PormG#951): PostgreSQL text cannot
 # hold one, and SQLite cannot read a value back past it. The `error` column is the one place free
 # text reaches this store unescaped -- a task's own exception message, which can quote request
 # data -- so a NUL there would make the terminal write raise and lose the failure record. It is
@@ -989,7 +980,7 @@ end
 
 # Refuse a row from a table that predates the `run_id` column (#108). Its own function because
 # `_listed_task` must run it OUTSIDE its per-row catch: a missing column is table-wide, and
-# skipping every row over it would rebuild the empty listing #267 removed.
+# skipping every row over it would pass for an empty listing (#267).
 function _check_run_id_column(row, id::String)
     if !(haskey(row, :run_id) || haskey(row, "run_id"))
         error("PormGWorkerStore: task row '$(id)' has no `run_id` column — this nitro_task " *
@@ -1089,26 +1080,26 @@ end
 
 # -- AbstractWorkerStore Interface Methods --
 
-# The DURABLE read, and only that. This used to prefer a process-local live-`TaskInfo`
-# cache, which made it the wrong function for run-start: re-running a key whose record was
-# terminal while its previous run still executed handed the new run its predecessor's object,
-# so the new run failed its own `run_id` fence forever (#167). Serving a running callback's
-# object to a reader is `WorkerRuntime`'s job now, and it does it for every backend.
+# The DURABLE read, and only that. Never answer from a process-local live-`TaskInfo` cache here:
+# run-start reads through this, and re-running a key whose record is terminal while its previous
+# run still executes would hand the new run its predecessor's object, so the new run would fail
+# its own `run_id` fence forever (#167). Serving a running callback's object to a reader is
+# `WorkerRuntime`'s job, and it does it for every backend.
 function get_task_info(store::PormGWorkerStore, task_id::String)
     # Log and rethrow, matching `set_task!`. Returning `nothing` here would make a
     # failed read indistinguishable from an absent row, and `_register_or_watch!`
     # reads absence as "this key is free" — so one swallowed connection blip would
     # skip the cross-user authorization gate and let a caller take over someone
-    # else's task. It also swallowed `_from_db_record`'s deliberate schema-drift
+    # else's task. It would also swallow `_from_db_record`'s deliberate schema-drift
     # error, defeating the check that raises it.
     #
-    # The warning carries the exception's TYPE, never its message (#267). `_from_db_record` no
-    # longer raises a message that quotes a stored blob (see `_parse_stored_json`), so this is a
+    # The warning carries the exception's TYPE, never its message (#267). `_from_db_record` never
+    # raises a message that quotes a stored blob (see `_parse_stored_json`), so this is a
     # second guarantee and not the only one. The caller gets the whole exception from the
     # rethrow, and that exception is value-free for the same reason.
     #
     # The read is retried on a transient failure first (`_read_retrying`, #791). What it does not
-    # recover is logged and rethrown here as before.
+    # recover is logged and rethrown here.
     try
         result = _read_retrying(() -> _task_get(_task_objects(store), task_id))
         if isnothing(result)
@@ -1182,9 +1173,9 @@ function _update_task_row!(store::PormGWorkerStore, task_id::String, record, ful
         "queue_name" => record["queue_name"],
     ]
     # `watchers` and `run_id` ride along ONLY for `replace_task!`. Including
-    # `watchers` on every save is what made ordinary state transitions clobber grants
+    # `watchers` on every save would make ordinary state transitions clobber grants
     # appended by another process since this one last read the row (#88) — and
-    # transitions are far more frequent than appends, so that was the dominant loss
+    # transitions are far more frequent than appends, so that would be the dominant loss
     # path. `run_id` is excluded for a sharper reason: it is the value
     # `try_transition!` fences on, so a state save that carried it would let whichever
     # run wrote last adopt the record's identity and defeat the fence (#108).
@@ -1235,12 +1226,12 @@ function _write_task!(store::PormGWorkerStore, task_id::String, task_info::TaskI
 end
 
 # `replace_task!` writes the record "replacing whatever is stored" -- including nothing. Its one
-# caller is a re-run publishing its new run, and a 0-row UPDATE there used to be ignored: a record
+# caller is a re-run publishing its new run, and a 0-row UPDATE there must not be ignored: a record
 # deleted between our read and our write (by `release_task!`, retention, or `delete_task!` in
-# another process) left the re-run with no record, `_claim_run!` declined it, and the submit
-# returned normally for a task that never ran (#379). So each lost round goes around again:
-# vanished -> create it; a concurrent creator won the insert -> update what it wrote. That is the
-# upsert `InMemoryWorkerStore.replace_task!` already is.
+# another process) would leave the re-run with no record, `_claim_run!` would decline it, and the
+# submit would return normally for a task that never runs (#379). So each lost round goes around
+# again: vanished -> create it; a concurrent creator won the insert -> update what it wrote. That is
+# the upsert `InMemoryWorkerStore.replace_task!` already is.
 function _replace_task_row!(store::PormGWorkerStore, task_id::String, record, task_info::TaskInfo)
     for _ in 1:_REPLACE_ATTEMPTS
         existing = _task_objects(store).filter("id" => task_id).first()
@@ -1278,9 +1269,8 @@ replace_task!(store::PormGWorkerStore, task_id::String, task_info::TaskInfo) =
 const _WATCHER_CAS_ATTEMPTS = 8
 
 # `get_task_info` is the ROW read, which is what a compare-and-set needs: it has to compare
-# against the value the UPDATE will match. It used to serve a live in-memory object for a
-# running task, whose watchers could already differ from what was stored, so this comment used
-# to be a warning rather than a statement of fact (#167).
+# against the value the UPDATE will match, and a live in-memory object's watchers can already
+# differ from what is stored (#167).
 function add_watcher!(store::PormGWorkerStore, task_id::String, user_id::String)
     try
         for _ in 1:_WATCHER_CAS_ATTEMPTS
@@ -1372,13 +1362,12 @@ end
 # preconditions, a retention sweep's eligibility -- is only a guard because PormG >= 0.7 writes
 # those filters on the row it deletes (PormG#765). Under READ COMMITTED, PostgreSQL re-checks a
 # waiting statement's own WHERE clause against the row a concurrent UPDATE left, and only that
-# clause. PormG 0.6 wrapped the filters in `WHERE "id" IN (SELECT "id" ... WHERE <filters>)`, which
-# is evaluated once, on the old snapshot: a key re-run committing while the DELETE waited on its
-# lock had its fresh PENDING row deleted (#379), so this was a hand-written DELETE until #398. The
-# `[compat]` bound is what keeps it closed -- an older PormG re-opens it. No mock can stage the
-# race; the rendered shape is pinned in `test/extensions/pormg_worker_tests.jl`, and the race
-# itself runs against a real server in `test/postgres/run.jl` (#407).
-# SQLite serializes writers and never had the gap.
+# clause. Filters wrapped in `WHERE "id" IN (SELECT "id" ... WHERE <filters>)`, as PormG 0.6 renders
+# them, are evaluated once, on the old snapshot: a key re-run committing while the DELETE waits on
+# its lock then has its fresh PENDING row deleted (#379). The `[compat]` bound is what keeps that
+# closed -- an older PormG re-opens it. No mock can stage the race; the rendered shape is pinned in
+# `test/extensions/pormg_worker_tests.jl`, and the race itself runs against a real server in
+# `test/postgres/run.jl` (#407). SQLite serializes writers and has no such gap.
 
 # The delete counterpart of `try_transition!` (#323): the status and run preconditions sit in the
 # statement's own WHERE clause, so a record another process re-ran since the caller read it is
@@ -1401,9 +1390,9 @@ function try_delete_task!(store::PormGWorkerStore, task_id::String, from;
 end
 
 # Retention reads the old-enough ids a keyset page at a time and deletes each page before reading
-# the next. Paged because a sweep can meet a large backlog -- the first working one after #379 met
-# every terminal row the table ever held -- and one unbounded DELETE over it would hold its row
-# locks for as long as it ran.
+# the next. Paged because a sweep can meet a large backlog -- a table's first sweep meets every
+# terminal row it ever held -- and one unbounded DELETE over it would hold its row locks for as
+# long as it ran.
 const _CLEANUP_PAGE = 500
 
 # Which rows are old enough is a read; each page's delete then re-applies that same eligibility to
@@ -1411,11 +1400,11 @@ const _CLEANUP_PAGE = 500
 # run": a key re-run between the read and the delete is PENDING with no `completed_at`, or already
 # finished with a `completed_at` newer than `cutoff`, and fails the re-checked predicate either way.
 # That is the eligibility `InMemoryWorkerStore` evaluates under its lock (it compares the cutoff
-# with `<` where this has `<=`, a boundary older than #398). (#379 fenced each row on
-# the `run_id` it read instead, which needed one OR-leg per row and a NULL `run_id` special case.)
+# with `<` where this has `<=`). Fencing each row on the `run_id` it read instead would need one
+# OR-leg per row and a NULL `run_id` special case.
 #
-# `status__@in` takes a Vector. PormG refuses a Tuple (a `FilterError`), and the mocks do too: the
-# Tuple this used to pass made every real sweep throw into the `catch` below and delete nothing.
+# `status__@in` takes a Vector. PormG refuses a Tuple (a `FilterError`), and the mocks do too: a
+# Tuple here would make every real sweep throw into the `catch` below and delete nothing.
 # The retention sweep's statements (#1055, as `_task_get` and the rest): which finished tasks are
 # past the cutoff, one keyset page of their ids, and the fenced delete of a page.
 _cleanup_eligible(cutoff::DateTime) =
@@ -1450,7 +1439,7 @@ function cleanup_tasks!(store::PormGWorkerStore, retain_days::Int)
         return deleted
     catch e
         # A Ctrl-C leaves BARE: the retention scheduler recognises `e isa InterruptException` and
-        # nothing else. Swallowed into the warning below, it made Ctrl-C during a sweep a no-op.
+        # nothing else. Swallowed into the warning below, it would make Ctrl-C during a sweep a no-op.
         is_unrecoverable(e) && rethrow()
         # What earlier pages already deleted is gone either way, so it is what this reports.
         @warn "PormGWorkerStore: failed to cleanup old tasks" deleted _db_fault(e)...
@@ -1569,17 +1558,16 @@ function get_all_tasks(store::PormGWorkerStore, authority::TaskAuthority;
     end
 
     # Both paths RETHROW a failed read. A caller reads an empty listing as "no tasks" and an empty
-    # page as "no more rows", so a swallowed error would pass for either. The unpaged path used to
-    # swallow into `TaskInfo[]`, so one undecodable row emptied the whole listing (#267). A row
-    # that does not decode is now skipped on its own by `_listed_task`, and a read failure
-    # propagates. Both warnings carry the exception TYPE only: see `_listed_task` on why the
-    # message is not safe to log.
+    # page as "no more rows", so a swallowed error would pass for either. A row that does not
+    # decode is skipped on its own by `_listed_task`, so it does not empty the whole listing
+    # (#267), and a read failure propagates. Both warnings carry the exception TYPE only: see
+    # `_listed_task` on why the message is not safe to log.
     if _check_page(after, limit)
         try
             return _keyset_collect!(TaskInfo[], () -> _authority_query(make_base, authority), after, limit) do out, row
                 task_info = _listed_task(row)
                 task_info === nothing && return
-                # The gate, after the fetch as always. Rows it drops, and rows that did not
+                # The gate, after the fetch. Rows it drops, and rows that did not
                 # decode, are made up by `_keyset_collect!`, so a page is short only when the
                 # listing is exhausted.
                 _is_authorized(authority, task_info) && push!(out, task_info)
@@ -1592,8 +1580,8 @@ function get_all_tasks(store::PormGWorkerStore, authority::TaskAuthority;
     end
 
     try
-        # Durable rows only. Overlaying live progress onto them is `WorkerRuntime`'s job
-        # and is now done for every backend rather than this one (#167).
+        # Durable rows only. Overlaying live progress onto them is `WorkerRuntime`'s job,
+        # done there for every backend (#167).
         tasks = TaskInfo[]
         for row in _authority_rows(make_base, authority)
             task_info = _listed_task(row)
@@ -1632,8 +1620,8 @@ function _listed_task(row)::Union{Nothing, TaskInfo}
     try
         return _from_db_record(row)
     catch e
-        # Same #254 line as `_parse_stored_json`, which now rethrows these: skipping the row here
-        # would swallow them again one frame up (#344).
+        # Same #254 line as `_parse_stored_json`, which rethrows these: skipping the row here
+        # would swallow them one frame up (#344).
         is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: skipping a task row that does not decode" task_id=id exception_type=typeof(e)
         return nothing
@@ -1660,8 +1648,8 @@ function _running_ref_from_row(row)
         return nothing
     end
     # An unreadable timestamp must not fail the whole scan: `list_running_task_refs` rethrows, so
-    # one hand-edited row would stop the sweep at its page on every boot, which is #236's poison
-    # pill again. Read as "no start time", the case the sweep already treats as always eligible.
+    # one hand-edited row would stop the sweep at its page on every boot, #236's poison pill.
+    # Read as "no start time", the case the sweep treats as always eligible.
     started_at = try
         _parse_optional_db_datetime(get_val(:started_at, "started_at"))
     catch e
@@ -1675,14 +1663,12 @@ function _running_ref_from_row(row)
     return RunningTaskRef((id, run_id, started_at, claimed_by))
 end
 
-# Zombie recovery's scan (#236): a projection of exactly the columns it reads -- three, and
-# `claimed_by` since #514. No row's
-# `result` or `watchers` blob is fetched, let alone parsed, and `_from_db_record` is never called.
-# Its full parse, behind what was then `get_all_tasks`'s swallow-into-empty, is what let one
-# malformed row blind the whole sweep. The listing now skips such a row (#267), but a skipped
-# row is still a zombie it cannot see, so the sweep keeps its own projection.
+# Zombie recovery's scan (#236): a projection of exactly the four columns it reads
+# (`_running_rows`). No row's `result` or `watchers` blob is fetched, let alone parsed, and
+# `_from_db_record` is never called. Do not build the sweep on the listing: that skips a row that
+# does not decode (#267), and a skipped row is a zombie the sweep cannot see.
 #
-# Logs and RETHROWS, like `get_task_info` and, since #267, the listing above. An empty result here
+# Logs and RETHROWS, like `get_task_info` and the listing above. An empty result here
 # reads as "nothing to recover", so a swallowed read error would be indistinguishable from a
 # clean sweep, which is the silence #238 is about.
 #
@@ -2005,7 +1991,7 @@ const _LEGACY_RUN_ID = "00000000-0000-0000-0000-000000000000"
 
 Add the `run_id` column to an existing `nitro_task` table, idempotently.
 
-`CREATE TABLE IF NOT EXISTS` cannot add a column to a table that already exists, and **every**
+`ensure_table!` never alters a table that already exists, and **every**
 read path goes through `_from_db_record`, so a table missing this column is unreadable rather
 than merely degraded — `get_task_info` and `get_all_tasks` both stop working. Bootstrapping the
 schema on boot is what this file already does for the table and its indexes, so extending that
@@ -2018,10 +2004,10 @@ exists" (SQLSTATE 42701) and MySQL error 1060, and a `catch`-all broad enough to
 would also swallow a genuine failure.
 
 **The probe runs first, because it is the statement that succeeds on the common path**
-([#366](https://github.com/PingoLee/Nitro.jl/issues/366)). `CREATE TABLE` has emitted the
-column since #108, so an `ALTER`-first order failed on every boot, the very first one included.
-Nitro caught that, but LibPQ logs a failed statement at `error` level *before* it throws, so
-every Postgres boot printed a `DuplicateColumn` error that no `catch` can take back. A probe that
+([#366](https://github.com/PingoLee/Nitro.jl/issues/366)). A table created since #108 has the
+column, so an `ALTER`-first order would fail on every boot of one. Nitro could catch that, but
+LibPQ logs a failed statement at `error` level *before* it throws, so every Postgres boot would
+print a `DuplicateColumn` error that no `catch` can take back. A probe that
 answers by success or failure alone has to fail in one of the two cases, so it fails in the rare
 one: a pre-#108 table logs one missing-column error, on the boot that migrates it. Reading the
 column list instead would fail in neither case, but the drivers return different result types
@@ -2033,7 +2019,7 @@ error for a column that is now there.
 
 Called inside an open Postgres transaction on a pre-#108 table, the failed probe aborts that
 transaction, so the `ALTER` then fails with `InFailedSqlTransaction` and that is what surfaces.
-Boot outside a transaction; before #366 this path failed on every boot.
+Boot outside a transaction.
 """
 _ensure_run_id_column!(conn) = _ensure_column!(conn, "nitro_task", "run_id",
     "VARCHAR(36) NOT NULL DEFAULT '$(_LEGACY_RUN_ID)'")
@@ -2065,7 +2051,7 @@ function _ensure_claim_columns!(conn)
     return nothing
 end
 
-# The named-job columns (#514, step 2), on a table created before them. NULL is what a row
+# The named-job columns (#514), on a table created before them. NULL is what a row
 # written before them means: a closure, which no other process could run anyway.
 function _ensure_job_columns!(conn)
     _ensure_column!(conn, "nitro_task", "job_name", "VARCHAR(255)")
@@ -2080,8 +2066,8 @@ end
 # double-quoted-string fallback, which the SQLite that SQLite.jl bundles keeps, a double-quoted
 # identifier that names no column is read as a string LITERAL: `SELECT "run_id" FROM
 # "nitro_task"` succeeds on a table without the column and returns the text 'run_id'. Probing
-# first with that form would skip the migration on exactly the table that needs it; as the old
-# after-the-ALTER check it swallowed every genuine ALTER failure on SQLite (#366).
+# first with that form would skip the migration on exactly the table that needs it, and probing
+# after a failed ALTER with it would swallow every genuine ALTER failure on SQLite (#366).
 # `"nitro_task"."run_id"` cannot be read as a literal, so it throws on both dialects.
 #
 # `LIMIT 0` because the question is about the schema, not the rows: both dialects resolve the
@@ -2105,12 +2091,12 @@ end
 # holds the ext to both. Only a catch that guards no PormG statement may say so with the marker
 # `# not a PormG statement (#904)` instead.
 #
-# A Ctrl-C during a query leaves PormG as the bare `InterruptException` since PormG 0.12 (PormG
-# #1723), so the core predicate sees it as it is, and so does every catch above this one: the
+# A Ctrl-C during a query leaves PormG as the bare `InterruptException` (PormG 0.12 and later,
+# PormG #1723), so the core predicate sees it as it is, and so does every catch above this one: the
 # janitor's per-tick `e isa InterruptException && rethrow()` and its outer stop
 # (`src/middleware/janitor.jl`), the Workers retention scheduler's loop, and the request path's
-# `is_unrecoverable` sites. Before 0.12 PormG wrapped it in a `DatabaseError`, which the ext
-# unwrapped through its own `_unrecoverable`/`_bare`; Nitro pins `^0.12`, so the unwrap is gone.
+# `is_unrecoverable` sites. An older PormG wraps it in a `DatabaseError`, which this line does not
+# recognise, so the `^0.12` in `[compat]` is what makes the policy hold.
 # `rethrow()`, not `throw`, so the original backtrace stays, as `is_unrecoverable`'s docstring asks.
 
 """
@@ -2138,10 +2124,8 @@ end
 
 What a `nitro_task` table created by an older Nitro needs: the columns added after the table
 shipped, each probed first (`run_id`, #108; the claim and named-job columns, #514), then every index
-under the name it has always had, `IF NOT EXISTS`. These are the statements the boot ran before
-`ensure_table!` (#791), minus the `CREATE TABLE IF NOT EXISTS`, so a pre-existing table gets the
-same DDL as before (see `_upgrade_session_table!` on locking). The columns come first because the
-claim indexes cover two of them (`external`, `lease_expires_at`).
+under the name it has always had, `IF NOT EXISTS`. See `_upgrade_session_table!` on locking. The
+columns come first because the claim indexes cover two of them (`external`, `lease_expires_at`).
 """
 function _upgrade_task_table!(conn)
     _ensure_run_id_column!(conn)
@@ -2223,9 +2207,8 @@ end
 # ============================================================================
 
 function sync_pormg_env!(; force::Bool = false)::Union{String, Nothing}
-    # Blank counts as UNSET, matching how `current_env` treats `NITRO_ENV`. PormG 0.9 reads a
-    # blank `PORMG_ENV` as unset too (PormG #1228); before it, PormG looked up a `""` section in
-    # connection.yml, so the bridge removing the blank was what made it unset. It still does, so
+    # Blank counts as UNSET, matching how `current_env` treats `NITRO_ENV`. PormG reads a blank
+    # `PORMG_ENV` as unset too (PormG #1228). The bridge removes the blank all the same, so
     # the variable says the same thing to every reader of the process environment.
     current = get(ENV, "PORMG_ENV", nothing)
     blank = current !== nothing && isempty(strip(current))
@@ -2236,14 +2219,13 @@ function sync_pormg_env!(; force::Bool = false)::Union{String, Nothing}
         # REPL `default_env:`, else "dev"; anywhere else it refuses a `load` with no `env=`
         # (PormG #1228) -- which is also why `force` then has nothing to write.
         #
-        # Resolved only here, as before: a typo in `NITRO_ENV` does not throw while a set
+        # Resolved only here: a typo in `NITRO_ENV` does not throw while a set
         # `PORMG_ENV` means there is nothing to publish.
         env = Nitro.Core.Environment._explicit_env()
         if env !== nothing
             ENV["PORMG_ENV"] = env
         elseif blank
-            # Nothing to publish over the blank, and left in place PormG would read it as a
-            # `""` environment. Removing it is what "blank counts as unset" means to PormG.
+            # Nothing to publish over the blank, so it is removed: blank counts as unset.
             delete!(ENV, "PORMG_ENV")
         end
     end
@@ -2255,9 +2237,8 @@ end
 # ============================================================================
 
 function __init__()
-    # Register the password field hook with PormG when the normalize_field_value
-    # seam is available (Phase 3 upstream dependency).
-    # Until Phase 3 lands in PormG, this is a no-op skeleton.
+    # Register the password field hook with PormG when it has the seam for one. PormG, as of
+    # 0.12, does not, so this does nothing (see `hash_password_field`).
     if isdefined(PormG, :register_field_hook)
         PormG.register_field_hook(:PasswordField, :auto_hash, hash_password_field)
     end
@@ -2270,12 +2251,10 @@ function __init__()
         PormG.register_ignore_tables!(["nitro_session", "nitro_task"])
     end
 
-    # There is no model priming here any more. Both models carry a `connect_key` since #202
-    # (what it is for now is on `_bind_model!`, #532), and the key is only known when a store
-    # is constructed -- so a model built at load time could not be bound, and one process-wide
-    # model could not serve two stores on different keys. `session_model(db_key)` /
-    # `task_model(db_key)` build a bound model per store instead, which is a handful of
-    # allocations about twice per application.
+    # Do not build the models here. Both carry a `connect_key` (what it is for is on
+    # `_bind_model!`), and the key is only known when a store is constructed -- so a model built
+    # at load time could not be bound, and one process-wide model could not serve two stores on
+    # different keys. `session_model(db_key)` / `task_model(db_key)` build a bound model per store.
 
     # Bridge the environment set in `NITRO_ENV`/`GENIE_ENV` to PormG's, so a `load_many([...])`
     # with no `env=` gets the environment Nitro resolved (#55). A DEFAULT, never a force: a
@@ -2326,15 +2305,14 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
                    "Postgres" => ("8f23287e-300e-4f50-bc2b-9f1dfe95da84", "2.6"))
     db(names) = Nitro._NewappDB(
         usings = join(["using Nitro", "PormG", names...], ", "),
-        # The models are included, not `@import_models`ed: since PormG 0.9 (#1226) registering
-        # them needs their folder loaded first, outside a REPL, and a precompile worker is never
+        # The models are included, not `@import_models`ed: registering them needs their
+        # folder loaded first, outside a REPL (PormG #1226), and a precompile worker is never
         # a REPL. Loading in the module body would read db/connection.yml, password and all,
         # while the package precompiles or a JuliaC image is built -- an image keeps every
         # global, PormG's configuration included. So the module body only defines, and `main`
-        # loads, then binds. The environment is named outright (PormG #1228), in PormG 0.8's
-        # precedence minus its guesses: a set `PORMG_ENV` still wins, as it did when the bridge
-        # left it alone and `load` read it; else `NITRO_ENV` (the bridge publishes it, and
-        # returns `PORMG_ENV`); else `current_env()`'s "dev", in place of `default_env:`.
+        # loads, then binds. The environment is named outright (PormG #1228): a set `PORMG_ENV`
+        # wins; else `NITRO_ENV` (the bridge publishes it, and returns `PORMG_ENV`); else
+        # `current_env()`'s "dev", in place of `default_env:`.
         # `db/` is found from `root` (#798): `pkgdir` by default, which a JuliaC executable cannot
         # use -- it names the temporary copy of the project the image was built from -- so the
         # entry passes `APP_ROOT`, else the working directory.
@@ -2418,8 +2396,8 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
 end
 
 # `(adapter, postgres_driver)` for each environment block of the `connection.yml` `setup` wrote,
-# `postgres_driver` `nothing` where the block has no such key. Read line by line, as before #785,
-# rather than through a YAML parser Nitro does not otherwise need: `setup` writes top-level keys
+# `postgres_driver` `nothing` where the block has no such key. Read line by line rather than
+# through a YAML parser Nitro does not otherwise need: `setup` writes top-level keys
 # with two-space indented settings. Never logs a line, which may be a password.
 function _newapp_env_blocks(text::AbstractString)
     blocks = Tuple{String, Union{Nothing, String}}[]
@@ -2465,10 +2443,10 @@ end
 # ============================================================================
 #
 # The worker and session stores compile into this extension's image instead of at boot. Without
-# this, `pormg_nitro_worker` compiled the task model and the store at run time, and the startup
-# hooks (the zombie sweep, then the queue processors) compiled the store's first queries, all
+# this, `pormg_nitro_worker` compiles the task model and the store at run time, and the startup
+# hooks (the zombie sweep, then the queue processors) compile the store's first queries, all
 # before `serve` opens its port (#799): about five seconds of store construction and most of the
-# hooks' six, measured on an application (#1055).
+# hooks' six, measured without it (#1055).
 #
 # What it compiles, with no database: both models (`_define_task_model`, `_define_session_model`),
 # both stores, and every statement in `_task_get`, `_running_rows`, `_claim_candidates`,

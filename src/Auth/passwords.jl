@@ -498,8 +498,8 @@ function matches(::SpringSecurityPBKDF2PasswordEncoder, password::AbstractString
     iterations = tryparse(Int, parts[2])
     key_length = tryparse(Int, parts[3])
     (isnothing(iterations) || isnothing(key_length)) && return false
-    # This format carries its own key length, so bound it as well as the iterations: 0 used
-    # to derive an empty key that matched ANY password (`sha256:1:0:AAAA:`), a short one lets
+    # This format carries its own key length, so bound it as well as the iterations: 0 derives
+    # an empty key that matches ANY password (`sha256:1:0:AAAA:`), a short one lets
     # random passwords collide, and a long one multiplies the work per iteration.
     _pbkdf2_work_ok(iterations, key_length) || return _refuse_stored_parameters()
     salt_bytes, stored = try

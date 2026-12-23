@@ -148,14 +148,14 @@ function _same_host(origin::String, host::Union{Nothing, String})::Bool
     return first(_parse_origin(string(scheme, "://", host))) == parsed
 end
 
-# A header that appears more than once becomes one value joined with `,`: HTTP.jl folds ADJACENT
-# duplicates that way itself, and this joins non-adjacent ones. No such value matches anything
+# A header that appears more than once becomes one value joined with `,`: the request parser folds
+# ADJACENT duplicates that way itself, and this joins non-adjacent ones. No such value matches anything
 # allowed, so a duplicated `Sec-Fetch-Site` or `Origin` fails closed. `nothing` when absent; OWS
 # trimmed otherwise.
 function _single_header(req::Request, name::String)::Union{Nothing, String}
     value = nothing
     for (k, v) in req.headers
-        # Safe to case-fold: HTTP.jl refuses a field name that is not a token on the wire.
+        # Safe to case-fold: the parser refuses a field name that is not a token on the wire.
         header_name_isequal(k, name) || continue
         value === nothing || return string(value, ",", _ows_strip(v))
         value = String(_ows_strip(v))

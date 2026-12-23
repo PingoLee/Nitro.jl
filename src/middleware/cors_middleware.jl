@@ -17,7 +17,7 @@ function _request_path(req::Request)
 end
 
 # Builds the predicate that decides whether CORS applies to a given request path.
-#   nothing          -> every path (default, backwards compatible)
+#   nothing          -> every path (default)
 #   Vector{String}   -> exact-match allow-list
 #   Function         -> custom predicate (path::AbstractString) -> Bool
 _cors_path_predicate(::Nothing) = Returns(true)
@@ -192,7 +192,7 @@ end
 
 # The inner layer's result with `headers` added. Only a response has headers: anything else (a raw
 # handler value under `serialize = false`) passes through untouched, as `SecurityHeaders` passes it.
-# `Response` is one concrete type (#1049 step 5b), so the rebuild is a static call.
+# `Response` is one concrete type, so the rebuild is a static call.
 function _with_cors_headers(resp, headers::Vector{Pair{String,String}})
     resp isa Response || return resp
     return add_response_headers(resp, headers)

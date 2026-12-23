@@ -93,9 +93,10 @@ serve(security_headers = SecurityHeaders(hsts = Day(365)))
 That installs it as a framework layer outside all of those, and hands the same header pairs to the
 transport refusals. It is still opt-in: the keyword defaults to `nothing`. A per-router
 `SecurityHeaders()` beside it adds no second copy, because each header is a default, not an
-override (above). Outside either form: a malformed request HTTP.jl rejects before Nitro sees it,
-the bare `500` HTTP.jl writes when `serve(catch_errors = false)` lets an exception escape, and a
-WebSocket refusal written by HTTP.jl's own upgrade.
+override (above). Outside either form: the refusal of a malformed or timed-out request, which the
+server writes before the middleware chain runs, the bare `500` it writes when
+`serve(catch_errors = false)` lets an exception escape, and the `403` for a WebSocket handshake
+whose `Origin` is not allowed.
 
 # Returns
 A `SecurityHeaders` value, callable as middleware (`handle -> req -> resp`) and a subtype of
@@ -199,7 +200,7 @@ function (sh::SecurityHeaders)(handle::Function)
         # Only a response has headers to add. Anything else (a raw handler value under
         # `serialize = false`, reaching a router's own `SecurityHeaders()`) passes through untouched.
         resp isa Response || return resp
-        # `Response` is one concrete type (#1049 step 5b), so every call below is static.
+        # `Response` is one concrete type, so every call below is static.
         return _with_security_headers(resp, frozen)
     end
 end
@@ -211,10 +212,9 @@ function _with_security_headers(resp::Response, frozen::Vector{Pair{String,Strin
     # requests and race. See nitro-core §4.
     #
     # Fast path: the inner layer set none of these, which is almost every response. The `any` scan
-    # itself allocates nothing and the shared `frozen` vector is appended as-is, so this path costs
-    # exactly what the middleware cost before the conflict check existed -- it is not
+    # itself allocates nothing and the shared `frozen` vector is appended as-is. This path is not
     # allocation-free, because `add_response_headers` builds a new `Response` by design, and
-    # nothing here should be "optimized" on the belief that it was.
+    # nothing here should be "optimized" on the belief that it is.
     any(p -> Messages.hasheader(resp, p.first), frozen) || return add_response_headers(resp, frozen)
 
     # A handler or an inner middleware already chose a value for at least one of these, so DO NOT

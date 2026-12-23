@@ -79,7 +79,7 @@ function (layer::GuardLayer)(handle::Function)
 	# The closure captures the layer, not its guards, so that printing it is masked too.
 	return function(req::Request)
 		# A counter, not `enumerate`: over a tuple of five or more distinct closures,
-		# `enumerate` allocates per request where the plain loop did not.
+		# `enumerate` allocates per request where the plain loop does not.
 		position = 0
 		for guard in layer.guards
 			position += 1
@@ -94,7 +94,7 @@ end
 
 # Fail closed (#519): the same rule `_deny` applies to a denial factory, applied to every guard.
 # A guard that "denies" with `false`, a `Dict` it meant to serialize, a status `Int` or a message
-# `String` used to ADMIT the request. Now it is an error, which the server answers with a 500; the
+# `String` must never ADMIT the request. It is an error, which the server answers with a 500; the
 # handler never runs. The message names the guard and the result's type NAME only -- the value is
 # whatever the application put in it, and a full type can carry a value as a parameter
 # (`Val{secret}`), so `nameof(typeof(result))` rather than `typeof(result)`.
@@ -106,8 +106,8 @@ end
 
 # Claims resolution for the claim guards. The same two slots as `_request_kid`, with the
 # OPPOSITE precedence (see there for why a kid differs): a
-# `user_validator` parks the app's user object at `:user` and the verified `Principal` at
-# `:auth_claims`, so reading only `:user` denies a correctly-authenticated request (#24).
+# `user_validator` parks the app's user object at `user` and the verified `Principal` at
+# `auth_claims`, so reading only `user` denies a correctly-authenticated request (#24).
 #
 # The precedence is deliberate and asymmetric. If the app's user object is READABLE as
 # claims it is authoritative, and an absent claim means denial — a token's `role=admin` is
@@ -123,9 +123,9 @@ function _request_claims(req::Request, session_key::String)::Nullable{AbstractDi
 	claims = st.auth_claims
 	claims isa AbstractDict && return claims
 
-	# `:user` is the vouching slot: if an auth middleware put a non-claims identity there,
+	# `user` is the vouching slot: if an auth middleware put a non-claims identity there,
 	# the raw session is not a claims source for that identity, so deny rather than fall
-	# back. A non-dict `:auth_claims` alone does NOT gate the fallback — nothing vouched.
+	# back. A non-dict `auth_claims` alone does NOT gate the fallback — nothing vouched.
 	user === nothing || return nothing
 
 	# The raw session is app data, not an authentication: it is a claims source only while
@@ -137,12 +137,12 @@ end
 # `f(claims, args...)`, with the claims source at its concrete type when it is one Nitro produces:
 # the `Principal` an auth middleware stores, or a `Dict{String,Any}` / `JSON.Object{String,Any}`
 # (a session, an app's claims dict). `_request_claims` can only say `AbstractDict`, and every read
-# of an abstract dict was a dynamic call, which `juliac --trim` rejects (#747,
+# of an abstract dict is a dynamic call, which `juliac --trim` rejects (#747,
 # docs/design/juliac-trim.md §3.11). An app's own dict type keeps the JIT's dynamic call, and a
 # trimmed image refuses it, as `with_json_value` refuses a value of a type it does not list.
 #
 # `@nospecialize`: the argument arrives as `AbstractDict`, and a method
-# specialized per dict type made the call to it the dynamic dispatch this exists to remove.
+# specialized per dict type makes the call to it the dynamic dispatch this exists to avoid.
 function _with_claims(f::F, @nospecialize(claims::AbstractDict), args::Vararg{Any,N}) where {F,N}
 	claims isa Principal && return f(claims, args...)
 	claims isa Dict{String, Any} && return f(claims, args...)
@@ -158,10 +158,10 @@ end
 
 # `claim_required`'s two kinds. The claim value is `Any`, so it is read through the closed dispatch
 # over JSON values; `value` is the guard's own, at its concrete type, so `==` against each JSON type
-# is static. Each answers what `get(claims, claim, nothing) == value` and `value in container` did.
+# is static. Each answers what `get(claims, claim, nothing) == value` and `value in container` do.
 _claim_equals(claims, claim::String, value) = with_json_value(_is_equal_to, get(claims, claim, nothing), value)
-# Not asserted `Bool`: `missing == value` is `missing`, which reaches the guard's `||` exactly as
-# `get(claims, claim, nothing) != value` did.
+# Not asserted `Bool`: `missing == value` is `missing`, which reaches the guard's `||` and throws
+# there, so a `missing` claim never admits.
 _is_equal_to(actual, value) = actual == value
 
 function _claim_contains(claims, claim::String, value)
@@ -174,7 +174,7 @@ end
 # `value in container`, which is `any(x -> x == value, container)`, element by element through the
 # closed dispatch. Including `any`'s three-valued answer: a compare that answers `missing` (a
 # `missing` element, which only an app's own claims dict can hold) does not stop a later match, and
-# with no match it makes the answer `missing`, which the guard's `||` refuses as it always did.
+# with no match it makes the answer `missing`, which the guard refuses by throwing, as above.
 function _vector_contains(container::Vector{Any}, value)
 	saw_missing = false
 	for item in container
@@ -201,7 +201,7 @@ _session_claims(::Nothing, ::String) = nothing
 
 # The login marker of a raw session. Shared by `login_required` and the claim guards so they
 # cannot disagree about who is logged in. The session is the `Dict{String,Any}` `setsession!`
-# takes (#1001), so a `Symbol`-keyed marker can no longer be stored, and is not looked for.
+# takes (#1001), so a `Symbol`-keyed marker cannot be stored, and is not looked for.
 _session_marker(session::Dict{String,Any}, session_key::String) = Base.get(session, session_key, nothing)
 
 # `login_required`'s denial factory: the app's `denied`, else the redirect. Resolved in a function
@@ -263,16 +263,16 @@ function (guard::LoginGuard)(req::Request)
 	#      `user_id`), and it may be a struct rather than a Dict.
 	#
 	#   2. The raw `getsession(req)` dict, used only as a fallback when no middleware
-	#      set `:user`. This is NOT an authenticated identity — an anonymous
+	#      set the user. This is NOT an authenticated identity — an anonymous
 	#      visitor accumulates session data (e.g. a cart) — so it counts as
 	#      logged in only when it carries the login marker (`session_key`).
 	#
-	# Conflating the two (admitting any non-empty dict) is the auth bypass fixed
-	# here; requiring `session_key` on source 1 would instead lock out legitimate
+	# Conflating the two (admitting any non-empty dict) is an auth bypass;
+	# requiring `session_key` on source 1 would instead lock out legitimate
 	# token-authenticated users.
 	#
 	# Both sources go through `_is_identity` (src/types.jl), the predicate the auth
-	# middleware rejects with (#313). A `:user` that is set but is no identity — `false`
+	# middleware rejects with (#313). A user that is set but is no identity — `false`
 	# from a predicate validator, `""`, an empty dict — is a denial, NOT a fall-through to
 	# the session: something vouched, and what it vouched for is nobody.
 	ctx_user = _state(req).user
@@ -307,14 +307,14 @@ verified `Principal` the auth middleware kept beside it (`getprincipal(req)`), w
 `user_validator`'s token claims ride; otherwise the raw `getsession(req)` dict, for session-based apps — but only while it
 carries the login marker `session_key` with an identity as its value, the same test
 [`login_required`](@ref) applies. A logged-out session that kept its `role` authorizes
-nothing. A non-dict `:user` (a plain user struct with no accompanying claims) denies rather
+nothing. A non-dict user (a plain user struct with no accompanying claims) denies rather
 than falling through to the session. `role_required` and `permission_required` are thin
 aliases over this guard.
 
 !!! warning "A struct user authorizes off the token, not off your lookup"
-    Those first two steps decide how fast a revocation takes effect. A dict-like `:user` is
+    Those first two steps decide how fast a revocation takes effect. A dict-like user is
     authoritative — an absent claim denies, so a demotion applies on the next request. A
-    struct `:user` is not a claims source, so the guard reads the token's claims instead:
+    struct user is not a claims source, so the guard reads the token's claims instead:
     verified, but issued in the past and never re-checked against your `user_validator`'s
     result. A demoted user keeps what the token says until it expires. Return a dict merging
     your fresh state if revocation must take effect within the token TTL.
@@ -365,9 +365,9 @@ permission_required(permission::String; permissions_key::String="permissions", s
 
 # The verified key id of the request principal: the kid of the token's own `Principal`, read
 # through `getprincipal` so the guard and the handler accessor cannot disagree (#517). That
-# means `:auth_claims` FIRST. A `user_validator` puts the application's object at `:user`, and
+# means `auth_claims` FIRST. A `user_validator` puts the application's object at `user`, and
 # that object may be a `Principal` the app built with a `kid` of its own, which nothing
-# verified. The asymmetry with `_request_claims`, which prefers `:user`, is deliberate: there a
+# verified. The asymmetry with `_request_claims`, which prefers `user`, is deliberate: there a
 # fresher app object may revoke a stale claim, but a kid is a property of the token, and the app
 # cannot know more about which key signed it than the decode did.
 #
@@ -403,7 +403,7 @@ Use with a keyset-backed `jwt_validator` — the resulting `Principal` carries t
 Custom validators opt in by returning a `Principal`. Requests authenticated with a single
 string secret never carry a trusted kid and are denied. That holds even when a
 `user_validator` returns a `Principal` it built with a `kid` of its own: the token's `Principal`
-at `:auth_claims` is read first, and an app-built kid is never trusted (#517).
+is read first, and an app-built kid is never trusted (#517).
 """
 function kid_required(allowed; denied=_forbidden)
 	_check_denial_factory(denied, :denied)

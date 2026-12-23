@@ -103,17 +103,15 @@ unhandled.
 """
 function RateLimiter(;strategy::Symbol = :fixed_window, kwargs...)
     # The element type is load-bearing: `Dict(kwargs)` narrows to the value type it happens to
-    # see, so `RateLimiter(rate_limit=100)` built a `Dict{Symbol, Int64}` and missed the
-    # `Dict{Symbol, Any}` signatures below with a `MethodError`. Only calls mixing two unrelated
-    # value types widened to `Any` and worked, which is why the tests never caught it.
+    # see, so `RateLimiter(rate_limit=100)` would build a `Dict{Symbol, Int64}` and miss the
+    # `Dict{Symbol, Any}` signatures below with a `MethodError`.
     kwargs_dict = Dict{Symbol, Any}(kwargs)
 
-    # setup alias for :window_period => :window (for backwards compatibility for v1.9.0)
+    # `:window_period` is accepted as an alias of `:window`, with a warning.
     rename_key!(kwargs_dict, :window_period, :window; message = "The :window_period keyword argument was renamed to :window")
 
-    # `trust_forwarded` was removed here as well as on `ExtractIP` (#16). Deleting a keyword
-    # outright leaves only Julia's bare "unsupported keyword argument", which names no
-    # replacement, so reject it explicitly — this is a migration error, not a compatibility shim.
+    # `trust_forwarded` is refused by name, as on `ExtractIP` (#16): Julia's bare "unsupported
+    # keyword argument" names no replacement. This is a migration error, not a compatibility shim.
     reject_key!(kwargs_dict, :trust_forwarded,
         "RateLimiter: `trust_forwarded` was removed. It honored forwarding headers from every " *
         "peer and guessed which header to read, so a client connecting directly could choose " *
@@ -122,10 +120,9 @@ function RateLimiter(;strategy::Symbol = :fixed_window, kwargs...)
         "forwarded_header=:x_forwarded_for, trusted_proxies=[ip\"127.0.0.1\"])`; " *
         "`trusted_proxies` accepts CIDR strings when your proxy addresses are dynamic.")
 
-    # `cleanup_threshold` was removed (#319). The sweep deleted any bucket older than it, whether
-    # or not the bucket's window had ended, so a threshold shorter than `window` handed a
-    # throttled client a fresh quota mid-window. Julia's own error would name the keyword but not
-    # say that dropping it loses nothing, which is the whole migration.
+    # `cleanup_threshold` is refused by name too (#319): `window` is the only safe age to reap at
+    # (`_sweep_expired!`). Julia's own error would name the keyword but not say that dropping it
+    # loses nothing, which is the whole migration.
     reject_key!(kwargs_dict, :cleanup_threshold,
         "RateLimiter: `cleanup_threshold` was removed. The background sweep now deletes a " *
         "bucket as soon as its window has ended, and never before, so there is nothing left to " *
@@ -140,19 +137,18 @@ end
 dispatch_rate_limiter(::Val{:fixed_window}; kwargs...) = FixedRateLimiter(;kwargs...)
 dispatch_rate_limiter(::Val{:sliding_window}; kwargs...) = SlidingRateLimiter(;kwargs...)
 
-# `strategy` was the last value this constructor READ without validating. With no fallback here,
-# `strategy=:slidingwindow` produced a raw `MethodError` naming `dispatch_rate_limiter` -- an
-# internal the caller has never heard of, cannot find in the docs, and which says nothing about
-# `strategy` being the wrong argument or what the valid values are. Same reasoning as
-# `reject_key!` below, applied to a value instead of a key: name the fix, not the mechanism.
-# Every misconfiguration this constructor INSPECTS now throws an `ArgumentError` that names it --
-# `trust_forwarded`, the `auto_extract_ip`/`forwarded_header`/`trusted_proxies` combination, the
-# numeric bounds, and now `strategy` (#187).
+# Without this fallback, `strategy=:slidingwindow` would be a raw `MethodError` naming
+# `dispatch_rate_limiter` -- an internal the caller has never heard of, cannot find in the docs, and
+# which says nothing about `strategy` being the wrong argument or what the valid values are. Same
+# reasoning as `reject_key!` below, applied to a value instead of a key: name the fix, not the
+# mechanism. Every misconfiguration this constructor INSPECTS throws an `ArgumentError` that names
+# it -- `trust_forwarded`, the `auto_extract_ip`/`forwarded_header`/`trusted_proxies` combination,
+# the numeric bounds, and `strategy` (#187).
 #
 # Not every misconfiguration, and deliberately so: neither strategy takes a catch-all `kwargs...`,
 # so a keyword that does not exist on the chosen one -- `cleanup_period` under `:sliding_window`,
-# say, or a plain typo -- still surfaces as Julia's keyword `MethodError`. That one at least names the
-# offending keyword; this one named nothing the caller could act on.
+# say, or a plain typo -- still surfaces as Julia's keyword `MethodError`, which at least names the
+# offending keyword.
 #
 # `::Val{S} where {S}`, not a bare `::Val`, so this is strictly less specific than the two methods
 # above and can never shadow them.
@@ -220,7 +216,7 @@ end
 # bucket. A client holding MANY /64s still gets one bucket per /64; what bounds that is the
 # store's capacity policy (#403), below.
 #
-# Defaults are /32 for IPv4 (i.e. unchanged — one bucket per host) and /64 for IPv6.
+# Defaults are /32 for IPv4 (one bucket per host) and /64 for IPv6.
 # django-ratelimit (`RATELIMIT_IPV4_MASK`/`RATELIMIT_IPV6_MASK`) and HAProxy
 # (`src,ipmask(32,64)`) independently settled on exactly this pair, and Cloudflare groups IPv6
 # by /64 as well. Both are configurable because the right IPv6 prefix is a deployment fact, not
@@ -228,12 +224,12 @@ end
 #
 # `_norm` (src/middleware/extract_ip.jl) returns the family-tagged `(v6, host)` pair this masks,
 # and demotes IPv4-mapped `::ffff:a.b.c.d` to its IPv4 form, so the mapped and plain spellings of
-# one host share a bucket. Since #66 the socket peer already arrives demoted from the transport,
-# but the fold still matters here: the key is built from `getip(req)`, which behind a trusted
+# one host share a bucket. The socket peer already arrives demoted from the transport (#66), but
+# the fold still matters here: the key is built from `getip(req)`, which behind a trusted
 # proxy is the HEADER-derived address, and which any middleware may have written with `setip!`.
 #
-# The key type is CONCRETE. The stores were previously `Dict{IPAddr,…}`/`LRU{IPAddr,…}`, whose
-# key type is abstract, so every lookup boxed on the request hot path (nitro-core §7).
+# The key type is CONCRETE. An `IPAddr` key is abstract, so every lookup would box on the request
+# hot path (nitro-core §7).
 const BucketKey = Tuple{Bool, UInt128}
 
 # Contiguous high-bit mask of `len` bits, in the family's width. Mirrors `_parse_prefix`'s mask
@@ -267,12 +263,12 @@ end
 # ── Exempt paths (#319) ────────────────────────────────────────────────────────────────────
 #
 # An entry covers whole path segments, the rule `_strip_prefix` (src/core/framework_middleware.jl)
-# has applied to `serve(prefix = …)` since #315: `/health` covers `/health`, `/health/…` and
-# `/health?…`, and not `/healthz-admin`. The bare `startswith` this replaces exempted the last one
-# too, so exempting a health check could lift the limit off a neighbouring route.
+# applies to `serve(prefix = …)`: `/health` covers `/health`, `/health/…` and `/health?…`, and not
+# `/healthz-admin`. A bare `startswith` would exempt the last one too, so exempting a health check
+# could lift the limit off a neighbouring route.
 #
-# An entry that already ends in `/` is bounded by that slash, so `"/static/"` and `"/"` match
-# exactly what they matched before: the fix only narrows. The byte after a matched entry is
+# An entry that already ends in `/` is bounded by that slash, so `"/static/"` and `"/"` cover
+# everything below them. The byte after a matched entry is
 # compared against two ASCII bytes, which a UTF-8 continuation byte can never equal, so the byte
 # offsets are safe on any target. `req.target` reaches middleware in canonical percent-encoding
 # (#351), so an entry has to be written that way to match at all.
@@ -289,8 +285,8 @@ end
 
 # ── Lock striping (#22) ────────────────────────────────────────────────────────────────────
 #
-# Buckets are independent — one per client prefix — but a single `store_lock` serialised every
-# request through one critical section regardless, capping throughput independently of thread
+# Buckets are independent — one per client prefix — but a single lock over the store would serialise
+# every request through one critical section regardless, capping throughput independently of thread
 # count. Striping splits the store into N independent `(lock, store)` pairs chosen by key hash,
 # so two clients contend only when their keys collide. Same shape as Guava's `Striped` and
 # pre-8 `ConcurrentHashMap`'s segments.
@@ -319,7 +315,7 @@ _make_stripes(build, n::Int) = [_Stripe(ReentrantLock(), build()) for _ in 1:n]
     return @inbounds stripes[(hash(key) & UInt(length(stripes) - 1)) + 1]
 end
 
-# Stripe count for a size-BOUNDED store — both strategies' since #403. Each stripe gets its own
+# Stripe count for a size-BOUNDED store, which both strategies' are (#403). Each stripe gets its own
 # share of `max_clients`, so N stripes over a small `max_clients` would turn clients away far
 # earlier than the caller asked for — with `max_clients=100`, 16 stripes of 7 entries each would
 # refuse a client while the store held 30. Keep at least ~64 entries per stripe and fall back to
@@ -339,17 +335,9 @@ end
 # `window` is the only safe age (#319). A bucket past it answers exactly like a missing one: the
 # request path's "expired window" case and its "new client" case both store `(1, now)` and report
 # a full window, so deleting it changes no response. A bucket inside it is a client's count, and
-# deleting that hands a throttled client a fresh quota. The age used to be a separate
-# `cleanup_threshold` (10 minutes by default) that was never compared with `window`, so any longer
-# window was cut to about the threshold: `window = Hour(1)` on a login route let a brute-forcer
-# back in within 10-20 minutes. The comparison is the request path's own strict `>`, so the two
-# agree about which buckets have expired.
-#
-# A named function rather than an inline loop so the janitor's `try` wraps ONE call — the shape
-# `_janitor_loop` (src/middleware/janitor.jl) now enforces for every janitor in Nitro, and which
-# `_prune_janitor` feeds the same way with `prunesessions!`. An inline body invites a later edit
-# to hoist the `try` outside the `while`, which turns a single transient failure into a
-# permanently dead sweep with a still-green suite (#169).
+# deleting that hands a throttled client a fresh quota: reaping at a fixed 10 minutes would let a
+# brute-forcer back into a login route with `window = Hour(1)` within 10-20 minutes. The comparison
+# is the request path's own strict `>`, so the two agree about which buckets have expired.
 function _sweep_expired!(stripes::Vector{<:_Stripe}, window::Period, current_time::DateTime)
     # One stripe at a time: the sweep is O(N) in that stripe, and holding all of them
     # would reinstate exactly the global stall striping exists to remove.
@@ -365,12 +353,12 @@ end
 #
 # Per-/64 keying (#22) stops rotation INSIDE one allocation, but a client holding many /64s — a
 # /56 is 256 of them, a /48 is 65,536, and hosting providers hand out both — still gets a fresh
-# bucket per /64. Both stores are therefore capped at `max_clients`, and a full one REFUSES the
-# new key rather than evicting a live bucket. Evicting is what the sliding limiter's LRU used to
-# do, and it inverted the limiter: a rotating client evicted legitimate clients' buckets (their
-# quota reset) and its own (every rotation started from a full quota), so capacity pressure
-# lowered enforcement. The fixed window had no cap at all, so its memory scaled with attack rate
-# x `cleanup_period`. Refusing is the fail-closed choice, matching the missing-IP 503 above; the
+# bucket per /64. Both stores are therefore capped at `max_clients` (without a cap, memory scales
+# with attack rate x `cleanup_period`), and a full one REFUSES the new key rather than evicting a
+# live bucket. Do not evict, by LRU or otherwise: it inverts the limiter. A rotating client evicts
+# legitimate clients' buckets (their quota resets) and its own (every rotation starts from a full
+# quota), so capacity pressure lowers enforcement.
+# Refusing is the fail-closed choice, matching the missing-IP 503; the
 # coarser-prefix alternative (fold new keys onto a /48) still needs a terminal refusal for a
 # client holding many /48s, so it would add machinery without removing this.
 #
@@ -390,8 +378,8 @@ end
 
 # Sliding window: expired once its newest timestamp is at or before the prune cutoff, i.e. the
 # request path would prune every timestamp. A bucket is sorted -- `_record!` inserts a
-# stepped-back reading in place -- so the newest is `last`. It used to be `maximum`, a pass over
-# the bucket per bucket the reaper visited (#564).
+# stepped-back reading in place -- so the newest is `last`, not a `maximum` over every bucket the
+# reaper visits (#564).
 @inline _is_expired(b::Vector{DateTime}, window::Period, t::DateTime) =
     isempty(b) || last(b) <= t - window
 @inline _expires_at(b::Vector{DateTime}, window::Period) =
@@ -458,9 +446,9 @@ end
 # Records a bucket just inserted into `stripe`. The caller holds the stripe's lock.
 #
 # This is what keeps `next_reap` a lower bound. A reap sets it from the buckets that SURVIVED, so
-# without this a bucket inserted afterwards was invisible to it: a reap that emptied the stripe
-# left `typemax`, the gate in `_has_room!` never opened again, and once that stripe refilled it
-# refused every new client -- for the life of the process under the sliding strategy, which has
+# without this a bucket inserted afterwards is invisible to it: a reap that empties the stripe
+# leaves `typemax`, the gate in `_has_room!` never opens again, and once that stripe refills it
+# refuses every new client -- for the life of the process under the sliding strategy, which has
 # no sweep. It also covers a wall clock stepping backwards, which can give a new bucket an
 # earlier expiry than any survivor.
 @inline _note_expiry!(stripe::_Stripe, expires_at::DateTime) =
@@ -509,11 +497,11 @@ end
 # Acts on a decision -- the half of the request path that may run the downstream chain, shared
 # by both strategies. It is called OUTSIDE the limiter's `try` and reaches `handle(req)` at most
 # once, so whatever the chain throws propagates untouched to `ErrorBoundary` or the caller (#421).
-# Both strategies used to run this inside the `try` that guards their bookkeeping, so a
-# downstream exception was read as a limiter failure: logged under the limiter's label and
-# answered `503`, or under `fail_open` sent through the chain a second time.
+# Do not run it inside the `try` that guards the bookkeeping: a downstream exception would be read
+# as a limiter failure, logged under the limiter's label and answered `503`, or under `fail_open`
+# sent through the chain a second time.
 #
-# `limit_body` is the strategy's own 429 text; the two have always differed.
+# `limit_body` is the strategy's own 429 text; the two differ.
 function _respond(handle::Function, req::Request, outcome::Int, remaining::Int,
                   reset_time::Int, rate_limit::Int, fail_open::Bool, max_clients::Int,
                   limit_body::String)
@@ -532,8 +520,8 @@ function _respond(handle::Function, req::Request, outcome::Int, remaining::Int,
     end
     response = handle(req)
     # Only a response has headers: anything else (a raw handler value under `serialize = false`)
-    # passes through untouched, as `SecurityHeaders` passes it. `Response` is one concrete type
-    # (#1049 step 5b), so the calls below are static.
+    # passes through untouched, as `SecurityHeaders` passes it. `Response` is one concrete type,
+    # so the calls below are static.
     response isa Response || return response
     return _with_rate_headers(response, rate_limit, remaining, reset_time)
 end
@@ -546,18 +534,18 @@ function _with_rate_headers(resp::Response, rate_limit::Int, remaining::Int, res
 end
 
 # This limiter's janitor `work`, and the labels its failures are logged under — defined once so
-# `_cleanup_loop` and `FixedRateLimiter` cannot drift apart the way the three janitors #190
-# collapsed did. `now(UTC)` is evaluated per tick, inside the closure, not captured here.
+# `_cleanup_loop` and `FixedRateLimiter` cannot drift apart. `now(UTC)` is evaluated per tick,
+# inside the closure, not captured here.
 const _SWEEP_LABEL = "RateLimiter"
 const _SWEEP_WHAT  = "bucket cleanup sweep"
 _sweep_work(stripes::Vector{<:_Stripe}, window::Period) =
     () -> _sweep_expired!(stripes, window, now(UTC))
 
-# The janitor loop, now this limiter's `work` bound to the shared loop in `_janitor_loop`
+# This limiter's `work` bound to the shared loop in `_janitor_loop`
 # (src/middleware/janitor.jl), which owns the `try` placement (#169), the wakeable park, the token
 # re-check and the `InterruptException` rethrow for every janitor in Nitro (#190).
 #
-# Still a named function with this signature, for the reason it always had one: it lets a test
+# A named function with this signature because it lets a test
 # drive the loop over a deliberately-failing store, which is the only way in — the limiter's own
 # stripes are closure-local. `test/middleware/lifecycle_middleware_tests.jl` imports it by name.
 #
@@ -626,11 +614,9 @@ function FixedRateLimiter(;
 
     # Validate parameters
     rate_limit > 0 || throw(ArgumentError("rate_limit must be positive, got $rate_limit"))
-    # `Dates.value(...) > 0` was the old test and it admits calendar periods: `Month(1)` has
-    # value 1, so it passed, and then `sleep(cleanup_period)` threw inside the sweep — which was
-    # an un-monitored `@async` at the time, so the background cleanup died silently for the life
-    # of the process. #169 closed that second half; this check still closes the first, and
-    # rejecting at construction still beats reporting from a background task.
+    # Not `Dates.value(...) > 0`, which admits calendar periods: `Month(1)` has value 1, and has no
+    # fixed length to wait for. Rejecting it at construction beats reporting it from a background
+    # task (#169).
     require_fixed_period("window", window)
     require_fixed_period("cleanup_period", cleanup_period)
     max_clients > 0 || throw(ArgumentError("max_clients must be positive, got $max_clients"))
@@ -639,25 +625,17 @@ function FixedRateLimiter(;
     # Validates the trust configuration here, not at `serve()` — see `build_ip_extractor`.
     extract_client_ip = build_ip_extractor(auto_extract_ip, forwarded_header, trusted_proxies)
 
-    # Striped store — see `_Stripe`. Capped at `max_clients` split across the stripes (#403); it
-    # used to be unbounded, reaped only by the sweep below, so between sweeps it held one entry
-    # per distinct prefix seen — memory a client rotating through many /64s controlled.
+    # Striped store — see `_Stripe`. Capped at `max_clients` split across the stripes (#403):
+    # unbounded, it would hold one entry per distinct prefix seen between sweeps — memory a client
+    # rotating through many /64s controls.
     nstripes = _bounded_stripe_count(max_clients)
     per_stripe = cld(max_clients, nstripes)
     stripes = _make_stripes(() -> Dict{BucketKey, Tuple{Int, DateTime}}(), nstripes)
     window_seconds = _window_seconds(window)
     
-    # The hooks, and every piece of discipline behind them, come from `_janitor`
-    # (src/middleware/janitor.jl): the per-activation stop token that stops a restart leaking a
-    # task (#82), `Threads.@spawn`-not-`@async` and `errormonitor` (#169), the per-tick `try`, and
-    # the `finally` that retires the activation so a janitor whose loop died can be restarted
-    # (#185). All three of Nitro's janitors were hand-rolled copies of this and had drifted, which
-    # is #190 — read that file for the full rationale rather than re-deciding any of it here.
-    #
-    # `on_startup` returns the `Task` it spawned (or `nothing` if one was live); `on_shutdown`
-    # returns the `Task` it signalled. `startup(::LifecycleMiddleware)` discards both, but tests
-    # call the hooks directly to get task handles, which is the only way to observe that a stale
-    # activation's task actually exits. Keep these return values.
+    # The hooks, their return values and every piece of discipline behind them come from `_janitor`
+    # (src/middleware/janitor.jl) — read that file for the full rationale rather than re-deciding
+    # any of it here (#190).
     #
     # `require_fixed_period("RateLimiter: cleanup_period", ...)` fires inside `_janitor` too; the
     # explicit call above stays because it names the keyword the caller actually typed.
@@ -685,19 +663,16 @@ function FixedRateLimiter(;
             return (_UNDECIDED, 0, 0)
         end
 
-        # Derive the key and pick the stripe BEFORE taking the lock — neither needs it,
-        # and both used to run inside the critical section (`getip` was also called a
-        # second time in there).
+        # Derive the key and pick the stripe BEFORE taking the lock — neither needs it.
         key = _bucket_key(ip, v4mask, v6mask)
         stripe = _stripe_for(stripes, key)
         rate_limit_store = stripe.store
 
         # Each case RETURNS `(outcome, remaining_requests, reset_time)` as a concrete
         # `Tuple{Int,Int,Int}` -- `outcome` is `_ADMIT`/`_LIMIT`/`_FULL`, and for `_FULL`
-        # the third slot is the `Retry-After`. These used to be locals declared above the
-        # block and assigned inside it, which boxed them and handed `set_rate_headers!`
-        # `Any`s on every request (#364) -- see the sliding limiter's note on the same
-        # shape. `test/closure_boxing_tests.jl` now fails on any boxed closure in Nitro.
+        # the third slot is the `Retry-After`. Do not declare them as locals above the block and
+        # assign them inside it: that boxes them and hands `set_rate_headers!` `Any`s on every
+        # request (#364). `test/closure_boxing_tests.jl` fails on any boxed closure in Nitro.
         return lock(stripe.lock) do
             current_time = now(UTC)
 
@@ -742,8 +717,7 @@ function FixedRateLimiter(;
 
     function rate_limit_only(handle::Function)
         return function(req::Request)
-            # The `try` covers `decide` ONLY. It used to wrap the whole request, `handle(req)`
-            # included, which is #421 -- see `_respond`.
+            # The `try` covers `decide` ONLY, never `handle(req)` (#421) -- see `_respond`.
             outcome, remaining_requests, reset_time = try
                 decide(req)
             catch error
@@ -759,10 +733,9 @@ function FixedRateLimiter(;
     end
 
     # If auto_extract_ip is true, then we'll use this composed version of the middleware.
-    # Composed by direct calls, `extract_client_ip(rate_limit_only(handle))`, which is what
-    # `reduce(|>, [handle, rate_limit_only, extract_client_ip])` did: that fold over a
-    # `Vector{Function}` and a `::Function` result erased the chain's type, so every global
-    # middleware around this one was a dynamic call (docs/design/juliac-trim.md §3).
+    # Composed by direct calls, never by a fold over a `Vector{Function}`: that erases the chain's
+    # type, so every global middleware around this one would be a dynamic call
+    # (docs/design/juliac-trim.md §3).
     extract_ip_and_rate_limit(handle::Function) = extract_client_ip(rate_limit_only(handle))
 
     return LifecycleMiddleware(;
@@ -855,17 +828,14 @@ function SlidingRateLimiter(;
     # That is the standard sharded-cache trade; `_bounded_stripe_count` keeps it honest by
     # collapsing to a single stripe for small stores.
     #
-    # A `Dict`, not the `LRU` it was until #403: a full stripe now refuses the new key (see
-    # `_has_room!`) instead of evicting the least-recently-used client, so the recency order an
-    # LRU maintains on every access had nothing left to pay for.
+    # A `Dict`, not an LRU: a full stripe refuses the new key (see `_has_room!`) and never evicts
+    # (#403), so there is no recency order to maintain.
     nstripes = _bounded_stripe_count(max_clients)
     per_stripe = cld(max_clients, nstripes)
     stripes = _make_stripes(() -> Dict{BucketKey, Vector{DateTime}}(), nstripes)
 
     # The window in whole seconds: the empty-vector fallback below and the refusal's
-    # `Retry-After`. It used to be `Dates.value(window) / 1000`, which is milliseconds only when
-    # `window` is a `Millisecond` -- `Minute(1)` came out as 1 second. Unreachable then (a bucket
-    # is never empty when the fallback is asked), but `_window_seconds` converts properly.
+    # `Retry-After`. Not `Dates.value(window) / 1000`, which reads any `Period` as milliseconds.
     window_seconds = _window_seconds(window)
 
     # Compute reset time from timestamps (safe for empty vectors)
@@ -895,8 +865,7 @@ function SlidingRateLimiter(;
             return (_UNDECIDED, 0, 0)
         end
 
-        # Derive the key and pick the stripe BEFORE taking the lock — see the fixed
-        # limiter for why (`getip` used to be called a second time inside it).
+        # Derive the key and pick the stripe BEFORE taking the lock — neither needs it.
         key = _bucket_key(ip, v4mask, v6mask)
         stripe = _stripe_for(stripes, key)
         rate_limit_store = stripe.store
@@ -904,8 +873,8 @@ function SlidingRateLimiter(;
         # CONCURRENCY (nitro-core §2) — DO NOT call `handle(req)` in here.
         # Nitro serves every request via `Threads.@spawn`; this lock is shared
         # by every client whose key lands on this stripe, so anything held
-        # under it is serialised. Running the downstream chain here made one
-        # slow handler block every other request from every IP (#15).
+        # under it is serialised. Running the downstream chain here would make one
+        # slow handler block every request on the stripe (#15).
         #
         # The lock guards the stripe's `Dict` and the *shared mutable*
         # `Vector{DateTime}` it hands back, so every read/write of `timestamps`
@@ -947,10 +916,7 @@ function SlidingRateLimiter(;
             end
 
             # Within the limit: consume the slot and snapshot the header values
-            # now, while the vector is still guarded. These are the same values
-            # the old code produced — it computed them after `handle(req)`, but
-            # the vector could not change meanwhile because the lock was
-            # (wrongly) held across the handler.
+            # now, while the vector is still guarded.
             _record!(timestamps, current_time)
             # Remaining quota, and time until the oldest request expires (when
             # 1 slot becomes available).
@@ -1045,7 +1011,7 @@ function set_rate_headers!(resp::Response, rate_limit::Int, remaining_requests::
         end
         has_limit && has_remaining && has_reset && return resp
     end
-    # The scan proved each absent header absent, so append it. `HTTP.setheader` would scan and
+    # The scan proved each absent header absent, so append it. `Messages.setheader!` would scan and
     # compact the whole vector again for each one.
     has_limit     || push!(resp.headers, "X-RateLimit-Limit" => string(rate_limit))
     has_remaining || push!(resp.headers, "X-RateLimit-Remaining" => string(max(0, remaining_requests)))

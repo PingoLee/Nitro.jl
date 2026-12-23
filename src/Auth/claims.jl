@@ -15,10 +15,10 @@ _claim_value(claims::Dict{String, Any}, key::AbstractString, default=nothing) = 
 # site, and three things together keep that from boxing an `Int` per claim -- three allocations
 # per token in `validate_claims` (#456). Each was measured; none is enough alone:
 #
-# - `@nospecialize`: compiled once for `Any`, the call is static. Specialized, it was a dynamic
+# - `@nospecialize`: compiled once for `Any`, the call is static. Specialized, it is a dynamic
 #   dispatch, and a dynamic call's `Int` comes back boxed whatever inference knows of it.
-# - `::Int`: inference could not prove the abstract branches below return an `Int`, so the
-#   caller's `+ iat_skew` was a dynamic call too, boxing ITS result.
+# - `::Int`: inference cannot prove the abstract branches below return an `Int`, so without it the
+#   caller's `+ iat_skew` is a dynamic call too, boxing ITS result.
 # - The concrete `Int` branch first: JSON.jl parses every integer claim to an `Int64`, and it is
 #   the only branch that returns without a call. The abstract ones narrow `value` no further
 #   than `Integer`, so their `Int(value)` dispatches dynamically -- fine for the float and string
@@ -26,7 +26,7 @@ _claim_value(claims::Dict{String, Any}, key::AbstractString, default=nothing) = 
 #
 # The float and string spellings come next at the types JSON.jl parses them into, `Float64` and
 # `String`, so that `trunc` and `tryparse` are static calls: on an `AbstractFloat` or an
-# `AbstractString` they were not, which `juliac --trim` rejects (docs/design/juliac-trim.md
+# `AbstractString` they are not, which `juliac --trim` rejects (docs/design/juliac-trim.md
 # §3.11). Other numbers and strings, which only a claims dict an application built can hold, go
 # to `_claim_int_abstract`.
 function _claim_int(@nospecialize(value), field::String)::Int
@@ -34,7 +34,7 @@ function _claim_int(@nospecialize(value), field::String)::Int
     value isa Float64 && return trunc(Int, value)
     value isa String && return _claim_int_parse(value, field)
     # `Int(value)` on an abstract `Integer` resolves statically only while few `Integer` methods are
-    # loaded, so it is out of line too: in a full test run, it was a dynamic call.
+    # loaded, so it is out of line too: in a full test run, it is a dynamic call.
     (value isa Integer || value isa AbstractFloat || value isa AbstractString) &&
         return _claim_int_abstract(value, field)
     throw(AuthError("Invalid $field claim"))
@@ -103,11 +103,11 @@ end
 # The `iss` and `aud` checks run on every verified token, against a claim read out of a
 # `Dict{String, Any}`, so the claim is `Any` at the call site. Written the obvious way -- `==` on
 # that `Any`, and `_normalize_audience` on both sides followed by a generator -- they cost ~0.3 µs
-# and all 6 of `validate_claims`' allocations per token (#837: 0.38 → 0.10 µs, 6 → 0 allocations,
-# on a service claim set). Both helpers below take the shape JSON.jl parses a standard claim
-# into, a `String` or a `Vector{Any}` of them, compared against a `String` or `SubString{String}`,
-# without a dynamic call or an allocation. Any other shape takes the original expression
-# unchanged, so what is accepted does not move.
+# and 6 allocations per token (#837: `validate_claims` takes 0.10 µs and none this way, 0.38 µs
+# that way, on a service claim set). Both helpers below take the shape JSON.jl parses a standard
+# claim into, a `String` or a `Vector{Any}` of them, compared against a `String` or
+# `SubString{String}`, without a dynamic call or an allocation. Any other shape takes the obvious
+# expression, so both paths accept the same claims.
 
 # The string types the fast paths below compare against.
 const _PlainString = Union{String, SubString{String}}
@@ -124,10 +124,10 @@ end
 
 # Whether the token's `aud` claim names one of the expected audiences:
 # `any(item in actual for item in expected)` over the two `_normalize_audience` lists, which is
-# still the definition, and still what decides every shape the fast path below does not take.
+# the definition, and what decides every shape the fast path below does not take.
 #
-# The fast path is limited to the two string types whose `==` compares content, the comparison
-# `String(audience)` made: another `AbstractString` may define `==` its own way.
+# The fast path is limited to the two string types whose `==` compares content, as the comparison of
+# `String(audience)` does: another `AbstractString` may define `==` its own way.
 function _audience_matches(audience, @nospecialize(claim))::Bool
     if audience isa _PlainString
         claim isa String && return claim == audience
@@ -190,7 +190,7 @@ function validate_claims(claims::AbstractDict; exp_timeout::Union{Int, Nothing}=
             throw(AuthError("JWT missing required exp claim"))
         end
         exp_timeout === nothing && throw(AuthError("JWT missing exp claim and no fallback max age was configured"))
-        # A token without `exp` is still accepted, but only as a short-lived
+        # A token without `exp` is accepted, but only as a short-lived
         # access token bounded by iat + exp_timeout.
         validate_iat(claims; timeout=exp_timeout, skew=iat_skew, now_ts=now_ts)
     elseif now_ts > _claim_int(exp, "exp") + iat_skew
