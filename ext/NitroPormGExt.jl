@@ -29,7 +29,7 @@ import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     LeaseRenewal, LeasePolicy,
     _successor_run, _lease_period, _check_consumer_id, _check_claim_queue, _lease_expiry_error, _lease_policy,
     _release_bound_error, _check_on_unknown_queue,
-    _ExpiryTally, current_time_utc,
+    _ExpiryTally, _ExpiredRun, _expired_run, _requeue_expired_runs!, current_time_utc,
     get_queue_authorizer, set_queue_authorizer!,
     get_error_redactor, set_error_redactor!,
     get_watch_authorizer, set_watch_authorizer!,
@@ -1944,8 +1944,12 @@ end
 # until the whole sweep ended, blocking the very renewals it races with.
 const _EXPIRY_PAGE = 500
 
-function requeue_expired!(store::PormGWorkerStore, now::DateTime;
-                          policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail)
+requeue_expired!(store::PormGWorkerStore, now::DateTime;
+                 policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail) =
+    _requeue_expired_runs!(_ExpiredRun[], store, now; policies, on_unknown_queue)
+
+function _requeue_expired_runs!(failures::Vector{_ExpiredRun}, store::PormGWorkerStore, now::DateTime;
+                                policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail)
     try
         requeued = failed = unknown = lost = 0
         expired = ("status" => string(RUNNING), "lease_expires_at__@lt" => now)
@@ -1958,7 +1962,8 @@ function requeue_expired!(store::PormGWorkerStore, now::DateTime;
         end
         after = nothing
         while true
-            query = _task_objects(store).filter(scan...).values("id", "run_id", "queue_name", "attempt")
+            query = _task_objects(store).filter(scan...).values("id", "run_id", "queue_name", "attempt",
+                                                                       "job_name", "created_at", "started_at")
             rows = _keyset!(query, after, _EXPIRY_PAGE).list()
             isempty(rows) && break
             for row in rows
@@ -1982,6 +1987,7 @@ function requeue_expired!(store::PormGWorkerStore, now::DateTime;
                 else
                     failed += 1
                     policy === nothing && (unknown += 1)
+                    push!(failures, _expired_run_from_row(row, queue))
                 end
             end
             length(rows) < _EXPIRY_PAGE && break
@@ -1991,6 +1997,21 @@ function requeue_expired!(store::PormGWorkerStore, now::DateTime;
     catch e
         is_unrecoverable(e) && rethrow()
         rethrow()
+    end
+end
+
+# A failed row as `queue_metrics` counts it (#10). Its times are only for a histogram, so one that does
+# not parse costs that, and never the sweep.
+function _expired_run_from_row(row, queue)
+    job_name = _db_optional_string(_row_or(row, :job_name, "job_name", nothing))
+    run_id = tryparse(UUIDs.UUID, string(_row_or(row, :run_id, "run_id", "")))
+    try
+        return _expired_run(queue, job_name, run_id, _parse_db_datetime(_row_or(row, :created_at, "created_at", nothing)),
+                            _parse_optional_db_datetime(_row_or(row, :started_at, "started_at", nothing)))
+    catch e
+        # not a PormG statement (#904): parsing a value already fetched
+        e isa InterruptException && rethrow()
+        return _ExpiredRun((queue, job_name, run_id, nothing))
     end
 end
 

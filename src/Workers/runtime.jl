@@ -1,6 +1,6 @@
 """
     WorkerRuntime(store::AbstractWorkerStore; max_concurrent_runs=64, max_runs_per_owner=nothing,
-                  allow_undeclared_queues=false, queues=String[])
+                  allow_undeclared_queues=false, log_runs=false, queues=String[])
 
 The live half of the worker subsystem: the declared queues and their processor `Task`s, the
 cleanup scheduler, and the process-local handles for runs executing **right now**.
@@ -43,6 +43,14 @@ refuses a submission **before anything is written**, with a [`WorkerCapacityErro
 
 The declared set bounds which processors this runtime will run. It is a resource bound, not
 authorization: who may submit to a declared queue is still the store's queue authorizer.
+
+# Seeing what ran
+
+[`queue_metrics`](@ref) counts the finished runs and their times. `log_runs = true`
+([#10](https://github.com/PingoLee/Nitro.jl/issues/10)) also writes one `@info` line for each run this
+process finishes: the queue, the job name, the final status, the wait and the run time in seconds, why
+it was cancelled, the type of the exception that failed it, and its `run_id`. It holds no task id,
+owner, argument, result or error text.
 
 The limits are fixed at construction. `default_runtime()`'s are the defaults above, so an app that
 needs other values builds its own runtime and passes it as `worker_startup(app; runtime = …)`.
@@ -119,10 +127,13 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
     reservation_lock::ReentrantLock
     abandoned_released::Threads.Condition   # on `reservation_lock`; see `_await_unsaturated`
 
+    metrics::_RunMetrics                 # what `queue_metrics` answers, and `log_runs` (#10)
+
     function WorkerRuntime(store::S;
                            max_concurrent_runs::Union{Nothing, Integer} = 64,
                            max_runs_per_owner::Union{Nothing, Integer} = nothing,
                            allow_undeclared_queues::Bool = false,
+                           log_runs::Bool = false,
                            queues::AbstractVector = String[]) where {S <: AbstractWorkerStore}
         for (name, value) in ((:max_concurrent_runs, max_concurrent_runs), (:max_runs_per_owner, max_runs_per_owner))
             value === nothing || value >= 1 ||
@@ -151,6 +162,7 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
             Ref(0),
             reservation_lock,
             Threads.Condition(reservation_lock),
+            _RunMetrics(first.(initial), log_runs),
         )
     end
 end
@@ -249,6 +261,8 @@ function _declare_queues!(runtime::WorkerRuntime, specs::Vector{Pair{String, Int
             runtime.external_queues[name] = placement
         end
     end
+    _seed_metrics!(runtime.metrics, first.(specs))
+    _seed_metrics!(runtime.metrics, first.(external))
     return runtime
 end
 
@@ -1061,7 +1075,8 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
     # is not something anyone opted into by declining to wait for in-flight runs.
     for item in abandoned_items
         try
-            lock_tasks(() -> _abandon_queued_item!(runtime, item), runtime, item.task_key)
+            abandoned = lock_tasks(() -> _abandon_queued_item!(runtime, item), runtime, item.task_key)
+            abandoned && _record_abandoned!(runtime, item)
         catch error
             @error "Worker queued task abandoned but not recorded during teardown" exception=(loggable(error), catch_backtrace()) task_key=item.task_key
         end
@@ -1192,6 +1207,7 @@ function reset_runtime!(runtime::WorkerRuntime=default_runtime(); drain_timeout:
         merge!(runtime.declared_queues, Dict(runtime.initial_queues))
         empty!(runtime.external_queues)
     end
+    _reset_metrics!(runtime.metrics, first.(runtime.initial_queues))
 
     clear_records!(runtime.store)
     return runtime

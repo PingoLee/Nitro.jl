@@ -268,6 +268,11 @@ mutable struct TaskInfo
     # request in THIS process, and a successor run is a claim, which only an external queue makes.
     # Never shown: `TaskInfo`'s `show` prints whether it is set, not the token.
     @atomic parent::Union{Nothing, CancelToken}
+    # `time_ns()` when this run's callback was first called, 0 before that (#10): the run time in
+    # `queue_metrics` is measured from it, on a clock that cannot go back. Process-local like the
+    # token, never persisted and never copied: another process's clock has another origin. `@atomic`
+    # because `cancel_task` reads it from another task.
+    @atomic run_clock::UInt64
 
     function TaskInfo(id::String; queue_name::Union{Nothing, String}=nothing, external::Bool=false,
                       job_name::Union{Nothing, String}=nothing, job_args::Union{Nothing, String}=nothing)
@@ -293,6 +298,7 @@ mutable struct TaskInfo
             :none,
             nothing,
             nothing,
+            UInt64(0),
         )
     end
 end
@@ -797,10 +803,15 @@ mutable struct QueueItem
     # as the clear at a run's end. The token is never shown or logged: `show` says only whether it
     # is set.
     @atomic parent::Union{Nothing, CancelToken}
+    # What the run is counted and logged under when it is abandoned (#10). An item that is executed
+    # is counted from its record.
+    const queue_name::Union{Nothing, String}
+    const job_name::Union{Nothing, String}
 
     function QueueItem(task_key::String, run_id::UUID, callback::Function, options::TaskOptions,
-                       parent::Union{Nothing, CancelToken} = nothing)
-        return new(task_key, run_id, callback, options, current_time_utc(), parent)
+                       parent::Union{Nothing, CancelToken} = nothing,
+                       queue_name::Union{Nothing, String} = nothing, job_name::Union{Nothing, String} = nothing)
+        return new(task_key, run_id, callback, options, current_time_utc(), parent, queue_name, job_name)
     end
 end
 

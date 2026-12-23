@@ -422,6 +422,18 @@ end
 end
 
 # ---------------------------------------------------------------------------------------------
+@testset "a run whose lease expired is counted with its queue and its wait (#10)" begin
+    reset_rows!()
+    now = floor(Dates.now(Dates.UTC), Second)
+    put_task!(store, "u1::m"; queue = "q", external = true, created = now - Second(100))
+    claim_next!(store, "q", "c1"; lease_seconds = 1, now = now - Second(70))
+    rt = Nitro.Workers.WorkerRuntime(store)
+    Nitro.Workers._requeue_and_record!(rt, now; policies = Dict{String, LeasePolicy}("q" => LeasePolicy(:fail)))
+    row = only(q for q in Nitro.Workers.queue_metrics(Nitro.Workers.System(); runtime = rt) if q.queue == "q")
+    @test (row.failed, row.wait.count, row.wait.sum, row.run.count) == (1, 1, 30.0, 0)
+end
+
+# ---------------------------------------------------------------------------------------------
 @testset "renew_leases! against requeue_expired!, both orders" begin
     policies = Dict{String, LeasePolicy}("q" => LeasePolicy(:requeue, 3))
     # A run whose lease ran out long ago: claimed in the past, for one second.

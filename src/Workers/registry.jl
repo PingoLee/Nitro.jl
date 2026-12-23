@@ -647,6 +647,24 @@ end
 
 const _ExpiryTally = @NamedTuple{requeued::Int, failed::Int, unknown_queue::Int, lost_race::Int}
 
+# A run `requeue_expired!` recorded `FAILED`, as `queue_metrics` counts it (#10).
+const _ExpiredRun = @NamedTuple{queue::Union{Nothing, String}, job_name::Union{Nothing, String},
+                                run_id::Union{Nothing, UUID}, wait::Union{Nothing, Float64}}
+_expired_run(queue, job_name, run_id, created_at::DateTime, started_at) =
+    _ExpiredRun((queue, job_name, run_id, _wait_seconds(created_at, started_at)))
+
+# `requeue_expired!`, which also adds each run it failed to `failures`. Internal: the public method's
+# contract is its counts, and that is all another store has to give, so its failures are counted with
+# no queue. Both shipped stores implement this one and derive the public one from it.
+function _requeue_expired_runs!(failures::Vector{_ExpiredRun}, store::AbstractWorkerStore, now::DateTime;
+                                policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail)
+    tally = requeue_expired!(store, now; policies, on_unknown_queue)
+    for _ in 1:tally.failed
+        push!(failures, _ExpiredRun((_OTHER_QUEUES, nothing, nothing, nothing)))
+    end
+    return tally
+end
+
 function get_queue_authorizer end
 function set_queue_authorizer! end
 
@@ -1341,8 +1359,12 @@ end
 # Its records live in this process's memory, which no consumer process can read (#514).
 _visible_across_processes(::InMemoryWorkerStore) = false
 
-function requeue_expired!(store::InMemoryWorkerStore, now::DateTime;
-                          policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail)
+requeue_expired!(store::InMemoryWorkerStore, now::DateTime;
+                 policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail) =
+    _requeue_expired_runs!(_ExpiredRun[], store, now; policies, on_unknown_queue)
+
+function _requeue_expired_runs!(failures::Vector{_ExpiredRun}, store::InMemoryWorkerStore, now::DateTime;
+                                policies::AbstractDict{String, LeasePolicy}, on_unknown_queue::Symbol = :fail)
     skip_unknown = _check_on_unknown_queue(on_unknown_queue) === :skip
     # The counts live inside the closure and come back as its value: assigned from inside it, they
     # would be captured in a `Core.Box` (#364).
@@ -1365,6 +1387,7 @@ function requeue_expired!(store::InMemoryWorkerStore, now::DateTime;
                 t.status = FAILED
                 failed += 1
                 policy === nothing && (unknown += 1)
+                push!(failures, _expired_run(t.queue_name, t.job_name, t.run_id, t.created_at, t.started_at))
             end
         end
         return _ExpiryTally((requeued, failed, unknown, 0))

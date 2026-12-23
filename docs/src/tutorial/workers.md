@@ -314,6 +314,10 @@ the lease it last got until that expires, and is then re-queued or failed by its
 Windows, terminating a process runs no shutdown code at all, so a stopped consumer's runs wait for
 their leases to expire, exactly as after a crash.
 
+**Seeing its runs.** `log_runs = true` writes one line per run the consumer finishes, which is how to
+see them: a consumer serves no HTTP, so nothing can ask it for
+[`queue_metrics`](@ref Nitro.Workers.queue_metrics).
+
 A consumer never runs the zombie sweep: from its point of view, every run the web process
 executes in-process looks like a zombie.
 
@@ -790,6 +794,67 @@ The numbers hold no task id or owner, but they do say how busy the server is, so
 public health check if that matters to you. An app with no worker runtime installed answers `503`.
 The backlog is not in it: that is in the store. `GET /queues/<name>` of the
 [admin routes](#Admin-routes) counts it, and [`get_queue_status`](@ref) lists it.
+
+### `queue_metrics`
+
+What this process's finished runs add up to, per queue: how many completed, failed and were
+cancelled, how long they waited from the submit to the start, and how long they ran. Like
+`runtime_status`, it takes `System()` only and **never reads the store**.
+
+Nitro gives you the numbers, and your app decides how to publish them. This route writes them in the
+text format Prometheus reads:
+
+```julia
+using Nitro.Workers
+
+escaped(s) = replace(s, "\\" => "\\\\", "\"" => "\\\"", "\n" => "\\n")
+
+function write_histogram(io, name, queue, h)
+    for (bound, n) in zip(RUN_TIME_BUCKETS, h.buckets)
+        println(io, name, "_bucket{queue=\"", queue, "\",le=\"", bound, "\"} ", n)
+    end
+    println(io, name, "_bucket{queue=\"", queue, "\",le=\"+Inf\"} ", h.count)
+    println(io, name, "_sum{queue=\"", queue, "\"} ", h.sum)
+    println(io, name, "_count{queue=\"", queue, "\"} ", h.count)
+end
+
+function metrics(req::Request)
+    rows, io = queue_metrics(app, System()), IOBuffer()
+    println(io, "# TYPE worker_runs_total counter")
+    for q in rows, status in (:completed, :failed, :cancelled)
+        println(io, "worker_runs_total{queue=\"", escaped(q.queue), "\",status=\"", status, "\"} ", getfield(q, status))
+    end
+    for (name, times) in ("worker_wait_seconds" => :wait, "worker_run_seconds" => :run)
+        println(io, "# TYPE ", name, " histogram")
+        foreach(q -> write_histogram(io, name, escaped(q.queue), getfield(q, times)), rows)
+    end
+    return Res.send(String(take!(io)); content_type = "text/plain; version=0.0.4; charset=utf-8")
+end
+```
+
+Mount it behind a guard, since queue names and volumes describe your business:
+
+```julia
+urlpatterns(app, "", include_routes("/ops", [path("/metrics", metrics)];
+    middleware = [BearerAuth(validator), GuardMiddleware(role_required("metrics"))]))
+```
+
+What to know when reading them:
+
+- **They start at zero with the process, and each process has its own.** Scrape every web process,
+  and let the monitoring system add them up. Behind a load balancer, a scrape reaches one of them.
+- **A run is counted by the process that recorded how it ended**, once, however many retries it took.
+  A run handed back to its queue has not ended.
+- **The wait of an external run that was requeued or handed back goes from the first submit to the last
+  start.** It includes the earlier attempts, and the time a lost lease took to expire.
+- **Runs of an external queue are in its consumer's numbers, not in the web process's**, and a consumer
+  serves no HTTP. Start it with `consume!(app; …, log_runs = true)`: it then writes one line per
+  finished run, with the queue, the job name, the status, the wait and the run time. The same keyword
+  on `worker_startup` does it in the web process. The line has no task id, owner or error text.
+- The runs of `submit_task` are under the name `"(submit_task)"`. Every declared queue has a row from
+  the start. With `allow_undeclared_queues`, the first 200 other names get a row, and the rest share
+  `"(other)"`.
+- How much is **waiting** is in the store, not here: see the admin routes below.
 
 ### Admin routes
 
