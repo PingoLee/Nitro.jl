@@ -733,9 +733,12 @@ end
     @test !any(startswith("__Host-csrf_token="), cookies(blind)) && RAN[] == 1
 end
 
-@testset "CSRF: a renderer that rotates the session still leaves a working token" begin
+# A renderer that rotates and then fails (#1096) is answered with Nitro's own body, but the session id
+# has changed all the same.
+@testset "CSRF: a renderer that rotates the session still leaves a working token ($name)" for (name, after) in (
+        ("returns", () -> Response(403, "no")), ("then throws", () -> error(LEAK)), ("then returns no Response", () -> nothing))
     store = MemoryStore{String, Dict{String,Any}}()
-    app = app_for((req, info) -> (Nitro.regenerate_session!(req, store); Response(403, "no")))
+    app = app_for((req, info) -> (Nitro.regenerate_session!(req, store); after()))
     urlpatterns(app, "", path("/form", req -> csrf_token!(req); method = "GET"))
     mw = [SessionMiddleware(cookie_name = "sid", store = store), CSRFMiddleware(CSRF_SECRET)]
     v = internalrequest(app, Request("GET", "/form"); middleware = mw)
