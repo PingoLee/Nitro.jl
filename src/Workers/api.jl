@@ -1803,7 +1803,7 @@ Which queues this process has, and how full its worker runtime is, as a [`Runtim
 
 **It never reads the store.** It costs a few short locks, so a health check can call it on every
 probe, and it answers while the database is down. The other side of that: it says nothing about the
-backlog, which is in the store. Use [`get_queue_status`](@ref) for that.
+backlog, which is in the store. Use [`queue_depth`](@ref) for that.
 
 It takes `System()` only: these are facts about the process, not about one user, and an `Owner` is a
 `MethodError`. It describes **this process**: another web process, or a consumer, has its own
@@ -1854,7 +1854,7 @@ cancelled, and how long they waited and ran.
 - **The numbers start at zero with the process**, and each process has its own. They are counters: a
   monitoring system sums them over processes and takes rates.
 - **It never reads the store**, so it answers while the database is down. The backlog is in the
-  store, and is not here: see [`admin_routes`](@ref).
+  store, and is not here: see [`queue_depth`](@ref).
 - It takes `System()` only: these are facts about the process, not about one user.
 
 A run is counted once, by the process that recorded its final status, whatever its retries. So a run
@@ -1880,6 +1880,65 @@ end
 queue_metrics(ctx::App, authority::System; key::Symbol=DEFAULT_EXTENSION_KEY,
               runtime::Union{Nothing, WorkerRuntime}=nothing) =
     queue_metrics(authority; runtime=_resolve_runtime(ctx; key, runtime))
+
+"""
+    QueueDepth
+
+One row of [`queue_depth`](@ref).
+
+- `queue::String`: the queue's name.
+- `external::Bool`: whether it is an [`External`](@ref) queue, which consumer processes run.
+- `pending::Int`: tasks waiting to start.
+- `running::Int`: tasks the store records as running, in any process.
+- `oldest_pending_at::Union{Nothing, DateTime}`: when the task waiting longest was submitted, in UTC, or
+  `nothing` when none waits.
+"""
+struct QueueDepth
+    queue::String
+    external::Bool
+    pending::Int
+    running::Int
+    oldest_pending_at::Union{Nothing, DateTime}
+end
+
+"""
+    queue_depth(app, ::System; key=:workers, runtime=nothing) -> Vector{QueueDepth}
+    queue_depth(::System; runtime=default_runtime()) -> Vector{QueueDepth}
+
+How much waits and runs in each queue this runtime knows, as [`QueueDepth`](@ref) rows sorted by name
+([#10](https://github.com/PingoLee/Nitro.jl/issues/10)): the declared queues, the ones a submission
+opened, and the [`External`](@ref) ones.
+
+- **It reads the store on every call**, a few counts per queue, unlike [`queue_metrics`](@ref) and
+  [`runtime_status`](@ref). Call it as often as a monitoring system scrapes, not on every request.
+- **A store that cannot be read makes it throw.** It never reports a zero it did not count.
+- The numbers are the store's, so every process that shares it gets the same ones for a queue. Report
+  them from one process, or take the maximum and not the sum.
+- For an external queue only the tasks submitted to its consumers count, as in [`admin_routes`](@ref).
+- The runs of [`submit_task`](@ref) have no queue, and are not here.
+
+`pending` is read before `running`, so a task that starts in between is in both. It takes `System()`
+only: a queue's depth is about every user's tasks, and an `Owner` is a `MethodError`.
+
+Throws a `WorkerUnavailableError` (a `503`) when the app has no runtime installed.
+"""
+function queue_depth(::System; runtime::WorkerRuntime=default_runtime())
+    known = runtime_status(System(); runtime)
+    names = sort!(vcat(String[q.name for q in known.queues], known.external_queues))
+    return QueueDepth[_queue_depth(runtime, name) for name in names]
+end
+
+queue_depth(ctx::App, authority::System; key::Symbol=DEFAULT_EXTENSION_KEY,
+            runtime::Union{Nothing, WorkerRuntime}=nothing) =
+    queue_depth(authority; runtime=_resolve_runtime(ctx; key, runtime))
+
+# Which records count for a queue, for `queue_depth` and the admin routes alike. An external queue's
+# are the ones a consumer can claim; a queue of this process counts every record under its name.
+function _queue_depth(runtime::WorkerRuntime, name::String)
+    external = _external_placement(runtime, name) !== nothing
+    b = queue_backlog(runtime.store, name; external = external ? true : nothing)
+    return QueueDepth(name, external, b.pending, b.running, b.oldest_pending)
+end
 
 """
     start_cleanup_scheduler(; interval_hours=24, retain_days=7, zombie_min_age=nothing,

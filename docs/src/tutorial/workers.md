@@ -792,8 +792,8 @@ urlpatterns(app, "", path("/health", health))
 
 The numbers hold no task id or owner, but they do say how busy the server is, so keep them out of a
 public health check if that matters to you. An app with no worker runtime installed answers `503`.
-The backlog is not in it: that is in the store. `GET /queues/<name>` of the
-[admin routes](#Admin-routes) counts it, and [`get_queue_status`](@ref) lists it.
+The backlog is not in it: that is in the store. [`queue_depth`](@ref Nitro.Workers.queue_depth) counts it,
+and [`get_queue_status`](@ref) lists it.
 
 ### `queue_metrics`
 
@@ -801,11 +801,15 @@ What this process's finished runs add up to, per queue: how many completed, fail
 cancelled, how long they waited from the submit to the start, and how long they ran. Like
 `runtime_status`, it takes `System()` only and **never reads the store**.
 
-Nitro gives you the numbers, and your app decides how to publish them. This route writes them in the
+How much is **waiting** is [`queue_depth`](@ref Nitro.Workers.queue_depth): one row per queue with its
+pending and running tasks and when the oldest pending one was submitted. It **reads the store on every
+call**, and throws when the store cannot be read, so it never shows a backlog of zero by mistake.
+
+Nitro gives you the numbers, and your app decides how to publish them. This route writes both in the
 text format Prometheus reads:
 
 ```julia
-using Nitro.Workers
+using Dates, Nitro.Workers
 
 escaped(s) = replace(s, "\\" => "\\\\", "\"" => "\\\"", "\n" => "\\n")
 
@@ -828,6 +832,15 @@ function metrics(req::Request)
         println(io, "# TYPE ", name, " histogram")
         foreach(q -> write_histogram(io, name, escaped(q.queue), getfield(q, times)), rows)
     end
+    # From the store, read here: a store that is down fails the scrape instead of showing zeros.
+    depths, at = queue_depth(app, System()), now(UTC)
+    println(io, "# TYPE worker_queue_pending gauge")
+    foreach(d -> println(io, "worker_queue_pending{queue=\"", escaped(d.queue), "\"} ", d.pending), depths)
+    println(io, "# TYPE worker_queue_oldest_pending_seconds gauge")
+    for d in depths
+        age = d.oldest_pending_at === nothing ? 0.0 : max(0.0, Dates.value(at - d.oldest_pending_at) / 1000)
+        println(io, "worker_queue_oldest_pending_seconds{queue=\"", escaped(d.queue), "\"} ", age)
+    end
     return Res.send(String(take!(io)); content_type = "text/plain; version=0.0.4; charset=utf-8")
 end
 ```
@@ -841,8 +854,10 @@ urlpatterns(app, "", include_routes("/ops", [path("/metrics", metrics)];
 
 What to know when reading them:
 
-- **They start at zero with the process, and each process has its own.** Scrape every web process,
-  and let the monitoring system add them up. Behind a load balancer, a scrape reaches one of them.
+- **The run counters start at zero with the process, and each process has its own.** Scrape every web
+  process, and let the monitoring system add them up. Behind a load balancer, a scrape reaches one of them.
+- **The two gauges are the store's**, so every process that shares it reports the same backlog. Take their
+  maximum over the processes, never their sum.
 - **A run is counted by the process that recorded how it ended**, once, however many retries it took.
   A run handed back to its queue has not ended.
 - **The wait of an external run that was requeued or handed back goes from the first submit to the last
@@ -854,7 +869,6 @@ What to know when reading them:
 - The runs of `submit_task` are under the name `"(submit_task)"`. Every declared queue has a row from
   the start. With `allow_undeclared_queues`, the first 200 other names get a row, and the rest share
   `"(other)"`.
-- How much is **waiting** is in the store, not here: see the admin routes below.
 
 ### Admin routes
 

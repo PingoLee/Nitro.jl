@@ -176,6 +176,59 @@ finally
 end
 end
 
+@testitem "Workers -- queue_depth: a row per queue the runtime knows, from the store (#10)" tags=[:core, :workers] setup=[NitroCommon, Backlog, SharedClaimStore] begin
+using Test, Dates, Nitro, Nitro.Workers
+const _W = Nitro.Workers
+
+row(d) = (d.queue, d.external, d.pending, d.running, d.oldest_pending_at)
+
+@testset "declared, opened and external queues, counted as the admin routes count them" begin
+    store = SharedStore()
+    rt = WorkerRuntime(store; queues = ["q" => 2, "idle"], allow_undeclared_queues = true)
+    app = backlog_app(rt)
+    _W.declare_queues!(app, ["far" => External(on_lease_expiry = :fail)])
+    try
+        opened = submit_queued_task("opened", "t", () -> nothing, Owner("u"); runtime = rt)
+        @test timedwait(() -> get_task_status(opened, System(); runtime = rt)[:status] == "COMPLETED", 20.0; pollint = 0.01) === :ok
+        seed!(store, "q1"; at = T0 + Minute(2))
+        seed!(store, "q2"; at = T0 + Minute(1))
+        seed!(store, "q3"; at = T0, status = _W.RUNNING)
+        seed!(store, "e1"; queue = "far", external = true, at = T0 + Minute(5))
+        seed!(store, "e2"; queue = "far", at = T0)            # not a consumer's to run
+        seed!(store, "lost"; queue = "unknown")               # no queue of this runtime
+
+        depths = queue_depth(app, System())
+        @test depths isa Vector{QueueDepth}
+        @test row.(depths) == [("far", true, 1, 0, T0 + Minute(5)), ("idle", false, 0, 0, nothing),
+                               ("opened", false, 0, 0, nothing), ("q", false, 2, 1, T0 + Minute(1))]
+        @test row.(queue_depth(System(); runtime = rt)) == row.(depths)
+        for d in depths
+            code, q = ask_queue(app, d.queue)
+            oldest = q["oldest_pending_at"]
+            @test code == 200 && (q["external"], q["pending"]) == (d.external, d.pending)
+            @test (oldest === nothing ? nothing : DateTime(oldest[1:19])) == d.oldest_pending_at
+        end
+    finally
+        shutdown!(rt; drain_timeout = 5)
+    end
+end
+
+@testset "keys, authority and an app with no runtime" begin
+    app = App()
+    @test_throws Nitro.WorkerUnavailableError queue_depth(app, System())
+    Workers.install!(app, WorkerRuntime(InMemoryWorkerStore(); queues = ["b"]); key = :second)
+    @test [d.queue for d in queue_depth(app, System(); key = :second)] == ["b"]
+    @test [d.queue for d in queue_depth(app, System(); runtime = WorkerRuntime(InMemoryWorkerStore(); queues = ["c"]))] == ["c"]
+    @test_throws MethodError queue_depth(app, Owner("u"))
+end
+
+@testset "a store that cannot be read throws, and reports no zero" begin
+    store = WatchedStore(InMemoryWorkerStore())
+    store.after_read[] = () -> error("the store is down")
+    @test_throws "the store is down" queue_depth(System(); runtime = WorkerRuntime(store; queues = ["q"]))
+end
+end
+
 @testitem "Workers -- get_queue_status reads the store with no lock held, and loses no task (#1100)" tags=[:core, :workers] setup=[NitroCommon, Backlog] begin
 using Test, Nitro, Nitro.Workers
 const _W = Nitro.Workers

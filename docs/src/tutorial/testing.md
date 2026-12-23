@@ -246,8 +246,8 @@ end
 ```
 
 A route's `access` holds what its guards and auth middleware ask for, in words, which is useful to
-print beside a missing entry. It does not show a [`Claims`](@ref) parameter: a handler that takes one
-refuses a caller too, and `describe` lists the route without that rule.
+print beside a missing entry. A [`Claims`](@ref) parameter refuses a caller too, and is there as a rule
+of kind `:claims`.
 
 A guard given to `serve(middleware = …)` instead of a route or a group is in this table only if you
 pass `global_middleware(…)`, as above.

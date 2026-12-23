@@ -399,8 +399,9 @@ end
 end
 
 @testitem "Workers -- metrics: the Prometheus route in the docs (#10)" tags=[:core, :workers] setup=[NitroCommon, RunMetrics] begin
-using Test, Nitro, Nitro.Workers
+using Test, Dates, Nitro, Nitro.Workers
 using Nitro.Workers: _FinishedRun, _record_run!
+const _W = Nitro.Workers
 
 page = replace(read(joinpath(pkgdir(Nitro), "docs", "src", "tutorial", "workers.md"), String), "\r\n" => "\n")
 section = split(split(page, "### `queue_metrics`\n")[2], "\n### ")[1]
@@ -412,6 +413,9 @@ Workers.install!(app, rt)
 for s in (0.02, 2.0)
     _record_run!(rt, _FinishedRun("mail", nothing, nothing, COMPLETED, 0.0, s, :none, :none))
 end
+waiting = _W.TaskInfo("ana::w"; queue_name = "mail")
+waiting.created_at = _W.current_time_utc() - Minute(2)
+_W.replace_task!(rt.store, waiting.id, waiting)
 include_string(@__MODULE__, recipe)
 urlpatterns(app, "", path("/metrics", metrics))
 r = internalrequest(app, Request("GET", "/metrics"))
@@ -425,8 +429,13 @@ lines = split(Nitro.text(r), "\n"; keepempty = false)
 @test "worker_run_seconds_sum{queue=\"mail\"} 2.02" in lines
 @test "worker_run_seconds_count{queue=\"mail\"} 2" in lines
 @test "worker_runs_total{queue=\"a\\\"b\\\\c\",status=\"failed\"} 0" in lines
+@test "worker_queue_pending{queue=\"mail\"} 1" in lines
+@test "worker_queue_pending{queue=\"a\\\"b\\\\c\"} 0" in lines
+@test "worker_queue_oldest_pending_seconds{queue=\"a\\\"b\\\\c\"} 0.0" in lines
+age = only(filter(startswith("worker_queue_oldest_pending_seconds{queue=\"mail\"} "), lines))
+@test 120 <= parse(Float64, last(split(age))) < 180
 # The text format: one TYPE line per metric, before its samples, and every sample `name{labels} number`.
-@test count(startswith("# TYPE "), lines) == 3
+@test count(startswith("# TYPE "), lines) == 5
 sample = r"^[a-z_]+\{queue=\"(?:[^\"\\]|\\[\\\\\"n])*\"(?:,(?:le|status)=\"[^\"]+\")?\} [0-9.e+-]+$"
 @test all(l -> startswith(l, "# TYPE ") || occursin(sample, l), lines)
 end
