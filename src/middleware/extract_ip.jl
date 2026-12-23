@@ -1,5 +1,6 @@
 
 module ExtractIPMiddleware
+using ...Messages: _eqfold
 using ...Types: Request
 using Sockets
 # `getpeerip` is not called here — this middleware writes `:peer_ip` and `getpeerip` reads it —
@@ -8,7 +9,7 @@ using ...Core: getip, setip!, getpeerip, header_name_isequal
 using ...Types: Nullable, _state
 using ...Errors: is_unrecoverable
 # Byte-safe header-value helpers: malformed UTF-8 must not turn into a 500 (see their comment).
-using ...Util: _ows_strip, _ascii_casefold_eq, _is_tchar
+using ...Util: _ows_strip, _is_tchar
 
 export ExtractIP, extract_ip
 
@@ -358,8 +359,8 @@ end
 function _scheme_token(value::Nullable{AbstractString})::Nullable{String}
     value === nothing && return nothing
     token = _ows_strip(value)
-    (_ascii_casefold_eq(token, "https") || _ascii_casefold_eq(token, "wss")) && return "https"
-    (_ascii_casefold_eq(token, "http")  || _ascii_casefold_eq(token, "ws"))  && return "http"
+    (_eqfold(token, "https") || _eqfold(token, "wss")) && return "https"
+    (_eqfold(token, "http")  || _eqfold(token, "ws"))  && return "http"
     return nothing
 end
 
@@ -413,7 +414,7 @@ end
 function _forwarded_node(value::Nullable{AbstractString})::Nullable{IPAddr}
     value === nothing && return nothing
     v = _ows_strip(value)
-    (isempty(v) || startswith(v, '_') || _ascii_casefold_eq(v, "unknown")) && return nothing
+    (isempty(v) || startswith(v, '_') || _eqfold(v, "unknown")) && return nothing
     return _try_parse_ip(_normalize_entry(v))
 end
 
@@ -485,10 +486,10 @@ function _forwarded_pair(s::String, a::Int, b::Int, for_::Nullable{SubString{Str
     value = _forwarded_value(_ows_strip(SubString(pair, nextind(pair, eq), lastindex(pair))))
     (isempty(name) || !all(_is_tchar, name) || value === nothing) &&
         return (false, for_, proto, nonblank)
-    if _ascii_casefold_eq(name, "for")              # ASCII: every char is a tchar
+    if _eqfold(name, "for")              # ASCII: every char is a tchar
         for_ === nothing || return (false, for_, proto, nonblank)
         for_ = value
-    elseif _ascii_casefold_eq(name, "proto")
+    elseif _eqfold(name, "proto")
         proto === nothing || return (false, for_, proto, nonblank)
         proto = value
     end                                             # `by`, `host`, extensions: not read

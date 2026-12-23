@@ -598,7 +598,7 @@ Only ASCII letters fold, as in HTTP.jl's own `header`/`hasheader`: a field name 
 be `lowercase(a) == lowercase(b)`, which built two Strings per compare, and every caller compares
 once per header of the message (#542).
 """
-header_name_isequal(a::AbstractString, b::AbstractString) = _ascii_casefold_eq(a, b)
+header_name_isequal(a::AbstractString, b::AbstractString) = _eqfold(a, b)
 
 # Header values are BYTES: HTTP.jl passes anything >= 0x80 through unvalidated, so a value can
 # hold malformed UTF-8 a client chose. Base `strip` asks `isspace` and `lowercase` asks the
@@ -608,7 +608,7 @@ header_name_isequal(a::AbstractString, b::AbstractString) = _ascii_casefold_eq(a
 # category.
 #
 # Internal, not exported: import what you need, e.g. `using ...Util: _ows_strip, _auth_credential`.
-# They live here because `ExtractIP` (`_ows_strip`, `_ascii_casefold_eq`), `CrossOriginProtection`
+# They live here because `ExtractIP` (`_ows_strip`), `CrossOriginProtection`
 # (`_ows_strip`), and `CSRFMiddleware`, `BearerAuth`, `extract_auth_token` (`_auth_credential`)
 # all read header values.
 _ows_strip(s::AbstractString) = strip(c -> c == ' ' || c == '\t', s)
@@ -632,21 +632,6 @@ end
 _is_tchar(b::UInt8) = b < 0x80 && @inbounds _TCHAR_TABLE[b + 1]
 _is_tchar(c::AbstractChar) = isascii(c) && _is_tchar(UInt8(c))
 
-# Code unit by code unit, folding only A-Z: any other byte, including every byte of a multibyte
-# or malformed character, must match exactly. It compares two arbitrary strings, so an
-# app-configured scheme need not be lowercase, or even ASCII. It replaced `_ascii_lower_eq`, which
-# folded through `lowercase` and built a String per call (#542).
-function _ascii_casefold_eq(a::AbstractString, b::AbstractString)::Bool
-    ncodeunits(a) == ncodeunits(b) || return false
-    for i in 1:ncodeunits(a)
-        x, y = codeunit(a, i), codeunit(b, i)
-        x == y && continue
-        fx = x | 0x20
-        (fx == y | 0x20 && UInt8('a') <= fx <= UInt8('z')) || return false
-    end
-    return true
-end
-
 # `credentials = auth-scheme [ 1*SP ( token68 / #auth-param ) ]` (RFC 9110 §11.1): the text
 # after `scheme`, or `nothing` when the scheme differs or nothing follows it. The scheme is a
 # case-insensitive token, so `bearer x` is `Bearer x`; HTAB is tolerated beside SP. The one
@@ -657,7 +642,7 @@ function _auth_credential(value::AbstractString, scheme::AbstractString)
     credential = _ows_strip(value)
     gap = findfirst(c -> c == ' ' || c == '\t', credential)
     gap === nothing && return nothing
-    _ascii_casefold_eq(SubString(credential, 1, prevind(credential, gap)), scheme) || return nothing
+    _eqfold(SubString(credential, 1, prevind(credential, gap)), scheme) || return nothing
     rest = _ows_strip(SubString(credential, gap))
     return isempty(rest) ? nothing : rest
 end
@@ -844,12 +829,12 @@ function _mark_private!(headers::Headers)
     already_private = false
     malformed = false
     for (name, value) in headers
-        if _ascii_casefold_eq(name, "vary")
+        if _eqfold(name, "vary")
             for element in eachsplit(value, ',')
                 token = _ows_strip(element)
-                (token == "*" || _ascii_casefold_eq(token, "cookie")) && (vary_cookie = true)
+                (token == "*" || _eqfold(token, "cookie")) && (vary_cookie = true)
             end
-        elseif _ascii_casefold_eq(name, "cache-control")
+        elseif _eqfold(name, "cache-control")
             cache_control = true
             # Only a BARE `private` or `no-store` keeps a shared cache from storing the response.
             # A qualified `private="Set-Cookie"` withholds just the named fields and lets a shared
@@ -862,7 +847,7 @@ function _mark_private!(headers::Headers)
                 element, i, ok = _next_list_element(value, i)
                 ok || (malformed = true)
                 directive = _ows_strip(element)
-                (_ascii_casefold_eq(directive, "private") || _ascii_casefold_eq(directive, "no-store")) &&
+                (_eqfold(directive, "private") || _eqfold(directive, "no-store")) &&
                     (already_private = true)
             end
         end
@@ -890,14 +875,14 @@ function _privatized_cache_control(headers::Headers)
     io = IOBuffer()
     print(io, "private")
     for (name, value) in headers
-        _ascii_casefold_eq(name, "cache-control") || continue
+        _eqfold(name, "cache-control") || continue
         i = 1
         while i <= ncodeunits(value)
             element, i, ok = _next_list_element(value, i)
             directive = _ows_strip(element)
             (ok && !isempty(directive)) || continue
             directive_name = _directive_name(directive)
-            (_ascii_casefold_eq(directive_name, "public") || _ascii_casefold_eq(directive_name, "private")) &&
+            (_eqfold(directive_name, "public") || _eqfold(directive_name, "private")) &&
                 continue
             print(io, ", ", directive)
         end
