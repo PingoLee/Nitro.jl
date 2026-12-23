@@ -65,9 +65,8 @@ function _new_response(status::Integer, headers::Headers, body::Union{String,Vec
     return Response(Int(status), "", headers, nothing, body, Int64(sizeof(body)), 0x01, 0x01, false)
 end
 
-# One sized header collection: the builder's own header first, then the caller's, applied last
-# with `setheader` so they replace it on a name collision -- the rule `apply_headers!` has always
-# had on a built response.
+# One sized header collection: the builder's own header first, then the caller's, applied last with
+# `setheader!` so they replace it on a name collision, as `apply_headers!` does on a built response.
 function _builder_headers(default::Pair{String,String}, headers)
     h = Headers(1 + length(headers))
     push!(h, default)
@@ -90,16 +89,16 @@ const NO_HEADERS = Pair{String,String}[]
 The `Content-Disposition` value for `filename`, per RFC 6266 — the same shape Express's
 `content-disposition` package emits (#328).
 
-`filename` is often a value the app did not choose — an upload's original name kept as metadata —
-so it is treated as untrusted. Control characters are dropped, and `\\` and `"` are escaped inside
-the quoted-string. Unescaped, a `"` closed the quote and let the name append parameters of its own:
-`report.txt"; filename*=UTF-8''evil.html; x="` injected a `filename*`, which browsers prefer over
-`filename`.
+`filename` is often a value the app did not choose — an upload's original name kept as metadata — so
+it is treated as untrusted. Control characters are dropped, and `\\` and `"` are escaped inside the
+quoted-string. Unescaped, a `"` would close the quote and let the name append parameters of its own:
+`report.txt"; filename*=UTF-8''evil.html; x="` would inject a `filename*`, which browsers prefer
+over `filename`.
 
 The quoted `filename=` is ASCII-only, with `?` standing in for anything else. A name that needed
 that substitution also gets an RFC 5987 `filename*=UTF-8''…` carrying the real name, and so does
 one containing a `%XX` sequence, which some browsers percent-decode in `filename=`. Any other
-ASCII name produces exactly the header it always did.
+ASCII name gets the plain `filename=` alone.
 
 `disposition` must be an RFC 7230 token (`attachment`, `inline`); anything else throws an
 `ArgumentError`, since it is written into the header unquoted.
@@ -140,8 +139,7 @@ The `Content-Type` a file is served with: its MIME type by extension, or
 `application/octet-stream`. Shared with the static mounts so a mounted file and a
 `Res.file` of the same path never disagree.
 
-Deliberately `MIMEs.mime_from_path` rather than HTTP.jl's own table, which covers 21
-extensions to MIMEs' several hundred.
+`MIMEs.mime_from_path`, whose table covers several hundred extensions.
 """
 file_content_type(path::AbstractString)::String =
     mime_from_path(path, MIME"application/octet-stream"()) |> contenttype_from_mime
@@ -195,8 +193,8 @@ function file_validators(path::AbstractString; etag = :weak_stat, bytes = nothin
     return tag, modtime
 end
 
-# `SeekableFileBody`'s methods. The struct is in `Messages` (#1049 step 5b), so that `Response`'s
-# `ResponseBody` can name it.
+# `SeekableFileBody`'s methods. The struct is in `Messages`, so that `Response`'s `ResponseBody` can
+# name it.
 Messages.body_closed(body::SeekableFileBody)::Bool = @atomic :acquire body.closed
 
 function Messages.body_read!(body::SeekableFileBody, dst::Vector{UInt8})::Int
@@ -229,8 +227,8 @@ end
     _servecontent(req, source; modtime, content_type, etag, headers, allow_ranges, name)
 
 What `file` and the static mounts answer for a file's content: the preconditions, the range and the
-body, as HTTP.jl's `servecontent` does. Declared here and defined in src/core/filebody.jl (#1049
-step 3), since its `Content-Type` fallback is `Util.sniff` and `Res` loads before `Util`.
+body, as HTTP.jl's `servecontent` does. Declared here and defined in src/core/filebody.jl, since its
+`Content-Type` fallback is `Util.sniff` and `Res` loads before `Util`.
 """
 function _servecontent end
 
@@ -390,11 +388,11 @@ response reusable.
 `Content-Disposition` is opt-in exactly as in [`file(path)`](@ref), and caller `headers` are
 applied last so they override anything computed here.
 
-The protocol work is HTTP.jl's `servecontent`, ported (#1049 step 3) and held to it by a
-differential test over every precondition and range: weak-versus-strong tag comparison, the order
-`If-Match` / `If-Unmodified-Since` / `If-None-Match` / `If-Modified-Since` / `If-Range` are
-evaluated in (RFC 9110 §13.2.2), and which headers a `304` may carry are all places where a
-plausible implementation is subtly wrong.
+The protocol work is HTTP.jl's `servecontent`, ported and held to it by a differential test over
+every precondition and range: weak-versus-strong tag comparison, the order `If-Match` /
+`If-Unmodified-Since` / `If-None-Match` / `If-Modified-Since` / `If-Range` are evaluated in (RFC
+9110 §13.2.2), and which headers a `304` may carry are all places where a plausible implementation
+is subtly wrong.
 
 ```julia
 path("/reports/<int:id>.csv", function (req::Request, id::Int)
@@ -414,7 +412,7 @@ function file(req::AbstractRequest, path::String; headers::Vector=NO_HEADERS, fi
     end
     # The default streams only what it can: `loadfile` and a strong tag both need the whole body,
     # so they keep the buffered read instead of throwing. A missing file has `filesize` 0 and
-    # reaches `read`, which reports it as before.
+    # reaches `read`, which reports it.
     streamed = stream === nothing ?
         (isnothing(loadfile) && etag !== :strong && filesize(path) > FILE_STREAM_THRESHOLD) :
         stream
@@ -480,10 +478,7 @@ end
 """
 Default ceiling, in bytes, on **one serialized SSE event**: an [`SSEStream`](@ref)'s `max_len`.
 
-16 MiB, HTTP.jl's own `SSEStream` default, which Nitro's stream kept when it replaced it (#1049
-step 4).
-
-This caps a single event, **not** the stream's buffer. See [`sse`](@ref) on pacing.
+16 MiB. This caps a single event, **not** the stream's buffer. See [`sse`](@ref) on pacing.
 """
 const SSE_MAX_EVENT_BYTES = 16 * 1024 * 1024
 
@@ -561,19 +556,20 @@ there. For a byte stream without the event framing, use [`stream`](@ref).
 # Pacing, and what `max_len` does not cover
 
 `max_len` caps one serialized event. The events the client has not read yet are bounded only
-loosely: past four times `max_len` (64 MiB at the default), and never under 16 MiB, the next
-`write` closes the stream and throws `IOError`, as it does once the client has gone (HTTP.jl
-2.12). So a producer that writes far faster than the client reads holds that much in memory and
-then fails. Pace the producer (as the loop above does) and check `isopen(events)` each iteration;
-that check is also how a disconnected client stops the work rather than merely stopping the writes.
-[`Res.pause`](@ref pause) makes it for you between events.
+loosely: past four times `max_len` (64 MiB at the default), and never under 16 MiB, the next `write`
+closes the stream and throws `IOError`, as it does once the client has gone. So a producer that
+writes far faster than the client reads holds that much in memory and then fails. Pace the producer
+(as the loop above does) and check `isopen(events)` each iteration; that check is also how a
+disconnected client stops the work rather than merely stopping the writes. [`Res.pause`](@ref pause)
+makes it for you between events.
 
 # Keeping the connection alive
 
-Nitro sets none of HTTP.jl's read/write/idle timeouts, so nothing here closes an idle stream — but
-proxies do. Emit a periodic event (`SSEEvent(""; event = "ping")`) if your stream can be quiet for
-longer than the proxy's idle timeout, and see the reverse-proxy guide: nginx buffers proxied
-responses by default, which `X-Accel-Buffering: no` asks it not to do for this route.
+None of `serve`'s timeouts closes an idle stream (`write_timeout` bounds one socket write, not the
+wait between two events) — but proxies do. Emit a periodic event (`SSEEvent(""; event = "ping")`) if
+your stream can be quiet for longer than the proxy's idle timeout, and see the reverse-proxy guide:
+nginx buffers proxied responses by default, which `X-Accel-Buffering: no` asks it not to do for this
+route.
 
 # Shutdown
 
@@ -613,9 +609,9 @@ function sse(req::AbstractRequest; status::Int=200, headers::Vector=NO_HEADERS,
     h = Headers(3 + length(headers))
     push!(h, "Content-Type" => "text/event-stream")
     push!(h, "Cache-Control" => "no-cache")
-    # Nitro's one addition to HTTP.jl's SSE header set. nginx buffers a proxied response by default,
-    # and an event stream that arrives in one lump at the end is indistinguishable from a hung
-    # endpoint — so the hint ships with the builder rather than being left to every deployment.
+    # nginx buffers a proxied response by default, and an event stream that arrives in one lump at
+    # the end is indistinguishable from a hung endpoint — so the hint ships with the builder rather
+    # than being left to every deployment.
     push!(h, "X-Accel-Buffering" => "no")
     # Caller headers last, so they replace a default of the same name.
     apply_headers!(h, headers)
@@ -636,7 +632,7 @@ function sse(producer::Function, req::AbstractRequest; status::Int=200, headers:
     return response
 end
 
-# ── Res.stream: a response whose body a producer writes (#1021 step 6) ──────────────────────────
+# ── Res.stream: a response whose body a producer writes ─────────────────────────────────────────
 
 """
     STREAM_MAX_WRITE_BYTES
@@ -645,7 +641,7 @@ The default `max_len` of [`stream`](@ref): the most one `write` to its body may 
 """
 const STREAM_MAX_WRITE_BYTES = 16 * 1024 * 1024
 
-# `ByteStream`'s constructor and methods. The struct is in `Messages` (#1049 step 5b), so that
+# `ByteStream`'s constructor and methods. The struct is in `Messages`, so that
 # `Response`'s `ResponseBody` can name it.
 function ByteStream(; max_len::Integer = STREAM_MAX_WRITE_BYTES,
                     shutting_down::ShutdownSignal = NEVER_SHUTTING_DOWN)
@@ -695,13 +691,13 @@ end
 Base.write(body::ByteStream, s::Union{String, SubString{String}})::Int = write(body, codeunits(s))
 Base.write(body::ByteStream, b::UInt8)::Int = write(body, UInt8[b])
 
-# ── Server-Sent Events: the event and the stream (#1049 step 4) ─────────────────────────────────
+# ── Server-Sent Events: the event and the stream ────────────────────────────────────────────────
 #
-# Nitro's own since #1049 step 4, in place of HTTP.jl's `SSEEvent` and `SSEStream`. The frame is
-# HTTP.jl 2.16's (`src/http_sse.jl`, MIT, notice in LICENSE.md), byte for byte:
-# test/sse_differential_tests.jl holds `write(::SSEStream, ::SSEEvent)` to HTTP.jl's on an event
-# corpus, and the constructor's refusals to its. The event drops HTTP.jl's `fields`, the parsed
-# fields of an event a *client* received, which a server never reads: one `Dict` per event.
+# Nitro's own `SSEEvent` and `SSEStream`. The frame is HTTP.jl 2.16's (`src/http_sse.jl`, MIT,
+# notice in LICENSE.md), byte for byte: test/sse_differential_tests.jl holds `write(::SSEStream,
+# ::SSEEvent)` to HTTP.jl's on an event corpus, and the constructor's refusals to its. The event has
+# no `fields`, the parsed fields of an event a *client* received, which a server never reads: that
+# would be one `Dict` per event.
 
 """
     SSEEvent(data; event = nothing, id = nothing, retry = nothing)
@@ -719,7 +715,7 @@ One Server-Sent Event, what a [`Res.sse`](@ref sse) producer writes to its strea
 is a NUL in `id` and a negative `retry`: a line break there would let one event forge more fields or
 more events in every client. The refusals, and the frame `write` sends, are HTTP.jl's.
 
-Exported: `using Nitro` is enough. Nitro's own type since #1049 step 4, not `HTTP.SSEEvent`.
+Exported: `using Nitro` is enough. Nitro's own type, not `HTTP.SSEEvent`.
 """
 struct SSEEvent
     data::String
@@ -758,7 +754,7 @@ function _refuse_sse_line_break(name::String, value::String)::Nothing
     return nothing
 end
 
-# `SSEStream`'s constructor and methods. The struct is in `Messages` (#1049 step 5b), so that
+# `SSEStream`'s constructor and methods. The struct is in `Messages`, so that
 # `Response`'s `ResponseBody` can name it.
 SSEStream(; max_len::Integer = SSE_MAX_EVENT_BYTES, shutting_down::ShutdownSignal = NEVER_SHUTTING_DOWN) =
     SSEStream(ByteStream(; max_len = max_len, shutting_down = shutting_down))
@@ -885,7 +881,7 @@ function _run_sse_producer(producer::Function, events::SSEStream)
         # A producer woken by the process's exit is not a failing producer (#777). Exit runs every
         # finalizer, live `Timer`s included, and a `Timer`'s wakes a producer parked in `sleep`
         # with `EOFError` -- the docstring's own example parks there. Logging that would compile
-        # and print an error during teardown, the hazard that crashed CI in #772, and say nothing
+        # and print an error during teardown, which can crash the process (#772), and say nothing
         # the operator can act on. Checked FIRST and alone: whatever the producer threw now is the
         # exit's consequence, and nothing else here (`_is_closed_stream_error`, `loggable`) needs to
         # be dispatched for it. Keying on `EOFError` instead would hide a real upstream end of
@@ -897,16 +893,15 @@ function _run_sse_producer(producer::Function, events::SSEStream)
         # producer's next `write` throws. Reporting that at error level would make the most common
         # way an SSE connection ends look like a bug, once per connected client.
         #
-        # BOTH halves of the predicate are load-bearing, and `!isopen` alone was wrong. The
-        # docstring below teaches `try … finally close(events) end`, so a producer that throws for
-        # its OWN reasons routinely reaches this `catch` with the stream already closed by its own
-        # `finally` — and keying on the state alone silently demoted that to `@debug`, which is
-        # compiled out by default. The operator got nothing and the client got a clean short stream.
+        # BOTH halves of the predicate are load-bearing. A producer that closes the stream in a
+        # `finally` of its own and throws for its OWN reasons reaches this `catch` with the stream
+        # already closed, and keying on the state alone would silently demote that to `@debug`,
+        # which is off by default: the operator would get nothing and the client a clean short
+        # stream.
         #
         # `_is_closed_stream_error` is the second half, and it is what keeps a genuine fault
         # visible: the SSE faults — an oversized event, a CR in `event`/`id` — are
-        # `ArgumentError`, so they stay at error level even when the stream is closed, which is
-        # exactly the case that used to be swallowed.
+        # `ArgumentError`, so they stay at error level even when the stream is closed.
         if !isopen(events) && _is_closed_stream_error(err)
             @debug "Nitro.Res.sse: producer stopped because the event stream was closed" exception=loggable(err)
             return nothing
@@ -965,9 +960,7 @@ path("/export.csv", export_rows; method = "GET")
 ```
 
 **It is an ordinary `Response`**, so the whole middleware chain applies to it as to JSON:
-`Cors`, `SecurityHeaders`, a session's `Set-Cookie` and the access log all see it. This is what
-replaced `method = "STREAM"` routes, whose handlers wrote on the raw connection and lost every
-header the chain adds.
+`Cors`, `SecurityHeaders`, a session's `Set-Cookie` and the access log all see it.
 
 - **Headers:** `Content-Type` defaults to `application/octet-stream` and `Cache-Control` to
   `no-cache`, and `X-Accel-Buffering: no` asks nginx not to buffer it. Caller `headers` apply last.

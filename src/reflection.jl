@@ -47,11 +47,10 @@ end
 # ── Handler signatures: literal-only defaults (#984) ────────────────────────────────────────────
 #
 # Julia keeps no default values as data: `f(a, b = 1)` lowers to `f(a) = f(a, 1)` and `f(a, b)`,
-# and the `1` exists only as code in the shorter method. Nitro used to read that code and COMPUTE
-# what it found (`reconstruct`, an IR interpreter since #973, following control flow since #977),
-# and every fix made that machinery larger (#423, #971, #974, #979, #980).
+# and the `1` exists only as code in the shorter method. Do not read that code and COMPUTE what it
+# holds: that takes an interpreter of lowered IR, control flow included.
 #
-# Now nothing in a default is computed. Whether a parameter HAS a default comes from the methods
+# So nothing in a default is computed. Whether a parameter HAS a default comes from the methods
 # themselves: arities for positionals, `Base.kwarg_decl` for keywords, and the keyword sorter for a
 # required keyword. A default's VALUE is read only when the forwarding method passes it as a
 # literal, a `QuoteNode` or a `GlobalRef` to a constant (`_literal_defaults`); registration refuses
@@ -68,7 +67,7 @@ end
 A default that builds an extractor, as matched in lowered code: the extractor `type` it names
 (`Json`, `Cookie`, `Claims`, …, possibly a `UnionAll`), and whether the call `configured` it, that is
 passes anything besides the payload type: a `Claims` denial factory, a cookie name, or arguments no
-constructor takes (a validator, `Json(T, f)`, since #992).
+constructor takes (a validator, `Json(T, f)`).
 """
 struct ExtractorDefault
     type::Type
@@ -98,10 +97,10 @@ end
 
 _is_extractor_type(@nospecialize(x)) = x isa Type && x <: Extractor
 
-# The extractor a lowered value builds, if any: `X(T)` and `X{T}()` are plain; `X(T, f)`,
-# `X{T}(f)` and every keyword form (`Claims{T}(; denied = …)`, through `Core.kwcall`) configure it.
-# `X(T, f)` and `X{T}(f)` have no method since #992; the call is never run, so it is still refused
-# here with the typed spelling rather than left to fail as a `MethodError`.
+# The extractor a lowered value builds, if any: `X(T)` and `X{T}()` are plain; `X(T, f)`, `X{T}(f)`
+# and every keyword form (`Claims{T}(; denied = …)`, through `Core.kwcall`) configure it. `X(T, f)`
+# and `X{T}(f)` have no method; the call is never run, so it is still refused here with the typed
+# spelling rather than left to fail as a `MethodError`.
 function _extractor_build(@nospecialize(x), code::Vector{Any})::Union{ExtractorDefault, Nothing}
     x isa Core.SSAValue && (x = code[x.id])
     (x isa Expr && x.head === :call) || return nothing
@@ -331,11 +330,11 @@ function _extractor_defaults(forwarded)
     return out
 end
 
-# Literal-only defaults (#984): a default is read only when
-# the forwarder passes it as a literal (a number, a string, a `Bool`, `nothing`), a `QuoteNode`
-# (`:asc`), or a `GlobalRef` to a constant binding (`DEFAULT_LIMIT`, `missing`, `Inf`). Anything
-# computed is an SSA value in the forwarder and has no entry here, so registration refuses it.
-# Nothing is evaluated: a literal is the value itself, a constant is one global read.
+# Literal-only defaults (#984): a default is read only when the forwarder passes it as a literal (a
+# number, a string, a `Bool`, `nothing`), a `QuoteNode` (`:asc`), or a `GlobalRef` to a constant
+# binding (`DEFAULT_LIMIT`, `missing`, `Inf`). Anything computed is an SSA value in the forwarder
+# and has no entry here, so registration refuses it. Nothing is evaluated: a literal is the value
+# itself, a constant is one global read.
 struct NotLiteral end
 function _literal_defaults(forwarded)
     out = Dict{Symbol, Any}()
@@ -448,7 +447,7 @@ function splitdef(f::Function; start=1)
     keyword_args = Vector{Param}()
     if !isempty(kwall)
         body = _keyword_body(f, full)
-        # No body found is unexpected; the keywords then bind as `Any`, as they were typed before.
+        # No body found is unexpected; the keywords then bind as `Any`.
         body_types = body === nothing ? ntuple(_ -> Any, length(kwall) + 1) :
                      fieldtypes(first(methods(body)).sig)
         required = required_keywords(f)
@@ -520,9 +519,9 @@ body (`JsonFragment{T}`).
 
 The walk is over **`T`'s fields, never the map's keys** (#306). Each field is looked up by its name
 as a `String`, so a key the client sent that is not a field is never touched. Building
-`Dict(Symbol(k) => v ...)` over the client's map, as this used to, interned every key it held,
-and Julia never frees an interned `Symbol`: a login form flooded with unique junk keys grew the
-process by ~47 MB per million keys, for good.
+`Dict(Symbol(k) => v ...)` over the client's map would intern every key it holds, and Julia never
+frees an interned `Symbol`: a login form flooded with unique junk keys would grow the process by ~47
+MB per million keys, for good.
 
 Each present value binds through `bind_value`, the same rules scalar path and query
 parameters follow. A `@kwdef` struct is built by keyword, so an absent field takes its declared
@@ -532,10 +531,10 @@ that is itself a dictionary type keeps every key and binds each value the same w
 
 The binding is generated per type (#537): one unrolled step per field, with its key a literal and
 its type folded, so nothing about `T` is looked up per request. A plain struct ends in a static
-`T(v1, …, vn)`. A `@kwdef` struct with every field present ends in a static `T(; a = v1, …)`.
-With a field absent, the present ones go to `kw_construct`, which leaves declared defaults to the
-constructor exactly as before: which fields are absent is known only per request, and a default
-can only apply by omitting its keyword.
+`T(v1, …, vn)`. A `@kwdef` struct with every field present ends in a static `T(; a = v1, …)`. With a
+field absent, the present ones go to `kw_construct`, which leaves declared defaults to the
+constructor: which fields are absent is known only per request, and a default can only apply by
+omitting its keyword.
 """
 function struct_builder(::Type{T}, source::AbstractDict) :: T where {T}
     T <: AbstractDict && return dict_builder(T, source)
@@ -544,8 +543,7 @@ function struct_builder(::Type{T}, source::AbstractDict) :: T where {T}
 end
 
 # What the generated binders need of `T`: a concrete struct whose fields have names. Anything
-# else (a `Tuple`, an abstract type) takes the reflective walk, which fails for it exactly as
-# it always has.
+# else (a `Tuple`, an abstract type) takes the reflective walk, which fails for it.
 _generated_binder_target(T) = T isa DataType && !isabstracttype(T) && all(n -> n isa Symbol, fieldnames(T))
 
 @generated function bind_by_keyword(::Type{T}, source::AbstractDict) where {T}
@@ -556,7 +554,7 @@ _generated_binder_target(T) = T isa DataType && !isabstracttype(T) && all(n -> n
     present = [Symbol(:present_, i) for i in eachindex(names)]
     lookups = [:($(present[i]) = haskey(source, $(keys[i]))) for i in eachindex(names)]
     all_present = isempty(names) ? true : foldl((a, b) -> :($a && $b), present)
-    # Keyword values evaluate left to right, so the fields bind in declaration order, as before.
+    # Keyword values evaluate left to right, so the fields bind in declaration order.
     kws = [Expr(:kw, names[i], :(bind_value($(types[i]), source[$(keys[i])]))) for i in eachindex(names)]
     pushes = [:($(present[i]) && push!(kwargs, $(QuoteNode(names[i])) => bind_value($(types[i]), source[$(keys[i])])))
               for i in eachindex(names)]
@@ -588,8 +586,7 @@ end
     end
 end
 
-# The walk `struct_builder` did for every type before #537, kept for the targets the generated
-# binders do not take.
+# The walk for the targets the generated binders do not take.
 function reflective_struct_builder(::Type{T}, source::AbstractDict, by_keyword::Bool) :: T where {T}
     if by_keyword
         kwargs = Pair{Symbol, Any}[]
@@ -615,7 +612,7 @@ function reflective_struct_builder(::Type{T}, source::AbstractDict, by_keyword::
         end
     end
     # A `NamedTuple` is built from a tuple of its values, not positionally (`T(args...)` has no
-    # method for it); `Query{@NamedTuple{a::Int, b::String}}` bound this way before #306.
+    # method for it), as for `Query{@NamedTuple{a::Int, b::String}}`.
     T <: NamedTuple && return T(Tuple(args))
     return T(args...)
 end

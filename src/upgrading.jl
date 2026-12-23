@@ -5,16 +5,12 @@
 # maintainer cuts a train (bump + stamp + tag) by hand -- see UPGRADING.md. This file is the
 # read side of that model — it turns the log into the slice a given consuming app still has to port.
 #
-# One file per entry is deliberate (#192). The log used to be a single UPGRADING.md whose
-# `## Unreleased` header was the one anchor every session prepended to, which made a merge conflict
-# CERTAIN between any two concurrent sessions that both owed an entry — and certain in the one file
-# whose whole job is to be the compatibility story. A file per entry makes that conflict
-# unrepresentable rather than merely auto-resolvable. UPGRADING.md survives as the authoring
-# contract and is no longer parsed.
+# One file per entry is deliberate (#192). In a single log every new entry is prepended at the same
+# line, so any two concurrent branches that both owe an entry conflict; a file per entry makes that
+# conflict unrepresentable. UPGRADING.md is the authoring contract and is not parsed.
 #
-# The entry GRAMMAR below is unchanged by that split, on purpose: a one-entry file is a single
-# block, so the `^---$` split, the release-marker filter and the #89 diagnostics all still hold —
-# they now describe what may appear inside one file rather than between entries in one log.
+# The entry GRAMMAR below also reads several entries in one text, split on `^---$` and grouped by
+# release markers: a one-entry file is a single block of it.
 
 # An entry with no `- **Version**:` bullet at all (malformed, or written before it was stamped by
 # hand) sorts below every real release, so a scoped lookup never silently swallows it into the
@@ -45,16 +41,14 @@ const _RELEASE_MARKER = r"^(?:Unreleased|\d+\.\d+\.\d+)\s+—"
 # The bullets a change entry writes at column 0. A block carrying any of them is *claiming to be an
 # entry*, and that claim is what separates a malformed entry — worth reporting, because otherwise it
 # vanishes from `upgrade_guide` without a trace — from legitimate non-entry prose. The shipped log
-# holds nothing but entries now, so this matters for hand-fed text: the header and `## Writing an
+# holds nothing but entries, so this matters for hand-fed text: the header and `## Writing an
 # entry` recipe of a single-file log, or a bare release marker with nothing cut under it yet.
 #
-# Structural, not positional, on purpose. "Everything above the first `---` is preamble" also
-# describes today's file, but it is a fact about layout rather than content: it cannot be exercised
-# on the single-block texts this parser's own tests hand it, it would warn forever on any prose
-# section added elsewhere in the file, and `_parse_upgrading` is documented as parsing hand-fed text,
-# so it has no business acquiring a notion of position within a file.
+# Structural, not positional, on purpose. "Everything above the first `---` is preamble" would be a
+# fact about layout rather than content: it cannot be exercised on the single-block texts this
+# parser's own tests hand it, and it would warn on any prose section elsewhere in a text.
 #
-# The recipe in the header survives this because it writes its example indented AND inside backticks,
+# UPGRADING.md's recipe survives this because it writes its example indented AND inside backticks,
 # so the anchored `^-` never matches it. `test/upgrade_guide_tests.jl` pins that, so a reformat fails
 # loudly there instead of spraying a warning at every consuming app.
 const _ENTRY_BULLET = r"(?m)^-[ \t]+\*\*(?:Version|Recorded|Severity|Nitro ref)\*\*:"
@@ -123,10 +117,8 @@ end
 Parse the `upgrading/` change log bundled with the resolved Nitro install into change entries,
 newest-first.
 
-The sort is the contract, not the directory listing. Under the old single-file log, newest-first
-was a property of the hand-maintained layout that the parser merely preserved — nothing enforced
-it. Sorting by version here makes it hold by construction; `MergeSort` is stable, so entries
-sharing a version keep `_upgrading_files`' filename-descending (= date-descending) order.
+The sort is the contract, not the directory listing: `MergeSort` is stable, so entries sharing a
+version keep `_upgrading_files`' filename-descending (= date-descending) order.
 """
 function _read_upgrading_entries()
     entries = _UpgradeEntry[]
@@ -175,11 +167,9 @@ function _scan_upgrading(text::AbstractString)
         # A real change entry has a non-marker `## ` heading AND a `- **Recorded**:` bullet — this
         # rejects the header/recipe prose and any stray section, regardless of `---` placement.
         if title_m === nothing || !occursin(r"(?m)^-[ \t]+\*\*Recorded\*\*:", block)
-            # #89: this used to be a bare `continue`, which made a MALFORMED entry and an ABSENT
-            # entry indistinguishable — the entry simply stopped existing, in the guide and in
-            # `structured = true`, with nothing said in either direction. Record the blocks that
-            # were *trying* to be entries (`_ENTRY_BULLET`). The acceptance test above is
-            # unchanged; this branch only observes.
+            # Not a bare `continue`, which would make a MALFORMED entry and an ABSENT entry
+            # indistinguishable (#89). Record the blocks that were *trying* to be entries
+            # (`_ENTRY_BULLET`); this branch only observes.
             occursin(_ENTRY_BULLET, block) && push!(problems, (
                 title  = title_m === nothing ? "" : String(strip(title_m[1])),
                 near   = title_m === nothing ? _first_line(block) : "",
@@ -202,14 +192,9 @@ function _scan_upgrading(text::AbstractString)
                         title = String(strip(title_m[1])),
                         body = String(strip(body))))
 
-        # #89's other half, and the one that actually shipped: at 49f1a23 the `## Unreleased`
-        # section ran #71, #18 and #16 with no `---` between them, so all three parsed as #71 and
-        # the last two vanished. An entry prepended without its trailing `---` lands in THIS block,
-        # so the block still satisfies acceptance above — as its neighbour. The swallowed entry's
-        # prose renders under the wrong title and `structured = true` loses it outright, with
-        # nothing said. (That same block is the missing-`Recorded` case too: #71's header carried
-        # only `- **Version**: Unreleased`, and it survived solely by being glued to its
-        # neighbours' bullets. Both halves of #89 came out of one block.)
+        # The other half of #89: an entry written without a `---` after it shares its neighbour's
+        # block, so the block still satisfies acceptance above — as its neighbour. The swallowed
+        # entry's prose renders under the wrong title and `structured = true` loses it outright.
         for (i, h) in Iterators.drop(enumerate(heads), 1)
             # Only a heading that carries entry bullets of its own is a swallowed *entry*. A `## `
             # line inside a fenced code block in an entry body is not — an entry showing the
@@ -235,8 +220,7 @@ was rejected, or an entry absorbed into its neighbour because they share a block
 in particular — without touching the on-disk files. `source` only labels the warning.
 
 Warn rather than throw: a defect in the log must not take `upgrade_guide` down for a consuming app
-that had nothing to do with it, and the other entries are still correct and still needed. The
-entries returned are byte-identical to what this returned before the diagnostic existed.
+that had nothing to do with it, and the other entries are still correct and still needed.
 """
 function _parse_upgrading(text::AbstractString; source::AbstractString = "the upgrade log")
     (; entries, problems) = _scan_upgrading(text)

@@ -70,15 +70,14 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
 #
 # * The store's data-access contract -- `get_task_info`, `set_task!`, `replace_task!`,
 #   `add_watcher!`, `try_transition!`, `delete_task!`, `try_delete_task!`, `cleanup_tasks!`,
-#   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`, `task_locks`, `TaskLocks`, and the optional
-#   claim capability `claim_next!`, `renew_leases!`, `release_claim!`, `requeue_expired!`,
-#   `count_external_runs`, `LeaseRenewal`, `LeasePolicy` (#514) -- and the live-run
-#   internals `get_active_task`, `get_active_task_info`, `register_run!`. A backend implements them
-#   and Nitro calls them; an application has no business calling them. They were exported and
-#   documented as user-facing API, which made the unsafe call the shorter one again (#323):
-#   `get_task_info(rt, id)` hands out a full record, `result` included, with no authority check, and
-#   `add_watcher!(rt, id, uid)` grants read + cancel with none -- exactly the post-hoc grant #96 said
-#   must not exist, and the unchecked-read shape #48 removed from the task API.
+#   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`, `task_locks`, `TaskLocks`, and the
+#   optional claim capability `claim_next!`, `renew_leases!`, `release_claim!`, `requeue_expired!`,
+#   `count_external_runs`, `LeaseRenewal`, `LeasePolicy` (#514) -- and the live-run internals
+#   `get_active_task`, `get_active_task_info`, `register_run!`. A backend implements them and Nitro
+#   calls them; an application has no business calling them. Do not export them: it makes the unsafe
+#   call the shorter one (#323). `get_task_info(rt, id)` hands out a full record, `result` included,
+#   with no authority check, and `add_watcher!(rt, id, uid)` grants read + cancel with none: a
+#   post-hoc grant (#96) and an unchecked read (#48) that the task API must not offer.
 # * The queue internals `WorkerQueue`, `QueueItem`, `get_worker_queues`, `get_queue_lock`:
 #   anything that enqueues without going through `submit_queued_task` bypasses its authorizer.
 # * `register_active_task!` / `register_active_task_info!` and their deregistrars. They have no

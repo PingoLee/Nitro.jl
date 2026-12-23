@@ -31,8 +31,8 @@ export set_extension!, get_extension, delete_extension!, has_extension
 #
 # The phase shares one word with the run's GENERATION (#834), which the claim `IDLE → STARTING`
 # increments. Every transition is a compare-and-swap on the whole word, so a caller only ever
-# moves the run it read: a `terminate` can no longer stop, or cancel, a run that started after it
-# was called, and a blocking `serve` tears down only the run it won.
+# moves the run it read: a `terminate` cannot stop, or cancel, a run that started after it was
+# called, and a blocking `serve` tears down only the run it won.
 const PHASE_IDLE       = 0x00
 const PHASE_STARTING   = 0x01
 const PHASE_SERVING    = 0x02
@@ -55,9 +55,9 @@ _word(gen::UInt64, phase::UInt8)::UInt64 = (gen << 8) | UInt64(phase)
     cancel::Function
 end
 
-# Set the flag, then wake the watcher out of its wait (#427). Setting the flag alone left the
+# Set the flag, then wake the watcher out of its wait (#427). Setting the flag alone would leave the
 # watcher parked on Revise's event until the next save, and on an autoresetting event that save
-# went to the dead watcher instead of the one a restarted `serve` had just started.
+# would go to the dead watcher instead of the one a restarted `serve` has just started.
 #
 # A cancel that returns `false` found the watcher somewhere other than its wait. It is either
 # mid-revision, and then it rechecks the flag and exits on its own, or a few instructions short
@@ -68,7 +68,7 @@ end
 #
 # `close` runs inside `terminate`, after the listener is already down, so nothing here may throw.
 # A hook that fails, or returns something other than a `Bool`, is logged once and not retried.
-# The watcher then exits at its next event, as it did before #427. The retry task also ends
+# The watcher then exits at its next event. The retry task also ends
 # quietly on an interrupt. Under `julia -t 1` it shares thread 1, so a Ctrl-C can land in it, and
 # `errormonitor` would otherwise report the press as a crash.
 function Base.close(revise_service::EagerReviseService)
@@ -104,9 +104,8 @@ struct ServerCallFailure
     err :: Any
 end
 
-# The server a handle holds: Nitro's own HTTP/1.1 server (`H1Server{P}`, src/core/h1server.jl),
-# which `serve` runs since #1021 step 9 (HTTP.jl's `HTTP.Server` until then). Its type depends on
-# the pipeline's, so it is abstract here.
+# The server a handle holds: Nitro's own HTTP/1.1 server (`H1Server{P}`, src/core/h1server.jl).
+# Its type depends on the pipeline's, so it is abstract here.
 const _AnyServer = AbstractH1Server
 
 """
@@ -116,11 +115,11 @@ The running server, behind one concrete type, for `Service.server` (docs/design/
 §3.3). The server's own type depends on the pipeline's, so a field holding it is abstract, and
 `juliac --trim=safe` rejects each call made through it: `isopen`, `wait` and the shutdown.
 
-**Under the JIT the handle holds only the server**, and each call is the direct call the bare
-field made before. **In a trimmed build** (`Types._trimmed()`) the constructor, which
-`startserver` calls where the server's type is concrete, also takes a static `@cfunction` pointer
-to each shim below, specialized on that type, and the calls become a `ccall`. The pointers are
-made at run time and never stored in an image. Pinned by test/juliac_internals_contract_tests.jl.
+**Under the JIT the handle holds only the server**, and each call is a direct call on it. **In a
+trimmed build** (`Types._trimmed()`) the constructor, which `startserver` calls where the server's
+type is concrete, also takes a static `@cfunction` pointer to each shim below, specialized on that
+type, and the calls become a `ccall`. The pointers are made at run time and never stored in an
+image. Pinned by test/juliac_internals_contract_tests.jl.
 """
 struct ServerHandle
     server   :: _AnyServer
@@ -184,10 +183,9 @@ end
 
 # Every mutable slot is a concrete `Base.RefValue{T}`, never `Ref{T}` (#571). `Ref{T}` is ABSTRACT
 # -- it has several concrete subtypes -- so `getindex` on a `Ref{T}` field cannot be resolved
-# statically and every `service.x[]` came back `Any`: a dynamic call per read, including the
-# `cookies[]` read `Cookie{T}`/`Session{T}` binding makes on every request, and the first wall a
-# `juliac --trim` build hits. `Ref{T}(x)` constructs a `RefValue{T}`, so the defaults and every
-# `x[]`/`x[] = v` call site are unchanged.
+# statically and every `service.x[]` would come back `Any`: a dynamic call per read, including
+# the `cookies[]` read `Cookie{T}`/`Session{T}` binding makes on every request, and one that
+# `juliac --trim` rejects. `Ref{T}(x)` constructs a `RefValue{T}`, so the defaults below are concrete.
 @kwdef struct Service
     # Set by `startserver`, cleared by `close`. A `ServerHandle`, not the `H1Server`, so that
     # every call through it resolves in a trimmed build.
@@ -221,8 +219,8 @@ end
     head_routes         :: Dict{String, Symbol}     = Dict{String, Symbol}()
     head_routes_lock    :: ReentrantLock            = ReentrantLock()
     # Lifecycle middleware, split by the SCOPE that declared it (#82). The two halves have
-    # genuinely different lifetimes, and collapsing them into one collection is what made
-    # `serve(); terminate(); serve()` silently drop every route-level startup hook:
+    # genuinely different lifetimes: collapsed into one collection, `serve(); terminate();
+    # serve()` would silently drop every route-level startup hook.
     #
     #   `route_lifecycle` — declared by the CONTEXT, at `urlpatterns()`/`router()` time, once.
     #       Nothing re-adds these on a second `serve()`, because routes are not re-registered.
@@ -237,21 +235,18 @@ end
     # lifecycle registry wholesale on stop — Spring closes the context and you build a new one,
     # ASP.NET disposes the `IHost`, an OTP child spec outlives its supervisor terminating.
     #
-    # `Vector`, not `Set`, and guarded by `lifecycle_lock` (#74). Broadcasting `startup.`/
-    # `shutdown.` over a `Set` collected it in hash order, and `LifecycleMiddleware` is an
-    # immutable struct whose fields are closures — heap objects — so the order varied run to
-    # run. Teardown is now LIFO: startup in registration order, shutdown in its exact reverse,
-    # matching Spring's `SmartLifecycle` phases, ASP.NET Core's `IHostedService`, OTP
-    # supervisors, ASGI lifespan, and `defer`/`atexit`. Nobody ships FIFO teardown, and nobody
+    # `Vector`, not `Set`, and guarded by `lifecycle_lock` (#74). A `Set` iterates in hash order,
+    # and `LifecycleMiddleware` is an immutable struct whose fields are closures — heap objects — so
+    # the order would vary run to run. Teardown is LIFO: startup in registration order, shutdown in
+    # its exact reverse, matching Spring's `SmartLifecycle` phases, ASP.NET Core's `IHostedService`,
+    # OTP supervisors, ASGI lifespan, and `defer`/`atexit`. Nobody ships FIFO teardown, and nobody
     # should ship an unspecified one.
     #
-    # Dedup moves from `Set` to a membership guard (`_holds`) in `register_*_lifecycle!` and
-    # stays load-bearing: one shared `RateLimiter()` passed to N routes must start its cleanup
-    # task once, not N times. Swapping the container without that guard would regress it silently.
+    # Dedup is the membership guard (`_holds`) in `register_*_lifecycle!`, and it is
+    # load-bearing: one shared `RateLimiter()` passed to N routes must start its cleanup task
+    # once, not N times.
     #
-    # One lock for both halves — they are always read together, and the asymmetry #74 points at
-    # (`named_routes` has `named_routes_lock`, `extensions` has `extensions_lock`) is the
-    # convention here.
+    # One lock for both halves: they are always read together.
     #
     # Each element is a `LifecycleEntry` (src/routeendpoint.jl), not the bare middleware (#719):
     # one concrete type, so the broadcast over a half is a static call per hook, and in a trimmed
@@ -270,17 +265,17 @@ end
     # right now, not a registry of in-flight requests, so nothing is written per request. Each
     # pipeline captures the signal current when it is built (`_app_context_seed`). `terminate`
     # swaps in a fresh one and only then signals the old one. So the run it stops drains with its
-    # own signal set, and the next run builds on the clean one. (A `serve` can no longer start
-    # during that drain, #812; the swap keeps the two runs' signals apart regardless.)
+    # own signal set, and the next run builds on the clean one. (`serve` refuses to start during
+    # that drain, #812; the swap keeps the two runs' signals apart regardless.)
     shutting_down         :: Base.RefValue{ShutdownSignal} = Ref(ShutdownSignal())
-    # Where this App is in its server lifecycle (#812): `PHASE_IDLE`, `PHASE_STARTING`,
-    # `PHASE_SERVING` or `PHASE_STOPPING`. `isopen(service)` answers a narrower question, whether a
-    # listener is open, and `terminate` closes the listener when its drain STARTS, so a guard on
-    # `isopen` alone admitted a second `serve` while the first run's teardown hooks were still to
-    # run. `serve` claims `IDLE -> STARTING` and `terminate` claims `SERVING -> STOPPING`, each with
-    # one compare-and-swap, so two callers can never both win; the phase returns to `IDLE` only once
-    # the last `on_stopped` hook has run. See `_claim_phase!`. The word also carries the run's
-    # generation (#834): `_phase`/`_gen` split it.
+    # Where this App is in its server lifecycle (#812): one of the `PHASE_*` constants above.
+    # `isopen(service)` answers a narrower question, whether a listener is open, and `terminate`
+    # closes the listener when its drain STARTS, so a guard on `isopen` alone would admit a second
+    # `serve` while the first run's teardown hooks were still to run. `serve` claims `IDLE ->
+    # STARTING` and `terminate` claims `SERVING -> STOPPING`, each with one compare-and-swap, so two
+    # callers can never both win; the phase returns to `IDLE` only once the last `on_stopped` hook
+    # has run. See `_claim_phase!`. The word also carries the run's generation (#834):
+    # `_phase`/`_gen` split it.
     phase                 :: Threads.Atomic{UInt64} = Threads.Atomic{UInt64}(_word(UInt64(0), PHASE_IDLE))
     # Notified, under its own lock, every time a run goes back to `IDLE` (`_settle_idle!`), which is
     # what a `terminate` that found the run cancelling or stopping waits for (#834).
@@ -340,8 +335,8 @@ otherwise have to mutate that global.
   **`Vector{UInt8}`**, which is what `Res.json(…; status = 404)` and `Res.send(…; status = 404)`
   build. Another string or byte vector (a `SubString`, a `view`) is copied into one of those. A
   `Vector{UInt8}` body is kept as given, so do not resize or overwrite it afterwards.
-  Anything else throws an `ArgumentError` naming the keyword, including a cursor or streaming
-  body such as `HTTP.BytesBody`, which only the first miss could send; it is refused, not read
+  Anything else throws an `ArgumentError` naming the keyword, including a range or streaming
+  body such as `Res.stream` builds, which only the first miss could send; it is refused, not read
   into bytes. They are values rather than handlers, and of those three body types only, so that
   `App` stays concretely typed, which `juliac --trim` needs (docs/design/juliac-trim.md §3.1). To
   vary a miss per request, use a middleware that checks `route_missed(req)` on the response's
@@ -391,24 +386,24 @@ otherwise have to mutate that global.
 
 The remaining fields are internal: `service` holds the router and per-server state, and
 `app_context` carries the payload passed to `serve(context = ...)` — read that through
-`getcontext` on the request, never off the `App`, or you reintroduce the race #31
-removed.
+`getcontext` on the request, never off the `App`: another `serve` may replace it meanwhile
+(#31).
 """
 @kwdef struct App <: AbstractApp
     service :: Service          = Service()
     mod     :: Nullable{Module} = nothing
-    # `Base.RefValue{Any}`, not `Ref{Any}`: `Ref` is abstract, so `getindex` on it was a dynamic call
-    # on every request, as it was for the `Service` slots before #571.
+    # `Base.RefValue{Any}`, not `Ref{Any}`: `Ref` is abstract, so `getindex` on it would be a dynamic
+    # call on every request, as for the `Service` slots.
     app_context :: Base.RefValue{Any} = Ref{Any}(missing) # This stores a reference to an Context{T} object
     # Only the three resendable body types (`Types.MissResponse`); the constructor below converts
     # or refuses anything else. Shared by every miss; the loop's write never mutates what it sends
-    # (`_h1_send!`, nitro-core §4; #628 was the copy HTTP.jl's server needed).
+    # (`_h1_send!`, nitro-core §4).
     not_found          :: MissResponse = Response(404)
     method_not_allowed :: MissResponse = Response(405)
     # The app-wide denial factories of every `Claims{T}` parameter (#988). Read once, when a route
     # is registered, and overridden per route by `path(…; claims_unauthorized, claims_denied)`.
-    # `Function`, like the factory a `Claims` default carried before: it is called only on a
-    # denial, through `_deny`, which checks what it returns.
+    # `Function` is enough: it is called only on a denial, through `_deny`, which checks what it
+    # returns.
     claims_unauthorized :: Function = _claims_unauthorized
     claims_denied       :: Function = _claims_forbidden
     # What renders an error the boundary converted (#1096). Behind one concrete type, so `App` has no
@@ -442,7 +437,7 @@ function Util._app_error_response(app::Union{AbstractApp, Nothing}, req::Abstrac
     return call_error_renderer(renderer, req::Request, info)
 end
 
-# SECURITY: `App` is public now, so it lands in REPL auto-display, `@show`, and interpolated
+# SECURITY: `App` is public, so it lands in REPL auto-display, `@show`, and interpolated
 # log lines. The default `show` would walk `service`, whose router and middleware closures
 # capture the cookie/JWT `secret_key`, DB credentials and API keys — the same disclosure
 # `H1Server`'s own `show` prevents for the server handle (src/core/h1server.jl).
@@ -498,10 +493,8 @@ end
 
 # Park until `service`'s phase word is no longer `word` (#834). Only a transition to `IDLE` is
 # notified, so this is for words that can only move there: `CANCELLING` and `STOPPING`.
-# `_locked`, not `lock(f, c)` (#861): on the Julia 1.14 alpha1 nightly `lock(f, ::Threads.Condition)`
-# was compiled for `f::Function`, so its call into `lock`'s keyword body was dynamic, on `serve`'s
-# stop path. Fixed in Base by JuliaLang/julia#64415, and the keyword itself left the 1.14 branch
-# with JuliaLang/julia#64651 (it is 1.15's); `_locked` is correct on every version, so it stays.
+# `_locked`, not `lock(f, c)`, so that the call stays static in a trimmed build on every Julia
+# version (#861; src/utilities/locked.jl says which versions make it dynamic).
 function _await_phase_change(service::Service, word::UInt64)
     _locked(service.phase_cond) do
         while service.phase[] === word
@@ -518,8 +511,7 @@ end
 
 # The two closes `_shutdown_server` is written against: a graceful `close` (stop accepting, then
 # drain: in-flight work finishes and idle connections close) and a forced one. `H1Server` defines
-# its methods in src/core/h1server.jl, ported from HTTP.jl 2.16's `close` and `forceclose`, which
-# `serve`'s server was until #1021 step 9; the order, timeouts and log records here are unchanged.
+# its methods in src/core/h1server.jl, ported from HTTP.jl 2.16's `close` and `forceclose`.
 function _graceful_close end
 function _force_close end
 
@@ -535,10 +527,10 @@ be forced.
 The graceful close releases the **listening socket first**, so the port is freed either way and
 the timeout only ever escalates *connection* teardown. What it does not bound is the drain that
 follows: it loops on `_h1_close_idle!`, which closes only `IDLE` connections (and `NEW` ones older
-than 5s, HTTP.jl's rule) and returns `true` only once nothing is tracked at all. A connection whose
+than 5s) and returns `true` only once nothing is tracked at all. A connection whose
 handler is still running stays `ACTIVE` for that handler's whole lifetime, so a WebSocket, SSE, or
-`Res.stream` handler pins its connection forever and that loop never terminates. `terminate()` called from *inside* a handler is the same deadlock against
-its own connection.
+`Res.stream` handler pins its connection forever and that loop never terminates. `terminate()`
+called from *inside* a handler is the same deadlock against its own connection.
 
 Overlapping the graceful and the forced close is safe: `closing` is an atomic flag, the listener
 and connection closes are idempotent, and Reseau documents a repeated `close` on a connection as a
@@ -638,11 +630,11 @@ function Base.close(service::Service; timeout::Real = service.shutdown_timeout[]
         # lets `serve()`'s already-serving guard mistake a corpse for a live listener.
         #
         # Compare-and-clear, NOT an unconditional nil. The graceful close releases the listener up
-        # front, so `isopen(service)` goes false while the drain is still running. A concurrent
-        # `serve()` used to be admitted there, and clearing blindly afterwards stranded *that*
-        # server: live, listening, and unreachable from `terminate()`. `serve` now refuses until
-        # the phase is back to `PHASE_IDLE` (#812), which closes the window; the compare stays as
-        # the second line of defence, since a handle written by anyone else is never ours to drop.
+        # front, so `isopen(service)` goes false while the drain is still running. Were a concurrent
+        # `serve()` admitted there, clearing blindly afterwards would strand *that* server: live,
+        # listening, and unreachable from `terminate()`. `serve` refuses until the phase is back to
+        # `PHASE_IDLE` (#812); the compare is the second line of defence, since a handle written by
+        # anyone else is never ours to drop.
         service.server[] === handle && (service.server[] = nothing)
     end
     _release_wake_guard!(service)
@@ -684,10 +676,10 @@ const _WAKE_GUARD_FORCED = Ref(false)
 # than overwriting the only handle to it.
 #
 # Both halves run under `wake_guard_lock`. `close` checks "nothing serves" and then closes, and
-# closing a `Timer` waits on the uv close callback. A `serve()` used to be admitted in that gap
-# (the previous run's drain), and without the lock it would set its listener, find the doomed
-# guard still open, keep it, and serve unguarded. The phase guard refuses that `serve` now
-# (#812); the reuse and the lock stay, because neither costs anything on the request path.
+# closing a `Timer` waits on the uv close callback. A `serve()` admitted in that gap, without the
+# lock, would set its listener, find the doomed guard still open, keep it, and serve unguarded. The
+# phase guard refuses that `serve` (#812); the reuse and the lock are the second line of defence,
+# and neither costs anything on the request path.
 function _hold_wake_guard!(service::Service;
                            needed::Bool = _WAKE_GUARD_FORCED[] || _needs_wake_guard())
     needed || return nothing

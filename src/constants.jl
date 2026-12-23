@@ -4,7 +4,7 @@ using ..Messages: AbstractRequest
 # imported here, so `Constants.ShutdownSignal` & co. still name it.
 using ..Messages: ShutdownSignal, shutdown_started, signal_shutdown!, _add_waiter!, _drop_waiter!,
     NEVER_SHUTTING_DOWN
-# The lingering close's bounds, in `Messages` since #1079 (see below).
+# The lingering close's bounds, defined in `Messages` (see below).
 using ..Messages: H1_LINGER_NS, H1_LINGER_BYTES
 using ..WebSockets: WebSocket
 
@@ -68,36 +68,30 @@ const SHUTDOWN_TIMEOUT_SECONDS :: Float64 = 10.0
 Default for `serve(read_header_timeout = …)`: seconds a connection has to deliver a complete
 request head before the server answers **408** and closes it (#316).
 
-HTTP.jl disables every server timeout by default, so without this a client that opens a connection
-and trickles header bytes (Slowloris), or simply goes silent, holds its socket and its task
-forever. Go's `net/http` guidance is the same: always set `ReadHeaderTimeout`.
+Without it, a client that opens a connection and trickles header bytes (Slowloris), or simply goes
+silent, holds its socket and its task forever. Go's `net/http` guidance is the same: always set
+`ReadHeaderTimeout`.
 
-**Why 15 seconds (#531).** It was 120 through HTTP.jl 2.8, where this deadline was re-armed before
-*every* request head, including the wait between two requests on a keep-alive connection, so it
-was also the keep-alive idle limit. A backend that drops idle connections before its proxy does
-races the proxy's reuse of them: nginx upstream pools and AWS ALB both idle out at 60 seconds, and
-a backend below that produces sporadic `502`s. 120 seconds kept the proxy the side that closes
-first. HTTP.jl 2.9 keeps the two apart the way Go does
-([JuliaWeb/HTTP.jl#1381](https://github.com/JuliaWeb/HTTP.jl/issues/1381), fixed by JuliaWeb/HTTP.jl#1382): the
-idle wait is [`DEFAULT_IDLE_TIMEOUT_SECONDS`](@ref Nitro.Core.Constants.DEFAULT_IDLE_TIMEOUT_SECONDS)'s,
-which stays at 120, and on a keep-alive connection this deadline starts only once the next
-request's bytes arrive. What is left for it to bound is exactly the Slowloris window: a client
-that began a request and has not finished its head. 15 seconds holds such a connection 8× less
-long than 120 did, and is still generous for any real client — a browser sends its head in one
-write, and a slow mobile link sends a few KB well under a second. Go's guidance is 5–10; 15
-leaves room for very lossy links at little cost. Behind a proxy it rarely matters: nginx sends
-the backend each head in one go, and pools an upstream connection only after a response on it.
+**Why 15 seconds (#531).** It does not bound the wait between two requests on a keep-alive
+connection: that is [`DEFAULT_IDLE_TIMEOUT_SECONDS`](@ref Nitro.Core.Constants.DEFAULT_IDLE_TIMEOUT_SECONDS)'s,
+and on such a connection this deadline starts only once the next request's bytes arrive, as in Go.
+What is left for it to bound is exactly the Slowloris window: a client that began a request and
+has not finished its head. 15 seconds is still generous for any real client — a browser sends its
+head in one write, and a slow mobile link sends a few KB well under a second. Go's guidance is
+5–10; 15 leaves room for very lossy links at little cost. Behind a proxy it rarely matters: nginx
+sends the backend each head in one go, and pools an upstream connection only after a response on
+it.
 
-**On a fresh connection it runs from accept**, not from the first byte (HTTP.jl 2.9 arms it
-before the first read; there is no idle wait before a connection's first request). A socket
+**On a fresh connection it runs from accept**, not from the first byte: there is no idle wait
+before a connection's first request. A socket
 opened speculatively and left silent — a browser *preconnect* — is therefore answered `408` and
 closed after this long. That is harmless: the browser opens another when it needs one. A load
 balancer that opens backend connections ahead of requests and holds them idle is the exception:
 set `read_header_timeout` at or above its idle timeout, or it races Nitro closing them.
 
-It bounds the head only. Once the head is parsed HTTP.jl re-arms the read deadline at
-`read_timeout`, or clears it when that is unset, so a slow upload is not cut by it — the Go
-semantics. Set `read_timeout` to bound the body too.
+It bounds the head only. Once the head is parsed the read deadline is `read_timeout`'s, or none
+when that is unset, so a slow upload is not cut by it — the Go semantics.
+Set `read_timeout` to bound the body too.
 """
 const DEFAULT_READ_HEADER_TIMEOUT_SECONDS :: Float64 = 15.0
 
@@ -105,12 +99,14 @@ const DEFAULT_READ_HEADER_TIMEOUT_SECONDS :: Float64 = 15.0
 Default for `serve(idle_timeout = …)`: seconds an idle connection is kept before it is closed
 (#316).
 
-Since HTTP.jl 2.9 (JuliaWeb/HTTP.jl#1382) this is the keep-alive idle limit: it bounds the wait between a
-response and the first byte of the next request, and the header deadline starts only once that
-byte arrives. Through 2.8 the header deadline overwrote it before it could fire, so the two were
-kept equal and the header timeout was the idle limit in practice. It never reaches into a
-request body: once a head is parsed HTTP.jl re-arms the read deadline for the body. (It was also
-HTTP/2's idle limit, until #375 took cleartext HTTP/2 off Nitro's listeners.)
+This is the keep-alive idle limit: it bounds the wait between a response and the first byte of the
+next request, and the header deadline starts only once that byte arrives. It never reaches into a
+request body.
+
+**Why 120 seconds.** Keep it above the idle timeout of the proxy in front. A backend that drops
+idle connections before its proxy does races the proxy's reuse of them: nginx upstream pools and
+AWS ALB both idle out at 60 seconds, and a backend below that produces sporadic `502`s. 120 seconds
+keeps the proxy the side that closes first.
 """
 const DEFAULT_IDLE_TIMEOUT_SECONDS :: Float64 = 120.0
 
@@ -118,20 +114,16 @@ const DEFAULT_IDLE_TIMEOUT_SECONDS :: Float64 = 120.0
 Default ceiling, in bytes, on a buffered request body before `serve()` answers **413** instead
 of reading it.
 
-64 MiB is not a number Nitro invented: it is `HTTP._SERVER_DEFAULT_MAX_BODY_BYTES`, the cap HTTP.jl
-enforces on its ordinary `serve!` path. Nitro served through `HTTP.listen!` with a raw stream
-handler until #1021 step 9, which HTTP.jl leaves uncapped, so this constant restored a guarantee
-made one layer down rather than inventing a new policy; Nitro's own loop enforces it the same way. Peer defaults sit lower (Plug 8 MB,
-ASP.NET Core 30 MB, Express 100 KB), but matching the fork keeps the migration story to "the
-ceiling you already had", which is the smallest possible break.
+64 MiB is the default cap of HTTP.jl's own server. Peer defaults sit lower (Plug 8 MB, ASP.NET Core
+30 MB, Express 100 KB).
 
 Override per server with `serve(max_body_bytes = …)`, or pass `nothing` to buffer without a
 ceiling. A reverse proxy should still cap bodies upstream — rejecting before the request reaches
 Julia is strictly better, and this is the floor for deployments that have no proxy.
 
-Internally the limit travels as an `Int64` with **`0` meaning unlimited** — again the fork's own
-convention — so the per-request check stays a plain integer comparison on the hot path instead of
-branching on a `Union{Nothing, Int64}` (nitro-core §7). `serve` does that normalization once.
+Internally the limit travels as an `Int64` with **`0` meaning unlimited**, so the per-request check
+stays a plain integer comparison on the hot path instead of branching on a `Union{Nothing, Int64}`
+(nitro-core §7). `serve` does that normalization once.
 """
 const DEFAULT_MAX_BODY_BYTES :: Int64 = 64 * 1024 * 1024
 
@@ -173,21 +165,20 @@ const DEFAULT_MAX_JSON_FIELDS :: Int64 = 10_000
 const MULTIPART_MAX_PART_HEADERS :: Int = 32
 const MULTIPART_MAX_PART_HEADER_BYTES :: Int = 16 * 1024
 
-# The HTTP/1.1 request parser's default limits (#1021 step 1, `Util.HTTP1Limits`), equal to HTTP.jl
-# 2.16's, which its server runs with: 64 KiB per line, CRLF included (`_HTTP1_DEFAULT_MAX_LINE_BYTES`;
-# over it the request line is a 414, any other line a 431), 1 MiB of header lines, the empty line
-# included and the request line not (`_HTTP1_DEFAULT_MAX_HEADER_BYTES`, the `max_header_bytes`
-# server default; 431), and the same two for a chunk-size line and the trailer section. The header
-# count is capped at 100 lines (trailer lines counted apart), Apache's `LimitRequestFields`, decided
-# on #1021: HTTP.jl has no cap, so a header flood cost whatever fits in 1 MiB per request. `0` means
-# unlimited. Reached from `_listen_h1` (src/core/h1server.jl), not from `serve` until #1021 step 9.
+# The HTTP/1.1 request parser's default limits (`Util.HTTP1Limits`), equal to HTTP.jl 2.16's but for
+# the header count: 64 KiB per line, CRLF included (over it the request line is a 414, any other line
+# a 431), 1 MiB of header lines, the empty line included and the request line not (431), and the same
+# two for a chunk-size line and the trailer section. The header count is capped at 100 lines (trailer
+# lines counted apart), Apache's `LimitRequestFields` (#1021): HTTP.jl has no cap, and without one a
+# header flood costs whatever fits in 1 MiB per request. `0` means unlimited. A parameter of
+# `_listen_h1` (src/core/h1server.jl), not a `serve` keyword.
 const HTTP1_MAX_LINE_BYTES :: Int = 64 * 1024
 const HTTP1_MAX_HEADER_BYTES :: Int = 1024 * 1024
 const HTTP1_MAX_HEADER_COUNT :: Int = 100
 const HTTP1_MAX_CHUNK_LINE_BYTES :: Int = 64 * 1024
 const HTTP1_MAX_TRAILER_BYTES :: Int = 1024 * 1024
 
-# The lingering close's bounds, `H1_LINGER_NS` and `H1_LINGER_BYTES`, live in `Messages` since #1079
+# The lingering close's bounds, `H1_LINGER_NS` and `H1_LINGER_BYTES`, live in `Messages`
 # (the HTTP/1.1 loop and a WebSocket the server closes both linger, and `WebSockets` loads before
 # this module); imported at the top of this module, so `Constants.H1_LINGER_NS` & co. still name them.
 
@@ -210,13 +201,13 @@ const H1_KEEPALIVE_COUNT :: Int = 9
 # Size above which a file is STREAMED rather than read into memory, by default: a mounted file
 # (#41) and `Res.file(req, path)` (#588) share it, so the two paths follow one rule.
 #
-# `staticfiles` used to read every mounted file at startup and hold it for the process lifetime,
-# with no cap: a folder holding a 500 MB video pinned 500 MB resident whether or not anything ever
-# asked for it, and `Res.file` then materialised the whole body again per response, so N concurrent
-# downloads cost N × filesize. 8 MiB is comfortably above any realistic SPA bundle — which is the
-# case the capture exists to make fast — and far below the sizes where holding the bytes is the
-# problem rather than the solution. A whole-file read is also one blocking call with no safepoint:
-# at 100 MiB it made every collection wait 43–66 ms for that thread (#588).
+# Do not read files into memory without a cap: `staticfiles` would pin a mounted 500 MB video for
+# the process lifetime whether or not anything ever asked for it, and `Res.file` would materialise
+# the whole body again per response, so N concurrent downloads would cost N × filesize. 8 MiB is
+# comfortably above any realistic SPA bundle — which is the case the capture exists to make fast —
+# and far below the sizes where holding the bytes is the problem rather than the solution. A
+# whole-file read is also one blocking call with no safepoint: at 100 MiB it makes every collection
+# wait 43–66 ms for that thread (#588).
 const FILE_STREAM_THRESHOLD :: Int = 8 * 1024 * 1024
 
 """
@@ -252,18 +243,17 @@ it travels on the request rather than in a task-local.
 - `app_context` -- the cell holding the payload of `serve(context = …)`, wrapped in a `Context{T}`,
   or `missing`: the app's own `App.app_context` cell, shared rather than copied, so a context
   `serve` writes after the pipeline is built is the one its requests see (#993), or a cell of its
-  own for an `internalrequest(context = …)` (#31). `getcontext(req)` reads it. It was a field of
-  the request's state, stamped on every request, until #1073 moved it here: it is per run, not per
-  request, and the hot half of `RequestState` only stays in its 112-byte size class without it.
+  own for an `internalrequest(context = …)` (#31). `getcontext(req)` reads it. Do not make it a
+  field of the request's state: it is per run, not per request, and the hot half of `RequestState`
+  only stays in its 112-byte size class without it.
 - `show_errors` -- the pipeline's `serve(show_errors = …)`: whether a refusal logs that the app's
   `error_response` failed (#1096), as the error boundary, which is built with the flag, does.
 
-This is axum's `State<S>`: the router holds the state, and each request takes it from there. It
-replaced a `ScopedValue`, `REQUEST_SCOPE`, bound with `@with` around every request, which built a
-fresh dynamic scope (5 allocations) per request and was the trimmed app's two rows in the
-pipeline. The cost of the move: a task the handler spawns no longer inherits any of this. It gets
-it from the request it is handed (`getjson(req)`, `cancel_token(req)`), or from the stream
-(`Res.pause`).
+This is axum's `State<S>`: the router holds the state, and each request takes it from there. Do not
+bind it as a `ScopedValue` around every request: that builds a fresh dynamic scope (5 allocations)
+per request, and `juliac --trim` cannot resolve it. The cost: a task the handler spawns does not
+inherit any of this. It gets it from the request it is handed (`getjson(req)`, `cancel_token(req)`),
+or from the stream (`Res.pause`).
 
 **Mutable so that the state's field is one pointer**, every field `const`.
 """

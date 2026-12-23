@@ -22,12 +22,8 @@ export router, compose, genkey, process_middleware, HOFRouter, OuterRouter, Inne
 # Shared read-only stand-in for "this route has no middleware of that kind". `foldlayers` only
 # ever iterates it, never writes to it, so one instance is safe to share.
 #
-# The win is allocation, not inference: a fresh `[]` per sanitized slot cost a `Vector{Any}` on
-# every `buildmiddleware` call. Measured: 224 -> 192 bytes with route middleware present,
-# 192 -> 128 without. (Inference was the *other* half of the same line, and it was fixed
-# separately in #76 by narrowing the table's value type — see `RouteMiddleware`, src/types.jl.
-# Until then both slots came out of a `Dict{String,Tuple}` and inferred as `Any` whatever this
-# constant did.)
+# The win is allocation: a fresh `[]` per sanitized slot costs a `Vector{Any}` on every
+# `buildmiddleware` call.
 const EMPTY_LAYERS = Function[]
 
 """
@@ -124,18 +120,16 @@ Call this ONLY from route-registration paths: `router()`, `OuterRouter`, and `re
 [`register_serve_lifecycle!`](@ref); **`internalrequest` deliberately registers neither** (#68).
 
 `internalrequest` never reaches `startup.` — that lives in `startserver` — so a lifecycle
-middleware registered from there got an `on_shutdown` at the next `terminate` whose paired
-`on_startup` had never run; and because `internalrequest` calls `setupmiddleware` per call,
-that `push!` landed on an unsynchronized `Set` that `startup.`/`shutdown.` broadcast over.
-Not fixing that with a lock is the point: the writer had no business existing.
+middleware registered from there would get an `on_shutdown` at the next `terminate` whose paired
+`on_startup` had never run.
 
 Registration order is preserved and `terminate` unwinds it LIFO (#74), so this appends under
-`lifecycle_lock` rather than pushing into an unsynchronized `Set`. The lock is not ceremony:
-"route registration" was never a synonym for "single-threaded startup" — under `revise=:lazy`,
-`Revise.revise()` runs on a request-handling task and re-running user top-level code re-enters
-`urlpatterns` → `register_route` → here, so two revisions, or one revision concurrent with a
-`startup.`/`shutdown.` broadcast, race this container. Those broadcasts read a
-[`lifecycle_snapshot`](@ref) rather than the live vector for the same reason.
+`lifecycle_lock`. The lock is not ceremony: "route registration" is not a synonym for
+"single-threaded startup" — under `revise=:lazy`, `Revise.revise()` runs on a request-handling
+task and re-running user top-level code re-enters `urlpatterns` → `register_route` → here, so
+two revisions, or one revision concurrent with a `startup.`/`shutdown.` broadcast, race this
+container. Those broadcasts read a [`lifecycle_snapshot`](@ref) rather than the live vector for
+the same reason.
 
 **This function also PROMOTES.** Claiming an object that is currently serve-owned removes it
 from `serve_lifecycle` in the same critical section, so it is never in both halves — see
@@ -153,9 +147,8 @@ from `serve_lifecycle` in the same critical section, so it is never in both halv
     the route phase and keep its old serve-phase position — and it is why the ordering contract
     is stated per cycle.
 
-Dedup is load-bearing, and moving off `Set` is what makes it explicit rather than structural:
-one shared `RateLimiter()` passed to N routes is one registration, so its cleanup task starts
-once, not N times. `∉` on a single-digit vector costs nothing.
+Dedup is load-bearing: one shared `RateLimiter()` passed to N routes is one registration, so its
+cleanup task starts once, not N times. `∉` on a single-digit vector costs nothing.
 """
 function register_route_lifecycle!(ctx::App, middleware::Vector)
     # A trimmed image exports nothing at run time, so a route lifecycle registered there would have
@@ -189,8 +182,7 @@ function register_route_lifecycle!(ctx::App, middleware::Vector)
     return ctx
 end
 
-# Is `mw` one of `entries`' objects? `===`, which is what `∈` on the bare middleware meant: a
-# `LifecycleMiddleware` defines no `==`, so it fell back to egality.
+# Is `mw` one of `entries`' objects? By egality: a `LifecycleMiddleware` defines no `==`.
 _holds(entries::Vector{LifecycleEntry}, mw::LifecycleMiddleware) = any(e -> e.mw === mw, entries)
 
 """
@@ -269,9 +261,9 @@ end
     process_middleware(ctx::App, middleware) -> Vector{Function}
 
 Registration-path helper: [`register_route_lifecycle!`](@ref) then
-[`normalize_middleware`](@ref). Semantics unchanged by #68 — the per-request path stopped
-calling *this*; it did not change what this does. Route-owned is the right half for every
-caller of this function: all of them are route-registration paths (#82).
+[`normalize_middleware`](@ref). Never call it from the per-request path (#68). Route-owned is
+the right half for every caller of this function: all of them are route-registration paths
+(#82).
 """
 function process_middleware(ctx::App, middleware::Vector) :: Vector{Function}
     register_route_lifecycle!(ctx, middleware)
@@ -284,12 +276,11 @@ end
 # store the result into the `Nullable{Vector}` fields of `OuterRouter`/`InnerRouter`, and the
 # guard in `(inner::InnerRouter)(http_method)` below reads those fields via `isnothing`. Return
 # `[]` here and that guard becomes always-true, so every HOF route publishes a
-# `(Function[], Function[])` entry into `custommiddleware`. Secondarily, and sharper since #71:
+# `(Function[], Function[])` entry into `custommiddleware`. Secondarily (#71):
 # those entries contribute zero layers but make the table permanently non-empty, which defeats
 # `compose`'s per-request fast path for the whole app — every request would then pay a
-# `gethandler` and a chain-cache lookup for nothing, plus the chain fold on the first request
-# for each route. (Before #80 it also paid a SECOND `gethandler`; the fast path
-# is still worth defending without it.)
+# `gethandler` and a chain-cache lookup for nothing, plus a chain lookup on the first request
+# for each route.
 function process_middleware(::App, ::Nothing) end
 
 
@@ -301,16 +292,16 @@ Retract any [`RouteResolution`](@ref) an earlier pass left on `req` (#80).
 `compose` writes the stash on the matched path; every *other* path that got as far as calling
 `gethandler` calls this instead, so the rule is "ran the lookup ⟹ wrote or cleared", with no
 third outcome. That is what makes a stale hand-off structurally impossible rather than
-impossible-by-argument — and the argument is why this exists: the first version reasoned that a
-pass which writes no stash is unreachable after a match, because registering replaces a leaf
-rather than removing one. **That is not true in general.** The tree's `_insert_route!` matches an existing
-leaf with `eq = (x, y) -> x == "*" || x == y`, so registering a method-specific route *replaces*
-a wildcard-method one — removing it for every other method. `path(…; method = "*")` reaches that,
+impossible-by-argument. Do not drop it on the reasoning that a pass which writes no stash is
+unreachable after a match, because registering replaces a leaf rather than removing one. **That
+is not true in general.** The tree's `_insert_route!` finds an existing leaf by its method or
+`"*"` (`_method_leaf_index`), so registering a method-specific route *replaces* a
+wildcard-method one — removing it for every other method. `path(…; method = "*")` reaches that,
 so a `(method, target)` that matched once really can stop matching:
 
     path("/w", h,  method = "*")    → POST /w matches, stash written
     path("/w", h2, method = "GET")  → replaces the "*" leaf; POST /w is now a 405
-    same request object, 2nd pass   → 405 path wrote nothing, stale stash honoured, 200
+    same request object, 2nd pass   → without this call, the stale stash is honoured: 200
 
 It sets the state's `route_resolution` back to `nothing`, which the terminal reads as no stash.
 
@@ -348,20 +339,18 @@ one place.
 There is no separate invalidation step, and that is deliberate (#255). `publish!` allocates a new
 table, and every pipeline's [`ChainCache`](@ref) serves a chain only to a request whose
 `custommiddleware` snapshot is the exact table it looked that chain up in. So nothing cached
-before this call can be served after it. This used to be publish-then-`delete!` against an
-`App`-wide cache (#71), and the `delete!` alone could not close the window where a request built
-its chain from the old table and published it after the `delete!` ran (#81); a read-time check
-has no such window.
+before this call can be served after it. Do not replace that with publish-then-`delete!` against a
+shared cache: a `delete!` cannot close the window where a request builds its chain from the old
+table and publishes it after the `delete!` ran (#81). A read-time check has no such window.
 
-Since #718 the chain is folded HERE, and recorded beside `value` in `service.route_chains`. The
+The chain is folded HERE (#718), and recorded beside `value` in `service.route_chains`. The
 chain is published first and the entry second, both under `route_chains_lock`, so a request that
 finds the two disagree is between them and waits on that lock ([`_route_chain`](@ref)): it never
 runs a chain under an entry it was not folded from.
 
 Scope: this covers *adding* or *changing* a route's middleware. It does not cover **removal** —
 re-running `urlpatterns` with no `middleware=` kwarg skips the registration branch entirely, so
-a previously-published entry survives, and so do chains built from it. Pre-existing, and
-unchanged by #71 or #255.
+a previously-published entry survives, and so do chains built from it.
 """
 function publish_route_middleware!(ctx::App, key::String, value::RouteMiddleware)
     # The route's chain is folded HERE, once per registration, around `RouteNext` (#718): the
@@ -386,11 +375,8 @@ them **in the order they are written**: the vectors outermost first, and each ve
 `foldlayers(h, [a, b], [c])` is `a(b(c(h)))`, so a request passes `a`, `b`, `c`, then `h`. A
 call with no layers returns `handler` itself.
 
-That order is the whole contract, and it lives here so no caller has to arrange it (#312).
-Before, this folded the LAST element outermost and left the order to its callers: the global
-list was `reverse`d first and ran top-down, while route and router lists were not and ran
-bottom-up, so the documented `[BearerAuth(v), GuardMiddleware(...)]` checked its guards before
-authenticating.
+That order is the whole contract, and it lives here so no caller has to arrange it (#312): run
+bottom-up, a `[BearerAuth(v), GuardMiddleware(...)]` would check its guards before authenticating.
 
 [`buildmiddleware`](@ref) folds `router, route` around `RouteNext` through here, once per route.
 `compose` folds `global` once around its route-selection step (#291) in the same order, but over
@@ -423,8 +409,8 @@ function buildmiddleware(entry::RouteMiddleware, handler::Function) :: Function
     # `entry` is the value being published, and the chain is recorded beside it
     # (`RouteChainRecord`), so `compose` can tell a chain from the entry it was folded from (#718).
     #
-    # Both slots infer as `Union{Nothing, Vector{Function}}` since #76; before it, the table's
-    # `Tuple` value type was abstract and the destructure inferred `Tuple{Any, Any}`.
+    # Both slots infer as `Union{Nothing, Vector{Function}}`, because `RouteMiddleware` is concrete
+    # (#76).
     routermiddleware, routemiddleware = entry
 
     # sanitize outputs (either value can be nothing)
@@ -445,11 +431,10 @@ the route is looked up only when they hand the request on.
 
 That order is the one Express and Django use, and it is load-bearing for authorization. A
 global `X-HTTP-Method-Override` or path-alias layer rewrites `req.method`/`req.target` before
-the lookup, so the rewritten request gets *its* route's guards. Before #291 the lookup ran
-first and global middleware was folded into the chosen route's chain; the rewrite then reached
-the terminal, which re-resolved it to a leaf whose guards had never been selected — a guarded
-`DELETE` answered a `GET` or `POST` carrying an override header, and a global path alias turned
-a `404` into a guarded route's `200`.
+the lookup, so the rewritten request gets *its* route's guards. Were the lookup first, the rewrite
+would reach the terminal, which would re-resolve it to a leaf whose guards were never selected — a
+guarded `DELETE` answering a `GET` or `POST` that carries an override header, or a global path alias
+turning a `404` into a guarded route's `200`.
 
 A route's chain is folded once, at registration, and recorded in `service.route_chains` (#718).
 Each pipeline keeps its own [`ChainCache`](@ref) of the chains it has looked up (#255), so a request
@@ -464,7 +449,7 @@ function compose(service::Service, globalmiddleware::Tuple)
     route_chains = (service.route_chains, service.route_chains_lock)
     return function (handler)
         # This pipeline's lookups — created HERE, once per `handler`, never shared (#255). The
-        # chains themselves are shared by every pipeline since #718; what stays per pipeline is
+        # chains themselves are shared by every pipeline (#718); what stays per pipeline is
         # which of them this one has already looked up, keyed on the route and the registration
         # generation. See `ChainCache` (src/types.jl).
         chains = ChainCache()
@@ -481,11 +466,10 @@ function compose(service::Service, globalmiddleware::Tuple)
         # against an EMPTY table" items in test/custommiddleware_tests.jl catch each half.
         select = function (req::Request)
 
-            # #71: `compose` is now installed unconditionally, and THIS is the emptiness test
-            # that used to live in `setupmiddleware` — evaluated once there, per request here.
-            # It must stay inside this closure: hoisted out, the verdict freezes at compose
-            # time and an app whose first per-route middleware is registered later never sees
-            # it, which is #71 verbatim. The "composed against an EMPTY table" testitem in
+            # #71: `compose` is installed unconditionally, and THIS is the emptiness test. It must
+            # stay inside this closure, evaluated per request: hoisted out, the verdict freezes at
+            # compose time and an app whose first per-route middleware is registered later never
+            # sees it. The "composed against an EMPTY table" testitem in
             # test/custommiddleware_tests.jl is what catches that.
             #
             # One 0-allocation acquire-load, and the only `custommiddleware` read this request
@@ -498,16 +482,15 @@ function compose(service::Service, globalmiddleware::Tuple)
             custom_snap = snapshot(custommiddleware)
             isempty(custom_snap) && return handler(req)
 
-            # `params` is BOUND now, not discarded (#80). The lookup produces it either way —
+            # `params` is BOUND, not discarded (#80). The lookup produces it either way —
             # populated for a parametrized route, the shared `EMPTY_PARAMS` for an exact one
-            # (#445) — and the router at the bottom of the chain used to produce a second one
-            # because this one was thrown away. Handing it down is what makes the second lookup
-            # unnecessary; see `RouteResolution` (src/types.jl) for the full argument.
+            # (#445) — and handing it down is what makes a second lookup at the bottom of the
+            # chain unnecessary; see `RouteResolution` (src/types.jl) for the full argument.
             innerhandler, path, params = _gethandler(router, req)
 
-            # `missing` is HTTP.jl's method-mismatch sentinel — a path that matched but not for
-            # this method (405). It is NOT a match: it carries an empty `path`, so treating it
-            # as one keyed the cache on `"METHOD|"` and could pick up the middleware of a route
+            # `missing` is the route tree's method-mismatch sentinel — a path that matched but not
+            # for this method (405). It is NOT a match: it carries an empty `path`, so treating it
+            # as one would key the cache on `"METHOD|"` and could pick up the middleware of a route
             # registered at the empty path. `nothing` is a true miss (404). Both take the
             # unmatched path below.
             if !isnothing(innerhandler) && !ismissing(innerhandler)
@@ -515,9 +498,9 @@ function compose(service::Service, globalmiddleware::Tuple)
                 # Both keys use the method the route was DECLARED with, which is the one its
                 # middleware was published under. For most leaves that is `req.method`. A
                 # `DeclaredMethodHandler` leaf is reached by other methods and carries its own:
-                # `GET` for an auto-`HEAD` (#277), and `*`, `STREAM` or `WEBSOCKET` for routes
-                # declared that way (#282). No request carries those three, so keyed on
-                # `req.method` their guards were never found and never ran. One chain then
+                # `GET` for an auto-`HEAD` (#277), and `*` or `WEBSOCKET` for routes declared that
+                # way (#282). No request carries those two, so keyed on `req.method` their guards
+                # would never be found and never run. One chain then
                 # serves every method that reaches the leaf, which is sound because the chain
                 # wraps the router terminal and is method-agnostic. A re-publish under the
                 # declared key moves `custommiddleware`, so no pipeline serves the old chain.
@@ -525,7 +508,7 @@ function compose(service::Service, globalmiddleware::Tuple)
                 mw_method = declared ? innerhandler.method : req.method
 
                 # A tuple of two strings that already exist — `req.method` or the leaf's stored
-                # declared method, and HTTP.jl's stored `Leaf.path` — so a cache hit builds no key
+                # declared method, and the leaf's stored `path` — so a cache hit builds no key
                 # string (#250). The joined `genkey` is needed only below, on a miss, for the
                 # `custommiddleware` lookup. See `ChainKey` (src/types.jl).
                 key = (mw_method, path)
@@ -549,12 +532,10 @@ function compose(service::Service, globalmiddleware::Tuple)
                 #
                 # EVERY matched leaf stashes, including one that is not a `Function`. The tree
                 # types `leaf.handler` as `Any`; everything Nitro registers is a closure, but a
-                # callable struct can arrive through `register_route!` on the app's router. That
-                # case used to CLEAR the stash instead, to keep `RouteResolution.handler`
-                # concrete — and a cleared stash tells the terminal "no chain was chosen", so a
-                # route middleware on that leaf that rerouted the request reached a guarded leaf
-                # unchecked (found in review of #291). Wrapping it costs one closure on a path
-                # nothing in Nitro produces.
+                # callable struct can arrive through `register_route!` on the app's router. Do not
+                # CLEAR the stash for that case: a cleared stash tells the terminal "no chain was
+                # chosen", so a route middleware on that leaf that reroutes the request would reach
+                # a guarded leaf unchecked (#291). `FOREIGN_LEAF` stands in for it instead.
                 leafhandler = innerhandler isa Function ? innerhandler : FOREIGN_LEAF
 
                 # One acquire-load, then a lookup on a table no writer will ever mutate. `nothing`
@@ -581,7 +562,7 @@ function compose(service::Service, globalmiddleware::Tuple)
                 # Warmup only: once per route per registration generation. The publish decides
                 # how much later requests look up again, never whether they are served a stale chain —
                 # that is `cached_chain`'s identity check alone, so a registration racing this
-                # request needs no ordering argument here (it did, #81). A request whose
+                # request needs no ordering argument here (#81). A request whose
                 # snapshot is already superseded simply declines to publish.
                 #
                 # Only under a key the CLIENT cannot choose. A `DeclaredMethodHandler` leaf keys on
@@ -617,8 +598,7 @@ function compose(service::Service, globalmiddleware::Tuple)
         # this is `select` itself. Over the `Tuple` rather than through `foldlayers`, so the
         # result has the layers' own types, which `foldlayers`' `Vector{Function}` erases
         # (#572). The assert keeps a broken middleware (one that returns something other than
-        # a function) failing here, when the pipeline is built, as `foldlayers`' return type
-        # made it fail before, rather than on every request.
+        # a function) failing here, when the pipeline is built, rather than on every request.
         #
         # `ResponseBoundary` holds what comes out to the middleware contract, so every layer
         # outside it sees a `Response` rather than `Any`.
@@ -626,7 +606,7 @@ function compose(service::Service, globalmiddleware::Tuple)
     end
 end
 
-# What a cache holds since #718: a route's `RouteEndpoint`, or `NO_ROUTE_CHAIN` for a route with
+# What a cache holds: a route's `RouteEndpoint`, or `NO_ROUTE_CHAIN` for a route with
 # no router or route middleware of its own, which continues straight into `handler`. Both calls
 # are static.
 _call_chain(func::Function, handler, req::Request) =
@@ -656,8 +636,7 @@ together and agree, and the returned `snap` is the one they agree on. The lock i
 that mismatch, which is a cache miss racing a registration.
 
 `nothing` is what is left after the lock: an entry published with `publish!` directly, without
-its chain. Nothing in `src/` does that. Before this function it would have spun forever; it is
-refused instead (`_unbuilt_chain`).
+its chain. Nothing in `src/` does that. It is refused (`_unbuilt_chain`).
 """
 @noinline function _route_chain(route_chains::Tuple{CopyOnWriteDict{RouteChainRecord},ReentrantLock},
                                 custommiddleware::CopyOnWriteDict{RouteMiddleware},
@@ -707,8 +686,6 @@ What breaks the contract is answered here, not passed on:
   returned) becomes a placeholder `200`, the response the serializer would have made of it. The
   transport writes nothing for a started response, so the client never sees it.
 - Anything else is a `500`, logged with the value's type and the route, never the value (#613).
-  Before, the same value made the access log or `SecurityHeaders` throw (a bodyless `500`), or
-  with neither installed went out as an empty `200`.
 """
 struct ResponseBoundary{F} <: Function
     chain :: F
@@ -731,7 +708,7 @@ end
 # returns something else is answered by `_refused` with the body below.
 @noinline function _not_a_response(@nospecialize(value), req::Request)::Response
     # A WebSocket took the connection: nothing is written after its handshake, so its handler's
-    # return value is not a missing response (#1021 step 9; `serve` read the started stream before).
+    # return value is not a missing response.
     _state(req).ws_taken && return Response(200)
     @error("A middleware returned a value that is not a Response; answering 500. Every " *
            "middleware returns a response, and under `serialize = false` so does every handler.",
@@ -744,8 +721,7 @@ end
 
 """
 This functions assists registering routes with a specific prefix.
-You can optionally assign tags either at the prefix and/or route level which
-are used to group and organize the autogenerated documentation
+You can optionally assign tags either at the prefix and/or route level. Nothing in Nitro reads them.
 """
 function router(ctx::App, prefix::String="";
     tags::Vector{String}=Vector{String}(),
@@ -762,22 +738,15 @@ end
 Abstract supertype for higher-order function (HOF) routers in Nitro.
 
 This type serves as the base for `OuterRouter` and `InnerRouter`, enabling composable routing patterns
-with features like prefixes, middleware, tags, intervals, and cron jobs. HOF routers allow building
-nested route configurations by chaining callable instances.
+with features like prefixes, middleware and tags. HOF routers allow building nested route
+configurations by chaining callable instances.
 """
 abstract type HOFRouter end
 
 """
 This struct represents the data passed to the top level "router()" call.
-These properties can be shared bewteen any other endpoints that reuse the router
-
-ex.) 
-
-@get router("/repeat/one", interval = 1, tags=["repeat"]) function(req)
-    return "one"
-end
-
-The router() function itself can be passed to routes and returns the OuterRouter struct
+These properties can be shared between any other endpoints that reuse the router. `router()` returns
+this struct, and calling it with a path returns an `InnerRouter`.
 """
 struct OuterRouter <: HOFRouter
     ctx::App
@@ -806,18 +775,8 @@ end
 
 """
 The InnerRouter struct represents the returned function from the outer router, that
-lets you override properties on a route by route basis.
-
-ex.)
-
-repeat = router("/repeat", interval = 1, tags=["repeat"])
-
-@get repeat("/one") function(req)
-    return "one"
-end
-
-The "repeat()" function returns the InnerRouter function
-
+lets you override properties on a route by route basis: `router("/repeat")("/one")` is one. Route
+registration calls it with an HTTP method, which publishes its middleware and returns the full path.
 """
 struct InnerRouter <: HOFRouter
     ctx::App

@@ -50,8 +50,8 @@ end
 # The 2-arg form is what Base's exception display, `sprint(showerror, e)` and -- under a
 # `ConsoleLogger` -- `@error … exception=e` all reach, so it is the form that has to be value-free.
 # `.cause` is the wrapped underlying exception, and those quote their input: a JSON parse
-# `ArgumentError` echoes the offending bytes verbatim, so rendering it here put a submitted password
-# into every app that displayed the error (#130). Rendering is now per-call opt-in. There is
+# `ArgumentError` echoes the offending bytes verbatim, so rendering it here would put a submitted
+# password into every app that displays the error (#130). Rendering is per-call opt-in. There is
 # deliberately no global switch and no environment variable -- Django's `DEBUG` and Express's
 # `NODE_ENV` are the cautionary precedent: a process-wide flag is the thing that is on in production
 # once. `current_env()` (#55) does not change this: it REPORTS the environment, for configuration
@@ -91,8 +91,8 @@ _cause_typename(e::ValidationError) = isnothing(e.cause) ? nothing : string(type
 
 # `showerror` is not the only way this value renders. A logger that treats `exception=` as an
 # ordinary value -- `SimpleLogger`, for one -- reaches `show` instead, and the default struct `show`
-# prints every field, so `ValidationError("...", ArgumentError("<payload>"))` leaked the whole cause
-# even after `showerror` stopped. Mask it the same way `SecretString` masks its own (src/crypto.jl,
+# prints every field, so `ValidationError("...", ArgumentError("<payload>"))` would leak the whole
+# cause. Mask it the same way `SecretString` masks its own (src/crypto.jl,
 # #25): keep the constructor-call shape, name the cause's type, elide what it carries.
 function Base.show(io::IO, e::ValidationError)
     print(io, "ValidationError(", repr(e.msg))
@@ -105,12 +105,12 @@ Base.show(io::IO, ::MIME"text/plain", e::ValidationError) = show(io, e)
 
 # Serialization mask, parallel to the `show` mask above -- the same pairing `SecretString` uses
 # (src/crypto.jl, #25), and for the same reason: `show` and JSON are INDEPENDENT output paths, and
-# masking only the first left the worse one open. JSON.jl reflects struct fields, so
+# masking only the first leaves the worse one open. JSON.jl reflects struct fields, so without this
 # `Res.json(err)`, `format_response(::Any)` for a raw struct return, and any structured log sink
-# that JSON-encodes a containing struct all shipped `{"cause":{"msg":"<the submitted password>"}}`
-# -- to the CLIENT, in a response body, which is a strictly worse leak than the log one #130 was
-# filed for. JSON.jl routes every value through `StructUtils.lower` before writing, so this single
-# method covers the value bare, as a struct field, and nested in a Dict/Vector/Tuple.
+# that JSON-encodes a containing struct would ship `{"cause":{"msg":"<the submitted password>"}}`,
+# the first two to the CLIENT, in a response body. JSON.jl routes every value through
+# `StructUtils.lower` before writing, so this single method covers the value bare, as a struct
+# field, and nested in a Dict/Vector/Tuple.
 #
 # `msg` stays serialized on purpose: a mask that swallowed the whole struct would satisfy every
 # "does not contain the secret" assertion while breaking the app-level error envelope this exists
@@ -291,7 +291,7 @@ Four fields:
   envelope without parsing it with `JSON.JSONText(info.payload)`.
 
 The exception itself, its cause and its backtrace are deliberately not here: they can quote the
-request (#72, #613). They are in the log, as before.
+request (#72, #613). They are in the log.
 
 Public, not exported.
 """
@@ -372,8 +372,7 @@ Base.showerror(io::IO, e::RefreshTokenError) =
 
 What [`serve`](@ref Nitro.serve) throws when it cannot bind because the address is already in use.
 `address` is the bind target, `host:port` (an IPv6 host in brackets). Nitro's HTTP/1.1 server raises
-it for the bind's `EADDRINUSE` (#1049 step 2); before that it was HTTP.jl's `HTTP.AddressInUseError`,
-which carried the same field.
+it for the bind's `EADDRINUSE`.
 
 Public, not exported: catch it as `e isa Nitro.AddressInUseError`. In a juliac executable `serve`
 throws a [`LoggedException`](@ref Nitro.Core.Errors.LoggedException) in its place, whose `type` is
@@ -420,7 +419,7 @@ request or session data. It replaces the exceptions of two kinds of callback:
   a bearer credential, and the session data or the identity found in it. `msg` names the hook.
 
 The most likely accidental throw, a `MethodError`, renders its arguments, so letting the original
-reach `handlerequest`'s `@error` wrote them to the log. The original is dropped, and `msg` never
+reach `handlerequest`'s `@error` would write them to the log. The original is dropped, and `msg` never
 carries a value. One type serves both, because nothing tells them apart: neither is answered any
 differently from another handler fault.
 
@@ -448,7 +447,7 @@ The original could hold either value. `store_contract_error` raises a `MethodErr
 real arguments when a store's method does not match the call, the `TypeError` of a return assert
 holds the returned value (which can be the session), and a store's own error can quote the key. So
 the original is dropped, and `msg` names the store method and the **type name** of what it threw or
-returned, never a value -- the rule `SessionMiddleware`'s `_end_session!` already followed. A
+returned, never a value, as in `SessionMiddleware`'s `_end_session!`. A
 `StoreInterfaceError` is not replaced: it carries only types, and it tells a store author which
 method is missing.
 
@@ -456,7 +455,7 @@ A store is a contract implementer rather than a callback, which is why this is n
 `ValidatorFault`. Inside `SessionMiddleware` it is answered the same way: the fixed `500` body,
 logged at `@error` with a backtrace. A handler that calls `regenerate_session!` or `get_session`
 itself sees it thrown; catch it as `Nitro.Errors.SessionStoreFault`, since the store's own
-exception no longer reaches the caller.
+exception does not reach the caller.
 
 Deliberately **not exported**: an application never raises it.
 """
@@ -512,12 +511,10 @@ What Nitro puts in a log record's `exception` in place of the exception itself (
 
 `show` and `showerror` both print `text`. That is the whole point. `ConsoleLogger` renders an
 exception with `showerror`, which prints a `MethodError`'s arguments and a `TypeError`'s value as
-**types**. A sink that `show`s the record instead (a JSON or structured logger) printed the live
-object, values included. A handler that threw a `MethodError` over a parsed body, a token, or the
-request (whose target carries the query string) therefore wrote them to the log. HTTP.jl masks
-`Authorization` and `Cookie` when it renders a request, but it masks nothing else. Every sink now
-sees what the console sees. The console's text is the same, but uncoloured, because it is
-rendered once, ahead of the sink.
+**types**. A sink that `show`s the record instead (a JSON or structured logger) would print the live
+object, values included: a parsed body or a token in a `MethodError`'s arguments. With this type
+every sink sees what the console sees. The text is uncoloured, because it is rendered once, ahead of
+the sink.
 
 It is done at the log line, not at each callback. That is the one choke point that also covers
 application handlers, which Nitro cannot wrap. It does not make `showerror` value-free: an
@@ -570,7 +567,7 @@ end
 What `serve` throws in place of `e` in a juliac executable, trimmed (#749) or not (#752). There,
 an exception that escapes `main` is printed by the runtime's `jl_static_show`, which walks the
 object's raw fields and calls no `show` method, so no masking `show` applies: a `MethodError` over
-the middleware chain printed the CSRF secret and the JWT keyset in clear. A `LoggedException` has
+the middleware chain would print the CSRF secret and the JWT keyset in clear. A `LoggedException` has
 two plain fields, and this one is built without the original's values. Both of its fields are safe
 for the static printer to walk.
 
@@ -655,10 +652,9 @@ The exception an App-first worker call raises when its `App` has **no worker run
 ([#322](https://github.com/PingoLee/Nitro.jl/issues/322)): `submit_task(app, …)`,
 `get_task_status(app, …)` and the rest of the `Nitro.Workers` task API that takes an `App` first.
 
-Those calls used to fall back to `default_runtime()`. That runtime has none of the app's policy
+Those calls never fall back to `default_runtime()`. That runtime has none of the app's policy
 (no queue authorizer, no error redactor, no retention), so a request that arrived before
-`worker_startup(app)` had installed the app's runtime silently skipped the app's authorization.
-A missing runtime is now refused instead.
+`worker_startup(app)` had installed the app's runtime would silently skip the app's authorization.
 
 `handle_error` answers it with a fixed `503 Service Unavailable`. It is logged at `@warn`
 without a backtrace: the message is fixed text naming the extension key and the fix, and carries
@@ -687,8 +683,8 @@ no record, no queued item, and a previous run of the same key is not displaced.
 | `:queue` | a declared queue's buffer (100 items by default), or an `External(…; max_pending)` queue's backlog in the store | `503 Service Unavailable` |
 | `:owner` | `WorkerRuntime(store; max_runs_per_owner)`, one owner's live runs (off by default) | `429 Too Many Requests` |
 
-A full queue used to block the submitting request in `put!` with no timeout, so one owner could
-fill it and hang every other user's request. Submissions now fail fast instead. The first two are
+A submission to a full queue fails fast rather than blocking the request in `put!`, where one owner
+could fill the queue and hang every other user's request. The first two are
 the server's capacity, hence `503`. The third is this caller's quota, hence `429`. Either way it
 is logged at `@debug` only, with no backtrace.
 """
@@ -856,20 +852,18 @@ outcome and keeps serving:
   at all (#301). `JSON.parse` raises it on a deeply-nested value: measured on a
   `Threads.@spawn` task, which is the stack every Nitro request runs on, at nesting depth
   ~3100 — ~3.1 KB of unclosed `[[[…`, which is a **4.1 KB** bearer token once base64url
-  encoded, inside nginx's and Apache's default header limits. Request input no longer gets
+  encoded, inside nginx's and Apache's default header limits. Request input does not get
   there: every request-data parse goes through `BodyParsers._parse_json_bounded`, which
   rejects nesting past `MAX_JSON_DEPTH` (512) as malformed JSON before the parser recurses
   (#314). Catching the overflow is not the defence; bounding the input is.
 - `OutOfMemoryError` — same class, one resource over.
-- `InterruptException` — a catch that eats it makes Ctrl-C a no-op. Rethrowing *it* was already
-  the house rule (`src/middleware/janitor.jl` #190, the server's own catches); #254 is where the
-  other two joined it on the request path.
+- `InterruptException` — a catch that eats it makes Ctrl-C a no-op.
 
 ### Which sites use this, and which deliberately do not
 
 The criterion is **"a request can make this block raise one of the three"**. In practice that
 means the guarded expression reaches `JSON.parse`, which is the only recursive parser on
-Nitro's request path. Since #314 its depth is bounded, so request input alone should no longer
+Nitro's request path. Its depth is bounded (#314), so request input alone should not
 overflow it — the rethrows below stay as the backstop for what the bound does not cover: a
 regression in the bound, an `OutOfMemoryError`, an interrupt, and the application code several
 of these sites call (a user's `validate_token`, a user's session store):
@@ -877,20 +871,20 @@ of these sites call (a user's `validate_token`, a user's session store):
 | site | guarded expression |
 |---|---|
 | `src/middleware/auth_middleware.jl` ×2 | the user's `validate_token` (reaches `decode_jwt` → `JSON.parse`) |
-| `src/utilities/bodyparsers.jl` ×5 | `_parse_json_bounded` — plus `URIs.queryparams`, which does NOT recurse and rides along so the parsers in one file cannot drift apart; the fifth is `json(req, T)`'s wrap into a `ValidationError` (#326). `multipart` no longer needs one: it catches only the multipart parser's own exception types, and rethrows everything else (#965) |
+| `src/utilities/bodyparsers.jl` ×5 | `_parse_json_bounded` — plus `URIs.queryparams`, which does NOT recurse and rides along so the parsers in one file cannot drift apart; the fifth is `json(req, T)`'s wrap into a `ValidationError` (#326). `multipart` needs none: it catches only the multipart parser's own exception types, and rethrows everything else (#965) |
 | `src/utilities/misc.jl` ×5 | `_app_rendered`'s call of the app's `error_response` (#1096); `parseparam`'s `_parse_json_bounded(str, T)` fall-through — reached by **any** scalar path/query parameter, since `parse(Int, str)` fails first and lands there — plus `parsebody_union`'s member loop, the same shape for `Body{T}` (#345) |
 | `src/extractors.jl` ×8 | `safe_extract`'s `f()` (the extractor body, i.e. the parsers above), the app's session store, `Claims{T}`'s bind and the three in its refusal diagnosis (#527), and `validator_verdict`'s call of an app validator with `global_validate_identity`'s method lookup for its fault (#595) |
 | `src/middleware/csrf_middleware.jl` ×2 | `getform`/`getjson` |
 | `src/middleware/session_middleware.jl` ×2 | `_end_session!`'s delete through the app's session store, and `_validator_marker`'s call of the app's `validator` (#602) |
 | `src/types.jl` ×1 | `_call_auth_hash_hook`'s call of the app's `session_auth_hash` (#602) |
 | `src/middleware/access_log.jl` ×3 | `AccessLog`'s app hooks on the request task (#649): `_skips` (the `skip` hook), `_annotate` (the `annotate` hook), and `_capture!`, which `_annotate` runs inside and which would otherwise swallow its rethrow one frame up |
-| `ext/NitroPormGExt.jl` | directly (#904): a Ctrl-C during a query leaves PormG as the bare `InterruptException` since PormG 0.12 (PormG #1723; before it, a `DatabaseError` wrapping it, which the ext unwrapped). **Every catch in the ext that guards a PormG statement** opens with `is_unrecoverable(e) && rethrow()`, and **every PormG statement in the ext runs inside such a catch** (#917): a method with no catch of its own opens one, unless it is only ever called inside another. `test/extensions/pormg_catch_policy_tests.jl` holds both to it. Among them: the PormG stores' reads of their own stored JSON (#344) -- the session query and decode in `Base.get(::PormGSessionStore, …)`, which `SessionMiddleware` calls per request; `_parse_stored_json` for a task's `result`/`watchers`; `_listed_task`, which would otherwise swallow what `_parse_stored_json` rethrows one frame up; and `_claim_row!`'s decode of the head row a consumer claims (#514) -- and the session prune, which runs on the janitor (group 2 below) and swallows every other failure |
+| `ext/NitroPormGExt.jl` | directly (#904): a Ctrl-C during a query leaves PormG as the bare `InterruptException` (PormG #1723). **Every catch in the ext that guards a PormG statement** opens with `is_unrecoverable(e) && rethrow()`, and **every PormG statement in the ext runs inside such a catch** (#917): a method with no catch of its own opens one, unless it is only ever called inside another. `test/extensions/pormg_catch_policy_tests.jl` holds both to it. Among them: the PormG stores' reads of their own stored JSON (#344) -- the session query and decode in `Base.get(::PormGSessionStore, …)`, which `SessionMiddleware` calls per request; `_parse_stored_json` for a task's `result`/`watchers`; `_listed_task`, which would otherwise swallow what `_parse_stored_json` rethrows one frame up; and `_claim_row!`'s decode of the head row a consumer claims (#514) -- and the session prune, which runs on the janitor (group 2 below) and swallows every other failure |
 | `src/Workers/jobs.jl` ×2 | a named job's arguments (#514): `_encode_job`'s serialize-and-bind-back at submit, and `NamedJobRun`'s bind of the stored JSON when the run starts. Both reach `JSON.parse` through `stored_json_bind` (`json_bind` without the request field cap, since arguments are stored data), and the run-side one turns every other failure into a terminal `JobError` |
 | `src/Workers/types.jl` ×1 | `_settled_cause`: every check of a linked run's request (`parent`) that the executor makes outside the callback, each of which may run the request's disconnect probe: a queued item's dequeue check (#906), the attempt loop's checks between attempts (the `TaskCancelledError` test, `_backoff_wait`, the check after the backoff) and `_cancel_task!`'s message (#909). Every other failure counts as no cause, so the run goes on to its own outcome; a callback's own check (the public `cancel_reason`) still throws, and the attempt loop records that as the attempt's failure |
 
-`src/extractors.jl`'s `safe_extract` is the load-bearing one: without it the parser fix is a
-no-op for `Json{T}`/`JsonFragment{T}` routes, because the rethrow would be caught one
-frame later and relabelled a `ValidationError` → 400.
+`src/extractors.jl`'s `safe_extract` is the load-bearing one: without it the parsers' own rethrow is
+a no-op for `Json{T}`/`JsonFragment{T}` routes, because it would be caught one frame later and
+relabelled a `ValidationError` → 400.
 
 The sites that keep the narrower `e isa InterruptException && rethrow()` do so for **three
 different reasons**, and conflating them is how this list rots:
@@ -932,39 +926,35 @@ different reasons**, and conflating them is how this list rots:
    to defer (#185), and hands anything else back to be raised once the lifecycle is done, so an
    overflow is still raised, only later, as `_lifecycle_call` already carries one in a trimmed
    build. Do not "fix" these to match the table above.
-3. **The error boundary itself — the place the other two are MEANT to arrive.**
-   `ErrorBoundary` in `src/core/framework_middleware.jl` (#256) wraps the whole middleware chain
-   so that what this predicate lets through gets logged and answered with a 500. Widening it would
-   send `StackOverflowError`/`OutOfMemoryError` straight back to the server as the bare 500 it
-   exists to replace (HTTP.jl's server answered it bodyless and unlogged; Nitro's loop logs it once,
-   `_h1_report_escaped`). Only the interrupt goes past it. The console access log's
-   `_console_skips` (`src/core/framework_middleware.jl`, #649) keeps the same narrow form for the
-   same reason: it runs OUTSIDE the boundary, so the app's `access_log_skip` hook overflowing is
-   logged as a warning rather than rethrown into the server.
+3. **The error boundary itself — the place the other two are MEANT to arrive.** `ErrorBoundary` in
+   `src/core/framework_middleware.jl` (#256) wraps the whole middleware chain so that what this
+   predicate lets through gets logged and answered with a 500. Widening it would send
+   `StackOverflowError`/`OutOfMemoryError` straight back to the server as the bare 500 it exists to
+   replace (Nitro's loop logs it once, `_h1_report_escaped`). Only the interrupt goes past it. The
+   console access log's `_console_skips` (`src/core/framework_middleware.jl`, #649) keeps the same
+   narrow form for the same reason: it runs OUTSIDE the boundary, so the app's `access_log_skip`
+   hook overflowing is logged as a warning rather than rethrown into the server.
 
 Group 1 also holds `_gc_target_bytes` in
 `src/core/lifecycle.jl` (a `ccall`, #299).
 
 The drain of Nitro's own HTTP/1.1 loop (`_h1_close_listener!`, `_h1_close_idle!` and
-`AppContext._force_close` in `src/core/h1server.jl`, #1021 step 3) is shutdown code too: each catch
-wraps one socket `close`, rethrows only the interrupt, and swallows the rest, as HTTP.jl's own
-`close`/`forceclose` do there (`@try_ignore`). A socket that will not close costs nothing the drain
-can act on, and must not stop it closing the others. The lingering close (`Messages._linger_drain!`
-in `src/messages.jl`, which the loop's `_h1_close_lingering!` (#1027) and a WebSocket's
-`_close_transport!` (#1079) both run) is group 1: one catch around a half-close, a read-deadline
-setter, a bounded wait for the WebSocket's read task and a `readbytes!` loop that discards bytes,
-scan-based. It rethrows only the interrupt, since a reset, a passed deadline or a socket
-`_force_close` closed underneath all mean the same thing there: the linger is over, and the
+`AppContext._force_close` in `src/core/h1server.jl`) is shutdown code too: each catch wraps one
+socket `close`, rethrows only the interrupt, and swallows the rest. A socket that will not close
+costs nothing the drain can act on, and must not stop it closing the others. The lingering close
+(`Messages._linger_drain!` in `src/messages.jl`, which the loop's `_h1_close_lingering!` (#1027) and
+a WebSocket's `_close_transport!` (#1079) both run) is group 1: one catch around a half-close, a
+read-deadline setter, a bounded wait for the WebSocket's read task and a `readbytes!` loop that
+discards bytes, scan-based. It rethrows only the interrupt, since a reset, a passed deadline or a
+socket `_force_close` closed underneath all mean the same thing there: the linger is over, and the
 connection closes.
 
-The precompile workload's live round trip on Nitro's own HTTP/1.1 loop (`src/precompile.jl`, #1021
-step 7) is group 2's argument at build time: no request, no caller that could act on the failure,
-and a failure that costs warmth, never correctness. Its one catch rethrows only the interrupt, so a
-Ctrl-C during `Pkg.precompile` still stops it, and logs anything else at `@debug` while
-precompilation goes on.
+The precompile workload's live round trip on Nitro's own HTTP/1.1 loop (`src/precompile.jl`) is
+group 2's argument at build time: no request, no caller that could act on the failure, and a failure
+that costs warmth, never correctness. Its one catch rethrows only the interrupt, so a Ctrl-C during
+`Pkg.precompile` still stops it, and logs anything else at `@debug` while precompilation goes on.
 
-`src/middleware/extract_ip.jl` uses the predicate despite belonging to group 1, for consistency
-within a file this change already touched.
+`src/middleware/extract_ip.jl` uses the predicate despite belonging to group 1.
 
 Three catch-alls sit outside every group because they swallow nothing: `_endpoint_thunk`
 (`src/routeendpoint.jl`, #718), `_lifecycle_call` (the same file, #719) and `_handing_back`
@@ -1032,7 +1022,7 @@ Nitro's own code — a closed set, so an allow-list is expressible. The call sit
 **arbitrary application code** (a user's `validate_token`, a user's session store) or a parser
 whose full error surface is a dependency's business. There is no closed set to name, so an
 allow-list would turn every ordinary failure into a 500 — a far bigger break of the contract than
-the one this closes. The deny-list is not the weaker choice at these sites; it is the only
+the one this predicate prevents. The deny-list is not the weaker choice at these sites; it is the only
 representable one.
 
 Deliberately **not exported**: this is internal vocabulary, imported explicitly per call site.
@@ -1049,8 +1039,8 @@ window in which a failure in a background task is the exit's doing, not the task
 Exit runs **every** finalizer, reachable objects' included, and a `Timer`'s wakes whatever waits on
 it with `EOFError` (#772). So a task parked in `sleep` at exit wakes, on another thread, with an
 exception it did nothing to earn, while thread 1 tears the process down. A catch-all that logs
-that is noise at best, and at worst it compiles and prints code during teardown, which is what
-crashed CI's test child in #772. A catch site in a background task that runs application code
+that is noise at best, and at worst it compiles and prints code during teardown, which can crash
+the process (#772). A catch site in a background task that runs application code
 checks this first and ends quietly. The janitors do not need it: they park on a `Base.Event`, which
 no finalizer wakes (`src/middleware/janitor.jl`). A Workers callback is application code with the
 same exposure: its executors' attempt loop checks it before it reads or writes the run's record
