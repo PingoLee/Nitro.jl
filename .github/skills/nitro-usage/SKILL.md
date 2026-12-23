@@ -53,6 +53,7 @@ src/
 └── Handlers/
     └── ProductHandlers.jl  # handler logic, one module per domain
 db/                         # outside src/ — PormG models, if used
+openapi.json                # what the routes take and answer; test/runtests.jl fails when it is stale
 ```
 
 Route declarations belong exclusively in `src/Routes.jl` (or sub-files under `src/Routes/`).
@@ -107,7 +108,22 @@ mixes the two.
 `<uuid:…>`. An unknown converter name throws at `path()` time, not at request time.
 
 `path()` keywords: `method` (default `"GET"`), `methods` (a vector, overrides `method`), `name` (for
-reverse lookup with `url(app, name; params…)`), `middleware` (route-scoped).
+reverse lookup with `url(app, name; params…)`), `middleware` (route-scoped), `returns` (the JSON it answers).
+
+**Declare what a route answers** with the type the handler gives to `Res.json`: `returns = Order` is a
+`200`; `returns = (201 => Order, 409 => Problem)` gives the statuses; `204 => Nothing` has no body.
+`NitroOpenAPI` writes it into `openapi.json`, from which a frontend generates its types.
+**Nitro does not enforce `returns` while serving**: a handler that answers something else is served as it
+is. So test it, in the app's tests only:
+
+```julia
+resp = internalrequest(app, Request("GET", "/api/orders/7"))
+@test NitroOpenAPI.response_mismatches(app, "order-detail", resp) == []    # by the route's `name`
+```
+
+After any change to the routes or their types, write the file again and read the diff:
+`WRITE_OPENAPI=1 julia --project -e 'using Pkg; Pkg.test()'` in an app made by `Nitro.newapp`, or
+`NitroOpenAPI.write("openapi.json", app; title, version)`.
 
 **Never** use `@get` / `@post` / `@route` macros or `get()` / `post()` functions — they do not exist
 in Nitro. Neither does `serveparallel()`. If you find them in an Oxygen.jl example, they were removed

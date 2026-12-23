@@ -30,8 +30,10 @@ Follow routing and response rules from `nitro-core.instructions.md`.
 ### 2. Register the route
 
 ```julia
-path("/api/items/<int:id>", ItemHandlers.get_item, method="GET")
+path("/api/items/<int:id>", ItemHandlers.get_item, method="GET", name="item-detail", returns=Item)
 ```
+
+- `returns` declares the JSON the route answers, for `openapi.json`: a type (a `200`), `201 => Item`, or several pairs, with `204 => Nothing` for no body. Nitro does not check it while serving, so the test does (step 4). Leave it out for HTML, files and streams.
 
 - Use Django converters — the registry has exactly five: `<int:…>`, `<str:…>`, `<float:…>`, `<bool:…>`, `<uuid:…>`.
 - Compose groups with `include_routes("api/", api_routes)` when appropriate.
@@ -39,7 +41,7 @@ path("/api/items/<int:id>", ItemHandlers.get_item, method="GET")
 
 ### 3. Guards and middleware
 
-- **`path()` has no `guards` keyword.** Its keywords are `method`, `methods`, `name`, and `middleware`. Guards are attached by wrapping them in `GuardMiddleware` and passing that as route-scoped middleware:
+- **`path()` has no `guards` keyword.** Its keywords include `method`, `methods`, `name`, `middleware` and `returns`. Guards are attached by wrapping them in `GuardMiddleware` and passing that as route-scoped middleware:
 
 ```julia
 path("/api/admin/items", ItemHandlers.list_items, method="GET",
@@ -54,6 +56,8 @@ path("/api/admin/items", ItemHandlers.list_items, method="GET",
 
 - Add tests under `test/` (or the app's test suite).
 - Cover success (expected status and body shape) and failure (401/403/422 when guards or validation apply).
+- In an app with `returns` on the route, compare the response with it: `@test NitroOpenAPI.response_mismatches(app, "item-detail", resp) == []`.
+- If the app has an `openapi.json`, write it again and commit it: `WRITE_OPENAPI=1 julia --project -e 'using Pkg; Pkg.test()'` in an app made by `Nitro.newapp`.
 - For framework changes, extend an existing test file when the domain matches.
 
 ### 5. Documentation (if user-facing)
@@ -74,5 +78,6 @@ Fix failures before finishing. Report what files were added or changed.
 - [ ] `path()` + `urlpatterns(app, prefix, routes)` only — no macro/function registrars, no argument-less global form
 - [ ] Handler takes a typed `req` and returns via `Res.*` (raw returns are safe, just less explicit)
 - [ ] Guards applied where needed, via `middleware=[GuardMiddleware(...)]` — not a `guards=` keyword
+- [ ] JSON answers declared with `returns`, and checked in a test
 - [ ] Tests added and `Pkg.test()` passes
 - [ ] No `PormG` import in `src/` (DB logic stays in `ext/` or the app)

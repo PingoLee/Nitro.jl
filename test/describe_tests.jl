@@ -336,6 +336,7 @@ end
 
 @testset "describe_fields: names, defaults and nesting" begin
     @test fields(Tagged, :json) == [("a-1", true, false), ("b_1", true, false)]
+    @test [f.field for f in Nitro.describe_fields(Tagged, :json)] == [:a, :b]
     @test fields(Tagged, :query) == [("a", true, false), ("b", true, false), ("c", false, false)]
     @test fields(Tagged, :json_fragment; nested = true) == [("a-1", true, false), ("b", true, false)]
     @test fields(Defaulted, :json) == [("a", true, false), ("b", false, true)]

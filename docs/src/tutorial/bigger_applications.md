@@ -64,6 +64,7 @@ myapp/
 ├── .gitignore              # excludes db/connection.yml: it holds the database password
 ├── main.jl                 # the entry point: `julia --project main.jl`, or a JuliaC build
 ├── dev.jl                  # the same app with hot reload: `julia --project dev.jl`
+├── openapi.json            # what the routes take and answer (see An OpenAPI Document)
 ├── db/
 │   ├── connection.yml      # written by PormG.setup
 │   └── models.jl           # your PormG models
@@ -74,7 +75,7 @@ myapp/
 │   └── Handlers/
 │       └── HealthHandlers.jl
 └── test/
-    └── runtests.jl         # one internalrequest test
+    └── runtests.jl         # one internalrequest test, and one that openapi.json is current
 ```
 
 The `src/` tree is a Julia package. Its module body only defines code: the `using` lines, the

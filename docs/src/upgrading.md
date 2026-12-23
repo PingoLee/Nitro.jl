@@ -89,6 +89,7 @@ Nitro = {url = "https://github.com/PingoLee/Nitro.jl", rev = "<full 40-character
 Nitro = "0.9"
 ```
 
+- **If `[sources]` also has `NitroOpenAPI`, move its `rev` to the same commit.** `Nitro.newapp` writes that line.
 - **The `rev` is the commit SHA the release tag points at, never the tag name or a branch.** A tag
   can be moved to another commit. A SHA cannot. To get the SHA of a release, run
   `git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.9.0^{}'`.

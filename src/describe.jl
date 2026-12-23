@@ -96,7 +96,7 @@ Base.show(io::IO, p::ParameterInfo) =
 One field of a struct a request is bound to, as
 [`Nitro.describe_fields`](@ref Nitro.Core.Describe.describe_fields) reports it:
 
-- `name::String`: the name the client sends, after a rename.
+- `name::String`: the name the client sends, after a rename. `field::Symbol`: the struct's own name for it.
 - `type::Type`: the field's type.
 - `required::Bool`, `has_default::Bool`: as in [`Nitro.ParameterInfo`](@ref Nitro.Core.Describe.ParameterInfo).
 - `nested::Bool`: the `nested` to describe this field's own type with, when that is a struct.
@@ -105,6 +105,7 @@ Public, not exported.
 """
 struct FieldInfo
     name::String
+    field::Symbol
     type::Type
     required::Bool
     has_default::Bool
@@ -356,7 +357,7 @@ function describe_fields(::Type{T}, source::Symbol; nested::Bool = false)::Vecto
         FT = fieldtype(T, name)
         has_default = by_keyword && name ∉ needed
         optional = has_default || Nothing <: FT || (Missing <: FT && source !== :multipart)
-        push!(out, FieldInfo(String(name), FT, !optional, has_default, false))
+        push!(out, FieldInfo(String(name), name, FT, !optional, has_default, false))
     end
     return out
 end
@@ -374,7 +375,7 @@ function _parser_fields(@nospecialize(T), source::Symbol)
         FT = fieldtype(T, name)
         has_default = haskey(defaults, name)
         optional = has_default || noarg || Nothing <: FT || Missing <: FT
-        push!(out, FieldInfo(String(get(tag, :name, name)), FT, !optional, has_default, true))
+        push!(out, FieldInfo(String(get(tag, :name, name)), name, FT, !optional, has_default, true))
     end
     return out
 end

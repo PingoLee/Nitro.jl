@@ -49,11 +49,14 @@ const _TEST_UUID = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 # The precompile workload's one dependency (#1099). Kept equal to Nitro's own by `test/newapp_tests.jl`.
 const _PRECOMPILETOOLS_UUID = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
 const _NEWAPP_PRECOMPILETOOLS_COMPAT = "^1.3"
+# A dependency of the generated tests only (#1141), from Nitro's own repository and commit.
+const _NITRO_OPENAPI_UUID = "da59504d-f829-4982-966c-198b79a00dae"
 
 # A module named after a dependency (or `Main`) cannot coexist with it in the generated project.
 # `SQLite`, `LibPQ` and `Postgres` are the database drivers the PormG branch may add (#785).
 const _NEWAPP_TAKEN_NAMES =
-    ("Nitro", "HTTP", "PormG", "SQLite", "LibPQ", "Postgres", "PrecompileTools", "Test", "Base", "Core", "Main")
+    ("Nitro", "HTTP", "PormG", "SQLite", "LibPQ", "Postgres", "PrecompileTools", "NitroOpenAPI", "Test",
+     "Base", "Core", "Main")
 
 # A module's own name is bound inside it, so the generated module cannot be named after what it
 # defines or includes itself; Nitro's exports are refused separately, for the same reason.
@@ -73,13 +76,14 @@ path/
 ├── .gitignore                   # pormg = true: excludes db/connection.yml (it holds the password)
 ├── main.jl                      # the entry point: `julia --project main.jl`, or a JuliaC build
 ├── dev.jl                       # the same app with hot reload: `julia --project dev.jl`
+├── openapi.json                 # what the routes take and answer, for your clients' tools
 ├── db/                          # pormg = true only — written by PormG.setup
 ├── src/
 │   ├── MyApp.jl                 # the module, its main() boot and its precompile workload
 │   ├── Config.jl                # AppConfig, read from the environment by load_config()
 │   ├── Routes.jl                # one path("/health", …)
 │   └── Handlers/HealthHandlers.jl
-└── test/runtests.jl             # one internalrequest test
+└── test/runtests.jl             # one internalrequest test, and one that openapi.json is current
 ```
 
 The module body holds only `using`, `const app = App(mod = @__MODULE__)`, `include`s, and a
@@ -129,6 +133,10 @@ unless `PORMG_POSTGRES_DRIVER` names the other one (#785). If you leave the prom
 the app is written without a driver; run `PormG.setup("db")` from the app directory and add the
 driver yourself. With `pormg = false` the boot uses an in-memory worker store and there is no
 `db/`.
+
+`openapi.json` describes the routes, and the generated test fails when it is stale. To write it again:
+`WRITE_OPENAPI=1 julia --project -e 'using Pkg; Pkg.test()'`. The package that writes it, `NitroOpenAPI`, is a
+dependency of the tests only, at the same `rev` as Nitro: move both together.
 
 `Project.toml` installs Nitro and PormG from their repositories, since neither is in Julia's
 General registry. Each `rev` should be a commit, because a tag can move or not exist yet. PormG's
@@ -210,6 +218,7 @@ function _newapp_files(name::String, db::_NewappDB, nitro_rev::String)::Vector{P
         "Project.toml" => _newapp_project(name, db, nitro_rev),
         "main.jl" => _newapp_entry(name, db),
         "dev.jl" => _newapp_dev(name, db),
+        "openapi.json" => _newapp_openapi(name),
         "src/$name.jl" => _newapp_module(name, db),
         "src/Config.jl" => _NEWAPP_CONFIG,
         "src/Routes.jl" => _NEWAPP_ROUTES,
@@ -224,7 +233,9 @@ function _newapp_project(name::String, db::_NewappDB, nitro_rev::String)
     nitro = string(pkgversion(@__MODULE__))
     deps = sort!(vcat(["Nitro" => string(Base.PkgId(@__MODULE__).uuid),
                        "PrecompileTools" => _PRECOMPILETOOLS_UUID], db.deps); by = first)
-    sources = vcat(["Nitro" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\"}"], db.sources)
+    sources = vcat(["Nitro" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\"}",
+                    "NitroOpenAPI" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\", " *
+                                      "subdir = \"lib/NitroOpenAPI\"}"], db.sources)
     compat = sort!(vcat(["Nitro" => nitro, "PrecompileTools" => _NEWAPP_PRECOMPILETOOLS_COMPAT],
                         db.compat); by = first)
     push!(compat, "julia" => _NEWAPP_JULIA_COMPAT)
@@ -245,10 +256,11 @@ function _newapp_project(name::String, db::_NewappDB, nitro_rev::String)
         $(quoted(compat))
 
         [extras]
+        NitroOpenAPI = "$_NITRO_OPENAPI_UUID"
         Test = "$_TEST_UUID"
 
         [targets]
-        test = ["Test"]
+        test = ["NitroOpenAPI", "Test"]
         """
 end
 
@@ -520,7 +532,7 @@ const _NEWAPP_HEALTH = """
 
 function _newapp_test(name::String)
     return """
-        using Test, Nitro, $name
+        using Test, Nitro, NitroOpenAPI, $name
 
         @testset "$name" begin
             # A fresh App, so the test never touches `$name.app`, the one `main()` serves.
@@ -528,6 +540,37 @@ function _newapp_test(name::String)
             urlpatterns(app, "", $name.Routes.urlpatterns())
             res = internalrequest(app, Request("GET", "/health"))
             @test res.status == 200
+
+            # After a change to the routes, write the file again, read the diff and commit it:
+            #     WRITE_OPENAPI=1 julia --project -e 'using Pkg; Pkg.test()'
+            file = joinpath(pkgdir($name), "openapi.json")
+            fresh = NitroOpenAPI.write(tempname(), app; title = "$name", version = string(pkgversion($name)))
+            haskey(ENV, "WRITE_OPENAPI") && cp(fresh, file; force = true)
+            lf(path) = replace(read(path, String), "\\r\\n" => "\\n")    # Git on Windows may check out CRLF
+            @test lf(file) == lf(fresh)
         end
         """
 end
+
+# What `NitroOpenAPI.write` gives for the generated routes, which Nitro cannot call: the package
+# depends on Nitro. The generated test, which `test/newapp_tests.jl` runs, compares them.
+_newapp_openapi(name::String) = """
+    {
+      "info": {
+        "title": "$name",
+        "version": "0.1.0"
+      },
+      "openapi": "3.1.0",
+      "paths": {
+        "/health": {
+          "get": {
+            "responses": {
+              "default": {
+                "description": "Not described."
+              }
+            }
+          }
+        }
+      }
+    }
+    """
