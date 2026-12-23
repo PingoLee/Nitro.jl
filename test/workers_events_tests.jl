@@ -484,6 +484,33 @@ try
         @test @test_logs((:warn, r"do not decode"), get_task_state(store, "ana::x", bob)) === nothing
     end
 
+    @testset "to a stranger, a task whose watchers do not decode is a missing one" begin
+        rt = WorkerRuntime(store)
+        shared = record("ana::broken", ["ana", "bob"])
+        replace_task!(store, shared.id, shared)
+        ask(id, who) = get_task_status(id, who; runtime = rt)
+        @test ask(shared.id, bob)[:status] == "PENDING"
+        run!("UPDATE nitro_task SET watchers = '{S3NT1NEL' WHERE id = 'ana::broken'")
+        logger = Test.TestLogger()
+        Base.CoreLogging.with_logger(logger) do
+            for who in (bob, Owner("eve"))
+                @test ask(shared.id, who) == ask("ana::none", who)
+                @test cancel_task(shared.id, who; runtime = rt) == cancel_task("ana::none", who; runtime = rt)
+            end
+        end
+        @test length(logger.logs) == 4 && all(l -> l.kwargs[:task_id] == shared.id, logger.logs)
+        @test !any(l -> occursin("S3NT1NEL", string(l.message, l.kwargs)), logger.logs)
+        # The owner and `System()` read the whole record, which still says that it is damaged.
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            @test_throws Exception ask(shared.id, ana)
+            @test_throws Exception ask(shared.id, System())
+        end
+        # A read that fails is not a "no".
+        run!("ALTER TABLE nitro_task RENAME TO nitro_task_gone")
+        Base.CoreLogging.with_logger(() -> (@test_throws Exception ask(shared.id, bob)), Base.CoreLogging.NullLogger())
+        run!("ALTER TABLE nitro_task_gone RENAME TO nitro_task")
+    end
+
     rt = WorkerRuntime(store)
     with_server(events_app(rt), get_free_port()) do base
         # What a consumer process does to the row, step by step.
