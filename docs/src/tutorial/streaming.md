@@ -51,9 +51,8 @@ last, so a `Cache-Control` of your own wins.
 
 ### Events are `SSEEvent` values
 
-`SSEEvent` is exported, so `using Nitro` is enough. It is Nitro's own type since #1049, not
-`HTTP.SSEEvent`: the frame it is written as is HTTP.jl's, byte for byte, and it has no `fields`
-(a client's parse result, which a server never reads).
+`SSEEvent` is exported, so `using Nitro` is enough. It is Nitro's own type, not
+`HTTP.SSEEvent`, and has no `fields` (a client's parse result, which a server never reads).
 
 ```julia
 SSEEvent("hello")                                  # data: hello
@@ -68,10 +67,6 @@ SSEEvent(""; retry = 5000)                         # tell the client how long to
 could forge extra fields — or an early event boundary — in every connected client. Put untrusted
 text in `data`, where line breaks are re-emitted as additional `data:` lines and cannot escape the
 event.
-
-!!! note "`format_sse_message` is gone"
-    Nitro used to ship its own framer. It rejected LF but not CR, so it had exactly the injection
-    hole described above. `SSEEvent` replaces it — see the upgrade log entry for #160.
 
 ### Closing the stream is what ends the response
 
@@ -217,10 +212,9 @@ client that leaves closes the body (`isopen(body)` turns `false` and the next `w
 once on `terminate`, and a live stream is cut at `shutdown_timeout`. A `HEAD` request sends the
 head only.
 
-`Res.stream` replaced `method = "STREAM"` routes, whose handlers wrote on HTTP.jl's raw
-`HTTP.Stream`: writing there skipped the response the middleware chain returned, so every header
-the chain adds was silently dropped. Registering a `STREAM` route now throws an `ArgumentError` that
-names `Res.stream`; see the upgrading guide.
+There is no route kind that hands the handler the raw connection: writing there would skip the
+response the middleware chain returns, and every header the chain adds. Registering a
+`method = "STREAM"` route throws an `ArgumentError` that names `Res.stream`.
 
 ## [WebSockets](@id websockets-tutorial)
 

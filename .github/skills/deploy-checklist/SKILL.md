@@ -49,8 +49,8 @@ Read `nitro-config.instructions.md` for config ownership rules before recommendi
       machine's Julia at the same path. The recipe is in the deployment guide, under
       *Deploying an untrimmed executable*.
 - [ ] **`NITRO_ENV` is set on the target box**, to one of `dev` / `prod` / `test`. Unset
-      resolves to `dev`, and `serve()` now *rejects* anything outside that set — so a
-      `staging` value that used to boot no longer does. Confirm it from the unit file /
+      resolves to `dev`, and `serve()` *rejects* anything outside that set, a
+      `staging` value included. Confirm it from the unit file /
       Dockerfile / compose, not from a shell you happen to be in.
 - [ ] If the app uses PormG: the environment it connects with is the one you expect.
       Every `PormG.Configuration.load*` and `register_connection` call names one — the
@@ -148,7 +148,7 @@ traffic* section (`docs/src/tutorial/reverse_proxy.md`), not here:
       `CF-Connecting-IP` and `True-Client-IP` are single-valued and believed as written
       (nginx: `proxy_set_header X-Real-IP $remote_addr`). `X-Forwarded-For` is a chain
       and is walked right-to-left with trusted hops peeled, so client-prepended entries
-      are never reached. Strip the headers you don't use anyway — Nitro no longer needs
+      are never reached. Strip the headers you don't use anyway — Nitro does not need
       it, but log tooling generally does.
 - [ ] **Dynamic proxy addresses → CIDR.** `trusted_proxies` accepts ranges
       (`"10.244.0.0/16"`, `"2400:cb00::/32"`) mixed freely with `IPAddr` values, for k8s

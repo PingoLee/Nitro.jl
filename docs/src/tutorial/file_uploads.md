@@ -113,7 +113,7 @@ A body that is not well-formed `multipart/form-data` (a missing closing boundary
 blank line after its headers, …) is a client error. The `Files`/`MultipartForm` extractors refuse
 it with a `400` before your handler runs; `multipart`, `getfiles`, `getpost` and `payload` throw a
 `ValidationError` where you call them, which Nitro answers with a `400` unless you catch it. A
-broken body no longer reads as an empty form. An empty result can still mean a request that names
+broken body never reads as an empty form. An empty result can still mean a request that names
 no boundary, or a part whose `Content-Disposition` has no quoted `name="…"` (such a part is skipped,
 as HTTP.jl and Go's `mime/multipart` skip it).
 
@@ -382,7 +382,7 @@ submit throws.
 
 ## Sending multipart requests (client side)
 
-Use `HTTP.jl` to build multipart requests from the client. Nitro does not bring HTTP.jl (#1049):
+Use `HTTP.jl` to build multipart requests from the client. Nitro does not bring HTTP.jl:
 add it to the client's own project first (`pkg> add HTTP`), and load it with `import HTTP`, so its
 `Form` does not clash with Nitro's.
 

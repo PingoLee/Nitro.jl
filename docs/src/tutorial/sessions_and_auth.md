@@ -216,9 +216,8 @@ is_expired(payload, current_time)   # against a clock you read once, for a prune
 
 The boundary counts as **expired**: a payload whose `expires` is exactly the instant you
 compare against is refused, so a session is served only while `expires` is strictly in the
-future. That one-character distinction is why the helper exists — the comparison used to be
-written out at six sites and one of them drifted to the lenient form, which meant the
-`Session{T}` extractor could serve a session the janitor had already deleted.
+future. That one-character distinction is why the helper exists — use it instead of
+writing the comparison yourself, or your code can serve a session the janitor has already deleted.
 
 Pass the second argument when sweeping a whole store, so the clock is read once for the
 sweep rather than once per row:
@@ -252,8 +251,8 @@ serve(app; middleware = [SessionPruner(store; interval = Minute(5))], context = 
 
 The context must be the store itself, an `AbstractSessionStore{String}`. Any other context is not
 read: every `Session{T}` parameter then binds no session, and Nitro logs one warning. A plain `Dict`
-used to be indexed directly by the cookie's value, which let a client pick any entry of a context
-that was really the app's configuration.
+is never indexed by the cookie's value: that would let a client pick any entry of a context that is
+really the app's configuration.
 
 Your implementation runs on a background task, so keep it safe to call concurrently with
 reads and writes, and keep the work it does under any lock bounded.
@@ -833,9 +832,8 @@ A token is bound to a session, so issuing one to a new visitor means storing a s
 
 Anything else gets no token and no session. That covers health checks, bearer-token API clients,
 uptime probes and scanners, and every other cookieless request that never touches the session. So
-global placement is safe, even with a database-backed session store. It used to be otherwise:
-until [#431](https://github.com/PingoLee/Nitro.jl/issues/431) the middleware issued a token on
-every safe response and kept a session for each one, so every cookieless `GET` was a store write.
+global placement is safe, even with a database-backed session store: a cookieless `GET`
+is not a store write ([#431](https://github.com/PingoLee/Nitro.jl/issues/431)).
 
 This is the model Django (`get_token`), Spring Security 6 (deferred CSRF tokens), Rails and
 Phoenix all use. A token is created when something renders it, not on every request.

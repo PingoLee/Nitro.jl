@@ -204,7 +204,7 @@ the wait does not tell the two apart.
 
 ```julia
 set_password_concurrency!(4)   # at most 4 hashes at once
-set_password_concurrency!(0)   # no bound: every check hashes at once, as before #587
+set_password_concurrency!(0)   # no bound: every check hashes at once
 ```
 
 Raising the bound buys sign-ins per second with every other request's latency, and the right

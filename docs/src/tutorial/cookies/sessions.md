@@ -264,7 +264,7 @@ table can overshoot `max_sessions` by roughly the inserts each process makes in 
 
 **Sizing.** Without a sign-in, a flood leaves at most about
 `rate × (unconfirmed_max_age + prune_interval)` rows. At 100 cookieless writes a second, that is
-about 420 000 rows with the defaults, where it used to be about 8.7 million. A row costs a few
+about 420 000 rows with the defaults. A row costs a few
 hundred bytes with its two indexes, more if your anonymous sessions hold more data. Set
 `max_sessions` to a few times your normal number of live sessions.
 

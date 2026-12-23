@@ -188,9 +188,9 @@ same 401 as any other invalid credential. This matches RFC 6750: `invalid_token`
     carries the usual JSON body. The server itself keeps serving normally.
 
     A crafted token does not get there. `JSON.parse` raises `StackOverflowError` on a
-    deeply-nested value, and a bearer token of base64url `[[[[…` used to reach it in about
+    deeply-nested value, and a bearer token of base64url `[[[[…` can hold one in about
     4.1 KB — inside nginx's and Apache's default header limits, and not stopped by the 4 KB
-    browser cookie cap either, since an attacker's request is not a browser's. `decode_jwt` now
+    browser cookie cap either, since an attacker's request is not a browser's. `decode_jwt`
     caps the header segment at 1 KB, rejects JSON nested deeper than 512 levels as malformed,
     and decodes the claims only after the signature verifies, so that token is an ordinary
     `AuthError` and a 401 (#314). What still propagates is the runtime reporting on itself —
@@ -978,7 +978,7 @@ answers it with a `500`, and the handler does not run. That matters most for the
 yourself, where the natural mistakes all *look* like denials:
 
 ```julia
-# ✗ each of these is a 500 -- before #519 each one ADMITTED the request
+# ✗ each of these is a 500, never an admission
 only_admins = req -> getuser(req)["role"] == "admin"                                   # false
 only_admins = req -> getuser(req)["role"] == "admin" ? nothing : Dict("error" => "forbidden")
 only_admins = req -> getuser(req)["role"] == "admin" ? nothing : 403
@@ -1041,10 +1041,6 @@ upgrade flows): see [Passwords](passwords.md).
 Nitro ships no OAuth2 client. The authorization-code flow is an application concern: exchange
 the provider's `code` for tokens yourself, then mint your own session or JWT with the pieces
 above — `set_cookie!` and the session store (§7), or `encode_jwt` and a validator (§4).
-
-There used to be a walkthrough here built on [Umbrella.jl](https://github.com/jiachengzhang1/Umbrella.jl).
-It was inherited from Oxygen.jl and removed: Umbrella ships adapters for Genie, Oxygen and Mux,
-not for Nitro, so the page documented an integration that does not exist.
 
 ## 11. Hardening checklist
 
