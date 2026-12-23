@@ -1,10 +1,10 @@
 # ── Refresh-token lifecycle (#231) ──────────────────────────────────────────────────────────
 #
-# The opt-in that #7's scope decision left on the table. `Nitro.Auth` stays the resource-server
-# half: it never mints an ACCESS token here (the app signs `RefreshRotation.access_claims` with
-# `encode_jwt`, as #7 decided). What this file adds is the server-side state a stateless verifier
-# cannot have: a store holding each family's current token (its `jti`), rotation (a new refresh
-# token per use), and reuse detection (a rotated-away token coming back revokes its whole family).
+# Opt-in. `Nitro.Auth` is the resource-server half (#7): it never mints an ACCESS token here (the
+# app signs `RefreshRotation.access_claims` with `encode_jwt`). What this file adds is the
+# server-side state a stateless verifier cannot have: a store holding each family's current token
+# (its `jti`), rotation (a new refresh token per use), and reuse detection (a rotated-away token
+# coming back revokes its whole family).
 #
 # Prior art, and where each rule comes from:
 #   * RFC 6749 §6 -- the refresh grant itself; the server MAY issue a new refresh token and then

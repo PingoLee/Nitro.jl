@@ -45,8 +45,8 @@ One captured HTTP request. Framework-level fields plus `context`, an app-supplie
 `Dict{Symbol,Any}` (from the `annotate` hook) carrying identity/tenant/session/etc.
 The sink maps these onto whatever storage it uses.
 
-- `ts`          — capture time, in **UTC** (`now(UTC)`). It was local time (`Dates.now()`)
-                  before #561; `Dates.now()` takes a process-wide libc lock on every call
+- `ts`          — capture time, in **UTC** (`now(UTC)`), never local time: `Dates.now()` takes
+                  a process-wide libc lock on every call (#561)
 - `method`      — HTTP verb
 - `path`        — request path, reduced exactly as the console access log reduces it: query
                   and fragment stripped, and an absolute-form target (`http://user:pw@h/x`)
@@ -118,17 +118,17 @@ end
 # ── App-hook guards: a buggy skip/annotate hook must never break a request ──────
 #
 # `skip` runs AFTER the handler and sees the response (#401): `resp` is the `Response`, or
-# `nothing` when the handler threw. A pre-handler `req -> Bool` could not tell a scanner's
+# `nothing` when the handler threw. A pre-handler `req -> Bool` cannot tell a scanner's
 # unmatched 404 from a real request, which is the one distinction a probe filter needs.
 #
 # Every warning in this file logs `loggable(err)`, never `err` (#613). The hooks are handed `req`,
 # whose target carries the query string, and the sink the records, with client IPs and user agents.
-# A `MethodError` over either put them in the record, where a sink that `show`s it printed them.
+# A `MethodError` over either holds them in its arguments, and a log sink that `show`s it prints them.
 #
 # The hook catches and `_capture!`'s run on the REQUEST task, so they make the #254 carve-out
 # every request-path catch makes (#649): an interrupt, a stack overflow or an out-of-memory is not
-# a buggy hook, and reported as one it made Ctrl-C a no-op and kept serving from a process that may
-# be corrupted. They propagate instead. `AccessLog` is user middleware, so it sits inside the error
+# a buggy hook. Reporting one as such would make Ctrl-C a no-op and keep serving from a process that
+# may be corrupted, so they propagate. `AccessLog` is user middleware, so it sits inside the error
 # boundary: the overflow there is logged and answered 500, and only the interrupt goes further.
 function _skips(skip, req, resp)::Bool
     skip === nothing && return false
@@ -156,9 +156,9 @@ function _annotate(annotate, req)::Dict{Symbol, Any}
 end
 
 # Unmatched means the router positively answered "no route" (`route_missed`), never merely "no
-# `:route` written": `:route` is set at the terminal, after global and route middleware, so a
-# guard's 403 on a real route has no `:route` either. Reading its absence put every denied login
-# in the small unmatched budget, and dropped it under the documented filter (review of #401).
+# `route` written": `route` is set at the terminal, after global and route middleware, so a
+# guard's 403 on a real route has no `route` either. Do not read its absence as a miss: that puts
+# every denied login in the small unmatched budget, and drops it under the documented filter (#401).
 # Unknown therefore counts as matched -- the audit log never sheds a record it cannot prove was
 # a probe.
 _matched(req::Request)::Bool = !route_missed(req)
@@ -166,7 +166,7 @@ _matched(req::Request)::Bool = !route_missed(req)
 # ── Enqueue (request task): reserve a slot without blocking, else drop ──────────
 function _enqueue!(r::_Run, rec::AccessRecord)
     # An unmatched record reserves from its own, smaller budget FIRST (#401). Dropping the
-    # NEWEST record is right for a slow sink, but on its own it let a probe flood fill the buffer
+    # NEWEST record is right for a slow sink, but on its own it lets a probe flood fill the buffer
     # and then drop every real request arriving during the sweep -- an attacker could blind the
     # audit trail on purpose. With this reservation the flood can never hold more than
     # `unmatched_capacity` slots, so matched records always keep `capacity - unmatched_capacity`.
@@ -195,10 +195,10 @@ function _enqueue!(r::_Run, rec::AccessRecord)
 end
 
 # Every client-controlled string field is cut to `max_bytes` bytes, marker included (#401).
-# HTTP.jl's only bound is its 64 KiB line limit, so at the default capacity a buffer of
-# long-path, long-User-Agent probes could hold about 1.25 GiB before the sink saw any of it, and
-# every sink ended up truncating on its own to fit its columns. Cut on a character boundary so
-# the result is still valid UTF-8 wherever the input was.
+# The request parser's only bound is its 64 KiB line limit, so without this cap a buffer of
+# long-path, long-User-Agent probes could hold about 1.25 GiB at the default capacity before the
+# sink saw any of it, and every sink would have to truncate on its own to fit its columns. Cut on a
+# character boundary so the result is still valid UTF-8 wherever the input was.
 const _TRUNCATED = "…[truncated]"
 
 function _truncate_field(s::AbstractString, max_bytes::Int)::String
@@ -245,11 +245,11 @@ _ip_string(ip)::String = string(ip)
 _client_ip_string(ip::Union{IPv4, IPv6, Nothing})::Union{Nothing,String} =
     ip === nothing ? nothing : _ip_string(ip)
 
-# Redaction is decided HERE, at capture, not left to the sink (#320). The record used to carry
-# the raw query and a prefix-sliced path, so an app persisting it wrote password-reset tokens,
-# OAuth codes and absolute-form credentials (`http://user:pw@h/x`) into its access-log store --
-# while the console logger beside it had redacted both by default since #39. A sink is
-# app code and cannot un-see a secret it was handed; the only safe default is to never hand it.
+# Redaction is decided HERE, at capture, not left to the sink (#320). With the raw query and
+# target in the record, an app persisting it writes password-reset tokens, OAuth codes and
+# absolute-form credentials (`http://user:pw@h/x`) into its access-log store. A sink is app code
+# and cannot un-see a secret it was handed; the only safe default is to never hand it, which is the
+# console logger's default too.
 # `resp` unspecialized: it is whatever the inner layer returned, an `Any`, and only its status is
 # read, after an `isa`. One method for every call, so the call into it is static.
 function _capture!(r::_Run, req::Request, @nospecialize(resp), t0::UInt64, annotate,
@@ -266,7 +266,7 @@ function _capture!(r::_Run, req::Request, @nospecialize(resp), t0::UInt64, annot
         user_agent = isempty(ua) ? nothing : _truncate_field(ua, max_field_bytes)
         method = _truncate_field(req.method, max_field_bytes)
         # UTC, not `now()`: local time is glibc's `localtime_r`, which takes a process-wide
-        # lock per call, so every request thread queued on it (#561).
+        # lock per call, so every request thread would queue on it (#561).
         rec = AccessRecord(now(UTC), method, path, query, status, _matched(req), duration_ms,
                            ip, user_agent, _annotate(annotate, req))
         _enqueue!(r, rec)
@@ -284,25 +284,16 @@ end
 # activation drains its own (closed) channel to completion and exits, untouched by any
 # restart that installs a new `_Run`.
 #
-# This writer deliberately does NOT use the shared `_janitor` helper that #190 extracted from
-# `SessionMiddleware`'s prune and `FixedRateLimiter`'s sweep. It is EVENT-driven, not
-# interval-driven: it parks on `take!` rather than `sleep(interval)`, is stopped by `close`ing
-# the channel rather than by a stop token, and because closing takes effect immediately its
-# `on_stopped` can bound-WAIT for the drain (`timedwait(..., 5.0)`) where those two can only
-# signal and let the task finish its nap. Widening `_janitor` to cover a blocking-wait loop with
-# a bounded shutdown would put a second shape back into the helper, which is exactly what
-# extracting it removed. This divergence is by design; the three that collapsed were not.
-#
-# The optional RETENTION pruner (#159) is the opposite case, and does use `_janitor`: it is
-# exactly "wait `prune_interval`, then call the app's `prune`", over app code that may block on a
-# SQL DELETE -- the session prune's shape, not this writer's. See `AccessLog`.
+# This writer deliberately does NOT use the shared `_janitor` helper: it is event-driven, not
+# interval-driven (the reasons are in src/middleware/janitor.jl). The optional RETENTION pruner
+# (#159) is exactly "wait `prune_interval`, then call the app's `prune`", so it does. See `AccessLog`.
 #
 # ── An interrupt (#649) ──
 #
 # The writer is a background task, so it follows the janitor's decision (#369, canonical next to
 # `_cleanup_scheduler_loop` in src/Workers/api.jl), not the request path's. An interrupt, wherever
 # it lands -- parked in `take!`, or in the app's sink through `_flush!`'s rethrow -- ends the drain
-# with one `@warn`. Rethrowing it only killed the writer with an `errormonitor` "Unhandled Task
+# with one `@warn`. Rethrowing it would only kill the writer with an `errormonitor` "Unhandled Task
 # ERROR", and swallowing it and draining on would park this task again as the one every later
 # Ctrl-C lands in. Records are then buffered up to `capacity` and dropped, never blocking a
 # request, until the server restarts: `on_stopped` closes this activation and `on_startup` spawns
@@ -424,8 +415,8 @@ is for (#401):
   path.
 - **Bound them.** Records with `matched == false` may hold at most `unmatched_capacity` buffer
   slots; past that, *they* are dropped (counted and warned separately) and the remaining
-  `capacity - unmatched_capacity` slots stay free for matched requests. A probe flood can no
-  longer make the buffer drop the authenticated requests that arrive during it.
+  `capacity - unmatched_capacity` slots stay free for matched requests. A probe flood cannot
+  make the buffer drop the authenticated requests that arrive during it.
 
 # Retention
 
@@ -568,9 +559,9 @@ function AccessLog(sink::Function; capacity::Integer=10_000,
     # Split across `terminate`'s two teardown phases (#811). The pruner stops in `on_shutdown`,
     # before the HTTP drain: a prune is not something the drain needs. The writer stops in
     # `on_stopped`, once the listener is closed and the drain is over, because the drain exists to
-    # finish requests, and each one it finishes has a record to write. Stopped in `on_shutdown`,
-    # as it was, a request still in flight met a closed channel and one admitted while the
-    # shutdown hooks ran was never captured, and neither was counted in a drop warning.
+    # finish requests, and each one it finishes has a record to write. Do not stop it in
+    # `on_shutdown`: a request still in flight would meet a closed channel, one admitted while the
+    # shutdown hooks run would never be captured, and neither would be counted in a drop warning.
     on_shutdown = function ()
         pruner === nothing || pruner[2]()
         return nothing

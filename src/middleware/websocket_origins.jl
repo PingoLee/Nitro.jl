@@ -35,7 +35,7 @@ urlpatterns("",
   `http://app.example.com`, `https://app.example.com:8443`, or `https://evil-app.example.com`.
   A default port may be written or left out: `https://app.example.com:443` is the same entry.
 - **Same-origin always stays allowed**, and a handshake with no `Origin` (a non-browser client)
-  passes as before.
+  passes too.
 - **The layer closest to the route wins.** A route-level `WebSocketOrigins` replaces a global or
   router-level one rather than adding to it, and `WebSocketOrigins(String[])` narrows a route back
   to same-origin only.

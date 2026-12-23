@@ -9,12 +9,7 @@ using ...Errors: loggable
 
 # ── The one background-janitor discipline (#190) ───────────────────────────────────────────
 #
-# Nitro had THREE hand-rolled janitors and they had already drifted: only `FixedRateLimiter`'s
-# sweep rethrew `InterruptException` (#169), while `SessionMiddleware`'s prune -- the one whose
-# work is a CALLER-supplied store, i.e. a blocking SQL DELETE for `PormGSessionStore` and
-# therefore far more interruptible -- was the copy still missing it. All of them also stranded
-# themselves the same way (see `_janitor`). Three copies, one bug, three places to fix it.
-#
+# Do not hand-roll a janitor elsewhere: copies drift, and a fix then has to be found in each.
 # Everything below is owned HERE and nowhere else. A caller supplies its `work` and its labels;
 # it does not get to re-decide the spawn, the token, the `try` placement, or the reset.
 #
@@ -27,10 +22,9 @@ using ...Errors: loggable
 #     `PormGSessionStore` that is a blocking SQL DELETE. Per src/Workers/api.jl, `@async` is
 #     acceptable only for a task that runs no user code, so a janitor over a user store must not
 #     share a thread with request handlers.
-#   * The RATE LIMITER sweep (#169) runs no user code, but its store is unbounded and only that
-#     sweep reaps it -- so under exactly the rotating-source-address traffic #22 exists to bound it
-#     is O(total buckets) of CPU work, and `@async` would pin it for life to the thread that ran
-#     `startserver`, which is also serving requests.
+#   * The RATE LIMITER sweep (#169) runs no user code, but it is O(total buckets) of CPU work, up to
+#     `max_clients` of them under rotating-source-address traffic, and `@async` would pin it for
+#     life to the thread that ran `startserver`, which is also serving requests.
 #
 # Migration is free by the criterion in src/Workers/api.jl: nothing injects into these tasks, every
 # lock involved is a `ReentrantLock` (which keys on `current_task()`, so a migrating task keeps what
@@ -40,15 +34,14 @@ using ...Errors: loggable
 # and never surfaces -- the janitor dies mute and the thing it bounds stops being reaped for the
 # life of the process.
 #
-# ── Why `AccessLog`'s WRITER does NOT use this (#190 asked for an explicit decision) ──
+# ── Why `AccessLog`'s WRITER does NOT use this (#190) ──
 #
 # `AccessLog`'s writer (src/middleware/access_log.jl) is EVENT-driven, not interval-driven: it
 # parks on `take!` of a `Channel`, is stopped by `close`ing that channel rather than by a stop
-# token, and because closing is immediate its `on_shutdown` can bound-WAIT for the drain
+# token, and because closing is immediate its `on_stopped` can bound-WAIT for the drain
 # (`timedwait(..., 5.0)`) where the janitors here only signal and wake. `_janitor`'s whole contract
 # is "wait `interval`, then do `work`"; generalising it to also cover a blocking-wait loop
-# with a bounded shutdown would put two shapes back into the helper, which is the opposite of what
-# extracting it bought. That divergence is legitimate, unlike the three copies this replaced.
+# with a bounded shutdown would put two shapes into one helper.
 #
 # `AccessLog`'s optional RETENTION pruner (#159) is a different task and does use this: it is
 # plain "wait, then call the app's `prune(cutoff)`", a caller-supplied and possibly blocking
@@ -70,16 +63,15 @@ using ...Errors: loggable
 # ── The park (#772) ──
 #
 # Between ticks the loop parks once on `wake`, which a `Timer` callback notifies after `interval`
-# (concurrency §3, the retention scheduler's shape). It used to `sleep(interval)`, and that had two
-# consequences. `on_shutdown` could not wake it, so a stopped janitor outlived its server by up to
-# a whole interval: ten minutes for the rate limiter's default sweep, an hour for the session
-# prune's. And a `sleep` is a wait on the `Timer` itself, which throws `EOFError` when the `Timer`
-# is closed under it. Process exit runs every finalizer, reachable objects' included, and a
-# `Timer`'s wakes its waiters exactly that way. So a janitor still parked at exit died there, on
-# another thread, under `errormonitor`, which then compiled code to print the error while the
-# process was being torn down. That could print a spurious `Unhandled Task ERROR` and crash the
-# process in LLVM (#772). A closed callback `Timer` throws nothing: its callback task just ends,
-# and the janitor stays parked on the `Event` until the process is gone.
+# (concurrency §3, the retention scheduler's shape). Do not replace it with `sleep(interval)`, for
+# two reasons. `on_shutdown` cannot wake a `sleep`, so a stopped janitor would outlive its server by
+# up to a whole interval. And a `sleep` is a wait on the `Timer` itself, which throws `EOFError` when
+# the `Timer` is closed under it. Process exit runs every finalizer, reachable objects' included, and
+# a `Timer`'s wakes its waiters exactly that way. A janitor asleep at exit would die there, on
+# another thread, under `errormonitor`, which then compiles code to print the error while the
+# process is being torn down: a spurious `Unhandled Task ERROR`, and possibly a crash in LLVM
+# (#772). A closed callback `Timer` throws nothing: its callback task just ends, and the janitor
+# stays parked on the `Event` until the process is gone.
 #
 # ── An interrupt (#369) ──
 #
@@ -90,7 +82,7 @@ using ...Errors: loggable
 # whichever task parked last on thread 1. This task is `Threads.@spawn`, so under the default
 # layout (since 1.12, thread 1 is the interactive thread) it never gets one. Under `-t 1` it
 # can, and under `-t N,0`, where thread 1 is a default thread (#491).
-# Rethrowing then only killed the janitor with an `Unhandled Task ERROR` while the server kept
+# Rethrowing would then only kill the janitor with an `Unhandled Task ERROR` while the server keeps
 # running. Swallowing and looping would re-park it as the last task on thread 1 and eat every
 # later press too. Stopping frees the next press for the server, and `_janitor`'s `finally`
 # still retires the activation, so a later `on_startup()` respawns it.
@@ -111,8 +103,8 @@ function _janitor_loop(work::Function, token::Ref{Bool}, interval::Period,
             catch e
                 # Rethrow guard, per the idiom in src/utilities/misc.jl and src/types.jl: a
                 # catch-all that eats `InterruptException` makes Ctrl-C during a tick a no-op.
-                # It now lands in the outer handler below (#369), which stops the loop rather than
-                # looping on -- before #190 only one of the three copies had this guard at all.
+                # It lands in the outer handler below (#369), which stops the loop rather than
+                # looping on.
                 e isa InterruptException && rethrow()
                 @error "Nitro.$label: $what failed" exception=(loggable(e), catch_backtrace())
             end
@@ -141,7 +133,7 @@ end
 
 # One activation's stop token and the `Event` its task parks on. Concrete, and the token a
 # `Base.RefValue{Bool}` rather than a `Ref{Bool}`: `Ref{T}` is abstract, so the stop write in
-# `on_shutdown` was a dynamic `setindex!`, which a trimmed image cannot make (#571, #719).
+# `on_shutdown` would be a dynamic `setindex!`, which a trimmed image cannot make (#571, #719).
 struct _Activation
     token :: Base.RefValue{Bool}
     wake  :: Base.Event
@@ -178,7 +170,7 @@ The hooks must be idempotent across a `serve(); terminate(); serve()` cycle, bec
 lifecycle middleware survives a `terminate()` (#82). `on_shutdown` wakes a parked task but does not
 *wait* for it, because a task in the middle of a tick finishes its `work` first, and that can be a
 caller's blocking DELETE. So a restart can overlap the old task with the new activation. With one
-shared `running` flag the sequence was:
+shared `running` flag the sequence would be:
 
     on_shutdown : running[] = false ; janitor_task[] = nothing   (old task still in its tick)
     on_startup  : running[] = true  ; isnothing(janitor_task[]) -> spawns a SECOND task
@@ -190,16 +182,14 @@ which `on_shutdown` already set `false`, and its own `Event`, so the wake reache
 
 # Shutdown ends a parked task at once (#772)
 
-Before #772 the task parked in `sleep(interval)`, which nothing could wake, so it outlived
-`on_shutdown` by up to a whole interval, and a process that exited in that window killed it with
-an `EOFError` (see *The park* above `_janitor_loop`). Now `on_shutdown` notifies the activation's
-`Event` and an idle task returns at once, so a `terminate()` leaves no janitor behind.
+`on_shutdown` notifies the activation's `Event` and an idle task returns at once, so a
+`terminate()` leaves no idle janitor behind (see *The park* above `_janitor_loop`).
 
-# The `finally`, which is the half #185 was about
+# The `finally` (#185)
 
-If anything escapes the loop, the activation `Ref`s used to stay **populated**, so the next
-`on_startup()` hit its own `isnothing(active[]) || return nothing` guard and returned early. The
-janitor was then gone for the life of the process while the thing it bounds kept growing. The
+If something escapes the loop and the activation `Ref`s stay **populated**, the next
+`on_startup()` hits its own `isnothing(active[]) || return nothing` guard and returns early. The
+janitor is then gone for the life of the process while the thing it bounds keeps growing. The
 `finally` below retires the activation so a later `on_startup()` can respawn.
 
 It retires the activation only when it is still **ours** (`active[] === mine`). A stale task
@@ -209,9 +199,9 @@ task — the leak above, reached from the other side.
 That check-and-clear races `on_startup`, so all three transitions take one `ReentrantLock`: the
 task could read `active[] === mine`, be descheduled while the serve thread runs
 `on_shutdown(); on_startup()`, and then wipe the *new* activation's state. The lock costs nothing —
-these run once per activation, never on the request path — and it fixes a second ordering hazard
+these run once per activation, never on the request path — and it closes a second ordering hazard
 for free: a task that dies immediately blocks in the retirement until `on_startup` has finished
-assigning `janitor_task[]`, so that assignment can no longer clobber the retirement.
+assigning `janitor_task[]`, so that assignment cannot clobber the retirement.
 """
 function _janitor(work::Function, interval::Period, label::String, what::String, kwname::String)
     require_fixed_period("$label: $kwname", interval)

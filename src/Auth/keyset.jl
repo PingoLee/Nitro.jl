@@ -1,8 +1,7 @@
 # ── Typed JWT keyset (#260) ──────────────────────────────────────────────────────
 #
-# A keyset used to be a bare `Dict` of `kid => secret`, which cannot say which key signs,
-# so `jwt.jl` re-answered "which key?" by hand three times (#45, #253 and its rider). This
-# type answers it once, at construction: exactly one key signs, every key verifies. Roles
+# A bare `Dict` of `kid => secret` cannot say which key signs. This type answers "which
+# key?" once, at construction: exactly one key signs, every key verifies. Roles
 # describe USE (RFC 7517 `use`/`key_ops`), not lifecycle -- a keyset is as often a
 # registry of client identities as it is a rotation window. See
 # docs/design/typed-jwt-keyset.md.
@@ -296,7 +295,7 @@ function _claims_in_scope(scope::ClaimScope, claims::Dict{String, Any})::Bool
     return true
 end
 
-# Claims that a validator REQUIRES but a scoped key may not assert (#349 review): such a key
+# Claims that a validator REQUIRES but a scoped key may not assert (#349): such a key
 # can never produce a token that passes both checks. Construction-time, like the
 # `required_claims`/`warn_claims` overlap, because at request time it is only a stream of 401s.
 # `expected` holds the one value a claim must have when the validator fixes it -- `issuer`, or

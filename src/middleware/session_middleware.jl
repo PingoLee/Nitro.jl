@@ -20,32 +20,28 @@ using ...Util: _mark_private!
 
 export SessionMiddleware, SessionPruner, rehash_session!
 
-# There is deliberately NO default store (#171). A `const DEFAULT_STORE` used to live here, and
-# every `SessionMiddleware()` built without `store=` shared that one process-wide instance --
-# so two notionally-independent `App`s in one process shared a session table, and each
-# activation spawned its own prune janitor over it. That is the same class of process-global
-# #31 removed when `App` replaced the `CONTEXT[]` singleton. `store` is now required, and
-# omitting it is an `UndefKeywordError` rather than a silent share.
+# There is deliberately NO default store (#171). With one, every `SessionMiddleware()` built
+# without `store=` would share a process-wide instance: two independent `App`s in one process
+# would share a session table, and each activation would spawn its own prune janitor over it.
+# `store` is required, and omitting it is an `UndefKeywordError` rather than a silent share.
 
 # ── Background pruning (#36) ───────────────────────────────────────────────────────────────
 #
-# Pruning used to run INLINE on the request path: `rand() < prune_probability` (default 0.01)
-# made roughly 1 request in 100 pay a full O(N) scan of the store, and `MemoryStore` runs that
-# scan under the single lock every other session read and write also needs. At 100k live
-# sessions every concurrent request blocked behind that scan — periodic p99 spikes and a
-# throughput cliff, caused by the component that is on every stateful request.
+# Do not prune on the request path, not even on a random fraction of requests (PHP's
+# `session.gc_probability`): the prune is a full O(N) scan of the store, and `MemoryStore` runs it
+# under the single lock every other session read and write also needs. At 100k live sessions every
+# concurrent request blocks behind that scan — periodic p99 spikes and a throughput cliff, caused
+# by the component that is on every stateful request.
 #
-# That design is PHP's `session.gc_probability`/`gc_divisor`, and PHP is where the evidence
-# against it comes from too: Debian and Ubuntu ship PHP with `session.gc_probability=0` and a
-# cron job instead, for exactly this reason. Django (`manage.py clearsessions`) and Rails
-# (`rake db:sessions:trim`) never prune on the request path at all. Nitro can do better than
-# an external cron because it already has `LifecycleMiddleware`: the prune becomes an
-# in-process janitor tied to server startup and shutdown, which is the Go idiom (`go-cache`'s
-# janitor goroutine).
+# Debian and Ubuntu ship PHP with `session.gc_probability=0` and a cron job for exactly this
+# reason, and Django (`manage.py clearsessions`) and Rails (`rake db:sessions:trim`) never prune on
+# the request path at all. Nitro needs no external cron because it has `LifecycleMiddleware`: the
+# prune is an in-process janitor tied to server startup and shutdown, which is the Go idiom
+# (`go-cache`'s janitor goroutine).
 #
-# Note what this does NOT need to fix: expiry is already enforced lazily on the read path
+# Pruning is purely about reclaiming memory: expiry is enforced lazily on the read path
 # (`get_session` refuses a payload whose `expires` has passed, src/types.jl), so an unpruned
-# store has never served a stale session. Pruning is purely about reclaiming memory.
+# store never serves a stale session.
 
 
 
@@ -54,10 +50,7 @@ export SessionMiddleware, SessionPruner, rehash_session!
 # The whole lifecycle discipline — `Threads.@spawn`/`errormonitor`, the per-activation stop token,
 # the wakeable park and its re-check, the per-tick `try` with its `InterruptException` rethrow,
 # and the `finally` that retires the activation so a later `on_startup()` can respawn — lives in
-# `_janitor` (src/middleware/janitor.jl) and is shared with `FixedRateLimiter`. This used to be a
-# hand-rolled copy of it, and the copies had drifted: only the rate limiter's rethrew
-# `InterruptException`, and a session prune over a user store (a blocking SQL DELETE for
-# `PormGSessionStore`) is by far the more interruptible of the two (#190, #185).
+# `_janitor` (src/middleware/janitor.jl) and is shared with `FixedRateLimiter` (#190).
 #
 # What stays here is the only part that is actually session-specific: the work, and the labels.
 # `kwname`, not a hardcoded "prune_interval": `SessionPruner`'s keyword is `interval`, and an
@@ -108,9 +101,9 @@ const MAX_ABSOLUTE_MAX_AGE = 100 * 365 * 86400
 # The `unconfirmed_max_age` a `SessionMiddleware` gets when none is given (#440): one hour, long
 # enough for any real browser to send its cookie back. It is the one place an idle form can still
 # lose its CSRF token early: the `CSRFMiddleware` cookie lasts seven days (#441), but a token bound
-# to a session that lapsed unconfirmed no longer verifies. That needs a visitor whose browser
+# to a session that lapsed unconfirmed does not verify. That needs a visitor whose browser
 # fetched nothing else through this middleware since the page loaded, and the form then 403s
-# after this hour, as every form did when the CSRF cookie itself lasted an hour.
+# after this hour.
 const DEFAULT_UNCONFIRMED_MAX_AGE = 3600
 
 # Below this full lifetime the default switches confirm-on-return off. An unconfirmed lifetime must
@@ -190,7 +183,7 @@ is saved with the full lifetime at once.
   `min(max_age, absolute_max_age)` when that is shorter. A full lifetime under two
   minutes switches the default off. An explicit value must be positive and at most half that
   lifetime, or it is an `ArgumentError`. `nothing` switches confirm-on-return off: every new
-  session gets `max_age`, as before #440.
+  session gets `max_age`.
 - The one session it costs is a client that makes a single session-writing request and comes back
   after `unconfirmed_max_age`: it finds a fresh session.
 - The store must return a `SessionPayload` whose `created` and `expires` come from the same clock,
@@ -224,8 +217,8 @@ A session has two lifetimes, and it ends at whichever comes first.
 - `absolute_max_age::Nullable{Int} = 604800` (7 days) — the **absolute** lifetime, in seconds,
   measured from when the session was first stored (#362). A session older than that is treated as
   absent, like an expired one: the visitor gets a fresh id and signs in again, however recently
-  the old session was used. Without it, a stolen session id stayed valid for as long as the
-  thief kept using it. `nothing` switches it off, which is Django's default; OWASP recommends
+  the old session was used. Without it, a stolen session id stays valid for as long as the
+  thief keeps using it. `nothing` switches it off, which is Django's default; OWASP recommends
   an absolute timeout.
 
 Rotation does not restart the absolute clock: `regenerate_session!` and `rotate_on_auth` move a
@@ -334,8 +327,7 @@ rotation cannot pick up the new one.
   not positive, or is over 100 years, is an `ArgumentError` at construction.
 - `prune_interval::Period = Minute(10)` — how often the background janitor removes expired
   sessions from `store`. Must be a positive fixed-length `Period`; calendar periods (`Month`,
-  `Quarter`, `Year`) are rejected, since they cannot be slept on. This replaced a `prune_probability` that ran the prune inline on a
-  fraction of requests; see the comment above `_prune_janitor` for why that had to go.
+  `Quarter`, `Year`) are rejected, since they cannot be slept on.
 - Cookie attributes (`secure`, `httponly`, `samesite`, `path`, `domain`) or a fully-formed
   `config::CookieConfig`.
 
@@ -373,10 +365,9 @@ function SessionMiddleware(;
     validator::Union{Function, Nothing} = nothing,
     session_auth_hash::Union{Function, Nothing} = nothing)
 
-    # There is no `secret_key` keyword any more (#339): it was accepted and never used, since the
-    # id cookie was always written and read raw. A caller passing one reasonably believed the
-    # session cookie was encrypted or signed. A `config` carrying one would be the same silent
-    # no-op, so it is refused rather than ignored.
+    # There is no `secret_key` keyword (#339), since the id cookie is written and read raw: a caller
+    # passing one would reasonably believe the session cookie was encrypted or signed. A `config`
+    # carrying one would be the same silent no-op, so it is refused rather than ignored.
     config.secret_key === nothing || throw(ArgumentError(
         "SessionMiddleware does not encrypt or sign its cookie, so `config.secret_key` would be " *
         "ignored. The cookie holds only a random 122-bit session id; the session data stays on " *
@@ -385,7 +376,7 @@ function SessionMiddleware(;
     # A zero or negative cap would refuse every session the moment it was stored; `nothing` is
     # how the cap is switched off. The upper bound is arithmetic, not policy: `created +
     # Second(typemax(Int))` wraps `DateTime` round to the past, so "effectively unbounded"
-    # written as a huge number refused EVERY session. `nothing` says unbounded.
+    # written as a huge number would refuse EVERY session. `nothing` says unbounded.
     absolute_max_age === nothing ||
         0 < absolute_max_age <= MAX_ABSOLUTE_MAX_AGE || throw(ArgumentError(
         "SessionMiddleware: `absolute_max_age` must be a positive number of seconds, at most " *
@@ -461,7 +452,7 @@ function SessionMiddleware(;
             response = handle(req)
 
             # Checked: the handler can replace either (`setsession!`, `regenerate_session!`), and
-            # both write these types. Read untyped, every use below was a dynamic call. The
+            # both write these types. Read untyped, every use below would be a dynamic call. The
             # session itself is checked after the absolute-deadline exit below, which ends the
             # session without reading it.
             raw_session = st.session
@@ -520,20 +511,19 @@ function SessionMiddleware(;
             rotated = final_session_id != session_id
 
             # A NEW session is saved lazily (#317): only once it holds data, was rotated, or was
-            # marked modified. It used to be saved for `max_age` -- and handed a cookie -- on
-            # every cookieless request, so a `/health` loop grew `MemoryStore` without bound and
-            # cost a PormG store a SELECT plus an INSERT per request.
+            # marked modified. Saving one -- and setting a cookie -- on every cookieless request
+            # would let a `/health` loop grow `MemoryStore` without bound and cost a PormG store a
+            # SELECT plus an INSERT per request.
             #
             # A new visitor's session -- whatever id it ends the request under -- is inserted. A
             # session the request LOADED is written back update-only (#318): if a concurrent
             # logout or rotation deleted it meanwhile, the write is dropped and the cookie is not
-            # re-set. Upserting it re-created the deleted session, so a stolen id outlived the
-            # logout meant to kill it and the browser was logged back in.
+            # re-set. Never upsert it: that re-creates the deleted session, so a stolen id outlives
+            # the logout meant to kill it and the browser is logged back in.
             #
             # That covers a loaded session this request ROTATED too (#361). `rotate_session!` has
             # already moved it to `final_session_id`, so the row exists, and the update carries
-            # whatever the handler changed after rotating. This branch used to upsert the new id;
-            # update-only is the same write, except that it never re-creates a row something
+            # whatever the handler changed after rotating, and never re-creates a row something
             # deleted after the rotation. It also re-clamps the expiry of a handler's own
             # `regenerate_session!(…; ttl)` to the absolute deadline, and keeps `created` (#362),
             # which an upsert would reset. The single exception, a rotated session left empty
@@ -565,10 +555,10 @@ function SessionMiddleware(;
                 # A rotated session that ENDS the request empty, with no identity -- what the
                 # logout recipe (`empty!` + `regenerate_session!`) leaves -- starts a fresh
                 # absolute clock (#362). There is nothing for the cap to bound, and carrying the
-                # clock meant logging out and back in on day 6 left a day. `set_session!` stamps a
-                # new `created`. Decided HERE, on the final contents, not when
+                # clock would leave a day after logging out and back in on day 6. `set_session!`
+                # stamps a new `created`. Decided HERE, on the final contents, not when
                 # `regenerate_session!` ran: a handler that emptied, rotated, then put the identity
-                # back would otherwise have handed a stolen session a fresh week. "No identity"
+                # back would otherwise hand a stolen session a fresh week. "No identity"
                 # asks the same `auth_key`/`validator` question `rotate_on_auth` does, so an app
                 # that keys identity outside the session dict -- by id, through `validator` -- is
                 # not mistaken for logged out. Only this request knows the id.
@@ -610,11 +600,11 @@ function _get_session_id(req::Request, cookie_name::String)
     return get_cookie(req, cookie_name)
 end
 
-# The most protected name the attributes allow (#329). `nitro_session` used to be the default
-# whatever the attributes, so a sibling subdomain or a plain-HTTP attacker could plant
-# `nitro_session=<their own logged-in id>; Path=/account` -- sent first, so it won -- and the
-# victim acted inside the attacker's account. Fixation and CSRF bypass were not possible
-# (unknown ids are refused, CSRF tokens are session-bound); session swapping was.
+# The most protected name the attributes allow (#329). Under an unprefixed name a sibling subdomain
+# or a plain-HTTP attacker can plant `nitro_session=<their own logged-in id>; Path=/account` --
+# sent first, so it wins -- and the victim acts inside the attacker's account. The prefix is what
+# stops that session swapping; fixation and CSRF bypass are stopped elsewhere (unknown ids are
+# refused, CSRF tokens are session-bound).
 function _default_session_cookie_name(config::CookieConfig)
     config.secure || return "nitro_session"
     return (config.domain === nothing && config.path == "/") ?
@@ -653,10 +643,10 @@ function _load_session(store::AbstractSessionStore{String, Dict{String,Any}}, se
         return Dict{String,Any}(), true, now, false, nothing
     end
 
-    # DEEP copies (#318). A shallow `copy` shared every nested value -- the docs' `cart` vector,
+    # DEEP copies (#318). A shallow `copy` would share every nested value -- the docs' `cart` vector,
     # a nested `Dict` -- between the store and every concurrent request of the session, which
-    # all mutated it at once: lost writes, and a corrupted `Dict` that threw on every later
-    # request. `PormGSessionStore` decodes fresh JSON per read and never had the bug.
+    # would all mutate it at once: lost writes, and a corrupted `Dict` that throws on every later
+    # request. (`PormGSessionStore` decodes fresh JSON per read, so it shares nothing.)
     if payload isa SessionPayload
         if is_expired(payload, now)
             return Dict{String,Any}(), true, now, false, nothing
@@ -865,7 +855,7 @@ struct _Faulted end
 
 # The app's `validator`, arity-dispatched. It is application code handed the session id -- a bearer
 # credential -- and the session data, and its most likely accidental throw, a `MethodError`, renders
-# its arguments; reaching the error boundary's `@error`, that wrote either to the log (#602). So the
+# its arguments; reaching the error boundary's `@error`, that would write either to the log (#602). So the
 # exception is dropped here and `_auth_marker` raises a value-free `ValidatorFault` after this
 # returns, never from inside the `catch`, which would leave the original on the task's exception
 # stack (#595). Its result is not checked: any value is an identity.
@@ -895,7 +885,7 @@ end
 
 # `!isequal(original, current)`. A marker is whatever the session or the validator holds, `Any`, so
 # both are unspecialized and compared through the walk over JSON values, which is static where
-# `isequal` on two `Any`s dispatched (#748, docs/design/juliac-trim.md §3.11).
+# `isequal` on two `Any`s dispatches (#748, docs/design/juliac-trim.md §3.11).
 _auth_marker_changed(@nospecialize(original_auth_marker), @nospecialize(current_auth_marker)) =
     !_json_equal(isequal, original_auth_marker, current_auth_marker)
 

@@ -23,10 +23,9 @@ end
 #             key. For a token that names none, every key: RFC 7517 treats `kid` as a
 #             hint, and a recipient holding a set is expected to try it.
 #
-# Both used to be answered by hand against a bare `Dict`, three times over (#45, #253
-# and its rider). They are now dispatch on the secret's type; a `Dict` is lifted into a
-# `JWTKeyset` first, which is also where its values are checked -- before anything reads
-# them (#260, `src/Auth/keyset.jl`).
+# Both are dispatch on the secret's type; a `Dict` is lifted into a `JWTKeyset` first,
+# which is also where its values are checked -- before anything reads them (#260,
+# `src/Auth/keyset.jl`).
 
 const _JWT_SECRET_TYPES = "a string, a SecretString, a JWTKeyset, or a Dict of kid => secret"
 
@@ -43,9 +42,8 @@ One key a token may be verified against: the `kid` it resolves to (or the header
 unverified label, for a single secret) and the HMAC secret.
 
 A struct rather than a `Tuple{Nullable{String}, String}` because that tuple type is not
-concrete -- `Nullable` is a `Union` -- so a `Vector` of them boxed every element, and a
-single-secret token paid for a vector, its storage and that box (#456). This is concrete, so
-it is stored inline in a `Vector` and needs no heap at all in a `Tuple`.
+concrete -- `Nullable` is a `Union` -- so a `Vector` of them boxes every element (#456). This is
+concrete, so it is stored inline in a `Vector` and needs no heap at all in a `Tuple`.
 """
 struct _VerifyCandidate
     kid::Nullable{String}
@@ -238,9 +236,9 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
 
     # The order below is RFC 7519 §7.2's: the JOSE header is decoded and checked (steps
     # 3-5), the JWS is validated (step 7), and only THEN is the claims set decoded (steps
-    # 9-10). It used to parse both segments up front, which put the claims parser -- a
-    # recursive-descent `JSON.parse` -- in front of anyone who could send a header, signed
-    # or not (#314). Now an unsigned token reaches exactly one JSON parse, of a header
+    # 9-10). Do not parse both segments up front: that puts the claims parser -- a
+    # recursive-descent `JSON.parse` -- in front of anyone who can send a header, signed
+    # or not (#314). In this order an unsigned token reaches exactly one JSON parse, of a header
     # capped at `_JWT_MAX_HEADER_SEGMENT_BYTES`, and even that one is depth-bounded.
     #
     # The cap holds on the `verify=false` path too. That path promises to parse whatever
@@ -250,21 +248,20 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
     header = _jwt_segment_json(segments[1])
 
     # Decoding succeeding does not make the segment an object. A header of `[]` (`W10`)
-    # makes `get(::Vector{Any}, "alg", nothing)` a MethodError. None of this is an authz
-    # hole -- auth middleware renders it as 401 -- but a direct `decode_jwt` caller was
-    # getting exceptions the API does not document.
+    # makes `get(::Vector{Any}, "alg", nothing)` a MethodError. That is no authz
+    # hole -- auth middleware renders it as 401 -- but a direct `decode_jwt` caller must not
+    # get exceptions the API does not document.
     #
     # A full parse into a Dict, although only three members are read below. Parsing into a
-    # struct of those three is ~8 allocations cheaper and was tried for #449, but up to
-    # JSON.jl 1.11 a struct target skipped the members it does not read without checking
-    # their escapes -- a bad escape in `typ` parsed -- and RFC 7515 §5.2 requires the header
+    # struct of those three is ~8 allocations cheaper (#449), but up to
+    # JSON.jl 1.11 a struct target skips the members it does not read without checking
+    # their escapes -- a bad escape in `typ` parses -- and RFC 7515 §5.2 requires the header
     # to be a completely valid JSON object. JSON.jl 1.12 checks escapes in a skip too (#721);
     # the Dict parse stays until a struct target is shown to refuse every row the test pins.
     #
     # Checked at the one object type that parse produces, JSON.jl's own, rather than as an
-    # `AbstractDict`: that narrowed the slot no further, so the `get`s and `haskey` below were
-    # dynamic calls, which `juliac --trim` rejects (#747, docs/design/juliac-trim.md §3.11). The
-    # same objects pass and fail as before.
+    # `AbstractDict`: that narrows the slot no further, so the `get`s and `haskey` below would be
+    # dynamic calls, which `juliac --trim` rejects (#747, docs/design/juliac-trim.md §3.11).
     header isa JSON.Object{String, Any} || throw(AuthError("Invalid JWT header"))
 
     # Same class, one level down: a JSON `kid` is whatever the token's author typed --
@@ -272,7 +269,7 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
     # `_verify_candidates`, whose `header_kid` parameter is itself typed -- so it fires
     # for a plain string secret just as it does for a keyset.
     # JSON.jl parses every string to a `String`, so `isa String` admits exactly what
-    # `isa AbstractString` did, and makes the `String(raw_kid)` below a static call.
+    # `isa AbstractString` would, and makes the `String(raw_kid)` below a static call.
     raw_kid = get(header, "kid", nothing)
     (raw_kid === nothing || raw_kid isa String) ||
         throw(AuthError("Invalid JWT key id"))
@@ -286,10 +283,10 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
 
     if verify
         # Nitro signs and verifies with HMAC-SHA256 and nothing else, so the header's `alg`
-        # used to be parsed and never read -- safe, but only by omission. A token claiming
-        # `alg=RS256` whose signature was a valid HS256 HMAC was accepted, and `alg=none`
-        # failed only incidentally, on the signature length check. Reject the mismatch
-        # explicitly so the guarantee is stated rather than emergent (#45).
+        # must say so. Unread, it would let through a token claiming `alg=RS256` whose signature
+        # is a valid HS256 HMAC, and `alg=none` would fail only incidentally, on the signature
+        # length check. Reject the mismatch explicitly so the guarantee is stated rather than
+        # emergent (#45).
         #
         # Inside `verify` on purpose: `decode_jwt(...; verify=false)` is the offline
         # inspection path and must keep parsing a token whatever its header says.
@@ -301,20 +298,19 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
         # RFC 7515 §4.1.11: a recipient that does not understand an extension listed in
         # `crit` MUST reject the token -- the issuer is saying "do not accept this unless
         # you enforce X". Nitro understands no extensions, so any `crit` at all, malformed
-        # ones included, is one it cannot honour (#321). Ignoring it used to accept tokens
-        # whose issuer had made acceptance conditional.
+        # ones included, is one it cannot honour (#321). Ignoring it would accept tokens
+        # whose issuer has made acceptance conditional.
         haskey(header, "crit") &&
             throw(AuthError("Unsupported critical JWT header extension"))
 
         # Resolved BEFORE the signature is decoded, so a token naming an unknown `kid`
-        # still reports "Unknown JWT key id" and is not pre-empted by a signature that
-        # also happens to be malformed. That ordering predates the trial loop, and it is
-        # worth preserving.
+        # reports "Unknown JWT key id" and is not pre-empted by a signature that
+        # also happens to be malformed.
         candidates = _verify_candidates(secret_or_keyset, kid)
 
         # The third sink, and the sharpest one: a well-formed header and claims with a
         # signature segment that is not decodable base64 -- `Bearer <hdr>.<claims>.x` --
-        # reached `base64decode` as an ArgumentError on the authenticated path.
+        # is an ArgumentError from the decoder.
         provided = try
             base64url_decode(segments[3])
         catch e
@@ -337,7 +333,7 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
         # to the second '.', so it is a view rather than a rebuilt string (#449). The '.'
         # sits at byte `second_dot`; `prevind` steps back to the start of the character
         # before it, so the view ends on a character boundary even when the claims segment
-        # ends in a non-ASCII byte. Such a token is refused as it always was -- by its
+        # ends in a non-ASCII byte. Such a token is refused by its
         # signature, or, if validly signed, by the claims decode -- not by a
         # StringIndexError here.
         second_dot = ncodeunits(segments[1]) + ncodeunits(segments[2]) + 2
@@ -353,9 +349,8 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
         if !verified
             # The message names key selection ONLY when key selection was actually in
             # play. With one candidate -- a string secret, a single-key keyset, or any
-            # token that named its `kid` -- the answer is still "the signature does not
-            # match", byte-identical to before, so the common case does not churn. It
-            # reaches no client either way: auth middleware answers with a fixed 401.
+            # token that named its `kid` -- the answer is "the signature does not
+            # match". It reaches no client either way: auth middleware answers with a fixed 401.
             throw(AuthError(length(candidates) == 1 ?
                 "Invalid JWT signature" :
                 "No key in the JWT keyset verified this token"))
@@ -367,7 +362,7 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
     # The claims set, decoded only now that the signature has verified (or the caller asked
     # for `verify=false`). It parses into a CONCRETE container (#274): untyped, `JSON.parse`
     # infers `Any` and an `AbstractDict` check narrows it no further, so every per-request
-    # consumer -- `validate_claims`, `_claim_value`, `Principal` -- dispatched dynamically
+    # consumer -- `validate_claims`, `_claim_value`, `Principal` -- would dispatch dynamically
     # (nitro-core §7). `Dict{String, Any}` is also what `Principal` stores, so the validator
     # does not copy the claims per request either. The VALUES stay `Any`: a claim is
     # whatever the token's author typed.
@@ -377,8 +372,8 @@ function _decode_jwt(token::AbstractString, secret_or_keyset; issuer=nothing, au
     claims isa Dict{String, Any} || throw(AuthError("Invalid JWT claims"))
 
     # A scoped key asserts only what its scope allows (#349), checked here rather than in
-    # `jwt_validator` so a direct `decode_jwt` caller holding the same keyset gets it too --
-    # the #260 lesson that a guard in one of two entry points is the wrong shape. Before
+    # `jwt_validator` so a direct `decode_jwt` caller holding the same keyset gets it too:
+    # a guard in one of two entry points is the wrong shape. Before
     # `validate_claims`: an out-of-policy token is refused whatever its time bounds say.
     scope === nothing || _check_claim_scope(scope, claims, kid)
 
@@ -396,7 +391,7 @@ bounded before the parser recurses (#314). Either decoder failing is
 `AuthError("Invalid JWT encoding")`.
 
 The parser is an argument rather than forwarded keywords: a `dicttype` keyword forwarded through
-`kwargs...` reached `JSON.parse` as a plain `DataType`, which a trimmed image cannot call (#747).
+`kwargs...` reaches `JSON.parse` as a plain `DataType`, which a trimmed image cannot call (#747).
 """
 _jwt_segment_json(segment::AbstractString) = _jwt_segment_json(_parse_json_bounded, segment)
 
@@ -413,7 +408,7 @@ function _jwt_segment_json(parse::P, segment::AbstractString) where {P}
         # No field cap (#327): a segment is already size-bounded, and the cap's `ValidationError`
         # is not the `AuthError` this function promises. The depth bound still applies.
         #
-        # The decoded bytes are parsed as they are: `String(...)` around them copied the
+        # The decoded bytes are parsed as they are: `String(...)` around them would copy the
         # segment once more per token (#456), and JSON.jl reads a byte vector with the same
         # grammar and the same refusals as a String.
         return parse(base64url_decode(segment); max_fields = 0)
