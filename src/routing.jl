@@ -88,7 +88,7 @@ end
 
 """
     path(pattern, handler; method="GET", methods=nothing, name=nothing, middleware=nothing,
-         max_body_bytes=nothing, stream_body=false)
+         max_body_bytes=nothing, stream_body=false, returns=nothing)
 
 Define a single route using Django-style path syntax.
 
@@ -163,6 +163,21 @@ path("/exports", upload; method = "POST", stream_body = true, max_body_bytes = 2
 - `CSRFMiddleware` takes the token from its header only.
 - As for `max_body_bytes`, the path the client sent decides, and a route registered while the server
   runs may need a restart (a warning says so).
+
+`returns` declares the JSON the route answers, for [`Nitro.describe`](@ref Nitro.Core.Describe.describe) and
+the OpenAPI document (#1141). A type is the body of a `200`; a pair gives the status, and a tuple or
+vector of pairs several. `Nothing` means no body:
+
+```julia
+path("/orders/<int:id>", show_order; returns = Order)
+path("/orders", create_order; method = "POST", returns = 201 => Order)
+path("/orders/<int:id>", delete_order; method = "DELETE", returns = (204 => Nothing, 409 => Conflict))
+```
+
+- **It is a declaration. Nitro does not check it while serving**, and a request costs the same with it.
+- It covers JSON bodies only, and every method of the route.
+- Refused here: a status outside 200-599, a status given twice, something that is not a type, a body on
+  a `204` or `304` (HTTP allows none), and any `returns` on a `WEBSOCKET` route.
 """
 function path(pattern::String, handler::Function;
     method::String = "GET",
@@ -173,7 +188,8 @@ function path(pattern::String, handler::Function;
     claims_unauthorized = nothing,
     claims_denied = nothing,
     max_body_bytes = nothing,
-    stream_body::Bool = false)
+    stream_body::Bool = false,
+    returns = nothing)
 
     nitro_path, type_hints = convert_django_path(pattern)
     http_methods = !isnothing(methods) ? methods : [method]
@@ -183,12 +199,15 @@ function path(pattern::String, handler::Function;
         "`Nitro.WebSocket` caps each message it receives on its own."))
     stream_body && any(m -> uppercase(m) == "WEBSOCKET", http_methods) && throw(ArgumentError(
         "path(\"$pattern\"; stream_body = true) is on a WEBSOCKET route, whose handshake has no body."))
+    returns === nothing || !any(m -> uppercase(m) == "WEBSOCKET", http_methods) || throw(ArgumentError(
+        "path(\"$pattern\"; returns = …) is on a WEBSOCKET route, which answers no JSON body."))
 
     return RouteDefinition(;
         pattern = nitro_path, handler, methods = http_methods, name, middleware, type_hints,
         cookie_names = _cookie_names(cookie_names),
         claims_unauthorized = _route_factory(claims_unauthorized, :claims_unauthorized),
-        claims_denied = _route_factory(claims_denied, :claims_denied), max_body_bytes = body_cap, stream_body)
+        claims_denied = _route_factory(claims_denied, :claims_denied), max_body_bytes = body_cap, stream_body,
+        returns = _route_returns(returns))
 end
 
 # `path(max_body_bytes = n)`, checked where the route is declared: `nothing` for the server's cap,
@@ -199,6 +218,28 @@ function _route_body_cap(n)::Int64
         "`max_body_bytes` of a route must be an integer >= 0 bytes (0 = no cap) or `nothing` for the " *
         "server's, got $(repr(n))"))
     return Int64(n)
+end
+
+# `path(returns = …)` as the pairs `RouteDefinition` holds, by status.
+_route_returns(::Nothing) = Pair{Int, Type}[]
+_route_returns(T::Type) = _route_returns((200 => T,))
+_route_returns(p::Pair) = _route_returns((p,))
+_route_returns(x) = throw(ArgumentError(
+    "`returns` of a route must be a type, a `status => type` pair, or a tuple or vector of pairs, got a $(typeof(x))"))
+function _route_returns(declared::Union{Tuple, AbstractVector})
+    out = Pair{Int, Type}[]
+    for p in declared
+        p isa Pair || throw(ArgumentError("`returns` of a route: expected a `status => type` pair, got a $(typeof(p))"))
+        status, T = p
+        (status isa Integer && 200 <= status <= 599) || throw(ArgumentError(
+            "`returns` of a route: a status must be an integer from 200 to 599, got $(repr(status))"))
+        T isa Type || throw(ArgumentError("`returns` of a route: $status must be given a type, got a $(typeof(T))"))
+        status in (204, 304) && T !== Nothing && throw(ArgumentError(
+            "`returns` of a route: a $status has no body, so declare `$status => Nothing`"))
+        any(q -> first(q) == status, out) && throw(ArgumentError("`returns` of a route: $status is declared twice"))
+        push!(out, Int(status) => T)
+    end
+    return sort!(out; by = first)
 end
 
 # `cookie_names = (theme = "ui-theme",)` as the map `RouteDefinition` holds. Each value must be a
@@ -275,7 +316,7 @@ function include_routes(prefix::String, routes::Vector{RouteDefinition};
             pattern = join_url_path(prefix, r.pattern),
             r.handler, r.methods, r.name, middleware = _group_middleware(middleware, r.middleware),
             r.type_hints, r.cookie_names, r.claims_unauthorized, r.claims_denied, r.max_body_bytes,
-            r.stream_body
+            r.stream_body, r.returns
         )
         for r in routes
     ]
@@ -477,7 +518,7 @@ function _record_route!(ctx::App, core::Module, method::String, full_path::Strin
         RouteDefinition(; route_def.pattern, route_def.handler, route_def.methods, route_def.name,
                         middleware = copy(route_def.middleware), route_def.type_hints,
                         route_def.cookie_names, route_def.claims_unauthorized, route_def.claims_denied,
-                        route_def.max_body_bytes, route_def.stream_body)
+                        route_def.max_body_bytes, route_def.stream_body, route_def.returns)
     table = ctx.service.route_table
     Base.lock(table.lock) do
         records = get!(Vector{RouteRecord}, table.records, shape)

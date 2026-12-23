@@ -138,6 +138,8 @@ One route of an app, as [`Nitro.describe`](@ref Nitro.Core.Describe.describe) re
   uses the server's.
 - `stream_body::Bool`: whether the route was declared `stream_body = true`, so its handler reads the
   body, which must be `multipart/form-data`.
+- `returns::Vector{Pair{Int, Type}}`: the JSON answers declared with `path(…; returns = …)`, sorted by
+  status, `Nothing` for no body. Empty when none is declared. Nitro does not check them.
 
 Public, not exported.
 """
@@ -153,6 +155,7 @@ struct RouteInfo
     head::Bool
     max_body_bytes::Union{Nothing, Int64}
     stream_body::Bool
+    returns::Vector{Pair{Int, Type}}
 end
 
 function Base.show(io::IO, r::RouteInfo)
@@ -164,6 +167,7 @@ function Base.show(io::IO, r::RouteInfo)
     cap = r.max_body_bytes
     cap === nothing || print(io, cap == 0 ? " (no body cap)" : " (body up to $cap bytes)")
     r.stream_body && print(io, " (streamed body)")
+    isempty(r.returns) || print(io, " -> ", join((string(s, " ", T) for (s, T) in r.returns), ", "))
     return nothing
 end
 
@@ -186,7 +190,8 @@ describe_guard(@nospecialize(guard)) = "custom guard"
     Nitro.describe(app::App) -> Vector{Nitro.RouteInfo}
 
 What `app`'s routes are, in the order they were registered: method, pattern, name, what the handler
-says it is for, what it binds from the request, and what a caller must satisfy to reach it.
+says it is for, what it binds from the request, what a caller must satisfy to reach it, and what it
+declares it answers (`path(…; returns = …)`).
 
 ```julia
 julia> Nitro.describe(app)
@@ -238,7 +243,8 @@ function _route_info(record::RouteRecord, head::Bool)
     end
     parameters, body = _parameters(record, access)
     return RouteInfo(record.method, record.pattern, definition.name, _handler_doc(definition.handler),
-                     access, other, parameters, body, head, definition.max_body_bytes, definition.stream_body)
+                     access, other, parameters, body, head, definition.max_body_bytes, definition.stream_body,
+                     copy(definition.returns))
 end
 
 # What the handler binds, read the way registration read it. A `Claims{T}` is pushed on `access`.

@@ -6,6 +6,9 @@ composes another module's route list under a sub-prefix. There are no macro or f
 registrars. The walkthrough is in [Path Parameters](../tutorial/path_parameters.md) and
 [Bigger Applications](../tutorial/bigger_applications.md).
 
+`path(…; returns = Order)` declares what a route answers, for [`Nitro.describe`](@ref Nitro.Core.Describe.describe).
+Nitro does not check it while serving.
+
 ```@docs
 path
 urlpatterns

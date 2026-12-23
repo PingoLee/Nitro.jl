@@ -1835,8 +1835,7 @@ multipartbody(request::LazyRequest) = multipartbody(request.req)
 One route, as returned by `path`: the `pattern` (already converted from the Django-style
 `<int:id>` to the router's `{id}` form), the `handler`, the HTTP `methods` it answers, an
 optional reverse-lookup `name` (see `url`), optional route `middleware`, the `type_hints`
-parsed from the pattern's converters (`<int:id>` → `id => Int`), and the `cookie_names`,
-`claims_unauthorized` and `claims_denied` options `path` takes.
+parsed from the pattern's converters (`<int:id>` → `id => Int`), and the other options `path` takes.
 
 A `RouteDefinition` registers nothing on its own. Pass it to `urlpatterns`, or collect several
 in a `Vector` and prefix them with `include_routes`.
@@ -1859,6 +1858,9 @@ in a `Vector` and prefix them with `include_routes`.
     max_body_bytes::Nullable{Int64} = nothing
     # `path(…; stream_body = true)`: the handler reads the body, not the server (#1026).
     stream_body::Bool = false
+    # `path(…; returns = …)`: the JSON answers declared, by status (#1141). `Nitro.describe` reads it,
+    # and nothing does while serving.
+    returns::Vector{Pair{Int, Type}} = Pair{Int, Type}[]
 end
 
 """

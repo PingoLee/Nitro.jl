@@ -21,8 +21,14 @@ path(pattern::String, handler::Function;
      claims_unauthorized = nothing,       # this route's Claims{T} factories; nothing = the App's
      claims_denied      = nothing,
      max_body_bytes     = nothing,        # this route's body cap; nothing = serve's, 0 = none
-     stream_body        = false)          # middleware first, then a multipart body, large files on disk
+     stream_body        = false,          # middleware first, then a multipart body, large files on disk
+     returns            = nothing)        # the JSON it answers: Order, 201 => Order, (200 => Order, 404 => Problem)
 ```
+
+`returns` is what `Nitro.describe` and the OpenAPI document say the route answers. A type alone is a `200`,
+`Nothing` is no body. It is a declaration: **Nitro does not check it while serving**. JSON bodies only.
+Refused at `path()`: a status outside 200-599 or given twice, a non-type, a body on `204`/`304`, a
+`WEBSOCKET` route.
 
 `max_body_bytes` raises or lowers the request-body cap for one route (an upload), over `serve`'s 64 MiB
 default. The server picks it from the path the client sent, **before any middleware, authentication
@@ -241,7 +247,7 @@ handshake, nor what the server answers before the middleware (`413`, the request
 
 `Nitro.describe(app)` returns a `Vector{Nitro.RouteInfo}`: `method`, `pattern`, `name`, `doc` (the
 handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `other_layers`, `head`,
-`max_body_bytes`, `stream_body`,
+`max_body_bytes`, `stream_body`, `returns`,
 `parameters` (`Nitro.ParameterInfo`: `name`, `source`, `type`, `required`, `has_default`) and `body`
 (`:declared`, `:none`, `:unknown`). `Nitro.describe_fields(T, source)` gives the fields of a body's struct.
 For an OpenAPI 3.1 file, `NitroOpenAPI.write(path, app; title, version)`, a separate package in `lib/NitroOpenAPI`.
