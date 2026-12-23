@@ -69,7 +69,7 @@ src/
 Define your handler functions in `src/Handlers/UploadHandlers.jl`.
 Each function receives the request and typed extractor parameters — Nitro injects values automatically.
 
-### Low-level: `multipart(req.request)`
+### Low-level: `multipart(req)`
 
 Use `multipart` when you need to inspect every field before deciding what to do:
 
@@ -82,7 +82,7 @@ using Nitro
 export upload_mixed
 
 function upload_mixed(req)
-    parts = multipart(req.request)
+    parts = multipart(req)
 
     # Text field
     description = get(parts, "description", "")  # => String
