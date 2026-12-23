@@ -845,6 +845,8 @@ What to know when reading them:
   and let the monitoring system add them up. Behind a load balancer, a scrape reaches one of them.
 - **A run is counted by the process that recorded how it ended**, once, however many retries it took.
   A run handed back to its queue has not ended.
+- **The wait of an external run that was requeued or handed back goes from the first submit to the last
+  start.** It includes the earlier attempts, and the time a lost lease took to expire.
 - **Runs of an external queue are in its consumer's numbers, not in the web process's**, and a consumer
   serves no HTTP. Start it with `consume!(app; …, log_runs = true)`: it then writes one line per
   finished run, with the queue, the job name, the status, the wait and the run time. The same keyword

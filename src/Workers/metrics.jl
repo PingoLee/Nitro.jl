@@ -45,7 +45,9 @@ One row of [`queue_metrics`](@ref).
 - `queue::String`: the queue, or one of two rows that are not queues: `"$(_SUBMIT_TASK_RUNS)"`, the
   runs of [`submit_task`](@ref), and `"$(_OTHER_QUEUES)"`, the runs whose queue has no row of its own.
 - `completed::Int`, `failed::Int`, `cancelled::Int`: finished runs, by their final status.
-- `wait::DurationHistogram`: from the submit to the start, for the runs that started.
+- `wait::DurationHistogram`: from the submit to the start, for the runs that started. For a run of an
+  [`External`](@ref) queue that was requeued or handed back, it goes from the first submit to the last
+  start, so it includes the earlier attempts and the time their leases took to expire.
 - `run::DurationHistogram`: from the start to the end, retries and the waits between them included.
 """
 struct QueueMetrics
