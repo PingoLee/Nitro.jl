@@ -82,7 +82,7 @@ processor tasks, the cleanup scheduler, and the process-local run handles belong
 cannot leak them by forgetting a teardown method
 ([#29](https://github.com/PingoLee/Nitro.jl/issues/29)). There is no `shutdown!` to implement.
 
-Three optional methods exist, and none is in the table above because each has a working default:
+Four optional methods exist, and none is in the table above because each has a working default:
 
 - `clear_records!(store)`, which [`reset_runtime!`](@ref) calls. The default is a no-op. Only a
   volatile backend should implement it — for a durable one the registry is rows that outlive the
@@ -94,6 +94,9 @@ Three optional methods exist, and none is in the table above because each has a 
 - [`queue_backlog`](@ref)`(store, queue_name)`, how much of a queue is waiting and since when. The
   default counts what `get_all_tasks` returns; a serializing backend should implement it as counts
   ([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)).
+- [`get_task_state`](@ref)`(store, task_id, authority)`, what a [`task_events`](@ref) stream reads
+  once per second. The default reads the whole record; a serializing backend should leave the
+  `result` out ([#11](https://github.com/PingoLee/Nitro.jl/issues/11)).
 
 # Claims (an optional capability)
 
@@ -433,6 +436,38 @@ function _count_and_oldest(tasks)
         (oldest === nothing || t.created_at < oldest) && (oldest = t.created_at)
     end
     return n, oldest
+end
+
+"""
+    TaskState
+
+What [`get_task_state`](@ref) answers, a `NamedTuple`: `run_id::UUID`, `status::TaskStatus`,
+`progress::Float64` and `error::Union{Nothing, String}`.
+"""
+const TaskState = @NamedTuple{run_id::UUID, status::TaskStatus, progress::Float64, error::Union{Nothing, String}}
+
+_task_state(t::TaskInfo) = TaskState((t.run_id, t.status, Float64(@atomic t.progress), t.error))
+
+"""
+    get_task_state(store, task_id::String, authority::TaskAuthority) -> Union{Nothing, TaskState}
+
+How the task stands, without its `result`. `nothing` for a task that does not exist and for one
+`authority` may not see, which a caller must not tell apart
+([#323](https://github.com/PingoLee/Nitro.jl/issues/323)).
+
+**Optional.** The default below reads the whole record with `get_task_info`, so a serializing store
+decodes the `result` to leave it out. Such a backend should read the four columns and `watchers` in
+one query, since every open [`task_events`](@ref) stream asks once per second.
+
+- Decide on `authority` before decoding anything else, so a refusal costs what a missing task does.
+- The four values must come from one read: a final status with another moment's error is wrong.
+- A read that fails must **throw**: `nothing` means the task is gone.
+"""
+function get_task_state(store::AbstractWorkerStore, task_id::String, authority::TaskAuthority)
+    _may_read_durable(store, authority, task_id) || return nothing
+    record = get_task_info(store, task_id)
+    (record === nothing || !_is_authorized(authority, record)) && return nothing
+    return _task_state(record)
 end
 
 # -- Claims: the optional capability behind an out-of-process consumer (#514) --
@@ -1269,6 +1304,15 @@ function queue_backlog(store::InMemoryWorkerStore, queue_name::String; external:
     end
     return QueueBacklog((pending, running, oldest))
 end
+
+# Under the lock `try_transition!` writes a record in, so a status never comes with the fields of the
+# moment before it.
+get_task_state(store::InMemoryWorkerStore, task_id::String, authority::TaskAuthority) =
+    lock(store.registry_lock) do
+        record = get(store.task_registry, task_id, nothing)
+        (record === nothing || !_is_authorized(authority, record)) && return nothing
+        return _task_state(record)
+    end
 
 # -- The claim capability (#514) --
 #

@@ -1,6 +1,6 @@
 """
     WorkerRuntime(store::AbstractWorkerStore; max_concurrent_runs=64, max_runs_per_owner=nothing,
-                  allow_undeclared_queues=false, log_runs=false, queues=String[])
+                  allow_undeclared_queues=false, log_runs=false, max_task_streams=1000, queues=String[])
 
 The live half of the worker subsystem: the declared queues and their processor `Task`s, the
 cleanup scheduler, and the process-local handles for runs executing **right now**.
@@ -40,6 +40,9 @@ refuses a submission **before anything is written**, with a [`WorkerCapacityErro
   queue name mints its processor tasks for the life of the runtime, so accepting any name would let
   a handler that takes the name from request data mint one per name. Declaring a name twice with two
   different concurrencies is an `ArgumentError`; a queue's concurrency is fixed once declared.
+
+- `max_task_streams` (default `1000`): how many [`task_events`](@ref) streams may be open at once. Past
+  it, a `503`. `0` refuses them all.
 
 The declared set bounds which processors this runtime will run. It is a resource bound, not
 authorization: who may submit to a declared queue is still the store's queue authorizer.
@@ -128,17 +131,21 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
     abandoned_released::Threads.Condition   # on `reservation_lock`; see `_await_unsaturated`
 
     metrics::_RunMetrics                 # what `queue_metrics` answers, and `log_runs` (#10)
+    max_task_streams::Int
+    task_streams::Threads.Atomic{Int}    # the `task_events` streams open now (#11)
 
     function WorkerRuntime(store::S;
                            max_concurrent_runs::Union{Nothing, Integer} = 64,
                            max_runs_per_owner::Union{Nothing, Integer} = nothing,
                            allow_undeclared_queues::Bool = false,
                            log_runs::Bool = false,
+                           max_task_streams::Integer = 1000,
                            queues::AbstractVector = String[]) where {S <: AbstractWorkerStore}
         for (name, value) in ((:max_concurrent_runs, max_concurrent_runs), (:max_runs_per_owner, max_runs_per_owner))
             value === nothing || value >= 1 ||
                 throw(ArgumentError("`$name` must be at least 1 or `nothing`, got $value"))
         end
+        max_task_streams >= 0 || throw(ArgumentError("`max_task_streams` must not be negative, got $max_task_streams"))
         initial = _queue_specs(queues)
         reservation_lock = ReentrantLock()
         return new{S}(
@@ -163,6 +170,8 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
             reservation_lock,
             Threads.Condition(reservation_lock),
             _RunMetrics(first.(initial), log_runs),
+            Int(max_task_streams),
+            Threads.Atomic{Int}(0),
         )
     end
 end

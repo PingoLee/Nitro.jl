@@ -29,6 +29,11 @@ using ..Core.Util.BodyParsers: _json_for_storage, interns_client_strings, MAX_JS
 using ..Core.Extractors: stored_json_bind
 # The admin routes (#1100) are ordinary routes, built with the public routing and response API.
 using ..Core: path, RouteDefinition, Request, Res, ApiError
+# The live status of one task (#11): `events.jl`.
+using ..Core: Messages
+using ..Core.Res: SSEEvent
+import JSON
+using SHA: sha256
 
 const DEFAULT_EXTENSION_KEY = :workers
 
@@ -42,6 +47,7 @@ include("Workers/queue.jl")
 include("Workers/api.jl")
 include("Workers/consumer.jl")
 include("Workers/admin.jl")
+include("Workers/events.jl")
 
 export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
     TaskInfo, TaskOptions, CleanupScheduler,
@@ -59,7 +65,7 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
     get_all_tasks, cleanup_old_tasks,
     start_cleanup_scheduler, stop_cleanup_scheduler!, get_queue_status, runtime_status, RuntimeStatus,
     queue_metrics, QueueMetrics, DurationHistogram, RUN_TIME_BUCKETS,
-    admin_routes,
+    admin_routes, task_events,
     format_error, MAX_STORED_ERROR_CHARS, WORKER_DRAIN_TIMEOUT_SECONDS, ZOMBIE_SWEEP_BATCH,
     scoped_task_key, owner_of, DEFAULT_QUEUE_NAME,
     TaskAuthority, Owner, System, UNSUPPLIED,
@@ -73,6 +79,7 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
 # * The store's data-access contract -- `get_task_info`, `set_task!`, `replace_task!`,
 #   `add_watcher!`, `try_transition!`, `delete_task!`, `try_delete_task!`, `cleanup_tasks!`,
 #   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`, `queue_backlog`, `QueueBacklog`,
+#   `get_task_state`, `TaskState`,
 #   `task_locks`, `TaskLocks`, and the optional claim capability `claim_next!`, `renew_leases!`,
 #   `release_claim!`, `requeue_expired!`, `count_external_runs`, `LeaseRenewal`, `LeasePolicy`
 #   (#514) -- and the live-run internals
