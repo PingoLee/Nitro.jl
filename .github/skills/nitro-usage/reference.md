@@ -34,7 +34,10 @@ file over 1 MiB goes to `serve(spool_dir = …)` (default `tempdir()`; not a `tm
 only, through `multipart`, `getfiles`, `getpost`, `Files{…}` or `MultipartForm{T}`; other body extractors are
 refused at registration, `text`/`json`/`binary`/`formdata` throw, `req.body` is undefined. Read files with
 `open(f)`/`read(f)`, never `f.data`, and **`mv(f, dest)` the ones to keep before returning or queueing a
-job**: the rest are removed with the request. CSRF tokens come from the header only.
+job**: the rest are removed with the request. CSRF tokens come from the header only. To hash or store an upload
+as it arrives with no spool file: `for part in Nitro.MultipartReader(req)`, each part an `IO` with `name`,
+`filename` (`nothing` for text) and `content_type`; trust nothing until the loop ends, and never mix it
+with `multipart(req)`.
 
 A `cookie_names` key that names no `Cookie{T}`/`Session{T}` parameter of the handler is refused at
 registration, and so is a value that is not a valid cookie name.

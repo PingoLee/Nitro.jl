@@ -309,6 +309,10 @@ or `Body{T}`. The field `req.body` is not set on such a request: reading it thro
 declared length over the cap is still refused before any middleware. Do not catch these errors to go
 on: the rest of the body cannot be read, and each later call throws the same error.
 
+A handler that wants no file at all, because it hashes, decompresses or stores the upload as it
+arrives, reads the parts one by one with [`Nitro.MultipartReader`](@ref) instead. What it reads is
+provisional until its loop has ended.
+
 Three more differences:
 
 - `serve(read_timeout = …)` is one deadline for the whole body, counted from the first read. Size it for

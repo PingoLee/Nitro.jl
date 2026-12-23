@@ -16,7 +16,8 @@
 using .Util: MultipartParser, next_event!, finish!, multipart_content, MP_MORE, MP_PART_BEGIN, MP_CONTENT,
     MP_PART_END, MP_FINISHED, MultipartPartHead
 using .Util.BodyParsers: SpoolFile, SpoolDir, MultipartFields, FormFile, _create_spool!, _spool_fault,
-    _release_spool!, _spool_owned, _close_spool_dir!, _merge_fields, _throw_multipart_refusal, _multipart_boundary
+    _release_spool!, _spool_owned, _close_spool_dir!, _merge_fields, _throw_multipart_refusal, _multipart_boundary,
+    _body_view
 using .Errors: BodyReadError, SpoolFault
 using .Types: StreamedBody
 
@@ -263,7 +264,7 @@ function Constants.streamed_multipart(req::Request)::MultipartFields
         cached === nothing || return _copy_fields(cached)
         failure = b.failure
         if failure === nothing
-            b.begun && throw(ArgumentError(_STREAM_TAKEN))
+            (b.taken || b.begun) && throw(ArgumentError(_STREAM_TAKEN))
             fields, failure = _try_read_fields!(b, b.conn::H1Conn, req, boundary)
             if failure === nothing
                 st.multipart = fields
@@ -281,7 +282,21 @@ function Constants.streamed_multipart(req::Request)::MultipartFields
     end
 end
 
-const _STREAM_TAKEN = "the body of this request has already been read"
+const _STREAM_TAKEN = "the body of this request has already been read: a Nitro.MultipartReader and " *
+                      "`multipart(req)` (or `getfiles`, `getpost`, `Files{…}`, `MultipartForm{T}`) cannot both read it"
+
+# In process the bytes stay, but the rule is the same, so a test finds the mistake a server would.
+function Constants.claim_streamed_fields!(req::Request)::Nothing
+    b = _state(req).stream::StreamedBody
+    lock(b.lock)
+    try
+        b.taken && throw(ArgumentError(_STREAM_TAKEN))
+        b.begun = true
+    finally
+        unlock(b.lock)
+    end
+    return nothing
+end
 
 # The failure is returned, not thrown from the `catch`, so the socket's own exception is not left on
 # the task's exception stack.
