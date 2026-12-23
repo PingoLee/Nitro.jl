@@ -35,8 +35,10 @@ set -euo pipefail
 WT="${1:-$(pwd)}"
 WT="$(cd "$WT" && pwd)"
 
-# The main working tree is the first entry of `git worktree list`.
-MAIN="$(git -C "$WT" worktree list --porcelain | awk '/^worktree /{print $2; exit}')"
+# The main working tree is the first entry of `git worktree list`. `awk` reads the list to its end: an
+# early `exit` can close the pipe while git still writes, and `pipefail` then ends this script with
+# status 141 and no message.
+MAIN="$(git -C "$WT" worktree list --porcelain | awk '/^worktree / && !seen {print $2; seen = 1}')"
 if [[ -z "${MAIN:-}" ]]; then
   echo "!! not inside a git checkout: $WT" >&2
   exit 1
