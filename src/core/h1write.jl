@@ -15,7 +15,7 @@
 # bytes to HTTP.jl's server, kept as a test-only oracle. HTTP.jl writes no `Date` and no `Server` header,
 # so neither does this.
 
-using .Util: _h1_eq_fold, _h1_has_token, _h1_content_length, _h1_canonical_key, _H1_FORBIDDEN_TRAILERS
+using .Util: _h1_content_length, _h1_canonical_key, _H1_FORBIDDEN_TRAILERS
 
 # What the write needs to know about the request it answers, read from the parsed head, not from
 # the request the pipeline saw: a middleware that rewrites `req.method` must not change whether the
@@ -157,7 +157,7 @@ end
 # Checked in every mode, as HTTP.jl checks it with the other outgoing headers.
 function _h1_declared_trailers_ok(headers::Headers)::Bool
     for (k, v) in headers
-        _h1_eq_fold(k, "Trailer") || continue
+        Messages._eqfold(k, "Trailer") || continue
         for item in eachsplit(v, ',')
             name = _h1_trim(String(item))
             (isempty(name) || !_h1_valid_trailer_name(name)) && return false
@@ -166,17 +166,9 @@ function _h1_declared_trailers_ok(headers::Headers)::Bool
     return true
 end
 
-# `headercontains(headers, name, token)`, without allocating.
-function _h1_header_has_token(headers::Headers, name::String, tok::String)::Bool
-    for (k, v) in headers
-        _h1_eq_fold(k, name) && _h1_has_token(v, tok) && return true
-    end
-    return false
-end
-
 function _h1_has_header(headers::Headers, name::String)::Bool
     for (k, _) in headers
-        _h1_eq_fold(k, name) && return true
+        Messages._eqfold(k, name) && return true
     end
     return false
 end
@@ -186,7 +178,7 @@ end
 function _h1_response_content_length(headers::Headers)::Int64
     n = Int64(-1)
     for (k, v) in headers
-        _h1_eq_fold(k, "Content-Length") || continue
+        Messages._eqfold(k, "Content-Length") || continue
         m = _h1_content_length(_h1_trim(v))
         m < 0 && return Int64(-2)
         n >= 0 && n != m && return Int64(-2)
@@ -315,7 +307,7 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
     has_cl = _h1_has_header(headers, "Content-Length")
     mode = if !status_allows || rq.is_head
         _H1_NONE
-    elseif !http10 && _h1_header_has_token(headers, "Transfer-Encoding", "chunked")
+    elseif !http10 && Messages.headercontains(headers, "Transfer-Encoding", "chunked")
         _H1_CHUNKED
     elseif has_cl || content_length >= 0
         _H1_FIXED
@@ -345,8 +337,8 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
     # `_should_close_connection` on the response's own headers and version, after the mode, which
     # closes an HTTP/1.0 response sent without a length.
     resp_close = resp.close || rq.unread || mode == _H1_IDENTITY ||
-                 (resp_http10 ? !_h1_header_has_token(headers, "Connection", "keep-alive") :
-                                _h1_header_has_token(headers, "Connection", "close"))
+                 (resp_http10 ? !Messages.headercontains(headers, "Connection", "keep-alive") :
+                                Messages.headercontains(headers, "Connection", "close"))
 
     out = conn.out
     empty!(out)
@@ -361,7 +353,7 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
     wrote_length = false
     wrote_te = false
     for (k, v) in headers
-        if _h1_eq_fold(k, "Connection")
+        if Messages._eqfold(k, "Connection")
             if resp_close
                 # `setheader` writes its own spelling of the name in place of the response's.
                 wrote_connection && continue
@@ -369,7 +361,7 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
                 wrote_connection = true
                 continue
             end
-        elseif _h1_eq_fold(k, "Content-Length")
+        elseif Messages._eqfold(k, "Content-Length")
             if mode == _H1_FIXED
                 wrote_length && continue
                 _h1_append!(out, "Content-Length: ")
@@ -383,7 +375,7 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
             else
                 continue
             end
-        elseif _h1_eq_fold(k, "Transfer-Encoding")
+        elseif Messages._eqfold(k, "Transfer-Encoding")
             if mode == _H1_CHUNKED
                 wrote_te && continue
                 _h1_append!(out, "Transfer-Encoding: chunked\r\n")
@@ -442,7 +434,7 @@ function _h1_build_head!(conn::H1Conn, resp::Response, rq::_H1Request, nbytes::I
             _h1_append!(out, "Trailer: ")
             listed = String[]
             for (k, _) in resp_trailers
-                any(l -> _h1_eq_fold(l, k), listed) && continue
+                any(l -> Messages._eqfold(l, k), listed) && continue
                 isempty(listed) || _h1_append!(out, ", ")
                 _h1_append!(out, k)
                 push!(listed, k)

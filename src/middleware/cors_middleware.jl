@@ -1,5 +1,5 @@
 module CORSMiddleware
-using ...Messages: Headers, Response
+using ...Messages: Response
 using ...Types: Request
 
 import ...Messages

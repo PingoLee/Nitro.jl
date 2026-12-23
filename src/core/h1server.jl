@@ -853,7 +853,7 @@ _ws_head_request(c::H1Conn)::Request = c.ws_head
 # The handshake's answer goes straight to the socket, and the loop writes nothing after it; the
 # connection closes without lingering once the handler returns (the close handshake, or the refusal,
 # was the end of the exchange).
-function _ws_commit!(c::H1Conn, ::Int, bytes::Vector{UInt8})::Reseau.TCP.Conn
+function _ws_commit!(c::H1Conn, bytes::Vector{UInt8})::Reseau.TCP.Conn
     c.upgraded = true
     c.quiet_close = true
     write(c.tcp, bytes)
@@ -883,7 +883,7 @@ end
 # The handler's deadline bounds the handshake, not the session (#661). Under `serve`,
 # `_websocket(state)` reads the 101 off the stream; the loop's token has no stream, so the deadline
 # is disarmed here, and `_deadline_returned!` then sees none.
-function _ws_disarm_deadline!(req::Request, ::H1Conn)::Nothing
+function _ws_disarm_deadline!(req::Request)::Nothing
     state = _state(req).cancel
     state === nothing || _disarm_deadline!(state)
     return nothing

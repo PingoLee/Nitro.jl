@@ -1,5 +1,5 @@
 module Constants
-using ..Messages: Response, AbstractRequest
+using ..Messages: AbstractRequest
 # The run's shutdown signal lives in `Messages`, beside the stream bodies that hold one (#1073);
 # imported here, so `Constants.ShutdownSignal` & co. still name it.
 using ..Messages: ShutdownSignal, shutdown_started, signal_shutdown!, _add_waiter!, _drop_waiter!,

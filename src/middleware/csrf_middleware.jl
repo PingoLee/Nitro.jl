@@ -1,5 +1,5 @@
 module CSRFMiddleware_
-using ...Messages: Headers, Response
+using ...Messages: Headers, Response, _eqfold
 using ...Types: Request
 
 import ...Messages
@@ -7,14 +7,14 @@ import ...Constants
 import JSON
 
 using ...Types: CookieConfig, Nullable, _trimmed, _state
-using ...Cookies: get_cookie, set_cookie!, _set_framework_cookie!
+using ...Cookies: get_cookie, _set_framework_cookie!
 import ...Cookies
 using ...Crypto: secure_random_bytes, _empty_hmac_key, _hmac_sha256, SecretString, reveal, base64url_encode,
     base64url_decode
 using ...Errors: is_unrecoverable
 using ...Res: json
 using ...Core: own_response_headers, getjson, getform, with_session, header_name_isequal
-using ...Util: _refused, _mark_private!, _auth_credential, _ascii_casefold_eq, _rebuild_with_headers,
+using ...Util: _refused, _mark_private!, _auth_credential, _rebuild_with_headers,
     _cookie_on_raw_value
 
 export CSRFMiddleware, csrf_token!, issue_csrf_token!, validate_csrf_token
@@ -26,7 +26,7 @@ const SAFE_METHODS = Set(("GET", "HEAD", "OPTIONS", "TRACE"))
 # String on every request to answer it (#562). Only A-Z fold: a method is an ASCII token on the
 # wire, and a non-ASCII spelling that Unicode uppercasing would have admitted -- `optıons`, with a
 # dotless `ı`, uppercases to `OPTIONS` -- is unsafe.
-_is_safe_method(method::AbstractString)::Bool = any(m -> _ascii_casefold_eq(method, m), SAFE_METHODS)
+_is_safe_method(method::AbstractString)::Bool = any(m -> _eqfold(method, m), SAFE_METHODS)
 
 # `__Host-` by default: the cookie is deliberately readable by JS (the SPA has to echo the
 # token), so the browser-enforced prefix is what stops a sibling subdomain from writing a

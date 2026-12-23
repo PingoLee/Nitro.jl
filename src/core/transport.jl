@@ -9,6 +9,7 @@
 # application's own, so each is logged as `loggable(err)`, never the live exception (#648, the
 # #613 rule).
 using .Errors: loggable
+using .Util: _h1_hex, _h1_unreserved, _h1_sub_delim
 
 # Size of one transfer chunk, used in both directions: a streamed response body is read and written
 # in pieces of this size (h1write.jl), and a declared-length request body is read in them (h1conn.jl).
@@ -65,15 +66,6 @@ _streamed_request(method::String, target::String, headers::Headers, host::Union{
 
 @inline _origin_lower(b::UInt8)::UInt8 = 0x41 <= b <= 0x5a ? b + 0x20 : b
 
-# Whether `a` and `b` are equal under ASCII case folding (HTTP.jl's `_ascii_equal_fold`).
-function _origin_equal_fold(a::String, b::String)::Bool
-    ncodeunits(a) == ncodeunits(b) || return false
-    @inbounds for i in 1:ncodeunits(a)
-        _origin_lower(codeunit(a, i)) == _origin_lower(codeunit(b, i)) || return false
-    end
-    return true
-end
-
 # Whether bytes `lo:hi` of `bytes` spell `literal`, ASCII case folded.
 function _origin_equal_fold_literal(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int,
                                     literal::String)::Bool
@@ -99,30 +91,17 @@ function _origin_find_last(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::In
     return 0
 end
 
-@inline _origin_hex(b::UInt8)::Bool = 0x30 <= b <= 0x39 || 0x41 <= b <= 0x46 || 0x61 <= b <= 0x66
-
-# RFC 3986 unreserved: ALPHA / DIGIT / "-" / "." / "_" / "~".
-@inline _origin_unreserved(b::UInt8)::Bool =
-    (UInt8('A') <= b <= UInt8('Z')) || (UInt8('a') <= b <= UInt8('z')) ||
-    (UInt8('0') <= b <= UInt8('9')) || b == UInt8('-') || b == UInt8('.') || b == UInt8('_') ||
-    b == UInt8('~')
-
-@inline _origin_sub_delim(b::UInt8)::Bool =
-    b == UInt8('!') || b == UInt8('$') || b == UInt8('&') || b == UInt8('\'') || b == UInt8('(') ||
-    b == UInt8(')') || b == UInt8('*') || b == UInt8('+') || b == UInt8(',') || b == UInt8(';') ||
-    b == UInt8('=')
-
 # RFC 3986 §3.2.1 userinfo, plus `@` and non-ASCII bytes, with well-formed percent escapes.
 function _origin_userinfo_ok(bytes::Base.CodeUnits{UInt8, String}, lo::Int, hi::Int)::Bool
     i = lo
     while i <= hi
         b = @inbounds bytes[i]
         if b == UInt8('%')
-            (i + 2 <= hi && _origin_hex(bytes[i + 1]) && _origin_hex(bytes[i + 2])) || return false
+            (i + 2 <= hi && _h1_hex(bytes[i + 1]) && _h1_hex(bytes[i + 2])) || return false
             i += 3
             continue
         end
-        (b >= 0x80 || b == UInt8(':') || b == UInt8('@') || _origin_unreserved(b) || _origin_sub_delim(b)) ||
+        (b >= 0x80 || b == UInt8(':') || b == UInt8('@') || _h1_unreserved(b) || _h1_sub_delim(b)) ||
             return false
         i += 1
     end
@@ -157,7 +136,7 @@ function _origin_ends_in_number(bytes::AbstractVector{UInt8})::Bool
     isempty(label) && return false
     all(b -> UInt8('0') <= b <= UInt8('9'), label) && return true
     return length(label) >= 2 && label[1] == UInt8('0') && (label[2] | 0x20) == UInt8('x') &&
-        all(_origin_hex, @view label[3:end])
+        all(_h1_hex, @view label[3:end])
 end
 
 # A URL host as written: a bracketed IPv6 address (with an optional zone), or a reg-name of
@@ -168,13 +147,13 @@ function _origin_host_ok(host::SubString{String}, bracketed::Bool)::Bool
         zone = findfirst(==(UInt8('%')), bytes)
         stop = zone === nothing ? length(bytes) : zone - 1
         return stop > 0 &&
-            all(b -> _origin_hex(b) || b == UInt8(':') || b == UInt8('.'), @view(bytes[1:stop])) &&
+            all(b -> _h1_hex(b) || b == UInt8(':') || b == UInt8('.'), @view(bytes[1:stop])) &&
             Reseau.HostResolvers._parse_ipv6_literal(SubString(host, 1, stop)) !== nothing &&
             (zone === nothing || (zone < length(bytes) &&
-                all(b -> _origin_unreserved(b) || b == UInt8('%'), @view(bytes[(zone + 1):end]))))
+                all(b -> _h1_unreserved(b) || b == UInt8('%'), @view(bytes[(zone + 1):end]))))
     end
     for b in bytes
-        (b >= 0x80 || _origin_unreserved(b) || _origin_sub_delim(b)) || return false
+        (b >= 0x80 || _h1_unreserved(b) || _h1_sub_delim(b)) || return false
     end
     return !(_origin_ends_in_number(bytes) && !_origin_dotted_decimal_ipv4(host))
 end
@@ -302,7 +281,7 @@ function _origin_allowed_default(req::Request, server_secure::Bool)::Bool
     server = _origin_split_host(String(request_host), server_secure ? 443 : 80)
     server === nothing && return false
     req_host, req_port = server
-    return _origin_equal_fold(origin_host, req_host) && origin_port == req_port
+    return Messages._eqfold(origin_host, req_host) && origin_port == req_port
 end
 
 # ── Has the client gone? (#466) ──────────────────────────────────────────────────────────────────
@@ -543,7 +522,7 @@ end
 
 # The scheme the Origin is compared against, as HTTP.jl's `server_secure`: a trusted proxy's report,
 # else the transport's. Nitro's loop serves plain TCP only, so the transport's is always `false`.
-function _ws_secure(req::Request, transport)::Bool
+function _ws_secure(req::Request)::Bool
     forwarded = _state(req).forwarded_proto
     forwarded === nothing || return forwarded == "https"
     return false
@@ -552,31 +531,6 @@ end
 # The head the handshake is checked against: the one the client sent, never the `req` a middleware
 # may have rebuilt, so a rewritten `Origin` cannot widen what is admitted: the head `_h1_request!`
 # built the request from, kept on the connection (`_ws_head_request`, src/core/h1server.jl).
-
-# ASCII case-insensitive equality (HTTP.jl's `_ascii_equal_fold`).
-function _ws_ascii_eqfold(a::AbstractString, b::AbstractString)::Bool
-    ncodeunits(a) == ncodeunits(b) || return false
-    for (x, y) in zip(codeunits(a), codeunits(b))
-        lx = UInt8('A') <= x <= UInt8('Z') ? x | 0x20 : x
-        ly = UInt8('A') <= y <= UInt8('Z') ? y | 0x20 : y
-        lx == ly || return false
-    end
-    return true
-end
-
-# A token is present in a comma-separated header value, case-insensitively, after optional
-# whitespace (HTTP.jl's `_ws_headers_have_token`), over every field of that name.
-function _ws_has_token(headers::Headers, name::AbstractString, token::AbstractString)::Bool
-    for (k, v) in headers
-        _ws_ascii_eqfold(k, name) || continue
-        for part in eachsplit(v, ',')
-            trimmed = strip(part, (' ', '\t'))
-            isempty(trimmed) && continue
-            _ws_ascii_eqfold(trimmed, token) && return true
-        end
-    end
-    return false
-end
 
 """
     _ws_is_upgrade(req) -> Bool
@@ -587,8 +541,8 @@ option, `Sec-WebSocket-Version: 13`, and a `Sec-WebSocket-Key` of 16 base64 byte
 """
 function _ws_is_upgrade(req::Request)::Bool
     uppercase(req.method) == "GET" || return false
-    _ws_has_token(req.headers, "Upgrade", "websocket") || return false
-    _ws_has_token(req.headers, "Connection", "upgrade") || return false
+    Messages.headercontains(req, "Upgrade", "websocket") || return false
+    Messages.headercontains(req, "Connection", "upgrade") || return false
     WebSockets._valid_handshake_key(Messages.header(req, "Sec-WebSocket-Key", "")) || return false
     return strip(Messages.header(req, "Sec-WebSocket-Version", ""), (' ', '\t')) == "13"
 end
@@ -599,8 +553,8 @@ end
 function _ws_handshake(head::Request, origin_allowed::Bool)::Tuple{Int, Vector{UInt8}}
     bad = (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 26\r\n\r\nwebsocket upgrade required"))
     uppercase(head.method) == "GET" || return bad
-    _ws_has_token(head.headers, "Upgrade", "websocket") || return bad
-    _ws_has_token(head.headers, "Connection", "upgrade") || return bad
+    Messages.headercontains(head, "Upgrade", "websocket") || return bad
+    Messages.headercontains(head, "Connection", "upgrade") || return bad
     version = Messages.header(head, "Sec-WebSocket-Version", nothing)
     version === nothing && return bad
     strip(version, (' ', '\t')) == "13" || return bad
@@ -726,16 +680,12 @@ and an `internalrequest`, which has no socket, a 501. A refused handshake return
 `Response` whose status was already sent, so the access log records it; a full budget returns
 a 503 that is written normally. Errors raised by `f` rethrow, except a normal close.
 """
-function _upgrade_websocket!(f::Function, req::Request)
+function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
     # FIRST, before the connection is looked up or a slot taken: a request that is not an upgrade
     # is answered without touching either.
     _ws_is_upgrade(req) || return _not_an_upgrade(req)
     transport = _ws_transport(req)
     transport === nothing && return Handlers._no_raw_stream("WEBSOCKET")
-    return _upgrade_websocket!(f, req, transport)
-end
-
-function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
     # Present only under `max_upgraded_connections`. Past this check, `adm !== nothing` means this
     # socket holds a slot of that budget.
     st = _state(req)
@@ -745,7 +695,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
     end
     try
         head = _ws_head_request(transport)
-        secure = _ws_secure(req, transport)
+        secure = _ws_secure(req)
         # The cross-origin pages a `WebSocketOrigins` layer admits (#382) — the one closest to the
         # route, since each layer replaces the key — consulted only after same-origin said no, so an
         # app without the middleware does exactly what it did.
@@ -753,7 +703,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
         origin_allowed = _origin_allowed_default(head, secure) ||
             (listed !== nothing && Types._origin_listed(listed, Messages.header(head, "Origin", "")))
         status, bytes = _ws_handshake(head, origin_allowed)
-        tcp = _ws_commit!(transport, status, bytes)
+        tcp = _ws_commit!(transport, bytes)
         # The connection is the WebSocket's now: what the handler returns reaches no client.
         st.ws_taken = true
         if status != 101
@@ -784,7 +734,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
             _release_request_slot!(adm)
         # The handler's deadline bounds the handshake, not the session (#661): a WebSocket's handler
         # is the socket's loop, so the deadline is disarmed here.
-        _ws_disarm_deadline!(req, transport)
+        _ws_disarm_deadline!(req)
         ws = WebSockets.WebSocket(tcp)
         WebSockets._start!(ws, buffered)
         WebSockets._run_handler!(f, ws)

@@ -215,16 +215,6 @@ function _h1_eq_fold(buf::AbstractVector{UInt8}, a::Int, b::Int, lit::String)::B
     return true
 end
 
-"`s` equals the ASCII `lit`, letters compared case-insensitively."
-function _h1_eq_fold(s::String, lit::String)::Bool
-    a, u = codeunits(s), codeunits(lit)
-    length(a) == length(u) || return false
-    @inbounds for k in eachindex(u)
-        _h1_lower(a[k]) == _h1_lower(u[k]) || return false
-    end
-    return true
-end
-
 "`buf[a:b]` as a new `String`; `\"\"` for an empty range."
 @inline function _h1_string(buf::Vector{UInt8}, a::Int, b::Int)::String
     b < a && return ""
@@ -578,29 +568,6 @@ function _h1_headers(buf::Vector{UInt8}, lo::Int, lines::Vector{NTuple{4,Int}}):
     return headers
 end
 
-"`value` holds the comma-separated token `tok`, case-insensitively (HTTP.jl's `headercontains`)."
-function _h1_has_token(value::String, tok::String)::Bool
-    u = codeunits(value)
-    n = length(u)
-    i = 1
-    while i <= n
-        j = i
-        while j <= n && u[j] != UInt8(','); j += 1; end
-        a, b = i, j - 1
-        while a <= b && _h1_ows(u[a]); a += 1; end
-        while b >= a && _h1_ows(u[b]); b -= 1; end
-        if b - a + 1 == ncodeunits(tok)
-            same = true
-            for k in 0:b-a
-                _h1_lower(u[a + k]) == _h1_lower(codeunit(tok, k + 1)) || (same = false; break)
-            end
-            same && return true
-        end
-        i = j + 1
-    end
-    return false
-end
-
 """
 Classify a single `Transfer-Encoding` value: `0x01` chunked; `0x02` a correctly framed list whose
 other codings this server does not implement (501); `0x00` anything else (400). HTTP.jl accepts
@@ -744,7 +711,7 @@ function _h1_finish_head!(sc::HTTP1HeadScanner, buf::Vector{UInt8}, lo::Int, con
             host_count += 1
             host = v
         elseif k == "Connection"
-            close = v11 ? (close || _h1_has_token(v, "close")) : (close && !_h1_has_token(v, "keep-alive"))
+            close = v11 ? (close || _contains_token(v, "close")) : (close && !_contains_token(v, "keep-alive"))
         elseif k == "Expect"
             if _h1_expect_ok(v)
                 expect_continue = true

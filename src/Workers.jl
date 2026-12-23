@@ -11,7 +11,7 @@ import ..Core: cancel_requested, cancel_reason
 # The request's cancellation state, what `cancel_token(req)` returns: a run's `parent` (#662).
 using ..Core: CancelToken, _request_reason
 using ..Core.AppContext: set_extension!, get_extension, delete_extension!, _needs_wake_guard, _WAKE_GUARD_FORCED
-using ..Core: AuthorizationError, StoreInterfaceError, WorkerUnavailableError, WorkerCapacityError,
+using ..Core: AuthorizationError, WorkerUnavailableError, WorkerCapacityError,
     ClaimPoisonedError
 using ..Core.Errors: implements_contract_method, store_contract_error
 # The per-attempt catch in the two executors treats these as terminal (#367); see the site

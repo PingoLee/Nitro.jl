@@ -512,42 +512,16 @@ function dynamicfiles(
     stream_threshold::Integer=Constants.FILE_STREAM_THRESHOLD,
     cache_max_bytes::Integer=MOUNT_CACHE_MAX_BYTES,
 )
-    # Which files exist here is decided once, at mount time. Serving a directory whose contents an
-    # attacker can change is out of scope for this layer — see docs/design/static-serving-boundary.md.
-    files  = Dict{String,String}()
-    table  = Dict{String,MountedFile}()
-    policy = MountPolicy(cache, stream_threshold, cache_max_bytes, etag)
-    lru    = _mount_cache(policy)
-    function addroute(_route, filepath, key)
-        _table_insert!(files, key, filepath)
-        # `cache = :none` by default here: the CONTENT is re-read per request, which is the whole
-        # point of this mount — and therefore so are the VALIDATORS, computed from that read in
-        # `_serve_mounted`. Freezing them at mount time is what made a changed file answer `304`
-        # under its old tag, pinning a client to content that no longer exists.
-        #
-        # That is not the per-request work §6 removed. §6 is about re-checking *containment* —
-        # `realpath`, symlink re-resolution — to detect a file swapped after startup. Nothing here
-        # re-evaluates the mount rules, and no mount ever re-`stat`s to *discover* a change: which
-        # files exist is still decided once, at mount time. A policy that re-reads content simply
-        # describes what it read.
-        table[key] = MountedFile(filepath, policy; loadfile = loadfile)
-        return nothing
-    end
-    mounted = mountfolder(folder, mountdir, addroute; include_hidden, allow_symlink_escape)
-
-    segments = Util.mount_segments(mountdir)
-    nprefix  = length(segments)
-    misses   = Types.MissResponses(ctx.not_found, ctx.method_not_allowed)
-
-    handler = function (req::Request)
-        mf = _lookup_mount(table, req.target, nprefix)
-        # A miss gets the router's own answer for EVERY method -- the mount does not claim a path
-        # it cannot serve (see `_register_mount` and `_mount_miss`).
-        mf === nothing && return _mount_miss(router, misses, req)
-        _is_mount_method(req.method) || return _mount_method_not_allowed(router, misses, req)
-        return _serve_mounted(req, mf, policy, lru, headers, loadfile, cache_control)
-    end
-    _register_mount(ctx, router, segments, handler; bare = haskey(files, ""))
-
-    return mounted
+    # `staticfiles` with `cache = :none` as the default: the CONTENT is re-read per request, which is
+    # the whole point of this mount, and therefore so are the VALIDATORS, computed from that read in
+    # `_serve_mounted`. Freezing them at mount time is what made a changed file answer `304` under
+    # its old tag, pinning a client to content that no longer exists.
+    #
+    # That is not the per-request work §6 removed. §6 is about re-checking *containment* —
+    # `realpath`, symlink re-resolution — to detect a file swapped after startup. Which files exist
+    # is still decided once, at mount time, and no mount ever re-`stat`s to *discover* a change.
+    # Serving a directory whose contents an attacker can change is out of scope for this layer — see
+    # docs/design/static-serving-boundary.md.
+    return staticfiles(ctx, router, folder, mountdir; headers, loadfile, include_hidden,
+                       allow_symlink_escape, etag, cache_control, cache, stream_threshold, cache_max_bytes)
 end

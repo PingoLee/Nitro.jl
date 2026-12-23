@@ -1,5 +1,4 @@
 module Reflection
-using Base: @kwdef
 using JSON
 using ..Types
 using ..Errors: ValidationError

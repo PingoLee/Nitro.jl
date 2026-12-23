@@ -1,13 +1,13 @@
 module Cookies
-using ..Messages: Headers, Response
+using ..Messages: Headers, Response, _eqfold
 using ..Types: Request
 
 using Dates
 using UUIDs
 using ..Types
-using ..Types: _normalize_domain, _store_call, _store_bool, _stored_session, _stored_session_id, _state
+using ..Types: _normalize_domain, _store_call, _store_bool, _stored_session, _state
 using ..Errors
-using ..Util: _is_tchar, _ascii_casefold_eq
+using ..Util: _is_tchar
 
 using ..Crypto: encrypt_payload, decrypt_payload, secure_uuid4, SecretString, CookieKey, _cookie_secret
 
@@ -53,9 +53,9 @@ function _samesite_to_mode(val::String) :: Union{String, Nothing}
 end
 
 function _samesite_mode(mode::AbstractString) :: Union{String, Nothing}
-    _ascii_casefold_eq(mode, "lax") && return "Lax"
-    _ascii_casefold_eq(mode, "strict") && return "Strict"
-    _ascii_casefold_eq(mode, "none") && return "None"
+    _eqfold(mode, "lax") && return "Lax"
+    _eqfold(mode, "strict") && return "Strict"
+    _eqfold(mode, "none") && return "None"
     nothing
 end
 
@@ -237,7 +237,7 @@ function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, Header
         _parse_cookie_header!(cookies, cookie_header)
     else
         for (k, v) in headers
-            _ascii_casefold_eq(k, "cookie") && _parse_cookie_header!(cookies, v)
+            _eqfold(k, "cookie") && _parse_cookie_header!(cookies, v)
         end
     end
 
@@ -280,7 +280,7 @@ function parse_cookies(res::Response)
     # Set-Cookie is different as it can have name=value; attr1=val1; ...
     cookies = Dict{SubString{String}, SubString{String}}()
     for (k, v) in res.headers
-        if _ascii_casefold_eq(k, "set-cookie")
+        if _eqfold(k, "set-cookie")
             # find the first ';' which separates the cookie-pair from attributes
             semi_idx = findfirst(';', v)
             pair_view = isnothing(semi_idx) ? SubString(v) : @view v[begin:prevind(v, semi_idx)]
@@ -453,7 +453,7 @@ function _get_cookie_lazy(headers::Any, target_name::String; set_cookie::Bool = 
     # Iterate through headers (Vector{Pair} or Headers)
     wanted = set_cookie ? "set-cookie" : "cookie"
     for (k, v) in headers
-        _ascii_casefold_eq(k, wanted) || continue
+        _eqfold(k, wanted) || continue
         res = set_cookie ? _set_cookie_value(v, target_name) :
                            _extract_value_from_header(v, target_name)
         !isnothing(res) && return res

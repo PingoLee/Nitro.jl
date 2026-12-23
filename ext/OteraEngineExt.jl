@@ -1,5 +1,4 @@
 ﻿module OteraEngineExt
-using Nitro.Core.Messages: Response
 
 using MIMEs
 using OteraEngine
@@ -42,7 +41,12 @@ function otera(template::String; mime_type=nothing, from_file=false, kwargs...)
     end
 
     # Case 2: A string template was passed directly
-    tmp = Template(template, path=from_file; kwargs...)
+    return _renderer(template, mime_type; kwargs...)
+end
+
+# What both methods return: the function that renders `template` into a response.
+function _renderer(template::String, mime_type; kwargs...)
+    tmp = Template(template, path=false; kwargs...)
     return function(data = nothing; status=200, headers=[], template_kwargs...)
         combined_kwargs = Dict{Symbol, Any}(template_kwargs)
         if data !== nothing
@@ -52,7 +56,6 @@ function otera(template::String; mime_type=nothing, from_file=false, kwargs...)
         response(content, status, headers; content_type=mime_type)
     end
 end
-
 
 """
     otera(file::IO; kwargs...)
@@ -64,17 +67,7 @@ and returns an HTTP Response object with the rendered content.
 To get more info read the docs here: https://github.com/MommaWatasu/OteraEngine.jl
 """
 function otera(file::IO; mime_type=nothing, kwargs...)
-    template = read(file, String)
-    tmp = Template(template, path=false; kwargs...)
-    
-    return function(data = nothing; status=200, headers=[], template_kwargs...)
-        combined_kwargs = Dict{Symbol, Any}(template_kwargs)
-        if data !== nothing
-            combined_kwargs[:init] = data
-        end
-        content = tmp(; combined_kwargs...)
-        response(content, status, headers; content_type=mime_type)
-    end
+    return _renderer(read(file, String), mime_type; kwargs...)
 end
 
 end
