@@ -46,6 +46,11 @@ function _transport_request(
                    RequestState())
 end
 
+# A served request whose handler reads the body (#1026): `req.body` is left undefined.
+_streamed_request(method::String, target::String, headers::Headers, host::Union{Nothing, String},
+                  proto_major::UInt8, proto_minor::UInt8, close::Bool)::Request =
+    Request(method, target, headers, host, proto_major, proto_minor, close, RequestState())
+
 # ── The WebSocket Origin rule (#374, ported in #1049 step 2) ─────────────────────────────────────
 #
 # The browser same-origin rule over (scheme, host, port), with the server's scheme supplied by the
@@ -503,13 +508,9 @@ _swallow_declared(declared::Int64)::Bool = declared <= _SWALLOW_SKIP_ABOVE_BYTES
 # authentication; it gives the slot back before the swallow now (#894, `_h1_request!`).
 const _SWALLOW_TIMEOUT_NS = Int64(5_000_000_000)
 
-# ...and how much to read at a time (#894). The swallow keeps nothing, but each read holds memory
-# while it waits: this scratch. At `_STREAM_CHUNK_BYTES` (and the copy HTTP.jl's reader made on every
-# read, before #1021) that was about 128 KiB per stalled refusal for up to five seconds.
-# The `max_concurrent_requests` slot bounded how many refusals did that at once until #894 gave the
-# 413's slot back before the swallow; since then only the connection count bounds them, as on a
-# server with no cap. 16 KiB is HTTP.jl's after-response drain buffer: about 16 KiB per refusal,
-# and 128 reads for a whole 2 MiB budget, which costs nothing measurable.
+# ...and how much to read at a time (#894): 16 KiB, HTTP.jl's after-response drain buffer, which is 128
+# reads for a whole 2 MiB budget. The reads go into the connection's own buffer, so a refusal waiting
+# on a slow client holds no memory of its own for them.
 const _SWALLOW_READ_BYTES = 16 * 1024
 
 # ── The WebSocket upgrade (#374, #1021 step 5) ─────────────────────────────────────────────────
@@ -779,7 +780,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
         # sockets each pin a full body — body memory the request cap exists to bound. Such a socket
         # keeps both slots. Both bodies are checked: the one buffered, and the one on the `req` a
         # middleware may have rebuilt for the handler.
-        adm === nothing || adm.body_buffered || !isempty(req.body) ||
+        adm === nothing || adm.body_buffered || Types._holds_body(req) ||
             _release_request_slot!(adm)
         # The handler's deadline bounds the handshake, not the session (#661): a WebSocket's handler
         # is the socket's loop, so the deadline is disarmed here.

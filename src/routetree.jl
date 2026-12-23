@@ -74,7 +74,8 @@ end
 
 A registered route at the node its path ends on: its `method` (or `"*"`), its `variables` as
 `(segment index, name)`, its registered `path`, its `handler`, and its `body_cap`: the route's own
-`max_body_bytes` (`0` for no cap), or `NO_BODY_CAP` for the server's (#1026). Mutable, so a node's leaves are
+`max_body_bytes` (`0` for no cap), or `NO_BODY_CAP` for the server's (#1026), and `stream_body`,
+whether its handler reads the body. Mutable, so a node's leaves are
 stored as references and a lookup hands one back without boxing it: an immutable leaf would be
 stored inline in `methods` and copied into a new box on every match.
 """
@@ -84,6 +85,7 @@ mutable struct RouteLeaf
     path::String
     handler::Any
     body_cap::Int64
+    stream_body::Bool
 end
 
 """
@@ -251,20 +253,22 @@ function _insert_route!(node::RouteNode, leaf::RouteLeaf, segments::Vector, i::I
 end
 
 """
-    register_route!(router::NitroRouter, method, path, handler, body_cap = NO_BODY_CAP) -> Nothing
+    register_route!(router::NitroRouter, method, path, handler, body_cap = NO_BODY_CAP,
+                    stream_body = false) -> Nothing
 
 Add a route to `router`: requests with `method` (`"*"` for any) on a path matching `path` go to
 `handler`. Internal: an app declares its routes with `path()` and registers them with
 `urlpatterns()`/`include_routes()`, which call this through `registerhandler`.
 """
 function register_route!(r::NitroRouter, method::AbstractString, path::AbstractString, handler,
-                         body_cap::Int64 = NO_BODY_CAP)
+                         body_cap::Int64 = NO_BODY_CAP, stream_body::Bool = false)
     segments = Any[_route_segment(s) for s in split(path, '/'; keepempty = false)]
     variables = Tuple{Int, String}[]
     for (i, s) in enumerate(segments)
         s isa RouteVariable && push!(variables, (i, s.name))
     end
-    _insert_route!(r.routes, RouteLeaf(String(method), variables, String(path), handler, body_cap), segments, 1)
+    _insert_route!(r.routes, RouteLeaf(String(method), variables, String(path), handler, body_cap, stream_body),
+                   segments, 1)
     return nothing
 end
 
@@ -315,12 +319,13 @@ end
 """
     _has_body_cap(node) -> Bool
 
-Whether a route at or below `node` declared its own `max_body_bytes` (#1026). Asked once per server
+Whether a route at or below `node` declared its own `max_body_bytes`, or `stream_body` (#1026): what
+the loop has to look a request's route up for. Asked once per server
 start, never per request.
 """
 function _has_body_cap(node::RouteNode)::Bool
     for leaf in node.methods
-        leaf.body_cap != NO_BODY_CAP && return true
+        (leaf.body_cap != NO_BODY_CAP || leaf.stream_body) && return true
     end
     # Loops, not `any(_has_body_cap, …)`: recursion through a higher-order call is a dynamic call in
     # a `--trim` build.

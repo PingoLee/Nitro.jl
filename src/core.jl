@@ -118,6 +118,8 @@ include("core/transport.jl")
 # Nitro's own HTTP/1.1 server (#1021), which `serve` runs since step 9.
 include("core/h1conn.jl")
 include("core/h1write.jl")
+include("core/streambody.jl")
+include("core/partreader.jl")
 include("core/h1server.jl")
 include("core/filebody.jl")
 include("core/framework_middleware.jl")

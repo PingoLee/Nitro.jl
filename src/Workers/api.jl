@@ -1031,7 +1031,8 @@ function _execute_task_async(runtime::WorkerRuntime, task_key::String, callback:
         task_info === nothing && (_release_run!(runtime, run_id); return nothing)
         # Before the start claim, so the callback's first check already sees the request (#662).
         parent === nothing || (@atomic task_info.parent = parent)
-        handoff = Ref(_RunHandoff(() -> _release_run!(runtime, run_id)))
+        handoff = Ref(_RunHandoff(() -> _release_run!(runtime, run_id),
+                                  () -> _mark_async_abandoned!(runtime, run_id)))
 
         # Starting is a CLAIMED transition, not an unconditional write. `set_task!` has no
         # precondition, so a `cancel_task` that already claimed PENDING -> CANCELLED was simply
@@ -1767,6 +1768,88 @@ end
 function get_queue_status(ctx::App, queue_name::AbstractString, authority::System; key::Symbol=DEFAULT_EXTENSION_KEY, runtime::Union{Nothing, WorkerRuntime}=nothing)
     return get_queue_status(queue_name, authority; runtime=_resolve_runtime(ctx; key, runtime))
 end
+
+"""
+    RuntimeStatus
+
+What [`runtime_status`](@ref) answers: how loaded this process's worker runtime is.
+
+- `queues::Vector{@NamedTuple{name::String, concurrency::Int}}`: the queues that run in this
+  process, declared or opened by a submission, sorted by name.
+- `external_queues::Vector{String}`: the names of the [`External`](@ref) queues, sorted. A consumer
+  process runs them, and each one sets its own concurrency.
+- `max_concurrent_runs::Union{Nothing, Int}`: the runtime's limit, or `nothing` for none.
+- `counted_runs::Int`: the runs that limit counts, which are `submit_task` runs and abandoned ones.
+  At `max_concurrent_runs`, `submit_task` answers a `WorkerCapacityError`. A queue's own runs are not
+  in it.
+- `active_runs::Int`: the runs in progress, queued and unqueued. A run waiting in a queue is not one.
+- `abandoned_runs::Int`: callbacks still running after their run ended at its deadline. **Each one
+  holds a thread until it returns**, and Nitro cannot stop it. They are not in `active_runs`. When
+  the abandoned callbacks of queued runs alone reach `max_concurrent_runs`, the queues stop starting
+  work.
+- `cleanup_scheduler_running::Bool`: whether finished tasks are being retired
+  ([`start_cleanup_scheduler`](@ref)).
+
+It holds no task id, owner or argument.
+"""
+struct RuntimeStatus
+    queues::Vector{@NamedTuple{name::String, concurrency::Int}}
+    external_queues::Vector{String}
+    max_concurrent_runs::Union{Nothing, Int}
+    counted_runs::Int
+    active_runs::Int
+    abandoned_runs::Int
+    cleanup_scheduler_running::Bool
+end
+
+"""
+    runtime_status(app, ::System; key=:workers, runtime=nothing) -> RuntimeStatus
+    runtime_status(::System; runtime=default_runtime()) -> RuntimeStatus
+
+Which queues this process has, and how full its worker runtime is, as a [`RuntimeStatus`](@ref)
+([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)).
+
+**It never reads the store.** It costs a few short locks, so a health check can call it on every
+probe, and it answers while the database is down. The other side of that: it says nothing about the
+backlog, which is in the store. Use [`get_queue_status`](@ref) for that.
+
+It takes `System()` only: these are facts about the process, not about one user, and an `Owner` is a
+`MethodError`. It describes **this process**: another web process, or a consumer, has its own
+runtime. In a process that runs [`consume!`](@ref), `abandoned_runs` does not count the consumer's
+own timed-out callbacks.
+
+The numbers are read one after another, not at one instant, so under load they can disagree by a run
+that started or ended in between.
+
+Throws a `WorkerUnavailableError` (a `503`) when the app has no runtime installed.
+"""
+function runtime_status(::System; runtime::WorkerRuntime=default_runtime())
+    # Three locks, one after another and never nested: `reservation_lock` is a leaf, and nothing
+    # orders `queue_lock` against `active_lock`. No store call, app code or log in any of them.
+    queues, external = lock(runtime.queue_lock) do
+        found = Dict{String, Int}(runtime.declared_queues)
+        # An undeclared queue (`allow_undeclared_queues`) exists only as its queue object.
+        for (name, queue) in runtime.worker_queues
+            found[name] = queue.concurrency
+        end
+        return found, collect(String, keys(runtime.external_queues))
+    end
+    counted, abandoned = lock(runtime.reservation_lock) do
+        n = count(entry -> entry[2] === :abandoned || entry[2] === :async_abandoned,
+                  values(runtime.reservations))
+        return runtime.async_runs[], n
+    end
+    active = lock(() -> length(runtime.active_tasks), runtime.active_lock)
+    scheduler = runtime.cleanup_scheduler[]
+    return RuntimeStatus(
+        [(; name, concurrency = queues[name]) for name in sort!(collect(String, keys(queues)))],
+        sort!(external), runtime.max_concurrent_runs, counted, active, abandoned,
+        scheduler !== nothing && !istaskdone(scheduler.task))
+end
+
+runtime_status(ctx::App, authority::System; key::Symbol=DEFAULT_EXTENSION_KEY,
+               runtime::Union{Nothing, WorkerRuntime}=nothing) =
+    runtime_status(authority; runtime=_resolve_runtime(ctx; key, runtime))
 
 """
     start_cleanup_scheduler(; interval_hours=24, retain_days=7, zombie_min_age=nothing,

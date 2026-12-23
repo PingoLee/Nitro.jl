@@ -123,6 +123,9 @@ function routes!(app)
         path("/noworker", req -> throw(Nitro.Errors.WorkerUnavailableError(SECRET))),
         path("/quota", req -> throw(Nitro.Errors.WorkerCapacityError(:owner, SECRET))),
         path("/full", req -> throw(Nitro.Errors.WorkerCapacityError(:queue, SECRET))),
+        path("/toolarge", req -> throw(Nitro.Core.Errors.BodyReadError(:body_too_large))),
+        path("/slowbody", req -> throw(Nitro.Core.Errors.BodyReadError(:body_timeout))),
+        path("/cutshort", req -> throw(Nitro.Core.Errors.BodyReadError(:body_incomplete))),
         path("/ok", req -> "ok"),
     )
     return app
@@ -152,6 +155,9 @@ const CASES = (
     (Request("GET", "/noworker"), 503, :worker_unavailable, "503: Service Unavailable"),
     (Request("GET", "/quota"), 429, :worker_capacity, "429: Too Many Requests"),
     (Request("GET", "/full"), 503, :worker_capacity, "503: Service Unavailable"),
+    (Request("GET", "/toolarge"), 413, :body_too_large, "413: Content Too Large"),
+    (Request("GET", "/slowbody"), 408, :body_timeout, "408: Request Timeout"),
+    (Request("GET", "/cutshort"), 400, :body_incomplete, "400: Bad Request"),
 )
 
 function records(f; level = CL.Debug)
@@ -476,7 +482,10 @@ function check(app, c, renderer, given; kw...)
         @test (info.status, info.kind, info.message, info.payload) == (c.status, c.kind, "", nothing)
     else
         @test r.status == c.status && startswith(text(r), c.body) && isempty(SEEN)
-        @test isempty(r.headers)
+        # `BearerAuth` alone adds a header, its challenge.
+        challenge = !startswith(c.name, "bearer") ? [] : ["WWW-Authenticate" =>
+            (c.kind === :missing_credentials ? "Bearer" : "Bearer error=\"invalid_token\"")]
+        @test r.headers == challenge
     end
     @test isempty(filter(l -> l.level >= CL.Info, logs))       # a refusal is not logged
     @test !occursin(SECRET, string(text(r), rendered(logs), SEEN))
@@ -493,6 +502,71 @@ end
     app = newapp(renderer; (given === :app ? (; c.key => factory) : (;))...)
     urlpatterns(app, "", path("/x", c.handler; middleware = c.mw, (given === :route ? (; c.key => factory) : (;))...))
     foreach(kw -> check(app, c, renderer, given !== :no; kw...), FLAGS)
+end
+
+@testset "BearerAuth's own 401 carries a challenge, and nothing else does" begin
+    challenges(r) = [v for (k, v) in r.headers if lowercase(k) == "www-authenticate"]
+    function refusals(layer; header = "Authorization", scheme = "Bearer", app = App())
+        urlpatterns(app, "", path("/x", ran; middleware = [layer]))
+        return [first(ask(app, h)) for h in (Pair{String,String}[], [header => "$scheme no"])]
+    end
+    plain = ["Bearer"]
+    invalid = ["Bearer error=\"invalid_token\""]
+
+    @testset "the scheme and the header decide it" begin
+        @test challenges.(refusals(BearerAuth(validator))) == [plain, invalid]
+        @test challenges.(refusals(BearerAuth(validator; header = "authorization"))) == [plain, invalid]
+        # The configured spelling is used, and `error` is defined for `Bearer` alone.
+        @test challenges.(refusals(BearerAuth(validator; scheme = "bearer"); scheme = "bearer")) ==
+              [["bearer"], ["bearer error=\"invalid_token\""]]
+        @test challenges.(refusals(BearerAuth(validator; scheme = "Token"); scheme = "Token")) == [["Token"], ["Token"]]
+        for scheme in ("", "Two Words", "Tok\r\nX-Evil: 1", "caf\u00e9", "a,b")
+            rs = refusals(BearerAuth(validator; scheme); scheme = "Bearer")
+            @test all(r -> r.status == 401 && isempty(r.headers), rs)
+        end
+        rs = refusals(BearerAuth(validator; header = "X-Api-Key", scheme = "Key"); header = "X-Api-Key", scheme = "Key")
+        @test all(r -> r.status == 401 && isempty(r.headers), rs)
+    end
+
+    @testset "a rendered 401 gets it, on a copy; the renderer's own stays" begin
+        shared = Response(401, ["X-App" => "1"], "mine")
+        app = App(error_response = (req, info) -> shared)
+        first_pair = refusals(BearerAuth(validator); app)
+        second_pair = [first(ask(app, h)) for h in (Pair{String,String}[], bearer("no"))]
+        @test challenges.(first_pair) == challenges.(second_pair) == [plain, invalid]
+        @test shared.headers == ["X-App" => "1"]
+        own = App(error_response = (req, info) -> Response(401, ["www-authenticate" => "Mine"], "x"))
+        @test challenges.(refusals(BearerAuth(validator); app = own)) == [["Mine"], ["Mine"]]
+        broken = App(error_response = (req, info) -> error("broke"))
+        @test challenges.(refusals(BearerAuth(validator); app = broken)) == [plain, invalid]
+    end
+
+    @testset "the app's own factory is left alone" begin
+        shared = Response(401, "app")
+        @test all(r -> r === shared, refusals(BearerAuth(validator; unauthorized = (req, reason) -> shared)))
+    end
+
+    @testset "layers do not share it, and cookie auth, Claims and login_required send none" begin
+        layers = (BearerAuth(validator), BearerAuth(validator; scheme = "Token"))
+        @test [challenges(refusals(l)[1]) for l in layers] == [plain, ["Token"]]
+        @test isempty(Nitro.Core.Middleware.AuthMiddleware.INVALID_HEADER.headers)
+        @test isempty(Nitro.Core.Middleware.AuthMiddleware.EXPIRED_TOKEN.headers)
+        others = ([CookieAuthMiddleware(validator)] => ran, [GuardMiddleware(login_required())] => ran,
+                  [] => (req, c::Claims{TeamClaims}) -> ran(req))
+        for renderer in (false, true), (mw, handler) in others
+            app = newapp(renderer)
+            urlpatterns(app, "", path("/x", handler; middleware = mw))
+            r, _ = ask(app, ["Cookie" => "auth_token=no"])
+            @test r.status in (401, 302) && isempty(challenges(r))
+        end
+    end
+
+    @testset "without a renderer every refusal is one shared response, built with the layer" begin
+        for headers in (Pair{String,String}[], bearer("no"))
+            refuse = BearerAuth(validator)(ran)
+            @test refuse(Request("GET", "/x", headers)) === refuse(Request("GET", "/x", headers))
+        end
+    end
 end
 
 @testset "every refusal kind is documented and reached" begin
@@ -733,9 +807,12 @@ end
     @test !any(startswith("__Host-csrf_token="), cookies(blind)) && RAN[] == 1
 end
 
-@testset "CSRF: a renderer that rotates the session still leaves a working token" begin
+# A renderer that rotates and then fails (#1096) is answered with Nitro's own body, but the session id
+# has changed all the same.
+@testset "CSRF: a renderer that rotates the session still leaves a working token ($name)" for (name, after) in (
+        ("returns", () -> Response(403, "no")), ("then throws", () -> error(LEAK)), ("then returns no Response", () -> nothing))
     store = MemoryStore{String, Dict{String,Any}}()
-    app = app_for((req, info) -> (Nitro.regenerate_session!(req, store); Response(403, "no")))
+    app = app_for((req, info) -> (Nitro.regenerate_session!(req, store); after()))
     urlpatterns(app, "", path("/form", req -> csrf_token!(req); method = "GET"))
     mw = [SessionMiddleware(cookie_name = "sid", store = store), CSRFMiddleware(CSRF_SECRET)]
     v = internalrequest(app, Request("GET", "/form"); middleware = mw)

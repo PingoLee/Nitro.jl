@@ -3,6 +3,7 @@ using ...Messages: Headers, Response
 using ...Types: Request
 
 import ...Messages
+import ...Constants
 import JSON
 
 using ...Types: CookieConfig, Nullable, _trimmed, _state
@@ -410,6 +411,9 @@ function _presented_token(req::Request, header_name::String, form_field::String)
     if !isempty(header_token)
         return String(strip(header_token))
     end
+    # On a route that streams its body (#1026) the header is the only place: reading a field would
+    # read the upload, before the guards inside this layer have run.
+    Constants.body_mode(req) == Constants.BODY_ORDINARY || return nothing
 
     form = try
         getform(req)
@@ -664,9 +668,10 @@ function CSRFMiddleware(key::Union{AbstractString, SecretString}; cookie_name::S
                     # returns, and the token cookie goes on afterwards, so it cannot lose it.
                     default = json(Dict("error" => "Invalid CSRF token"); status=403)
                     rejection = _refused(default, req, :csrf)
-                    # Read again: a renderer may have rotated the session, and a token bound to the
-                    # old id would be refused on every retry.
-                    rejection === default || (binding = _binding(req))
+                    # Read again, also when Nitro's own body is sent: a renderer may have rotated the
+                    # session before it failed, and a token bound to the old id would be refused on
+                    # every retry.
+                    binding = _binding(req)
                     # Hand a stale-but-genuine client a working token back, or a login is a
                     # lockout: `SessionMiddleware`'s `rotate_on_auth` rotates the session id
                     # AFTER this middleware has returned, so the login response cannot carry the

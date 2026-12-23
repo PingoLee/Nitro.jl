@@ -268,6 +268,61 @@ serve(app; max_json_fields = 50_000)
 The refusal is logged at `@debug`, and the message names the setting. Query strings, forms and
 multipart bodies have a cap of their own, `serve(max_fields = 1000)`.
 
+## [Reading the body after the middleware: `stream_body`](@id stream-body)
+
+By default the server reads the whole body into memory before any middleware runs. For a large upload
+that costs the file's size in memory, and a client that has not logged in can make the server hold it.
+A route can ask for the other order:
+
+```julia
+path("/api/imports", ImportHandlers.submit_import;
+     method = "POST", stream_body = true, max_body_bytes = 2 * 1024^3,
+     middleware = [auth, GuardMiddleware(login_required())])
+```
+
+On such a route:
+
+- **The middleware runs first.** A request that a guard refuses is answered with its body unread, and
+  its connection is closed. A client that sent `Expect: 100-continue` never sends the body. One that
+  did not, a browser among them, may still be sending a large body when the connection closes, and see
+  a connection error in place of the `401`: check the login with a small request before a large upload.
+- **The body is read when something first asks for it**: [`multipart`](@ref), `getfiles`, `getpost`, a
+  `Files{…}` or a `MultipartForm{T}` parameter. It is parsed once per request.
+- **A file over 1 MiB goes to disk.** Smaller files and text fields stay in memory, up to 8 MiB for the
+  whole request, of which files take at most 6. Past that every file goes to disk, and a text field
+  over the 8 MiB is a `413`. Read a file with `open(f)` or `read(f)`, or keep it with `mv(f, dest)`;
+  `f.data` throws for one on disk.
+- **A file lasts as long as its request.** Nitro removes it once the response is written, whatever the
+  outcome. `mv` the ones you keep, before you hand them to a background task.
+
+[File Uploads](@ref) has the complete example. [Deployment](@ref stream-body-disk) says what to plan
+for on disk.
+
+**Only `multipart/form-data` is read this way.** `text`, `json`, `binary` and `formdata` throw an error
+that names `stream_body`, and so does declaring the route with `Json{T}`, `JsonFragment{T}`, `Form{T}`
+or `Body{T}`. The field `req.body` is not set on such a request: reading it throws an `UndefRefError`.
+`payload(req)` answers a JSON or urlencoded body with a `415`.
+
+**Errors while the body is read** are the client's, and reach
+[`error_response`](@ref "Your own error bodies") with a `kind` of their own: `:body_too_large` (`413`),
+`:body_timeout` (`408`) and `:body_incomplete` (`400`, the client left or its framing is malformed). A
+declared length over the cap is still refused before any middleware. Do not catch these errors to go
+on: the rest of the body cannot be read, and each later call throws the same error.
+
+A handler that wants no file at all, because it hashes, decompresses or stores the upload as it
+arrives, reads the parts one by one with [`Nitro.MultipartReader`](@ref) instead. What it reads is
+provisional until its loop has ended.
+
+Three more differences:
+
+- `serve(read_timeout = …)` is one deadline for the whole body, counted from the first read. Size it for
+  the largest upload over your slowest client's connection.
+- [`cancel_reason`](@ref)`(req)` cannot see a client that left while bytes of its body are still
+  unread. The read itself reports it.
+- `CSRFMiddleware` takes the token from its header only, never from a form field.
+
+`path` refuses the option on a `WEBSOCKET` route.
+
 ---
 
 ## API Reference

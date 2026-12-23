@@ -133,6 +133,21 @@ function refuse_json_body_type(route::String, param::Param)
         "Declare it Json{$T}, which requires a JSON Content-Type, or read raw bytes with binary(req)."))
 end
 
+"""
+    refuse_whole_body(route, param)
+
+Throw an `ArgumentError` at registration when `param` needs the whole body and the route is declared
+`stream_body = true` (#1026): every body extractor but the two over `multipart/form-data`. Here and not
+in `path`, which does not see the handler's signature.
+"""
+function refuse_whole_body(route::String, param::Param)
+    param.type <: Union{Files, MultipartForm, Claims} && return nothing
+    throw(ArgumentError(
+        "Parameter '$(param.name)' of route $route is a $(nameof(param.type)), which needs the whole " *
+        "body, and the route is declared `stream_body = true`. Declare it Files{…} or " *
+        "MultipartForm{T}, or drop `stream_body`."))
+end
+
 # A default that is a `const` holding an extractor (`theme = THEME`, with
 # `const THEME = Cookie("ui-theme", String)`): the lowered code reads a global rather than building
 # one, so `Reflection._extractor_build` does not match it, but it is refused the same way -- as
@@ -352,6 +367,7 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
                 push!(cookienames, param.name)
                 push!(cookie_params, param)
             else
+                options.stream_body && refuse_whole_body(route, param)
                 append!(bodynames, bound_fieldnames(innner_type))
                 push!(body_params, param)
             end
@@ -429,7 +445,8 @@ function register(ctx::App, httpmethod::String, route::Union{String,HOFRouter}, 
     _refuse_stream_route(httpmethod, Union{})
     route = Util._canonical_route(parse_route(httpmethod, route))
     func_details = parse_func_params(route, func; type_hints, options)
-    registerhandler(ctx, ctx.service.router, httpmethod, route, func, func_details, options.max_body_bytes)
+    registerhandler(ctx, ctx.service.router, httpmethod, route, func, func_details, options.max_body_bytes,
+                    options.stream_body)
 end
 
 function register_internal(ctx::App, router::Types.NitroRouter, httpmethod::String, route::Union{String,HOFRouter}, func::Function; type_hints::Dict{Symbol, Type}=Dict{Symbol, Type}())
@@ -442,10 +459,14 @@ end
 # `router` is a `NitroRouter`, which carries no HTTP.jl-level middleware (#625), so
 # `register_route!` stores every leaf as-is and a `DeclaredMethodHandler` stays visible to `compose`.
 function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String, route::String, func::Function, func_details::NamedTuple,
-                         max_body_bytes::Nullable{Int64} = nothing)
+                         max_body_bytes::Nullable{Int64} = nothing, stream_body::Bool = false)
     # The leaf's cap (#1026), on the auto-`HEAD` too: it runs the same handler.
     body_cap = max_body_bytes === nothing ? Types.NO_BODY_CAP : max_body_bytes
-    max_body_bytes === nothing || _warn_if_caps_off(ctx, httpmethod, route)
+    max_body_bytes === nothing || _warn_if_caps_off(ctx, httpmethod, route, "max_body_bytes")
+    if stream_body
+        _warn_if_caps_off(ctx, httpmethod, route, "stream_body")
+        ctx.service.streams_body[] = true
+    end
     method = first(methods(func))
     no_args = method.nargs == 1
 
@@ -503,7 +524,7 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     # would keep the plain registration.
     owns_head = router === ctx.service.router
     if owns_head && httpmethod == HEAD
-        _register_head!(ctx, router, route, handle, :explicit, body_cap)
+        _register_head!(ctx, router, route, handle, :explicit, body_cap, stream_body)
         return nothing
     end
 
@@ -512,13 +533,14 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
     leaf = _is_declared_only(httpmethod) ? DeclaredMethodHandler(httpmethod, handle) : handle
 
     for resolved_httpmethod in resolved_methods
-        Types.register_route!(router, resolved_httpmethod, route, leaf, body_cap)
+        Types.register_route!(router, resolved_httpmethod, route, leaf, body_cap, stream_body)
     end
 
     # Literal `GET` only. `WEBSOCKET` also resolves to `GET` above, but a handler that upgrades the
     # connection has no meaningful `HEAD`.
     if owns_head && httpmethod == GET
-        _register_head!(ctx, router, route, DeclaredMethodHandler(GET, handle), :auto, body_cap)
+        _register_head!(ctx, router, route, DeclaredMethodHandler(GET, handle), :auto, body_cap,
+                        stream_body)
     elseif owns_head && httpmethod == WEBSOCKET
         # This replaces the `GET` leaf. An auto-`HEAD` left behind by an earlier `GET` at the same
         # path (Revise, a re-run `urlpatterns`) would keep serving that old handler.
@@ -529,10 +551,11 @@ function registerhandler(ctx::App, router::Types.NitroRouter, httpmethod::String
 end
 
 # A server that started with no route cap never looks one up (`_route_caps`, src/core/h1conn.jl), so a
-# cap declared while it runs would be ignored without a word.
-function _warn_if_caps_off(ctx::App, httpmethod::String, route::String)::Nothing
+# cap declared while it runs would be ignored without a word, and so would a `stream_body`: its body
+# arrives in memory, read before the middleware, as on any other route.
+function _warn_if_caps_off(ctx::App, httpmethod::String, route::String, option::String)::Nothing
     isopen(ctx.service) && !ctx.service.route_caps_on[] &&
-        @warn("A route's max_body_bytes applies from the next start: no route had one when the server started",
+        @warn("A route's $option applies from the next start: no route had one when the server started",
               method = httpmethod, route)
     return nothing
 end
@@ -641,7 +664,7 @@ The tree warns whenever a leaf is replaced. Replacing a leaf this table added it
 warned. Two explicit `HEAD` routes on one shape still warn, as before.
 """
 function _register_head!(ctx::App, router::Types.NitroRouter, route::String, handler::Function, claim::Symbol,
-                         body_cap::Int64 = Types.NO_BODY_CAP)
+                         body_cap::Int64 = Types.NO_BODY_CAP, stream_body::Bool = false)
     shape = _route_shape(route)
     Base.lock(ctx.service.head_routes_lock) do
         owner = get(ctx.service.head_routes, shape, nothing)
@@ -650,10 +673,10 @@ function _register_head!(ctx::App, router::Types.NitroRouter, route::String, han
         ctx.service.head_routes[shape] = claim
         if owner === :auto || owner === :retired
             Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-                Types.register_route!(router, HEAD, route, handler, body_cap)
+                Types.register_route!(router, HEAD, route, handler, body_cap, stream_body)
             end
         else
-            Types.register_route!(router, HEAD, route, handler, body_cap)
+            Types.register_route!(router, HEAD, route, handler, body_cap, stream_body)
         end
         return nothing
     end

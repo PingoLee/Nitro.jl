@@ -2,6 +2,7 @@ module BodyParsers
 
 import URIs
 using JSON
+using Random: Random
 using Dates: Dates
 using UUIDs: UUID
 using ..Util
@@ -9,27 +10,331 @@ import ...Messages
 using ...Messages: Response, AbstractRequest, EmptyBody, RangeBody
 using ..Util: TypeMemo, memoized, reset!
 using ..Util: multipart_parts, MultipartTooManyParts, MultipartMalformed, MultipartHeaderTooLarge
-using ...Errors: is_unrecoverable, ValidationError
-using ...Constants: field_cap, json_field_cap, DEFAULT_MAX_JSON_FIELDS
+using ...Errors: is_unrecoverable, ValidationError, SpoolFault
+using ...Constants: field_cap, json_field_cap, DEFAULT_MAX_JSON_FIELDS, body_mode, BODY_ORDINARY,
+    BODY_ON_CONNECTION, BODY_IN_MEMORY, streamed_multipart, claim_streamed_fields!
 
 export text, binary, json, formdata, multipart, FormFile
 
+# ── An uploaded file's bytes on disk (#1026) ─────────────────────────────────────────────────────
+
+const _SPOOL_PRESENT = 0x00   # the request owns the file and removes it when it ends
+const _SPOOL_MOVING = 0x01    # an `mv` is running
+const _SPOOL_KEPT = 0x02      # the application's, by `mv`
+const _SPOOL_REMOVED = 0x03
+const _SPOOL_ORPHANED = 0x04  # the request ended during an `mv`, which removes the file if it fails
+
+# One file part held in a spool file. `mv` and the request's cleanup can run on two tasks (a forced
+# `terminate` does not wait for a handler), so each claims the file by a compare-and-swap on `state`.
+mutable struct SpoolFile
+    @atomic path::String
+    size::Int64
+    @atomic state::UInt8
+end
+SpoolFile(path::String, size::Int64) = SpoolFile(path, size, _SPOOL_PRESENT)
+
+# The path is the server's business, and an error record would carry it to a log.
+Base.show(io::IO, s::SpoolFile) = print(io, "SpoolFile(", s.size, " bytes)")
+
+# Remove the file unless `mv` took it. Never throws: the request is over, and there is no one to
+# answer. `false` when a file the request still owned could not be removed.
+function _release_spool!(s::SpoolFile)::Bool
+    if !(@atomicreplace s.state _SPOOL_PRESENT => _SPOOL_REMOVED).success
+        # An `mv` that fails between these two lines puts it back to present: hence the second try.
+        (@atomicreplace s.state _SPOOL_MOVING => _SPOOL_ORPHANED).success && return true
+        (@atomicreplace s.state _SPOOL_PRESENT => _SPOOL_REMOVED).success || return true
+    end
+    return _remove_spool!(s)
+end
+
+# After an `mv` that failed: the file is the request's again, which removes it when it ends; or, if it
+# ended meanwhile, it is removed here.
+function _unmove_spool!(s::SpoolFile)::Nothing
+    (@atomicreplace s.state _SPOOL_MOVING => _SPOOL_PRESENT).success && return nothing
+    @atomic s.state = _SPOOL_REMOVED
+    _remove_spool!(s)
+    return nothing
+end
+
+_spool_owned(s::SpoolFile)::Bool = (@atomic s.state) in (_SPOOL_PRESENT, _SPOOL_MOVING)
+
+function _remove_spool!(s::SpoolFile)::Bool
+    try
+        rm(@atomic(s.path); force = true)
+        return true
+    catch e
+        is_unrecoverable(e) && rethrow()
+        return false
+    end
+end
+
+# Where one server run puts its spool files (#1026): a directory of its own under
+# `serve(spool_dir = …)`, `0700`, made when the first file needs it and removed when the run ends. A
+# directory of its own because the one above it is usually shared (`/tmp`).
+mutable struct SpoolDir
+    const root::String       # "" for `tempdir()`
+    const lock::ReentrantLock
+    path::String             # "" while there is none
+    made::NTuple{4, UInt64}  # what `path` was when this run made it: `_spool_dir_id`
+    closed::Bool
+end
+SpoolDir(root::AbstractString = "") = SpoolDir(String(root), ReentrantLock(), "", (UInt64(0), UInt64(0), UInt64(0), UInt64(0)), false)
+
+_random_name(prefix::String)::String =
+    string(prefix, string(rand(Random.RandomDevice(), UInt128); base = 16, pad = 32))
+
+# A new empty file, `0600`, open for writing, and its path. Nothing of the client's is in the name.
+function _create_spool!(dir::SpoolDir)::Tuple{Base.Filesystem.File, SpoolFile}
+    lock(dir.lock)
+    try
+        dir.closed && throw(SpoolFault("the server has stopped"))
+        # A cleaner of temporary files may have removed the directory, and anyone who can write above it
+        # may have made another under its name. That one is not used, or removed.
+        isempty(dir.path) || _spool_dir_id(dir.path) == dir.made || (dir.path = "")
+        try
+            return _create_spool_in!(dir)
+        catch e
+            (e isa Base.IOError && e.code == Base.UV_ENOENT && !isempty(dir.path)) || rethrow()
+        end
+        # A cleaner of temporary files removed the directory while the server ran.
+        dir.path = ""
+        return _create_spool_in!(dir)
+    catch e
+        e isa Base.IOError || rethrow()
+        throw(_spool_fault(e))
+    finally
+        unlock(dir.lock)
+    end
+end
+
+# Device, inode, owner and file type, of the name itself and not of what a link there points to. The type
+# because a file system gives a freed inode to the next file made.
+function _spool_dir_id(path::String)::NTuple{4, UInt64}
+    s = lstat(path)
+    return UInt64(s.device), UInt64(s.inode), UInt64(s.uid), UInt64(s.mode & 0o170000)
+end
+
+function _create_spool_in!(dir::SpoolDir)::Tuple{Base.Filesystem.File, SpoolFile}
+    if isempty(dir.path)
+        path = joinpath(isempty(dir.root) ? tempdir() : dir.root, _random_name("nitro-spool-"))
+        mkdir(path; mode = 0o700)
+        dir.made = _spool_dir_id(path)
+        dir.path = path
+    end
+    path = joinpath(dir.path, _random_name("part-"))
+    return Base.Filesystem.open(path, _CREATE_NEW, 0o600), SpoolFile(path, Int64(0))
+end
+
+# The code only: the message holds the path. Off thread 1 Julia's file write reports every failure as
+# `-1`, which reads as EPERM, so a full disk would be logged as a permission problem: no code then.
+_spool_fault(e::Base.IOError)::SpoolFault = SpoolFault(
+    "an uploaded file could not be written to the spool directory " *
+    (e.code == Base.UV_EPERM ? "(is the disk full?)" : "($(Base.uverrorname(e.code)))"))
+
+# The run is over: no more files, and the ones left go with the directory. Never throws.
+function _close_spool_dir!(dir::SpoolDir)::Nothing
+    lock(dir.lock)
+    try
+        dir.closed = true
+        isempty(dir.path) && return nothing
+        # Only the one this run made (`_create_spool!`).
+        _spool_dir_id(dir.path) == dir.made && rm(dir.path; recursive = true, force = true)
+        dir.path = ""
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "Nitro: the server's spool directory could not be removed" error = nameof(typeof(e))
+    finally
+        unlock(dir.lock)
+    end
+    return nothing
+end
+
 """
     FormFile
+    FormFile(name, filename, content_type, data)
 
-Represents a single uploaded file from a `multipart/form-data` request.
+One file uploaded in a `multipart/form-data` request.
 
-# Fields
-- `name::String` — the form field name
-- `filename::String` — the original filename provided by the client
-- `content_type::String` — the MIME type of the file (e.g. `"application/octet-stream"`)
-- `data::Vector{UInt8}` — the raw file bytes
+- `name::String`: the form field's name
+- `filename::String`: the name the client gave the file. **Never use it as a path**
+- `content_type::String`: the MIME type the client declared (e.g. `"application/octet-stream"`)
+- `data::Vector{UInt8}`: the bytes, for a file held in memory. Treat them as read-only
+
+A file is held in memory or on disk. These work on both, so prefer them to `data`, which throws an
+`ArgumentError` on a file held on disk:
+
+- `filesize(f)`: its size in bytes
+- `open(f)`, `open(fn, f)`: a readable stream over its bytes
+- `read(f)`, `read(f, String)`: a copy of its bytes
+- `mv(f, dest; force = false)`: keep the file, at `dest`
+
+**A file on disk belongs to the request and is removed when the request ends.** `mv` it to keep it,
+and do so before handing its path to a background job. `mv` works across file systems, and `dest`
+never holds part of a file. It throws when `dest` exists, unless `force = true`, and always when
+`dest` is a directory. The file it leaves is readable and writable by its owner only (`0600`).
+A file on disk moves once; `open` and `read` then read it where it went.
+
+Displaying a `FormFile` prints neither its content nor where it is.
 """
 struct FormFile
     name::String
     filename::String
     content_type::String
-    data::Vector{UInt8}
+    bytes::Vector{UInt8}                 # empty when `spool` holds the file
+    spool::Union{Nothing, SpoolFile}
+end
+FormFile(name, filename, content_type, data) = FormFile(name, filename, content_type, data, nothing)
+
+@inline function Base.getproperty(f::FormFile, field::Symbol)
+    field === :data || return getfield(f, field)
+    getfield(f, :spool) === nothing || _throw_no_data()
+    return getfield(f, :bytes)
+end
+Base.propertynames(::FormFile, private::Bool = false) =
+    private ? (:name, :filename, :content_type, :data, :bytes, :spool) : (:name, :filename, :content_type, :data)
+
+# An empty vector instead would lose the upload without a word.
+@noinline _throw_no_data() = throw(ArgumentError(
+    "this uploaded file is on disk, so it has no `data`: use `read(f)` for its bytes, `open(f)` to " *
+    "stream them, or `mv(f, dest)` to keep the file"))
+@noinline _throw_spool_gone() = throw(ArgumentError(
+    "this uploaded file is gone: a file on disk is removed when its request ends. `mv(f, dest)` it " *
+    "in the handler to keep it"))
+
+function Base.show(io::IO, f::FormFile)
+    print(io, "FormFile(", repr(f.name), ", ", repr(f.filename), ", ", repr(f.content_type), ", ",
+          filesize(f), " bytes", f.spool === nothing ? ")" : ", on disk)")
+end
+# Without the path of a file on disk. One in memory keeps the form its fields always gave.
+JSON.lower(f::FormFile) = f.spool === nothing ?
+    (; name = f.name, filename = f.filename, content_type = f.content_type, data = f.bytes) :
+    (; name = f.name, filename = f.filename, content_type = f.content_type, size = filesize(f))
+
+function Base.filesize(f::FormFile)::Int64
+    spool = f.spool
+    return spool === nothing ? Int64(length(f.bytes)) : spool.size
+end
+
+function Base.open(f::FormFile)::Union{IOBuffer, IOStream}
+    spool = f.spool
+    spool === nothing && return IOBuffer(f.bytes)
+    path = _spool_path(spool)
+    return open(path, "r")
+end
+
+function Base.read(f::FormFile)::Vector{UInt8}
+    spool = f.spool
+    spool === nothing && return copy(f.bytes)
+    path = _spool_path(spool)
+    return read(path)
+end
+Base.read(f::FormFile, ::Type{String})::String = String(read(f))
+
+# Checked here, so a missing file is this error and not a `SystemError` with the path in it.
+function _spool_path(spool::SpoolFile)::String
+    path = @atomic spool.path
+    ((@atomic spool.state) == _SPOOL_REMOVED || !isfile(path)) && _throw_spool_gone()
+    return path
+end
+
+function Base.mv(f::FormFile, dest::AbstractString; force::Bool = false)::String
+    target = String(dest)
+    isdir(target) && throw(ArgumentError("mv(f, dest): the destination is a directory; name the file to create in it"))
+    spool = f.spool
+    if spool === nothing
+        _place_file(target, force, length(f.bytes)) do io
+            write(io, f.bytes)
+        end
+        return target
+    end
+    state = (@atomicreplace spool.state _SPOOL_PRESENT => _SPOOL_MOVING).old
+    state == _SPOOL_REMOVED && _throw_spool_gone()
+    state == _SPOOL_PRESENT || throw(ArgumentError("this uploaded file has already been moved"))
+    try
+        source = @atomic spool.path
+        isfile(source) || _throw_spool_gone()
+        _move_file(source, target, force)
+        @atomic spool.path = abspath(target)
+        @atomic spool.state = _SPOOL_KEPT
+    catch e
+        _unmove_spool!(spool)
+        # The system's own messages name the spool file.
+        e isa Base.IOError && throw(Base.IOError("mv(f, dest): $(Base.uverrorname(e.code))", e.code))
+        e isa SystemError && throw(SystemError("mv(f, dest)", e.errnum))
+        rethrow()
+    end
+    return target
+end
+
+# Windows refuses a rename while anything has either name open, if only for a moment: another `mv` that
+# finds the name taken, a virus scanner, an indexer. So it is tried again there, for half a second.
+function _rename(source::String, target::String)::Nothing
+    tries = Sys.iswindows() ? 50 : 1
+    while true
+        try
+            Base.Filesystem.rename(source, target)
+            return nothing
+        catch e
+            tries -= 1
+            tries > 0 && e isa Base.IOError && e.code in (Base.UV_EACCES, Base.UV_EPERM, Base.UV_EBUSY) || rethrow()
+        end
+        sleep(0.01)
+    end
+end
+
+# `rename`, or a copy when the two are on different file systems.
+function _move_file(source::String, target::String, force::Bool)::Nothing
+    force || _reserve_file(target)
+    try
+        _rename(source, target)
+        return nothing
+    catch e
+        force || rm(target; force = true)
+        (e isa Base.IOError && e.code == Base.UV_EXDEV) || rethrow()
+    end
+    open(source, "r") do from
+        _place_file(target, force, filesize(from)) do io
+            write(io, from)
+        end
+    end
+    rm(source; force = true)
+    return nothing
+end
+
+# Create `target` with what `fill(io)` writes. Written beside it under another name and then renamed,
+# so a failure or a crash halfway leaves no partial file at `target`. The size is checked because a
+# write to an `IOStream` on a full disk returns a short count and does not throw.
+function _place_file(fill::F, target::String, force::Bool, size::Integer)::Nothing where {F}
+    force || _reserve_file(target)
+    part = string(target, ".", string(rand(Random.RandomDevice(), UInt64); base = 16, pad = 16), ".part")
+    try
+        _create_file(part)
+        open(fill, part, "r+")
+        filesize(part) == size || error("mv(f, dest): the file could not be written whole; is the disk full?")
+        _rename(part, target)
+    catch
+        rm(part; force = true)
+        force || rm(target; force = true)
+        rethrow()
+    end
+    return nothing
+end
+
+# Create the empty file, `0600`, failing if anything is there, a dangling link included.
+_create_file(path::String)::Nothing =
+    close(Base.Filesystem.open(path, _CREATE_NEW, 0o600))
+const _CREATE_NEW = Base.Filesystem.JL_O_CREAT | Base.Filesystem.JL_O_EXCL | Base.Filesystem.JL_O_WRONLY
+
+# Claim a destination that must not exist: creating it is the check, so two moves to one name
+# cannot both pass it.
+function _reserve_file(target::String)::Nothing
+    try
+        _create_file(target)
+    catch e
+        (e isa Base.IOError && e.code == Base.UV_EEXIST) || rethrow()
+        throw(ArgumentError("mv(f, dest): the destination exists; pass `force = true` to replace it"))
+    end
+    return nothing
 end
 
 const EMPTY_FORM_DATA = Dict{String,String}()
@@ -216,6 +521,7 @@ _view_string(bytes::DenseVector{UInt8}) = GC.@preserve bytes unsafe_string(point
 _view_string(bytes::AbstractVector{UInt8}) = String(collect(bytes))
 
 function _request_payload(req::AbstractRequest)
+    _refuse_streamed(req)
     payload = _body_view(req.body)
     return isempty(payload) ? nothing : payload
 end
@@ -755,12 +1061,23 @@ _parse_json_dict_bounded(buf::Union{AbstractVector{UInt8}, AbstractString};
 
 ### Helper functions used to parse the body of a Request object
 
+const MultipartFields = Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
+
+# The whole-body readers on a route that streams its body (#1026): there is no whole body to read.
+@inline _refuse_streamed(req::AbstractRequest)::Nothing =
+    body_mode(req) == BODY_ORDINARY ? nothing : _throw_streamed()
+@noinline _throw_streamed() = throw(ArgumentError(
+    "this route is declared `stream_body = true`, so `text`, `json`, `binary`, `formdata` and the " *
+    "accessors over them cannot read its body: use `multipart(req)`, `getfiles`, `getpost`, " *
+    "`Files{…}` or `MultipartForm{T}`, or drop `stream_body`"))
+
 """
     text(request::Request)
 
 Read the body of a Request as a String
 """
 function text(req::AbstractRequest) :: String
+    _refuse_streamed(req)
     return _view_string(_body_view(req.body))
 end
 
@@ -775,6 +1092,7 @@ end
 Read the html form data from the body of a Request
 """
 function formdata(req::AbstractRequest) :: Dict{String,String}
+    _refuse_streamed(req)
     # Only a body that says it is a form, or says nothing, is parsed as one (#345). `payload(req)`
     # reads the form of every request, so any other body that happened to hold `=` -- JSON whose
     # strings carry HTML (#327), `application/xml`, `text/plain`, `text/html` -- used to merge its
@@ -819,6 +1137,7 @@ end
 Read the body of a Request as a Vector{UInt8}
 """
 function binary(req::AbstractRequest) :: Vector{UInt8}
+    _refuse_streamed(req)
     # A fresh vector the caller owns: mutating it never touches the body other readers see.
     return Vector{UInt8}(_body_view(req.body))
 end
@@ -979,25 +1298,29 @@ function upload_handler(req)
     # Single file field
     file = files["document"]  # => FormFile
     file.filename             # => "report.xlsx"
-    file.data                 # => Vector{UInt8}
+    filesize(file)            # => its size in bytes
+    read(file)                # => Vector{UInt8}
 
     # Multiple files under the same field name
     attachments = files["attachments"]  # => Vector{FormFile}
     for f in attachments
-        println(f.filename, " => ", length(f.data), " bytes")
+        println(f.filename, " => ", filesize(f), " bytes")
     end
 end
 ```
 """
 function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}
-    result = Dict{String, Union{FormFile, Vector{FormFile}, String, Vector{String}}}()
+    # Read from the connection, and parsed as it arrives (#1026).
+    mode = body_mode(req)
+    mode == BODY_ON_CONNECTION && return streamed_multipart(req)::MultipartFields
+    mode == BODY_IN_MEMORY && claim_streamed_fields!(req)
 
     # The boundary is read here rather than by `HTTP.parse_multipart_form`, whose pattern accepts
     # only one spelling of the header (#345) -- see `_multipart_boundary`.
     boundary = _multipart_boundary(Messages.header(req, "Content-Type", ""))
-    isnothing(boundary) && return result
+    isnothing(boundary) && return MultipartFields()
     bytes = _body_view(req.body)
-    isempty(bytes) && return result
+    isempty(bytes) && return MultipartFields()
 
     # Nitro's own parser (#965), at parity with HTTP.jl's for every body HTTP accepts. The field
     # cap (#327) is its part cap too: the delimiter scan stops one part past it, before any part
@@ -1009,9 +1332,7 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
     parts = try
         multipart_parts(bytes, boundary, cap)
     catch e
-        e isa MultipartTooManyParts && _throw_too_many_fields("The multipart body", cap)
-        e isa MultipartMalformed && throw(ValidationError("The multipart body is malformed: $(e.reason)"))
-        e isa MultipartHeaderTooLarge && throw(ValidationError("The multipart body is refused: $(e.reason)"))
+        _throw_multipart_refusal(e, cap)
         rethrow()
     end
 
@@ -1033,6 +1354,19 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
         end
     end
 
+    return _merge_fields(files, texts)
+end
+
+# A refusal of the parser as the `400` its caller answers. Returns for any other exception.
+function _throw_multipart_refusal(@nospecialize(e), cap::Int64)::Nothing
+    e isa MultipartTooManyParts && _throw_too_many_fields("The multipart body", cap)
+    e isa MultipartMalformed && throw(ValidationError("The multipart body is malformed: $(e.reason)"))
+    e isa MultipartHeaderTooLarge && throw(ValidationError("The multipart body is refused: $(e.reason)"))
+    return nothing
+end
+
+function _merge_fields(files::Dict{String, Vector{FormFile}}, texts::Dict{String, Vector{String}})::MultipartFields
+    result = MultipartFields()
     # A file field wins its name (a filename is an explicit upload); a text part
     # sent under a name already used by a file is dropped rather than crashing.
     for (name, fs) in files

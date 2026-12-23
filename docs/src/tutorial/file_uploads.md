@@ -8,18 +8,35 @@ applications organized and testable.
 
 ## FormFile
 
-Every uploaded file is represented as a [`FormFile`](@ref) with four fields:
+Every uploaded file is represented as a [`FormFile`](@ref). Its fields:
 
 | Field          | Type             | Description                                      |
 |----------------|------------------|--------------------------------------------------|
 | `name`         | `String`         | The form field name                              |
 | `filename`     | `String`         | The original filename sent by the client         |
 | `content_type` | `String`         | MIME type (e.g. `"application/octet-stream"`)    |
-| `data`         | `Vector{UInt8}`  | Raw file bytes                                   |
+| `data`         | `Vector{UInt8}`  | Raw bytes, for a file held in memory             |
+
+A file can be held in memory or on disk. These work on both:
+
+| Call                          | What it does                                                        |
+|-------------------------------|---------------------------------------------------------------------|
+| `filesize(f)`                 | Its size in bytes                                                   |
+| `open(f)`, `open(fn, f)`      | A readable stream over its bytes                                    |
+| `read(f)`, `read(f, String)`  | A copy of its bytes                                                 |
+| `mv(f, dest; force = false)`  | Keep the file, at `dest`                                            |
+
+- **`f.data` throws on a file held on disk**, with a message that names `read(f)`. Prefer the calls
+  above, which do not depend on where the file is.
+- **`mv` never leaves part of a file at `dest`**, and works across file systems. It throws when `dest`
+  exists, unless `force = true`, and always when `dest` is a directory.
+- **The saved file is readable and writable by its owner only** (`0600`). Use `chmod` when another user,
+  such as the web server's, has to read it.
+- **A file on disk is removed when its request ends.** `mv` it to keep it.
 
 !!! warning "Never trust `filename` — sanitize before writing to disk"
     `FormFile.filename` is attacker-controlled. Writing it directly —
-    `write(joinpath("uploads", f.filename), f.data)` — is a **path-traversal**
+    `mv(f, joinpath("uploads", f.filename))` — is a **path-traversal**
     vulnerability: a client can send `../../etc/cron.d/evil` or an absolute path
     and escape your upload directory. Always reduce the filename to a bare,
     validated basename first. The examples below use this helper:
@@ -79,7 +96,7 @@ function upload_mixed(req)
     attachments = attachments isa FormFile ? [attachments] : attachments
 
     for f in attachments
-        write(joinpath("uploads", safe_filename(f.filename)), f.data)
+        mv(f, joinpath("uploads", safe_filename(f.filename)); force = true)
     end
 
     return Res.json(Dict(
@@ -118,12 +135,12 @@ export upload_single, upload_all
 function upload_single(req, document::Files{FormFile})
     file = document.payload
 
-    write(joinpath("uploads", safe_filename(file.filename)), file.data)
+    mv(file, joinpath("uploads", safe_filename(file.filename)); force = true)
 
     return Res.json(Dict(
         "saved"        => file.filename,
         "content_type" => file.content_type,
-        "size"         => length(file.data),
+        "size"         => filesize(file),
     ))
 end
 
@@ -131,7 +148,7 @@ function upload_all(req, files::Files{Vector{FormFile}})
     all_files = files.payload
 
     for f in all_files
-        write(joinpath("uploads", safe_filename(f.filename)), f.data)
+        mv(f, joinpath("uploads", safe_filename(f.filename)); force = true)
     end
 
     return Res.json(Dict(
@@ -166,7 +183,7 @@ function upload_mixed(req, upload::MultipartForm{ImportUpload})
     data = upload.payload                 # fully typed ImportUpload
 
     for f in data.files
-        write(joinpath("uploads", safe_filename(f.filename)), f.data)
+        mv(f, joinpath("uploads", safe_filename(f.filename)); force = true)
     end
 
     return Res.json(Dict(
@@ -240,7 +257,8 @@ This blocks the thread and causes client timeouts.
     `serve(app; max_body_bytes = …)` moves the ceiling of every route that sets none, and `nothing`
     there (`0` on a route) removes it, for when a reverse proxy already caps bodies upstream. The
     whole body is still buffered in memory before staging, so the ceiling you choose is also the
-    memory a single upload can claim.
+    memory a single upload can claim, unless the route sets `stream_body = true`: see
+    [An authenticated upload that is never held in memory](@ref).
 
     **The ceiling applies before your authentication runs.** A client that has not logged in can
     send a route's whole allowance, so set `max_concurrent_requests`
@@ -254,7 +272,7 @@ This blocks the thread and causes client timeouts.
 
 Instead, follow this **Stage & Work** pattern:
 
-1. **Stage** — write the file bytes to a temporary directory and get a path.
+1. **Stage** — move the file to a staging directory with `mv` and get a path.
 2. **Submit** — enqueue a background `Nitro.Workers` task with that path.
 3. **Notify** — return a `task_id` immediately so the client can poll for status.
 
@@ -290,7 +308,7 @@ function submit_import(req, upload::Files{FormFile})
     task_key   = "import_$(uuid4())"
     staged_path = joinpath(STAGING_DIR, "$(task_key)_$(safe_filename(file.filename))")
     mkpath(dirname(staged_path))
-    write(staged_path, file.data)
+    mv(file, staged_path)
 
     # 2. Offload to a background worker
     # The worker reads from disk so the request memory is freed immediately.
@@ -331,6 +349,36 @@ serve(app; middleware = [worker_startup(app; queues = ["import_queue"])])
 
 Without it the submit is refused with `WorkerUnavailableError`, a `503`: a task call never falls
 back to a runtime the app did not install.
+
+### An authenticated upload that is never held in memory
+
+With `stream_body = true` the guard runs before the body is read, and a file over 1 MiB is written to
+disk as it arrives. The handler above needs no change, because it already moves the file with `mv`:
+
+```julia
+auth = BearerAuth(jwt_validator(ENV["JWT_SECRET"]))
+
+path("/api/import", ImportHandlers.submit_import;
+     method = "POST",
+     stream_body = true,                 # middleware first, then the body, large files on disk
+     max_body_bytes = 2 * 1024^3,        # what this route accepts
+     middleware = [auth, GuardMiddleware(login_required())])
+```
+
+```julia
+serve(app; spool_dir = "/var/lib/myapp/spool",
+      middleware = [worker_startup(app; queues = ["import_queue"])])
+```
+
+**`mv` the file before you submit the task.** A file on disk belongs to its request and is removed when
+the request ends, so a task that got the `FormFile` itself would find nothing to read. When
+`spool_dir` and the destination are on one file system, `mv` is a rename and copies nothing.
+
+A rejected import leaves the staged file behind, as in any handler that stages: remove it when the
+submit throws.
+
+[Reading the body after the middleware](@ref stream-body) has the rules, and
+[Deployment](@ref stream-body-disk) what to plan for on disk.
 
 ## Sending multipart requests (client side)
 

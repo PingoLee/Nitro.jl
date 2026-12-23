@@ -208,6 +208,9 @@ end
     route_table         :: RouteTable               = RouteTable()
     # Whether the running server looks up per-route body caps (#1026), set by `serve` as it starts.
     route_caps_on       :: Base.RefValue{Bool}      = Ref(false)
+    # Whether any route was declared `stream_body = true` (#1026): `internalrequest` looks a request's
+    # route up only then.
+    streams_body        :: Base.RefValue{Bool}      = Ref(false)
     external_url        :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     prefix              :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     eager_revise        :: Base.RefValue{Nullable{EagerReviseService}} = Ref{Nullable{EagerReviseService}}(nothing)

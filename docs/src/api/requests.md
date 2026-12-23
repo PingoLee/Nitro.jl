@@ -178,6 +178,7 @@ binary
 formdata
 multipart
 FormFile
+Nitro.MultipartReader
 ```
 
 ## Extractors

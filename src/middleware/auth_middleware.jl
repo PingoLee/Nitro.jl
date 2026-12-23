@@ -9,7 +9,8 @@ using ...Types: _is_identity, _trimmed, _state
 using ...Cookies: get_cookie
 using ...Errors: CookieError, is_unrecoverable
 using ...Crypto: SecretString, CookieKey, _cookie_secret
-using ...Util: _auth_credential, _check_denial_factory, _deny, _takes_request
+using ...Util: _auth_credential, _check_denial_factory, _deny, _nitro_refusal, _refused, _takes_request,
+    _add_error_headers
 
 export BearerAuth, CookieAuthMiddleware
 
@@ -80,15 +81,15 @@ function _set_auth_claims!(req::Request, claims)
 end
 
 #
-# `U` is a type parameter so the method specializes on the factory: Julia does not specialize on a
-# function argument a method only passes on, and `_deny(unauthorized::Function, …)` was then a
-# dynamic call, which `juliac --trim` rejects (#747).
-function _handle_validated(handle::Function, req::Request, user_info, unauthorized::U) where {U}
+# `L` is a type parameter so the method specializes on the layer, and through it on the factory: Julia
+# does not specialize on a function argument a method only passes on, and `_deny(unauthorized::Function,
+# …)` was then a dynamic call, which `juliac --trim` rejects (#747).
+function _handle_validated(handle::Function, req::Request, user_info, layer::L) where {L}
     if !_is_identity(user_info)
-        return _deny(unauthorized, req, :invalid_credentials)
+        return _refuse(layer, req, :invalid_credentials)
     elseif user_info isa Tuple && length(user_info) == 2
         user, claims = user_info
-        _is_identity(user) || return _deny(unauthorized, req, :invalid_credentials)
+        _is_identity(user) || return _refuse(layer, req, :invalid_credentials)
         _state(req).user = user
         _set_auth_claims!(req, claims)
         return handle(req)
@@ -152,6 +153,11 @@ struct CookieAuthLayer{V<:Function,K<:Union{Nothing,CookieKey},U} <: Function
     takes_request::Bool
 end
 
+# No challenge: `WWW-Authenticate` names a scheme a client can answer with in `Authorization`, and a
+# cookie is not one (#1096).
+_refuse(layer::CookieAuthLayer, req::Request, reason::Symbol)::Response =
+    _deny(layer.unauthorized, req, reason)
+
 function (layer::CookieAuthLayer)(handle::Function)
     return function(req::Request)
         # Try to extract the authentication cookie. A `CookieError` (one that does not
@@ -166,7 +172,7 @@ function (layer::CookieAuthLayer)(handle::Function)
             nothing
         end
         if isnothing(token) || isempty(token)
-            return _deny(layer.unauthorized, req, :missing_credentials)
+            return _refuse(layer, req, :missing_credentials)
         end
 
         # Validate or Reject incoming request. A throwing validator (e.g.
@@ -179,7 +185,7 @@ function (layer::CookieAuthLayer)(handle::Function)
             is_unrecoverable(e) && rethrow()
             nothing
         end
-        return _handle_validated(handle, req, user_info, layer.unauthorized)
+        return _handle_validated(handle, req, user_info, layer)
     end
 end
 
@@ -235,6 +241,11 @@ The guards take the same factory as `denied` ([`kid_required`](@ref Nitro.Core.M
 Without an `unauthorized`, `App(error_response = …)` builds the `401` when the app has one, with the
 reason as `info.kind`. `CookieAuthMiddleware` does the same.
 
+That `401`, Nitro's own or the renderer's, carries a `WWW-Authenticate` challenge (RFC 9110 §11.6.1):
+the `scheme`, with `error="invalid_token"` for `:invalid_credentials` when the scheme is `Bearer`. A
+challenge the renderer set stays. There is none when `header` is not `Authorization`, or when `scheme`
+is not a valid token, and none is added to what `unauthorized` returns.
+
 `InterruptException`, `StackOverflowError` and `OutOfMemoryError` are the exception, and
 **propagate** rather than becoming a `401` (#254): Julia reports a stack overflow as *"program
 state may be corrupted"*, which is not an authentication outcome and must not be served as one.
@@ -254,8 +265,26 @@ not a `LifecycleMiddleware` — pass it to `serve(middleware = [...])` or `path(
 function BearerAuth(validate_token::Function; header::String = "Authorization", scheme::String = "Bearer", cookie_name::Nullable{String} = nothing,
                     unauthorized = _bearer_unauthorized)
     _check_denial_factory(unauthorized, :unauthorized)
-    return BearerLayer(validate_token, header, scheme, cookie_name, unauthorized, _takes_request(validate_token))
+    return BearerLayer(validate_token, header, scheme, cookie_name, unauthorized, _takes_request(validate_token),
+                       _challenged(INVALID_HEADER, _challenge(header, scheme, :missing_credentials)),
+                       _challenged(EXPIRED_TOKEN, _challenge(header, scheme, :invalid_credentials)))
 end
+
+# The `WWW-Authenticate` value of a refusal (RFC 9110 §11.6.1), or `nothing` for none (#1096). `error`
+# is RFC 6750 §3's, defined for `Bearer` alone. No challenge when the credential travels in another
+# header, since a challenge asks for `Authorization`, nor for a scheme that is not a token: that could
+# not be written as one, and never matches a request anyway.
+function _challenge(header::String, scheme::String, reason::Symbol)::Nullable{String}
+    Messages._eqfold(header, "Authorization") && Messages._valid_field_name(scheme) || return nothing
+    return reason === :invalid_credentials && Messages._eqfold(scheme, "Bearer") ?
+        scheme * " error=\"invalid_token\"" : scheme
+end
+
+# A default refusal with its challenge, on a response of the layer's own: the consts above are shared,
+# `EXPIRED_TOKEN` with `CookieAuthMiddleware` too.
+_challenged(default::Response, ::Nothing)::Response = default
+_challenged(default::Response, challenge::String)::Response =
+    Response(default.status, ["WWW-Authenticate" => challenge], default.body)
 
 struct BearerLayer{V<:Function,U} <: Function
     validate_token::V
@@ -264,6 +293,20 @@ struct BearerLayer{V<:Function,U} <: Function
     cookie_name::Nullable{String}
     unauthorized::U
     takes_request::Bool
+    # Nitro's own two `401`s, built once with this layer's challenge, so a refusal allocates none.
+    missing_refusal::Response
+    invalid_refusal::Response
+end
+
+# An app's own `unauthorized` is the app's response, headers included. Nitro's own refusal carries the
+# challenge, also when `App(error_response = …)` builds it: a renderer cannot lose it, and one it set
+# itself stays (#1096).
+function _refuse(layer::BearerLayer, req::Request, reason::Symbol)::Response
+    _nitro_refusal(layer.unauthorized) || return _deny(layer.unauthorized, req, reason)
+    own = reason === :missing_credentials ? layer.missing_refusal : layer.invalid_refusal
+    response = _refused(own, req, reason)
+    # `own` itself when there is no renderer; it carries the header already.
+    return response === own ? own : _add_error_headers(response, own.headers, false)
 end
 
 function (layer::BearerLayer)(handle::Function)
@@ -271,7 +314,7 @@ function (layer::BearerLayer)(handle::Function)
 
         token = _extract_token(req, layer.header, layer.scheme, layer.cookie_name)
         if token === nothing
-            return _deny(layer.unauthorized, req, :missing_credentials)
+            return _refuse(layer, req, :missing_credentials)
         end
 
         # Validate or Reject incoming request. A throwing validator (e.g.
@@ -284,7 +327,7 @@ function (layer::BearerLayer)(handle::Function)
             is_unrecoverable(e) && rethrow()
             nothing
         end
-        return _handle_validated(handle, req, user_info, layer.unauthorized)
+        return _handle_validated(handle, req, user_info, layer)
     end
 end
 

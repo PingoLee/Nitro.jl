@@ -17,7 +17,11 @@ import UUIDs
 Base.@kwdef struct _NewappDB
     usings::String                              # the module's `using` line
     module_body::Vector{String} = String[]      # module-body lines after the `App` const
-    boot::Vector{String} = String[]             # `main()` lines before `worker_startup`
+    # `main()`'s first lines, which bind `config`: before `boot`, so a bad `PORT` stops the start-up
+    # before anything connects.
+    config::Vector{String} =
+        ["config = load_config()    # here, not in the module body, which runs only at precompile time"]
+    boot::Vector{String} = String[]             # `main()` lines between `config` and the routes
     main_kwargs::String = ""                    # `main`'s keywords before `kwargs...`
     main_doc::Vector{String} = String[]         # `main`'s docstring lines on those keywords
     entry_kwargs::String = ""                   # what `main.jl` passes to `main`
@@ -342,8 +346,8 @@ function _newapp_module(name::String, db::_NewappDB)
     append!(lines, [
         "\"\"\"",
         "function main(; $(db.main_kwargs)kwargs...)",
-        "    config = load_config()    # here, not in the module body, which runs only at precompile time",
     ])
+    append!(lines, ("    " * l for l in db.config))
     append!(lines, ("    " * l for l in db.boot))
     append!(lines, [
         "    urlpatterns(app, \"\", Routes.urlpatterns())",
