@@ -11,13 +11,12 @@ using ...Types: AbstractSessionStore, MemoryStore, SessionPayload, Nullable, is_
 using ...Types: CookieConfig, LifecycleMiddleware, _stored_session, _stored_session_id,
     _trimmed, _json_equal, _json_copy, _state
 using ..JanitorMiddleware: _janitor
-using ...Cookies: get_cookie, set_cookie!, storesession!, prunesessions!, regenerate_session!,
+using ...Cookies: get_cookie, storesession!, prunesessions!, regenerate_session!,
     _validate_cookie_prefix, _set_framework_cookie!
 using ...Crypto: secure_uuid4
 using ...Errors: ValidatorFault, is_unrecoverable
 using ...Util: _rebuild_with_headers, _cookie_on_raw_value
 using ...Util: _mark_private!
-using ...Core: setsession!
 
 export SessionMiddleware, SessionPruner, rehash_session!
 

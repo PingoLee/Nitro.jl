@@ -1,20 +1,19 @@
 module Extractors
-using ..Messages: Headers, Response
+using ..Messages: Response
 using ..Types: Request
 
 using JSON
-using Base: @kwdef
 using Dates
 
 import ..Messages
 import ..Constants
 using ..Constants: DEFAULT_MAX_JSON_FIELDS
-using ..Util: text, json, formdata, multipart, parseparam, parsebody, FormFile
+using ..Util: text, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
 using ..Util: TypeMemo, memoized, reset!
-using ..Reflection: struct_builder, extract_struct_info, kw_construct, kw_constructible
-using ..Util: _check_denial_factory, _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
+using ..Reflection: struct_builder, kw_construct, kw_constructible
+using ..Util: _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
     SpoolFault, is_unrecoverable
 # The Core stubs `getjson`/`getform`/`getprincipal` bind to (their bodies are in core/request.jl,

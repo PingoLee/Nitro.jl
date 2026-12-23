@@ -9,16 +9,16 @@ using UUIDs
 import Nitro.Auth: make_password, check_password, password_needs_upgrade
 import Nitro.Core.Types: AbstractSessionStore, SessionPayload, get_session, set_session!, update_session!, rotate_session!, delete_session!, cleanup_expired_sessions!, session_store_full, is_expired, Nullable
 using Nitro.Core.Types: _store_call
-import Nitro.Core.Cookies: storesession!, prunesessions!
+import Nitro.Core.Cookies: storesession!
 import Nitro: pormg_nitro_session, sync_pormg_env!
 # Stored JSON is read through the same depth bound as request JSON, and written only when it can
 # be read back (#344). `is_unrecoverable` is the #254 catch policy every request-path site uses.
 import Nitro.Core.Util.BodyParsers: _parse_json_bounded, _json_for_storage
 import Nitro.Core.Errors: is_unrecoverable, ClaimPoisonedError, loggable
 
-import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus, TaskOptions,
+import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
-    TaskAuthority, Owner, System, UNSUPPLIED, owner_of, _is_authorized, _owns, _may_read_durable,
+    TaskAuthority, Owner, System, UNSUPPLIED, _is_authorized, _owns, _may_read_durable,
     TASK_KEY_DELIMITER,
     _check_page,
     get_task_info, set_task!, replace_task!, add_watcher!, try_transition!,

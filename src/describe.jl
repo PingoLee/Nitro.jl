@@ -6,7 +6,7 @@
 module Describe
 
 using ..Types
-using ..Types: RouteDefinition, RouteRecord, LifecycleMiddleware, Extractor, Context, FormFile
+using ..Types: RouteRecord, LifecycleMiddleware, Extractor, Context, FormFile
 using ..AppContext: App
 using ..Constants: GET, WEBSOCKET
 using ..Extractors: Path, Query, Header, Json, JsonFragment, Form, Body, Cookie, Session, Files, MultipartForm,
@@ -14,7 +14,6 @@ using ..Extractors: Path, Query, Header, Json, JsonFragment, Form, Body, Cookie,
 using ..Reflection: kw_constructible, required_keywords
 # Registration's own reading of a handler, run again for the description.
 using ..Core: parse_func_params, RouteOptions, _cookie_name
-using ..Crypto: SecretString
 using ..Middleware.GuardsMiddleware: GuardLayer, LoginGuard, ClaimGuard, KidGuard, _claim_contains
 using ..Middleware.AuthMiddleware: BearerLayer, CookieAuthLayer
 

@@ -1,5 +1,4 @@
 ﻿module Routing
-using ..Messages: Response
 
 """
 Django-style centralized URL dispatch for Nitro/Nitro.

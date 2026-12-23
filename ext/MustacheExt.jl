@@ -1,5 +1,4 @@
 ﻿module MustacheExt
-using Nitro.Core.Messages: Response
 
 using MIMEs
 using Mustache

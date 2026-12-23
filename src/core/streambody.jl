@@ -13,7 +13,7 @@
 # - **What is left unread is never a request.** The response then says `Connection: close`, and the
 #   loop ends the connection with its lingering close.
 
-using .Util: MultipartParser, next_event!, finish!, multipart_content, MP_MORE, MP_PART_BEGIN, MP_CONTENT,
+using .Util: MultipartParser, next_event!, finish!, multipart_content, MP_PART_BEGIN, MP_CONTENT,
     MP_PART_END, MP_FINISHED, MultipartPartHead
 using .Util.BodyParsers: SpoolFile, SpoolDir, MultipartFields, FormFile, _create_spool!, _spool_fault,
     _release_spool!, _spool_owned, _close_spool_dir!, _merge_fields, _throw_multipart_refusal, _multipart_boundary,

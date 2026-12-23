@@ -7,7 +7,7 @@ import ...Constants
 import JSON
 
 using ...Types: CookieConfig, Nullable, _trimmed, _state
-using ...Cookies: get_cookie, set_cookie!, _set_framework_cookie!
+using ...Cookies: get_cookie, _set_framework_cookie!
 import ...Cookies
 using ...Crypto: secure_random_bytes, _empty_hmac_key, _hmac_sha256, SecretString, reveal, base64url_encode,
     base64url_decode

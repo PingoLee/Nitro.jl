@@ -4,7 +4,7 @@ This module holds Structs that are used throughout the application
 """
 
 import ..Messages
-using ..Messages: Headers, Response, AbstractRequest, AbstractBody, EmptyBody, RangeBody, ResponseBody,
+using ..Messages: Headers, Response, AbstractRequest, EmptyBody, RangeBody,
                   SeekableFileBody
 import URIs
 using Sockets

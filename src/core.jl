@@ -1,6 +1,5 @@
 module Core
 
-using Base: @kwdef
 # HTTP.jl is not a dependency of Nitro's runtime since #1049 step 6: Nitro's server, its message
 # types and the helpers it ported from HTTP.jl are its own, and HTTP.jl is the tests' oracle only.
 # The URI helpers (`queryparams`) are URIs.jl's (#1049 step 1).
@@ -23,7 +22,7 @@ import ..has_revise_hooks, ..revise_hooks, ..ReviseWaitCancelled
 # verbs are public but not exported (`Nitro.header`), and each module calls them qualified
 # (`Messages.header`), so a local variable named `header` or `headers` cannot shadow them.
 include("messages.jl");     @reexport using .Messages
-using .Messages: AbstractRequest, AbstractBody, EmptyBody, RangeBody, SeekableFileBody, ResponseBody
+using .Messages: AbstractBody, EmptyBody, RangeBody, SeekableFileBody, ResponseBody
 include("errors.jl");       @reexport using .Errors
 # `Constants` depends on nothing but `Messages` and `WebSockets`, and loads this early so the body
 # parsers (`Util`) and `Res` can read a request's `RequestScope` through `Constants.request_scope`

@@ -11,7 +11,7 @@ using ..Types: NitroRouter, RouteNode, RouteLeaf, _route_segments, _match_route,
                 _exact_child, _method_leaf_index
 using ..Types: Nullable, LifecycleMiddleware, CopyOnWriteDict, snapshot,
                 publish!, RouteResolution, _state,
-                RouteMiddleware, NO_ROUTE_MIDDLEWARE, DeclaredMethodHandler,
+                RouteMiddleware, DeclaredMethodHandler,
                 ChainCache, cached_chain, cache_chain!,
                 RouteEndpoint, RouteNext, RouteChainRecord, PipelineHandler, PipelineRoutes,
                 call_chain, LifecycleEntry, route_lifecycle_entry, serve_lifecycle_entry, _trimmed,

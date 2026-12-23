@@ -35,12 +35,12 @@ defaults, `Content-Type` included.
 module Res
 
 import ..Messages
-using ..Messages: Headers, Response, AbstractRequest, AbstractBody, EmptyBody, RangeBody,
-                  SeekableFileBody, ResponseBody
+using ..Messages: Headers, Response, AbstractRequest,
+                  SeekableFileBody
 # Imported, not `using`: `Res` defines their keyword constructors.
 import ..Messages: ByteStream, SSEStream
-using Dates: DateTime, unix2datetime
-using MIMEs: MIME, mime_from_path, contenttype_from_mime
+using Dates: unix2datetime
+using MIMEs: mime_from_path, contenttype_from_mime
 using SHA: sha256
 import JSON
 # The SSE producer is application code, so its failure is logged as `loggable(err)`, never the

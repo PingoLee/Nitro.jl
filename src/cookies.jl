@@ -5,7 +5,7 @@ using ..Types: Request
 using Dates
 using UUIDs
 using ..Types
-using ..Types: _normalize_domain, _store_call, _store_bool, _stored_session, _stored_session_id, _state
+using ..Types: _normalize_domain, _store_call, _store_bool, _stored_session, _state
 using ..Errors
 using ..Util: _is_tchar, _ascii_casefold_eq
 

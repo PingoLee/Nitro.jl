@@ -1,5 +1,4 @@
 ﻿module OteraEngineExt
-using Nitro.Core.Messages: Response
 
 using MIMEs
 using OteraEngine

@@ -5,7 +5,7 @@ using Nitro.Core.Types: Request
 import Nitro.Core.Messages
 import Nitro: ProtoBuffer, protobuf, Res
 import Nitro.Types: Param, LazyRequest
-import Nitro.Extractors: Extractor, extract, try_validate, safe_extract
+import Nitro.Extractors: extract, try_validate, safe_extract
 import ProtoBuf
 import ProtoBuf: encode, decode, ProtoEncoder
 
