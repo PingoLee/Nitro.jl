@@ -36,7 +36,7 @@ urlpatterns(app, "", include_routes("/admin/workers", admin))
 | `GET /tasks/<str:id>` | one task, with its `error` |
 | `POST /tasks/<str:id>/cancel` | `id` and `status` |
 | `GET /queues` | [`runtime_status`](@ref): this process's queues and load |
-| `GET /queues/<str:name>` | one queue: whether it runs, and how much is executing and pending |
+| `GET /queues/<str:name>` | one queue: whether it runs, how much is executing and pending, and `oldest_pending_at`: when the task waiting longest was submitted, or `null` |
 
 # The guard
 
@@ -57,6 +57,8 @@ urlpatterns(app, "", include_routes("/admin/workers", admin))
 - `include_ids = true` adds `pending_ids` and `executing_ids` to the route for one queue, at most
   $(_ADMIN_MAX_IDS) of each, and `ids_truncated` when there were more. By default it answers counts.
 - A job's arguments and a task's watchers are never shown.
+- `pending` is counted in the store, before `executing` is read, so a task that starts in between is
+  in both counts for that answer. A record that no longer decodes is in the count and not in the ids.
 
 Times are UTC.
 
@@ -164,24 +166,49 @@ function _admin_queues(runtime::WorkerRuntime)
 end
 
 function _admin_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
-    q = get_queue_status(name, System(); runtime)
-    if haskey(q, :error)
+    _external_placement(runtime, name) === nothing || return _admin_external_queue(runtime, name, include_ids)
+    queue = _queue_object(runtime, name)
+    concurrency = if queue === nothing
         # A declared queue has no queue object until its first submission. It exists, and another
         # process may have left work in the store for it.
         declared = runtime_status(System(); runtime).queues
         i = findfirst(entry -> entry.name == name, declared)
         i === nothing && throw(ApiError(404, "no such queue"))
-        pending = String[t.id for t in get_all_tasks(runtime, System(); status = PENDING, queue_name = name)]
-        return _admin_queue_answer(name, false, false, declared[i].concurrency, pending, String[], include_ids)
+        declared[i].concurrency
+    else
+        queue.concurrency
     end
-    return _admin_queue_answer(name, Base.get(q, :external, false)::Bool, q[:running]::Bool, q[:concurrency],
-                               q[:pending_tasks], q[:current_tasks], include_ids)
+    # What waits first and what executes second, as in `get_queue_status`.
+    backlog = queue_backlog(runtime.store, name)
+    waiting = include_ids ? _admin_ids(runtime, name, PENDING) : _ADMIN_NO_IDS
+    doing = queue === nothing ? (ids = String[], running = false) : _executing_now(runtime, queue)
+    counts = (; name, external = false, doing.running, concurrency, executing = length(doing.ids),
+                pending = backlog.pending, oldest_pending_at = backlog.oldest_pending)
+    include_ids || return counts
+    executing = (ids = first(doing.ids, _ADMIN_MAX_IDS), truncated = length(doing.ids) > _ADMIN_MAX_IDS)
+    return _admin_with_ids(counts, (; ids = filter(!in(doing.ids), waiting.ids), waiting.truncated), executing)
 end
 
-function _admin_queue_answer(name::String, external::Bool, running::Bool, concurrency::Union{Nothing, Int},
-                             pending::Vector{String}, executing::Vector{String}, include_ids::Bool)
-    counts = (; name, external, running, concurrency, executing = length(executing), pending = length(pending))
+# An external queue is run by other processes, so the store is all there is to read.
+function _admin_external_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
+    backlog = queue_backlog(runtime.store, name; external = true)
+    counts = (; name, external = true, running = backlog.running > 0, concurrency = nothing,
+                executing = backlog.running, pending = backlog.pending, oldest_pending_at = backlog.oldest_pending)
     include_ids || return counts
-    return (; counts..., pending_ids = first(pending, _ADMIN_MAX_IDS), executing_ids = first(executing, _ADMIN_MAX_IDS),
-              ids_truncated = max(length(pending), length(executing)) > _ADMIN_MAX_IDS)
+    waiting = _admin_ids(runtime, name, PENDING; external = true)
+    return _admin_with_ids(counts, waiting, _admin_ids(runtime, name, RUNNING; external = true))
 end
+
+const _ADMIN_NO_IDS = (ids = String[], truncated = false)
+
+# One page of ids, asked one longer than it shows: that is how it knows there were more.
+function _admin_ids(runtime::WorkerRuntime, name::String, status::TaskStatus; external::Bool = false)
+    page = get_all_tasks(runtime.store, System(); status, queue_name = name, limit = _ADMIN_MAX_IDS + 1)
+    truncated = length(page) > _ADMIN_MAX_IDS
+    ids = String[t.id for t in page if !external || t.external]
+    return (; ids = first(ids, _ADMIN_MAX_IDS), truncated)
+end
+
+_admin_with_ids(counts, pending, executing) =
+    (; counts..., pending_ids = pending.ids, executing_ids = executing.ids,
+       ids_truncated = pending.truncated || executing.truncated)

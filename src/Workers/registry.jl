@@ -82,7 +82,7 @@ processor tasks, the cleanup scheduler, and the process-local run handles belong
 cannot leak them by forgetting a teardown method
 ([#29](https://github.com/PingoLee/Nitro.jl/issues/29)). There is no `shutdown!` to implement.
 
-Two optional methods exist, and neither is in the table above because each has a working default:
+Three optional methods exist, and none is in the table above because each has a working default:
 
 - `clear_records!(store)`, which [`reset_runtime!`](@ref) calls. The default is a no-op. Only a
   volatile backend should implement it — for a durable one the registry is rows that outlive the
@@ -91,6 +91,9 @@ Two optional methods exist, and neither is in the table above because each has a
   `get_all_tasks`, which is correct but deserializes every `RUNNING` record in full; a serializing
   backend should implement it as a projection
   ([#236](https://github.com/PingoLee/Nitro.jl/issues/236)).
+- [`queue_backlog`](@ref)`(store, queue_name)`, how much of a queue is waiting and since when. The
+  default counts what `get_all_tasks` returns; a serializing backend should implement it as counts
+  ([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)).
 
 # Claims (an optional capability)
 
@@ -381,6 +384,55 @@ function list_running_task_refs(store::AbstractWorkerStore; after::Union{Nothing
     # caller has ALREADY adjudicated and that are still `RUNNING` (spared as live, too recent, or
     # lost the race), which the sweep would then count twice.
     return paged ? _keyset_page(refs, after, nothing) : refs
+end
+
+"""
+    QueueBacklog
+
+What [`queue_backlog`](@ref) answers, a `NamedTuple`: `pending::Int`, `running::Int`, and
+`oldest_pending::Union{Nothing, DateTime}`, the `created_at` (UTC) of the task that has been
+waiting longest.
+"""
+const QueueBacklog = @NamedTuple{pending::Int, running::Int, oldest_pending::Union{Nothing, DateTime}}
+
+"""
+    queue_backlog(store, queue_name::String; external::Union{Nothing, Bool} = nothing) -> QueueBacklog
+
+How many of `queue_name`'s records are `PENDING`, how many are `RUNNING`, and when the oldest
+`PENDING` one was submitted. `external` keeps only the external submissions (`true`) or only the
+others (`false`); `nothing` counts both.
+
+**Optional.** The default below counts what `get_all_tasks(store, System(); …)` returns, so a
+backend that does not implement this still answers. It pays for the listing to do it, and a
+serializing store decodes every waiting record to produce three values
+([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)). Such a backend should count in the
+database.
+
+- A read that fails must **throw**: a zero means "nothing is waiting".
+- The values may come from separate reads, so a task that moves between them can be in both counts
+  or in neither. Read `PENDING` before `RUNNING`: a task that starts in between is then counted
+  twice rather than missed.
+- It counts records, so one that no longer decodes is counted, while a listing leaves it out. The
+  default derives from the listing and cannot see it.
+
+It takes no `TaskAuthority` and counts every user's tasks. Do not build a user-facing surface on it.
+"""
+function queue_backlog(store::AbstractWorkerStore, queue_name::String; external::Union{Nothing, Bool}=nothing)
+    listed(status) = Iterators.filter(t -> external === nothing || t.external == external,
+                                      get_all_tasks(store, System(); status, queue_name))
+    pending, oldest = _count_and_oldest(listed(PENDING))
+    running, _ = _count_and_oldest(listed(RUNNING))
+    return QueueBacklog((pending, running, oldest))
+end
+
+function _count_and_oldest(tasks)
+    n = 0
+    oldest::Union{Nothing, DateTime} = nothing
+    for t in tasks
+        n += 1
+        (oldest === nothing || t.created_at < oldest) && (oldest = t.created_at)
+    end
+    return n, oldest
 end
 
 # -- Claims: the optional capability behind an out-of-process consumer (#514) --
@@ -1178,6 +1230,26 @@ function list_running_task_refs(store::InMemoryWorkerStore; after::Union{Nothing
         RunningTaskRef[_running_ref(t) for t in values(store.task_registry) if t.status == RUNNING]
     end
     return paged ? _keyset_page(refs, after, limit) : refs
+end
+
+# One pass over the records, reading each status once, so a task is in one count at most. The records
+# are copied out first and read outside the lock, for the reason `_in_memory_listing` gives (#324).
+function queue_backlog(store::InMemoryWorkerStore, queue_name::String; external::Union{Nothing, Bool}=nothing)
+    snapshot = lock(() -> collect(values(store.task_registry)), store.registry_lock)
+    pending = running = 0
+    oldest::Union{Nothing, DateTime} = nothing
+    for t in snapshot
+        t.queue_name == queue_name || continue
+        external === nothing || t.external == external || continue
+        status = t.status
+        if status == PENDING
+            pending += 1
+            (oldest === nothing || t.created_at < oldest) && (oldest = t.created_at)
+        elseif status == RUNNING
+            running += 1
+        end
+    end
+    return QueueBacklog((pending, running, oldest))
 end
 
 # -- The claim capability (#514) --

@@ -734,6 +734,9 @@ Queue-wide introspection for a declared queue, reporting:
 - queue state
 - total load
 
+It loads every waiting task to list the ids. To know only how many wait and since when, use the
+[admin routes](#Admin-routes), which count them in the store.
+
 **It is an admin surface and takes `System()` only** — an `Owner` is a `MethodError`:
 
 ```julia
@@ -785,7 +788,8 @@ urlpatterns(app, "", path("/health", health))
 
 The numbers hold no task id or owner, but they do say how busy the server is, so keep them out of a
 public health check if that matters to you. An app with no worker runtime installed answers `503`.
-The backlog is not in it: that is in the store, and [`get_queue_status`](@ref) reads it.
+The backlog is not in it: that is in the store. `GET /queues/<name>` of the
+[admin routes](#Admin-routes) counts it, and [`get_queue_status`](@ref) lists it.
 
 ### Admin routes
 
@@ -814,6 +818,10 @@ urlpatterns(app, "", include_routes("/admin/workers",
 That example has `CSRFMiddleware` for a reason: with cookie sessions, the browser sends the cookie on a
 request another site made, and one of the routes is a `POST` that cancels a task. A bearer token has
 no such problem.
+
+`GET /queues/<name>` says how much of a queue is waiting (`pending`), how much runs (`executing`), and
+`oldest_pending_at`, when the task that has waited longest was submitted. The store counts them, so a
+long backlog costs no more memory than a short one.
 
 A task's result is left out, and its error is only on the route for that task. `include_result = true`
 and `include_ids = true` show more. Task ids and owners are always there. The access log

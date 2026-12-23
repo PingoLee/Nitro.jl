@@ -70,9 +70,10 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
 #
 # * The store's data-access contract -- `get_task_info`, `set_task!`, `replace_task!`,
 #   `add_watcher!`, `try_transition!`, `delete_task!`, `try_delete_task!`, `cleanup_tasks!`,
-#   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`, `task_locks`, `TaskLocks`, and the
-#   optional claim capability `claim_next!`, `renew_leases!`, `release_claim!`, `requeue_expired!`,
-#   `count_external_runs`, `LeaseRenewal`, `LeasePolicy` (#514) -- and the live-run internals
+#   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`, `queue_backlog`, `QueueBacklog`,
+#   `task_locks`, `TaskLocks`, and the optional claim capability `claim_next!`, `renew_leases!`,
+#   `release_claim!`, `requeue_expired!`, `count_external_runs`, `LeaseRenewal`, `LeasePolicy`
+#   (#514) -- and the live-run internals
 #   `get_active_task`, `get_active_task_info`, `register_run!`. A backend implements them and Nitro
 #   calls them; an application has no business calling them. Do not export them: it makes the unsafe
 #   call the shorter one (#323). `get_task_info(rt, id)` hands out a full record, `result` included,

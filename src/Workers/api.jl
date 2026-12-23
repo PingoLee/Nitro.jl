@@ -1300,8 +1300,10 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
     # hang in place of the loud `InvalidStateException` a closed channel raises. A teardown landing
     # while the record is written stays loud: the `put!` below hits the closed channel.
     #
-    # Outside `lock_tasks`, deliberately: `queue_lock` is never taken inside a stripe (`TaskLocks`),
-    # because `get_queue_status` holds `queue_lock` across a store listing.
+    # Outside `lock_tasks`, deliberately: `queue_lock` is never taken inside a stripe (`TaskLocks`).
+    # A stripe is held across store statements, so a thread waiting for `queue_lock` inside one would
+    # hold up every key that hashes to it, and code that takes the two in the other order would
+    # deadlock with it.
     queue = _start_queue_processor(runtime, queue_id)
     run_id = _register_or_watch!(runtime, key, owner; queue_name=queue_id, grants=watchers, queue, job_name, job_args)
     if run_id !== nothing
@@ -1653,6 +1655,12 @@ which reports only what they may see.
 
 `:pending_tasks` is read from the store, so a store that cannot be read makes this **throw**
 rather than report an empty queue ([#267](https://github.com/PingoLee/Nitro.jl/issues/267)).
+It loads every waiting task to list the ids. [`admin_routes`](@ref)' `GET /queues/<name>` counts
+them in the store instead.
+
+The waiting ids are read first and the executing ones second, and an id found in both is reported
+as executing. So a task that starts between the two reads is not missing from the answer. One that
+is submitted, or that finishes, between them may or may not be in it.
 
 An `External(…)` queue ([#514](https://github.com/PingoLee/Nitro.jl/issues/514)) is answered from
 the store alone, with the same keys plus `:external => true`: `:current_tasks` are its runs a
@@ -1665,33 +1673,40 @@ function get_queue_status(queue_name::AbstractString, ::System; runtime::WorkerR
     name = String(queue_name)
     _external_placement(runtime, name) === nothing || return _external_queue_status(runtime, name)
 
-    qlock = get_queue_lock(runtime)
-    queues = get_worker_queues(runtime)
+    queue = _queue_object(runtime, name)
+    queue === nothing && return Dict{Symbol, Any}(:error => "Queue not found")
 
-    lock(qlock) do
-        queue = Base.get(queues, String(queue_name), nothing)
-        if queue === nothing
-            return Dict{Symbol, Any}(:error => "Queue not found")
-        end
-
-        pending_tasks = [task.id for task in get_all_tasks(runtime, System(); status=PENDING, queue_name=String(queue_name))]
-        current_tasks = copy(queue.current_tasks)
-        processing = !isempty(current_tasks)
-        return Dict{Symbol, Any}(
-            :queue_name => String(queue_name),
-            :running => any(t -> !istaskdone(t), queue.processors),
-            :concurrency => queue.concurrency,
-            :current_tasks => current_tasks,
-            :pending_count => Base.n_avail(queue.channel),
-            :pending_tasks => pending_tasks,
-            :status_text => processing ? "Processing" : (isempty(pending_tasks) ? "Idle" : "Queued"),
-            :total_load => length(pending_tasks) + length(current_tasks),
-        )
-    end
+    # The store first and the executing ids second, in that order: a processor puts an id in
+    # `current_tasks` before it claims the record `RUNNING`, so a task that starts between the two
+    # reads is in the second one. The other order would lose it from both.
+    waiting = String[task.id for task in get_all_tasks(runtime, System(); status=PENDING, queue_name=name)]
+    executing = _executing_now(runtime, queue)
+    current_tasks = executing.ids
+    pending_tasks = isempty(current_tasks) ? waiting : filter!(!in(current_tasks), waiting)
+    processing = !isempty(current_tasks)
+    return Dict{Symbol, Any}(
+        :queue_name => name,
+        :running => executing.running,
+        :concurrency => queue.concurrency,
+        :current_tasks => current_tasks,
+        :pending_count => executing.buffered,
+        :pending_tasks => pending_tasks,
+        :status_text => processing ? "Processing" : (isempty(pending_tasks) ? "Idle" : "Queued"),
+        :total_load => length(pending_tasks) + length(current_tasks),
+    )
 end
 
-# Its own function, not a branch of the one above: the in-process branch assigns the same names
-# inside a `lock` closure, and sharing them would box them (#364).
+# `queue_lock` is what a submit to any queue takes, so neither of these holds it across a store call.
+_queue_object(runtime::WorkerRuntime, name::String) =
+    lock(() -> Base.get(get_worker_queues(runtime), name, nothing), get_queue_lock(runtime))
+
+# What this process is doing for `queue`: the ids it executes, whether a processor is alive, and how
+# many items its buffer holds.
+_executing_now(runtime::WorkerRuntime, queue::WorkerQueue) = lock(get_queue_lock(runtime)) do
+    (; ids = copy(queue.current_tasks), running = any(t -> !istaskdone(t), queue.processors),
+       buffered = Base.n_avail(queue.channel))
+end
+
 function _external_queue_status(runtime::WorkerRuntime, name::String)
     listed(status) = [task.id for task in get_all_tasks(runtime, System(); status, queue_name=name)
                       if task.external]
