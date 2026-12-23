@@ -553,31 +553,6 @@ end
 # may have rebuilt, so a rewritten `Origin` cannot widen what is admitted: the head `_h1_request!`
 # built the request from, kept on the connection (`_ws_head_request`, src/core/h1server.jl).
 
-# ASCII case-insensitive equality (HTTP.jl's `_ascii_equal_fold`).
-function _ws_ascii_eqfold(a::AbstractString, b::AbstractString)::Bool
-    ncodeunits(a) == ncodeunits(b) || return false
-    for (x, y) in zip(codeunits(a), codeunits(b))
-        lx = UInt8('A') <= x <= UInt8('Z') ? x | 0x20 : x
-        ly = UInt8('A') <= y <= UInt8('Z') ? y | 0x20 : y
-        lx == ly || return false
-    end
-    return true
-end
-
-# A token is present in a comma-separated header value, case-insensitively, after optional
-# whitespace (HTTP.jl's `_ws_headers_have_token`), over every field of that name.
-function _ws_has_token(headers::Headers, name::AbstractString, token::AbstractString)::Bool
-    for (k, v) in headers
-        _ws_ascii_eqfold(k, name) || continue
-        for part in eachsplit(v, ',')
-            trimmed = strip(part, (' ', '\t'))
-            isempty(trimmed) && continue
-            _ws_ascii_eqfold(trimmed, token) && return true
-        end
-    end
-    return false
-end
-
 """
     _ws_is_upgrade(req) -> Bool
 
@@ -587,8 +562,8 @@ option, `Sec-WebSocket-Version: 13`, and a `Sec-WebSocket-Key` of 16 base64 byte
 """
 function _ws_is_upgrade(req::Request)::Bool
     uppercase(req.method) == "GET" || return false
-    _ws_has_token(req.headers, "Upgrade", "websocket") || return false
-    _ws_has_token(req.headers, "Connection", "upgrade") || return false
+    Messages.headercontains(req, "Upgrade", "websocket") || return false
+    Messages.headercontains(req, "Connection", "upgrade") || return false
     WebSockets._valid_handshake_key(Messages.header(req, "Sec-WebSocket-Key", "")) || return false
     return strip(Messages.header(req, "Sec-WebSocket-Version", ""), (' ', '\t')) == "13"
 end
@@ -599,8 +574,8 @@ end
 function _ws_handshake(head::Request, origin_allowed::Bool)::Tuple{Int, Vector{UInt8}}
     bad = (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 26\r\n\r\nwebsocket upgrade required"))
     uppercase(head.method) == "GET" || return bad
-    _ws_has_token(head.headers, "Upgrade", "websocket") || return bad
-    _ws_has_token(head.headers, "Connection", "upgrade") || return bad
+    Messages.headercontains(head, "Upgrade", "websocket") || return bad
+    Messages.headercontains(head, "Connection", "upgrade") || return bad
     version = Messages.header(head, "Sec-WebSocket-Version", nothing)
     version === nothing && return bad
     strip(version, (' ', '\t')) == "13" || return bad
