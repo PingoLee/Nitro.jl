@@ -27,6 +27,8 @@ using ..Core.Errors: process_exiting
 # binder `Json{T}` uses, minus the request field cap: they are stored data, not a request body.
 using ..Core.Util.BodyParsers: _json_for_storage, interns_client_strings, MAX_JSON_DEPTH
 using ..Core.Extractors: stored_json_bind
+# The admin routes (#1100) are ordinary routes, built with the public routing and response API.
+using ..Core: path, RouteDefinition, Request, Res, ApiError
 
 const DEFAULT_EXTENSION_KEY = :workers
 
@@ -38,6 +40,7 @@ include("Workers/execution.jl")
 include("Workers/queue.jl")
 include("Workers/api.jl")
 include("Workers/consumer.jl")
+include("Workers/admin.jl")
 
 export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
     TaskInfo, TaskOptions, CleanupScheduler,
@@ -54,6 +57,7 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
     checkpoint!, TaskCancelledError,
     get_all_tasks, cleanup_old_tasks,
     start_cleanup_scheduler, stop_cleanup_scheduler!, get_queue_status, runtime_status, RuntimeStatus,
+    admin_routes,
     format_error, MAX_STORED_ERROR_CHARS, WORKER_DRAIN_TIMEOUT_SECONDS, ZOMBIE_SWEEP_BATCH,
     scoped_task_key, owner_of, DEFAULT_QUEUE_NAME,
     TaskAuthority, Owner, System, UNSUPPLIED,
