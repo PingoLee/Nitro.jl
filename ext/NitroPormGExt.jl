@@ -23,7 +23,7 @@ import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     _check_page,
     get_task_info, set_task!, replace_task!, add_watcher!, try_transition!,
     delete_task!, try_delete_task!, cleanup_tasks!, get_all_tasks,
-    list_running_task_refs, RunningTaskRef, queue_backlog, QueueBacklog,
+    list_running_task_refs, RunningTaskRef, queue_backlog, QueueBacklog, get_task_state, TaskState,
     # The optional claim capability (#514) and the helpers both backends share.
     claim_next!, renew_leases!, release_claim!, requeue_expired!, count_external_runs,
     LeaseRenewal, LeasePolicy,
@@ -1000,6 +1000,15 @@ function _check_run_id_column(row, id::String)
     return nothing
 end
 
+function _stored_status(text::String, id::String)
+    text == "PENDING" && return PENDING
+    text == "RUNNING" && return RUNNING
+    text == "COMPLETED" && return COMPLETED
+    text == "FAILED" && return FAILED
+    text == "CANCELLED" && return CANCELLED
+    error("PormGWorkerStore: unknown task status '$(text)' for task '$(id)'")
+end
+
 function _from_db_record(row)::TaskInfo
     # Support both symbol lookup (PormG DB rows) and string dict (for mocks)
     get_val = (key_sym, key_str) -> haskey(row, key_sym) ? row[key_sym] : row[key_str]
@@ -1015,20 +1024,7 @@ function _from_db_record(row)::TaskInfo
     _check_run_id_column(row, id)
     task.run_id = UUIDs.UUID(string(get_val(:run_id, "run_id")))
 
-    status_str = string(get_val(:status, "status"))
-    if status_str == "PENDING"
-        task.status = PENDING
-    elseif status_str == "RUNNING"
-        task.status = RUNNING
-    elseif status_str == "COMPLETED"
-        task.status = COMPLETED
-    elseif status_str == "FAILED"
-        task.status = FAILED
-    elseif status_str == "CANCELLED"
-        task.status = CANCELLED
-    else
-        error("PormGWorkerStore: unknown task status '$(status_str)' for task '$(id)'")
-    end
+    task.status = _stored_status(string(get_val(:status, "status")), id)
 
     @atomic task.progress = Float64(get_val(:progress, "progress"))
 
@@ -1143,6 +1139,39 @@ function _may_read_durable(store::PormGWorkerStore, authority::Owner, task_id::S
     isempty(watchers_str) && return false
     watchers = _parse_stored_json(v -> convert(Vector{String}, v), watchers_str, "watchers", task_id)
     return authority.user_id in watchers
+end
+
+# What a `task_events` stream reads once per second (#11): the row without `result`, in one read. The
+# watchers decide before anything else is decoded, as in `_may_read_durable`. No log line of its own:
+# the stream writes one.
+function get_task_state(store::PormGWorkerStore, task_id::String, authority::TaskAuthority)
+    row = try
+        _read_retrying(() -> _task_objects(store).filter("id" => task_id).
+            values("run_id", "status", "progress", "error", "watchers").first())
+    catch e
+        is_unrecoverable(e) && rethrow()
+        rethrow()
+    end
+    row === nothing && return nothing
+    if authority isa Owner && !_owns(authority, task_id)
+        watchers = string(_row_or(row, :watchers, "watchers", ""))
+        isempty(watchers) && return nothing
+        # A list that does not decode grants nobody. Throwing would answer a stranger a 500 where a
+        # missing task answers a 404.
+        granted = try
+            _parse_stored_json(v -> convert(Vector{String}, v), watchers, "watchers", task_id)
+        catch e
+            # not a PormG statement (#904): parsing a value already fetched
+            (e isa InterruptException || is_unrecoverable(e)) && rethrow()
+            @warn "PormGWorkerStore: a task's stored watchers do not decode, so they grant nobody" task_id exception_type=typeof(e)
+            return nothing
+        end
+        authority.user_id in granted || return nothing
+    end
+    return TaskState((UUIDs.UUID(string(_row_or(row, :run_id, "run_id", ""))),
+                      _stored_status(string(_row_or(row, :status, "status", "")), task_id),
+                      Float64(_row_or(row, :progress, "progress", 0.0)),
+                      _db_optional_string(_row_or(row, :error, "error", nothing))))
 end
 
 # A fresh row has no watchers to preserve, so a create always writes them, whichever entry point

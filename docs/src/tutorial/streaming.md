@@ -273,9 +273,8 @@ one too, and `stream = false` reads any file whole. Static mounts follow the sam
 This is the case [`Workers`](@ref) exists to be paired with — a background job that reports
 progress, and a browser that draws a progress bar without polling.
 
-The pieces already exist: a callback updates `TaskInfo.progress` through `update_progress!`, and
-`get_task_status` reads it back. What SSE changes is *where* the polling happens: once, on the
-server, instead of once per client per second over HTTP.
+[`Workers.task_events`](@ref Nitro.Workers.task_events) returns that response. The route, its guard
+and who the user is stay in your app:
 
 ```julia
 using Nitro
@@ -284,25 +283,15 @@ using Nitro.Workers
 app = App(mod = @__MODULE__)
 
 # Whatever your auth stores, this is where it becomes a worker identity.
-# `getuser` is deliberately open-typed, so this bridge is application-specific.
 function owner_for(req)
     user = getuser(req)
-    if user isa Principal
-        # `Principal.id` is `Nullable{String}`: a token with no subject claim still
-        # authenticates, and `Owner(nothing)` has no method. Refuse rather than 500.
-        isnothing(user.id) && throw(Nitro.AuthorizationError("token carries no subject"))
-        return Owner(user.id)
-    end
+    # `Principal.id` is `nothing` for a token with no subject. Refuse it rather than answer a 500.
+    user isa Principal && user.id !== nothing && return Owner(user.id)
     user isa AbstractDict && return Owner(string(user["user_id"]))
     throw(Nitro.AuthorizationError("no user on this request"))
 end
 
-# Submit the job. `update_progress!` is the only supported way to write progress.
-# Note `submit_task(app, …)`: the App-first form resolves the runtime `worker_startup`
-# installed. A bare `submit_task(…)` would use `default_runtime()` instead -- a different
-# runtime with a different store, so the drain, the cleanup scheduler and any custom
-# `store =` backend would all be pointed at tasks that are not there.
-function start_import(req)
+function start_import(req::Request)
     task_id = submit_task(app, "import", function (task_info)
         for row in 1:100
             update_progress!(task_info, row)
@@ -313,104 +302,98 @@ function start_import(req)
     return Res.json(Dict("task_id" => task_id))
 end
 
-const TERMINAL = ("COMPLETED", "FAILED", "CANCELLED", "NOT_FOUND")
+import_events(req::Request, task_id::String) =
+    Workers.task_events(req, app, task_id, owner_for(req))
 
-function task_events(req, task_id::String)
-    owner = owner_for(req)
-
-    # Authorize BEFORE opening the stream. Once the SSE head is on the wire the status cannot
-    # change, so a 404 has to be an ordinary response. This call returns "NOT_FOUND" both for a
-    # task that does not exist and for one the caller may not read -- deliberately the same
-    # answer, so a client cannot probe which ids exist.
-    initial = get_task_status(app, task_id, owner)
-    initial[:status] == "NOT_FOUND" && return Res.json(Dict("error" => "unknown task"); status = 404)
-
-    return Res.sse(req) do events
-        last_progress = -1.0
-        last_status = ""
-        while isopen(events)
-            snapshot = get_task_status(app, task_id, owner)
-            status = snapshot[:status]
-
-            # `get`, not `snapshot[:progress]`. A NOT_FOUND snapshot is exactly
-            # `Dict(:error, :status)` with no other keys, and the row really can vanish
-            # mid-stream because the retention sweep runs on its own schedule -- so indexing
-            # would raise `KeyError` inside the producer and end the stream with no terminal
-            # event at all. Falling back to `last_progress` makes the comparison below false,
-            # so nothing is emitted for a row that is gone.
-            progress = get(snapshot, :progress, last_progress)
-            if progress != last_progress
-                write(events, SSEEvent(string(progress); event = "task.progress"))
-                last_progress = progress
-            end
-
-            # Progress goes out BEFORE the terminal check, so the poll that first sees
-            # COMPLETED still delivers the final 100.0. Checking first would freeze the client's
-            # bar at the last pre-terminal sample -- and a task that finishes inside one poll
-            # interval would emit no progress at all.
-            if status != last_status
-                write(events, SSEEvent(status; event = "task.status"))
-                last_status = status
-            end
-            if status in TERMINAL
-                # `:error` carries the failure text on a FAILED or CANCELLED task. It is internal
-                # text, so redact or map it before sending if your tasks can embed query
-                # fragments, file paths or identifiers a client should not see.
-                err = get(snapshot, :error, nothing)
-                isnothing(err) || write(events, SSEEvent(err; event = "task.error"))
-                break
-            end
-            sleep(0.25)
-        end
-    end
-end
-
+signed_in = [GuardMiddleware(login_required())]
 urlpatterns(app, "/api", [
-    path("/imports", start_import, method = "POST",
-         middleware = [GuardMiddleware(login_required())]),
-    path("/tasks/<str:task_id>/events", task_events,
-         middleware = [GuardMiddleware(login_required())]),
+    path("/imports", start_import; method = "POST", middleware = signed_in),
+    path("/tasks/<str:task_id>/events", import_events; middleware = signed_in),
 ])
 
-serve(app; middleware = [
-    worker_startup(app),                      # App-first, to match `submit_task(app, …)`
-    BearerAuth(Auth.jwt_validator(secret)),   # whatever populates `getuser(req)`
-])
+serve(app; middleware = [worker_startup(app), SessionMiddleware(store = sessions)])
 ```
 
-Note both halves of the authentication wiring, because the recipe does not work without either.
-`login_required()` is **called** — it is a factory taking keyword arguments, so passing the bare
-name makes every request raise. And `owner_for` reads `getuser(req)`, which only an auth middleware
-populates, so one has to be installed; `BearerAuth` with a JWT validator is the shortest of the
-shapes in [Authentication](@ref), and any of them works.
+The browser gets a `task` event with the status and the progress, at once and after each change, and
+one `end` event with the final status:
 
-### Three limits worth knowing before you rely on this
+```js
+const source = new EventSource(`/api/tasks/${encodeURIComponent(taskId)}/events`);
+source.addEventListener("task", (e) => {
+  const { status, progress } = JSON.parse(e.data);
+  bar.value = progress;
+});
+source.addEventListener("end", (e) => {
+  source.close();                       // or the browser reconnects
+  show(JSON.parse(e.data).status);      // COMPLETED, FAILED, CANCELLED or NOT_FOUND
+});
+```
+
+**Close it at `end`.** An `EventSource` reconnects whenever a response ends. One that is not closed
+comes back once and gets a `204`, which stops it. After a lost connection or a server restart, the
+reconnect is what you want: it goes on from the task's current state.
+
+### Which authentication works
+
+`EventSource` cannot send an `Authorization` header. It does send cookies, so with **cookie sessions**
+the code above works as it is. (On another origin, pass `{ withCredentials: true }` and allow
+credentials in [`Cors`](@ref).)
+
+With **bearer tokens**, read the stream with `fetch`, which can send the header. Never put the token in
+the URL instead: URLs end up in access logs, in the history and in `Referer` headers.
+
+```js
+async function watchTask(taskId, token, onEvent) {
+  const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/events`,
+                               { headers: { Authorization: `Bearer ${token}` } });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return false;                     // cut before the end: call it again
+    text += value;
+    const frames = text.split("\n\n");
+    text = frames.pop();
+    for (const frame of frames) {
+      const field = (name) => frame.split("\n").find((l) => l.startsWith(name + ": "))?.slice(name.length + 2);
+      if (!field("event")) continue;            // a keep-alive comment
+      onEvent(field("event"), JSON.parse(field("data")));
+      if (field("event") === "end") return true;
+    }
+  }
+}
+```
+
+### Limits worth knowing
+
+**About six streams per browser.** Over HTTP/1.1, which is what Nitro speaks, a browser opens some six
+connections to one site, over all its tabs. Six open streams leave none for ordinary requests. Show
+one stream per page, or put a proxy that speaks HTTP/2 in front.
+
+**Progress is in-process.** `update_progress!` writes the live `TaskInfo` object, not the store. On the
+node that runs the task, the stream sees each change within 250 ms. On another node it reads the store
+once per second and sees the status, but the progress only at the end. A run of an
+[external queue](@ref External-Queues) is the exception: its consumer stores the progress at each
+heartbeat.
+
+**A closed page is noticed at the next write**, so a stream of a quiet task can stay open for about
+30 seconds after the page is gone. A phone that loses its network closes nothing: its stream stays until
+the operating system gives up on the connection, which can take many minutes. A runtime serves 1,000 streams at once (`max_task_streams` on
+[`WorkerRuntime`](@ref Nitro.Workers.WorkerRuntime)) and answers `503` past that.
 
 **Task ids are strings, not UUIDs.** `submit_task` returns `"<user_id>::<task_key>"` for a
-user-scoped task, so the route converter is `<str:task_id>` — `<uuid:…>` would never match. The only
-UUID in the worker model is an internal run correlation id that is never exposed and is never a
-capability.
+user-scoped task, so the route converter is `<str:task_id>`. Do not split the id on `:` in the
+browser: the user id is part of the key, and a truncated id is another task.
 
-The `::` needs no escaping: a colon is legal in a URL path segment, so
-`/api/tasks/user-1::import/events` routes as-is. Percent-encoding it works too, because the path
-parameter is decoded once on its way to the handler (`Types.pathparams`, not the router itself). What you must not do is split the id on `:` client-side and rebuild it —
-the user id is part of the key, and a truncated id is simply a different task.
-
-**Progress is in-process.** `update_progress!` writes the live `TaskInfo` object and does **not**
-write the store. `get_task_status` prefers that live object, which is what makes progress visible
-with no database round-trip — on the node running the task. The durable row only receives progress
-at a terminal transition, so an SSE endpoint on a *different* process sees the status change but not
-the intermediate percentages. If you run more than one node, route the events endpoint to the node
-holding the task, or write your own progress rows.
-
-**There is no `task.message`.** A task record carries `:error` and no other free-text field, so the
-recipe emits `task.progress`, `task.status` and `task.error` only. A general message channel would
-need a new carrier on the task model.
+**Only the status and the progress are sent.** The result never is: read it with `get_task_status`
+once the task ends. `include_error = true` adds the stored error text to `end`. It is internal text,
+so turn it on only if your tasks' errors are fit for the user. A task has no other message to show.
 
 ### Authorization is not optional here
 
-`get_task_status` authorizes against the `Owner` you pass — a caller may read a task they own or
-watch, and nothing else. Passing `System()` bypasses that check entirely, so never build it from
+`task_events` authorizes against the `Owner` you pass, when the stream opens and at every read after
+that: a caller may see a task they own or watch, and nothing else. Passing `System()` bypasses that check entirely, so never build it from
 request data. The `GuardMiddleware(login_required())` on the route and the `Owner` derived from the
 authenticated identity are two different checks and you want both: the guard decides whether there
 is a user, the `Owner` decides which tasks that user can see.

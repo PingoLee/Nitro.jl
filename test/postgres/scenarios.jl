@@ -422,6 +422,18 @@ end
 end
 
 # ---------------------------------------------------------------------------------------------
+@testset "get_task_state reads a task without its result, for who may see it (#11)" begin
+    reset_rows!()
+    put_task!(store, "u1::s"; queue = "q", status = RUNNING)
+    sql(admin, "UPDATE nitro_task SET result = '{not json', progress = 40, watchers = '[\"u1\",\"u2\"]' WHERE id = 'u1::s'")
+    state(user) = Nitro.Workers.get_task_state(store, "u1::s", Nitro.Workers.Owner(user))
+    @test (state("u1").status, state("u1").progress, state("u1").error) == (RUNNING, 40.0, nothing)
+    @test state("u2") == state("u1")
+    @test state("u3") === nothing
+    @test string(state("u1").run_id) == scalar(admin, "SELECT run_id::text FROM nitro_task WHERE id = 'u1::s'")
+end
+
+# ---------------------------------------------------------------------------------------------
 @testset "a run whose lease expired is counted with its queue and its wait (#10)" begin
     reset_rows!()
     now = floor(Dates.now(Dates.UTC), Second)

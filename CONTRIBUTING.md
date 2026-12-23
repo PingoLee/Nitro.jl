@@ -209,7 +209,7 @@ through `using Nitro`. Add it here.
 | `src/handlers.jl` | Handler dispatch: `select_handler`, first-argument typing |
 | `src/middleware.jl`, `src/middleware/` | The middleware and guards. `janitor.jl` is the **single** discipline for a periodic background loop: use it, do not write another |
 | `src/Auth.jl`, `src/Auth/` | JWT, key sets, claims, password hashing, cookie auth, guard re-exports, and the opt-in refresh-token lifecycle (`refresh.jl`), whose store contract is data access only |
-| `src/Workers.jl`, `src/Workers/` | Background task queue. **`AbstractWorkerStore` is data access only**; `WorkerRuntime` (`runtime.jl`) owns everything that runs. `metrics.jl` is what `queue_metrics` counts, `consumer.jl` the separate consumer process, `admin.jl` the JSON admin routes the app mounts behind its own guard |
+| `src/Workers.jl`, `src/Workers/` | **`AbstractWorkerStore` is data access only**; `WorkerRuntime` (`runtime.jl`) owns everything that runs. `consumer.jl` is the consumer process, `metrics.jl` what `queue_metrics` counts, `admin.jl` the JSON admin routes, `events.jl` one task's status as SSE |
 | `src/cookies.jl`, `src/crypto.jl` | Signed and encrypted cookies, `SecretString`, AES-256-GCM, secure randomness. Every libcrypto call goes through **`OpenSSL_jll`** directly: OpenSSL.jl is deliberately not a dependency, do not re-add it. Golden vectors in `test/cookies_tests.jl` hold the token format byte for byte |
 | `src/exts.jl` | Partial definitions every package extension fills in (`pormg_nitro_worker`, `protobuf`, `mustache`, …) |
 | `src/newapp.jl`, `src/aiskills.jl`, `src/upgrading.jl` | Developer tools: `Nitro.newapp` (the project scaffold), `Nitro.install_ai_skills` (never through a symbolic link, never deleting) and `upgrade_guide` |
