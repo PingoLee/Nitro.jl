@@ -2,35 +2,31 @@
 #
 # `Threads.@spawn` and `@async` inherit the spawning task's **dynamic scope**, so every
 # `ScopedValue` open at the submit site is still open inside the run. PormG tracks transaction
-# state in exactly such a value (`PormG.Configuration._tx_context`), which made a task submitted
-# inside `PormG.run_in_transaction(...)` resolve its FIRST store write -- the run-start CAS,
-# before any user callback code -- onto the **submitter's** transaction connection. Either that
-# write was rolled back with the caller's block, or the block committed first and the run kept
-# writing on a connection already returned to the pool, racing whoever borrowed it next.
+# state in exactly such a value (`PormG.Configuration._tx_context`), so a task submitted inside
+# `PormG.run_in_transaction(...)` that inherited it would resolve its FIRST store write -- the
+# run-start CAS, before any user callback code -- onto the **submitter's** transaction connection.
+# Either that write is rolled back with the caller's block, or the block commits first and the run
+# keeps writing on a connection already returned to the pool, racing whoever borrowed it next.
 #
-# It was never store-specific: a callback that queries PormG has the identical use-after-release
-# on `InMemoryWorkerStore`, with no Nitro store write involved. So the fix belongs here, in the
+# It is not store-specific: a callback that queries PormG has the identical use-after-release
+# on `InMemoryWorkerStore`, with no Nitro store write involved. So the detach belongs here, in the
 # spawn, and not behind an extension seam -- which also keeps `src/Workers/` free of any PormG
 # reference (workers §6).
 #
 # The seam is `Task.scope`. `Base.setproperty!(::Task, :scope)` explicitly permits the write on
 # an **unstarted** task and refuses it on a started one, so building the `Task`, clearing its
-# scope, and only then scheduling is the sanctioned order. `Base.ScopedValues` is in Base from
-# 1.11 and Nitro pins `julia = "^1.13"`, so nothing is added to `Project.toml`.
+# scope, and only then scheduling is the sanctioned order.
 #
 # A worker run therefore sees the DEFAULT of every `ScopedValue`, not the submitter's binding --
-# with one deliberate exception, the logger, immediately below. That is the intended semantics
-# (a background run outlives the request that queued it) and it is a behaviour change carrying an
-# upgrade-log entry.
+# with one deliberate exception, the logger, immediately below. That is the intended semantics:
+# a background run outlives the request that queued it.
 
 # The LOGGER is carried in that same dynamic scope, and it is the one binding we put back.
 #
 # `Base.CoreLogging.CURRENT_LOGSTATE` is a `ScopedValue`, so clearing the scope also detaches a
 # run from any `with_logger(...)` block its submitter was inside — an app that configures
-# logging that way would silently lose every worker `@warn` and `@error`, which is a diagnostic
-# regression and no part of what #209 is about. A logger is not a pooled resource: nothing is
-# returned to a pool, nothing goes stale, so there is no reason to drop it. The connection state
-# is what had to go.
+# logging that way would silently lose every worker `@warn` and `@error`. A logger is not a pooled
+# resource: nothing is returned to a pool, nothing goes stale, so there is no reason to drop it.
 #
 # Captured in the CALLER's scope and re-established inside the fresh one. `nothing` means no
 # scoped logger was set, and the detached task falls through to the global logstate on its own —
@@ -67,10 +63,9 @@ function _spawn_detached(f::Function; pool::Symbol = :default)
     return task
 end
 
-# There used to be a sticky `_schedule_detached` twin for `@async`-shaped callers. Its only caller
-# was the retention scheduler, which moved to `_spawn_detached` in #369 because a sticky task
-# parked on thread 1 is where a REPL's Ctrl-C lands. The twin went with it. The one sticky task
-# Nitro starts now is the opposite case: pinned *off* thread 1, below.
+# There is deliberately no sticky, `@async`-shaped twin of this: a sticky task parked on thread 1 is
+# where a REPL's Ctrl-C lands (#369). The one sticky task Nitro starts is the opposite case: pinned
+# *off* thread 1, below.
 
 """
     _spawn_pinned(f, thread::Int) -> Task
@@ -215,11 +210,11 @@ function _invoke_task_callback(callback::Function, task_info::TaskInfo)
     # marker is needed and an identity check on `current_task()` is not enough.
     #
     # Restored on the way out, not merely overwritten on the way in. With `TaskOptions(timeout=0)`
-    # the callback runs directly on the long-lived SEQUENTIAL QUEUE PROCESSOR, which would then
-    # carry a finished run's id between items -- and an entry wrongly skipped from a drain's
-    # snapshot is never token-set, never waited for, and has its handle released: #176 itself,
-    # silently. Nothing reaches that today (the only reader runs after this function has rewritten
-    # the marker), so this makes the guarantee structural instead of incidental.
+    # the callback runs directly on the long-lived QUEUE PROCESSOR, which would then carry a
+    # finished run's id between items -- and an entry wrongly skipped from a drain's snapshot is
+    # never token-set, never waited for, and has its handle released: #176 itself, silently.
+    # Nothing reaches that today (the only reader runs after this function has rewritten the
+    # marker), so restoring makes the guarantee structural instead of incidental.
     storage = task_local_storage()
     previous = Base.get(storage, CURRENT_RUN_KEY, nothing)
     storage[CURRENT_RUN_KEY] = task_info.run_id
@@ -227,13 +222,13 @@ function _invoke_task_callback(callback::Function, task_info::TaskInfo)
 
         # The arity probe must run in the SAME world age as the call (#86). `invokelatest` is
         # world-age-agnostic; bare `applicable` is not -- it answers in the world age of its
-        # caller. A queue processor is a long-lived `Threads.@spawn`ed task created
-        # by the FIRST `submit_queued_task` (`queue.jl`), so it carries that world age for its
-        # entire life. A callback whose method is first defined afterwards -- a REPL session, a
-        # `@testitem` body, Revise redefining a handler -- was invisible to both bare checks. The
-        # function then either threw `MethodError` for a method that exists, or silently picked
-        # the WRONG arity: a callback that gained a `task_info` parameter after the processor
-        # spawned still matched the older zero-arg method and was called without its `task_info`.
+        # caller. A queue processor is a long-lived task spawned by the FIRST
+        # `submit_queued_task` (`queue.jl`), so it carries that world age for its entire life. A
+        # callback whose method is first defined afterwards -- a REPL session, a `@testitem` body,
+        # Revise redefining a handler -- is invisible to a bare check. This function would then
+        # either throw `MethodError` for a method that exists, or silently pick the WRONG arity: a
+        # callback that gained a `task_info` parameter after the processor spawned still matches the
+        # older zero-arg method and would be called without its `task_info`.
         if Base.invokelatest(applicable, callback, task_info)
             return Base.invokelatest(callback, task_info)
         end
@@ -261,11 +256,11 @@ end
 # `:running -> :abandoned` when it gives up. If the waiter wins, the callback's task releases on its
 # way out; if the callback wins, it was done after all and the waiter takes its answer.
 #
-# ONE PER ATTEMPT, never re-armed. A retry after a failed attempt used to reset the same object to
-# `:running`, and if the previous attempt's callback task ran its `finally` only after that reset,
-# it flipped the new attempt's state to `:done`: the next deadline could then never claim
-# `:abandoned`, the waiter blocked until the callback returned, and the reservation was released
-# early. A fresh handoff per attempt has no such history; the caller checks the last one.
+# ONE PER ATTEMPT, never re-armed. If a retry reset the same object to `:running`, and the previous
+# attempt's callback task ran its `finally` only after that reset, it would flip the new attempt's
+# state to `:done`: the next deadline could then never claim `:abandoned`, the waiter would block
+# until the callback returned, and the reservation would be released early. A fresh handoff per
+# attempt has no such history; the caller checks the last one.
 #
 # `on_abandon` runs on the WAITER's side when it wins, before it throws. The queued path uses it
 # to count the abandoned callback against the runtime-wide cap (#324), since it keeps a thread.
@@ -293,9 +288,9 @@ this sets the run's cancellation token, which a cooperative callback polls with
 **The deadline bounds the WAIT, not the work.** Nothing stops a Julia task, so a callback that
 does not poll the token runs to completion regardless — holding a thread the whole time. That is
 the same contract as Java's `Future.get(timeout)` and Go's `context.WithTimeout`, which likewise
-accept a leaked goroutine rather than an unsafe kill. Nitro used to also throw an
-`InterruptException` into the task, which was unusable for the CPU-bound callbacks this exists to
-bound and fatal once worker bodies migrate between threads
+accept a leaked goroutine rather than an unsafe kill. Do not throw an exception into the task to
+stop it: that is useless for the CPU-bound callbacks this exists to bound, and it aborts the
+process when the task is executing on another thread
 ([#127](https://github.com/PingoLee/Nitro.jl/issues/127)).
 
 With a `handoff`, an expired deadline hands the run's capacity reservation to the callback's task,
@@ -312,16 +307,16 @@ function timeout_call(callback::Function, task_info::TaskInfo; timeout::Int=3600
     result_channel = Channel{Any}(1)
     error_channel = Channel{Any}(1)
     # The ONE thing the waiter parks on (#371), notified once by whichever outcome comes first:
-    # the callback's task as it exits, or the deadline's `Timer`. This used to be `timedwait`,
-    # which POLLS at its 0.1s default -- 36,000 wake-ups for one run at the default hour-long
-    # timeout, per run. Not autoreset, so a notify that lands before the `wait` is kept.
+    # the callback's task as it exits, or the deadline's `Timer`. Not `timedwait`, which POLLS at
+    # its 0.1s default: 36,000 wake-ups for one run at the default hour-long timeout. Not
+    # autoreset, so a notify that lands before the `wait` is kept.
     done = Base.Event()
 
-    # `Threads.@spawn`, not `@async` (#30). Under `@async` this child was pinned to the
-    # monitoring task's own thread, so a CPU-bound callback -- precisely what a deadline exists
-    # to bound -- starved the wait below and the timeout mostly never fired at all. It
-    # fires now. The flip side is that an abandoned callback occupies a `:default`-pool slot,
-    # the same pool serving HTTP, until it returns; see the `@warn` on the timeout path.
+    # `Threads.@spawn`, not `@async` (#30). `@async` would pin this child to the monitoring task's
+    # own thread, so a CPU-bound callback -- precisely what a deadline exists to bound -- would
+    # starve the wait below and the timeout would mostly never fire. The flip side is that an
+    # abandoned callback occupies a `:default`-pool slot, the same pool serving HTTP, until it
+    # returns; see the `@warn` on the timeout path.
     task = Threads.@spawn begin
         try
             put!(result_channel, _invoke_task_callback(callback, task_info))
@@ -366,8 +361,8 @@ function timeout_call(callback::Function, task_info::TaskInfo; timeout::Int=3600
         # returns; this is the only thing that can make it stop, and only if it polls.
         _request_cancel!(task_info, :timeout)
 
-        # The docs used to note that a timed-out task can go on mutating external state "with
-        # nothing to tell the operator". This is that signal, and it is now the only one.
+        # A timed-out callback can go on mutating external state. This line is the only thing that
+        # tells the operator.
         @warn "Worker task timed out. Its callback was NOT stopped and keeps a thread " *
               "until it returns; poll `cancel_requested(task_info)` in the callback to " *
               "make the deadline effective." task_id=task_info.id timeout=timeout

@@ -37,9 +37,9 @@ refuses a submission **before anything is written**, with a [`WorkerCapacityErro
 - **Queue names must be declared**: here through `queues`, or through `start!(…; queues)` /
   `worker_startup(app; queues)`. A submit to any other name is an `AuthorizationError` (a `403`)
   unless `allow_undeclared_queues = true`, which runs an undeclared name at concurrency 1. Each
-  queue name mints its processor tasks for the life of the runtime, so a handler that took the name
-  from request data used to mint one per name. Declaring a name twice with two different
-  concurrencies is an `ArgumentError`; a queue's concurrency is fixed once declared.
+  queue name mints its processor tasks for the life of the runtime, so accepting any name would let
+  a handler that takes the name from request data mint one per name. Declaring a name twice with two
+  different concurrencies is an `ArgumentError`; a queue's concurrency is fixed once declared.
 
 The declared set bounds which processors this runtime will run. It is a resource bound, not
 authorization: who may submit to a declared queue is still the store's queue authorizer.
@@ -47,12 +47,10 @@ authorization: who may submit to a declared queue is still the store's queue aut
 The limits are fixed at construction. `default_runtime()`'s are the defaults above, so an app that
 needs other values builds its own runtime and passes it as `worker_startup(app; runtime = …)`.
 
-`AbstractWorkerStore` used to own all of that as well as the durable records, and that double role
-is the whole of [#29](https://github.com/PingoLee/Nitro.jl/issues/29): a backend that forgot
-`shutdown!` leaked its scheduler and processors, silently.
-[#166](https://github.com/PingoLee/Nitro.jl/pull/166) closed the *instance* by making `shutdown!`
-required — a backend that owns nothing must now say so out loud. This closes the *class*: a storage
-backend cannot forget to tear down background work, because it never owns any.
+An [`AbstractWorkerStore`](@ref) owns none of this, only the durable records
+([#167](https://github.com/PingoLee/Nitro.jl/issues/167)). A storage backend therefore cannot leak
+a scheduler or a processor by forgetting a teardown method
+([#29](https://github.com/PingoLee/Nitro.jl/issues/29)), because it never owns any.
 
 That is the split Sidekiq draws between its `Launcher` and Redis, and Go's River between
 `river.Client` and `riverpgxv5`. The dividing question is:
@@ -63,9 +61,9 @@ That is the split Sidekiq draws between its `Launcher` and Redis, and Go's River
 # One store may back several runtimes
 
 Two `App`s sharing one `PormGWorkerStore` get their own queues and scheduler each, and
-`uninstall!` on one cannot stop the other's processors. That was not representable while the
-resources lived on the store, and it is the reason lifecycle belongs to an object rather than to a
-process-wide singleton — the application-context model `CONTRIBUTING.md` (*Design lineage*) names as the tiebreaker.
+`uninstall!` on one cannot stop the other's processors. That is the reason lifecycle belongs to an
+object rather than to the store or to a process-wide singleton — the application-context model
+`CONTRIBUTING.md` (*Design lineage*) names as the tiebreaker.
 
 Policy stays on the store: the queue and watch authorizers and the error redactor are about the
 data and the tenant, so two runtimes over one store correctly share one security posture.
@@ -83,15 +81,11 @@ data and the tenant, so two runtimes over one store correctly share one security
 | `reservations` / `owner_runs` / `async_runs` / `abandoned_runs` / `reservation_lock` | One entry per live run, keyed by `run_id` and tagged `:async`, `:async_abandoned`, `:queued` or `:abandoned`, and the counts the limits read. `reservation_lock` is a leaf: nothing else is locked, and no store or app code runs, while it is held |
 | `abandoned_released` | A `Threads.Condition` on `reservation_lock` that a queue processor holding an item parks on while abandoned callbacks fill the cap, notified by whatever can end that hold (#568) |
 
-`active_task_infos` is the live-`TaskInfo` cache, and it lives here for **both** backends. It was
-previously a `PormGWorkerStore` field with no in-memory counterpart — the in-memory store answered
-`get_active_task_info` by aliasing `get_task_info`, so the "live object" and "the record" were the
-same object by accident of backend rather than by design. Treating the two as equivalent is what
-caused a real cancellation regression in #166. They are now one mechanism.
-
-The in-memory guarantee survives **by object identity, not by an alias**: a run registers the very
-object it read from the store, and for `InMemoryWorkerStore` that object *is*
-`store.task_registry[id]`.
+`active_task_infos` is the live-`TaskInfo` cache, and it lives here for **both** backends, as one
+mechanism: "the live object" and "the record" are different things, even on `InMemoryWorkerStore`,
+where they happen to be the same object. There the identity holds because a run registers the very
+object it read from the store, which *is* `store.task_registry[id]`, not because one read is an
+alias for the other.
 """
 struct WorkerRuntime{S <: AbstractWorkerStore}
     store::S
@@ -295,8 +289,7 @@ function _check_queue_declarations_locked(runtime::WorkerRuntime, specs::Vector{
 end
 
 # The concurrency a submit to `name` runs at, or `nothing` when the name may not be used.
-# `allow_undeclared_queues` runs an undeclared name one at a time, which is what every queue was
-# before #513.
+# `allow_undeclared_queues` runs an undeclared name one at a time.
 function _declared_concurrency(runtime::WorkerRuntime, name::String)
     k = lock(() -> Base.get(runtime.declared_queues, name, nothing), runtime.queue_lock)
     k === nothing && runtime.allow_undeclared_queues && return 1
@@ -445,10 +438,10 @@ end
 
 # Whether the queue processors must hold their next item: when abandoned QUEUED callbacks
 # alone fill the runtime cap. Deliberately not the total async load. Keyed on that, one owner filling
-# the async slots stalled every tenant's queues, and async callbacks that wait on a queued item
-# they submitted deadlocked outright at the cap -- queues used to run independently of async load,
-# and they still do. This bounds only what a queue itself piles up: one abandoned callback per
-# deadline, which nothing else would stop.
+# the async slots would stall every tenant's queues, and async callbacks that wait on a queued item
+# they submitted would deadlock outright at the cap: queues run independently of async load. This
+# bounds only what a queue itself piles up: one abandoned callback per deadline, which nothing else
+# would stop.
 function _abandoned_saturated(runtime::WorkerRuntime)
     cap = runtime.max_concurrent_runs
     cap === nothing && return false
@@ -456,8 +449,8 @@ function _abandoned_saturated(runtime::WorkerRuntime)
 end
 
 # Park a queue processor until `_abandoned_saturated` clears or `queue` starts draining (#568). It
-# used to poll both every 50 ms, which is twenty wake-ups a second for as long as an abandoned
-# callback keeps its thread. Every write that can end the wait notifies `abandoned_released` under
+# parks rather than polls, since an abandoned callback can keep its thread for as long as it
+# likes. Every write that can end the wait notifies `abandoned_released` under
 # `reservation_lock`: an abandoned run's release (`_release_run!`), a reset, and a teardown, which
 # sets `draining` first. `draining` is atomic and not under the lock, so it is re-read under the
 # lock on every wake; a teardown that set it after that read notifies only once it can take the
@@ -513,13 +506,13 @@ already holds a different run**, in which case nothing is written and the return
 
 The two must not be published separately, and the reason is `_deregister_run!`: it decides
 whose handles it may drop by comparing `run_id` on the *info*, so the info is the fence's only
-oracle. A run that had published its handle but not yet its oracle was invisible to the fence, and
-a predecessor finishing in that window deleted the **successor's** handle — which
+oracle. A run that had published its handle but not yet its oracle would be invisible to the fence,
+and a predecessor finishing in that window would delete the **successor's** handle — which
 `recover_zombie_tasks!` reads as death, marking a genuinely running task `FAILED` (#167). That is
 the #108 defect the fence exists to prevent, arriving through the back door.
 
-Ordering the two writes correctly would also fix it, but only by convention, and the window is not
-observable from outside the runtime — so a test cannot hold the convention in place. Publishing
+Ordering the two writes correctly would also prevent it, but only by convention, and the window is
+not observable from outside the runtime — so a test cannot hold the convention in place. Publishing
 both under one `active_lock` makes "a handle never exists without its info" structural instead, and
 `_deregister_run!`'s `live === nothing` branch sound by construction rather than by inspection.
 
@@ -527,19 +520,19 @@ both under one `active_lock` makes "a handle never exists without its info" stru
 
 The same fence has a second precondition: the info in the slot must be the run that currently
 owns the key, or `_deregister_run!` matching on it proves nothing. An unconditional assignment
-could not keep that true. A run that had verified its ownership (#191) and was then superseded
-before it published overwrote the successor's live entries with its own, and its `finally` then
-deleted them on a fence that now matched — leaving a genuinely-running job with no handle, which
+cannot keep that true. A run that verified its ownership (#191) and was then superseded before it
+published would overwrite the successor's live entries with its own, and its `finally` would then
+delete them on a fence that now matches — leaving a genuinely-running job with no handle, which
 the zombie sweep marks `FAILED` and `cancel_task` can no longer reach.
 
 So this refuses to publish over a foreign `run_id`. Re-publishing one's **own** run is allowed and
-idempotent; an empty slot accepts anything. The return is `Bool` since #198 — it used to hand back
-`task_info`, which no caller read. The refusal is a *guard*, not the fix: the fix is `_claim_run!`
-(`src/Workers/queue.jl`), which performs the durable read, the identity check and this publish
-under the key's `lock_tasks` stripe — the one every supersede of that key holds and evicts under —
-so a production run always finds the slot empty or its own. What the CAS adds is that the fence stays honest even for a publish
-that did not come through the claim: the test-only registrars, or a refactor that moves the read
-back outside the lock. Either way the slot never names a run the record does not.
+idempotent; an empty slot accepts anything. The refusal is a *guard*: what rules the case out is
+`_claim_run!` (`src/Workers/queue.jl`), which performs the durable read, the identity check and
+this publish under the key's `lock_tasks` stripe — the one every supersede of that key holds and
+evicts under — so a production run always finds the slot empty or its own. What the CAS adds is
+that the fence stays honest even for a publish that did not come through the claim: the test-only
+registrars, or a refactor that moves the read back outside the lock. Either way the slot never
+names a run the record does not.
 """
 function register_run!(runtime::WorkerRuntime, task_id::String, task_info::TaskInfo, task::Task)
     lock(runtime.active_lock) do
@@ -609,8 +602,8 @@ still executing is reachable — cancellation is cooperative, so `cancel_task` w
 while the callback keeps going — and a live-preferring read there hands the new run its
 *predecessor's* `TaskInfo`. Its `try_transition!` then fails its own `run_id` fence
 ([#108](https://github.com/PingoLee/Nitro.jl/issues/108)) and the task sits `PENDING` forever with
-nothing left to drain it. That was live on `PormGWorkerStore`, whose store-level `get_task_info`
-preferred the live cache while `replace_task!` never refreshed it.
+nothing left to drain it. A store that caches live objects behind its own `get_task_info` has the
+same defect, whatever this method does (#167).
 """
 function get_task_info(runtime::WorkerRuntime, task_id::String)
     live = get_active_task_info(runtime, task_id)
@@ -626,12 +619,11 @@ The store's listing with live progress overlaid onto whichever rows are running 
 
 `after` / `limit` page it by keyset on the id; see *Paging* on [`AbstractWorkerStore`](@ref).
 They reach the store only when one of them is set, so an unpaged call still works against a
-backend written before they existed.
+backend that does not take them.
 
-Was `PormGWorkerStore`-only; every serializing backend now inherits it. The filtering and the
-authorization gate stay in the store — the overlay writes only volatile fields (`status`,
-`progress`, `result`, `error`, and the two timestamps), and `_is_authorized` reads only `id` and
-`watchers`, so running afterwards cannot widen what a caller sees.
+The filtering and the authorization gate stay in the store — the overlay writes only volatile
+fields (`status`, `progress`, `result`, `error`, and the two timestamps), and `_is_authorized` reads
+only `id` and `watchers`, so running afterwards cannot widen what a caller sees.
 
 When the live object *is* the stored record — `InMemoryWorkerStore`, where the registry holds the
 same objects — the overlay is skipped rather than assigning each field to itself.
@@ -642,10 +634,10 @@ guard, is what keeps one run's state off another's record. Within ONE runtime th
 and registry cannot disagree for an id: a run registers the very object `get_task_info(store, ·)`
 returned, and [`replace_task!`](@ref) on a re-run evicts the live entry in the same breath. But two
 runtimes over one store each hold their own cache, and `replace_task!` through one does not evict
-the other's. Before the `run_id` check, listing through the runtime still running the predecessor
-overwrote the successor's stored record with the predecessor's state. On a serializing backend the
-two objects always differ, and the ones being written are fresh ones this call just deserialized,
-owned by nobody else.
+the other's. Without the `run_id` check, listing through the runtime still running the predecessor
+would overwrite the successor's stored record with the predecessor's state. On a serializing backend
+the two objects always differ, and the ones being written are fresh ones this call just
+deserialized, owned by nobody else.
 """
 function get_all_tasks(runtime::WorkerRuntime, authority::TaskAuthority;
                        status::Union{Nothing, TaskStatus}=nothing,
@@ -668,10 +660,10 @@ function get_all_tasks(runtime::WorkerRuntime, authority::TaskAuthority;
         (running === nothing || running === task_info) && continue
         # Only the SAME run's live object may overlay a record (#323). The live cache can hold a
         # predecessor still executing after a re-run replaced the record -- in another process,
-        # or in another runtime over the same store -- and overlaying it copied that run's
+        # or in another runtime over the same store -- and overlaying it would copy that run's
         # status, progress and result onto its successor. On `InMemoryWorkerStore` the listed
-        # objects ARE the stored records, so the overlay did not just misreport the successor: it
-        # overwrote it, permanently. `_visible_record` applies the same rule to single reads.
+        # objects ARE the stored records, so that would not just misreport the successor: it would
+        # overwrite it, permanently. `_visible_record` applies the same rule to single reads.
         running.run_id == task_info.run_id || continue
         task_info.status = running.status
         @atomic task_info.progress = running.progress
@@ -843,15 +835,13 @@ end
 # **Fenced on `run_id`**, because this runs after a wait measured in seconds. A snapshotted run A
 # can finish, and a re-run publish run B under the same key, entirely inside the drain window --
 # and an id-keyed `delete!` would then evict the LIVE SUCCESSOR's handle, which
-# `recover_zombie_tasks!` reads as death. That is exactly the #108/#167 defect
-# `_deregister_run!` exists to prevent, arriving through a window far wider than the one
-# it was written for.
+# `recover_zombie_tasks!` reads as death. That is the #108/#167 defect `_deregister_run!` exists to
+# prevent, through a far wider window.
 #
 # **`active_tasks` only.** `active_task_infos` is what `cancel_task` resolves a live object
-# through, so clearing it would make a run that outlives a teardown uncancellable -- the rule
-# `shutdown!` has always kept. A real run deregisters BOTH itself, through `_deregister_run!`,
-# before its task completes; what actually reaches this loop is the leftover half of a handle
-# registered with no run behind it.
+# through, so clearing it would make a run that outlives a teardown uncancellable. A real run
+# deregisters BOTH itself, through `_deregister_run!`, before its task completes; what actually
+# reaches this loop is the leftover half of a handle registered with no run behind it.
 #
 # `live === nothing` is safe to delete for the same reason it is in `_deregister_run!`:
 # `register_run!` publishes a handle and its info together, so no live run can be holding a handle
@@ -886,8 +876,7 @@ never affect that value — they are terminal by the time this returns, so they 
 definition; the return is about *runs*.
 
 **A concrete method on a concrete type.** There is no abstract dispatch here and no fallback, so
-there is nothing a backend author can forget — which is the difference between this and the
-required-`shutdown!` contract it replaces (#29, #166). A store contributes nothing to teardown
+there is nothing a backend author can forget (#29). A store contributes nothing to teardown
 because it owns nothing that runs.
 
 The queue registry is **emptied, not just drained.** A queue whose channel is closed is dead, but
@@ -910,24 +899,22 @@ a *request* plus a bounded wait, never a kill. In order:
 2. `timedwait` polls until each snapshotted run has either finished or stopped owning its key.
 3. If anything is still unsettled after that, a `@warn` names it and the wait is not retried.
 
-A run that did **not** settle keeps its handle registered, and that is the half of this which
-fixes the issue. `recover_zombie_tasks!` decides liveness from exactly `get_active_task`, so the
-old unconditional `empty!(active_tasks)` made a still-executing run look dead to the next
-`start!(recover_zombies = true)`, which marked it `FAILED` and discarded the real result when the
-run's own fenced terminal write lost. Leaving the handle in place is not a leak: `_finish_task!`
-removes it when the callback eventually returns.
+A run that did **not** settle keeps its handle registered. `recover_zombie_tasks!` decides liveness
+from exactly `get_active_task`, so dropping the handle would make a still-executing run look dead to
+the next `start!(recover_zombies = true)`, which would mark it `FAILED` and discard the real result
+when the run's own fenced terminal write lost. Leaving the handle in place is not a leak:
+`_finish_task!` removes it when the callback eventually returns.
 
-**That second half only helps a runtime that is reused.** `uninstall!` empties the extension slot,
-so a `serve → terminate → serve` cycle with `store = …` builds a *new* `WorkerRuntime` whose
-`active_tasks` is empty by construction, and an abandoned run from the previous cycle is swept as
-before. For that shape the drain itself — finishing the run before teardown returns — is the whole
-fix. Reuse means `worker_startup(runtime = …)`, `install!(ctx, runtime)`, or a direct
+**That only helps a runtime that is reused.** `uninstall!` empties the extension slot, so a
+`serve → terminate → serve` cycle with `store = …` builds a *new* `WorkerRuntime` whose
+`active_tasks` is empty by construction, and a run abandoned by the previous cycle is swept. For
+that shape the drain itself — finishing the run before teardown returns — is the whole protection.
+Reuse means `worker_startup(runtime = …)`, `install!(ctx, runtime)`, or a direct
 `shutdown!`-then-reuse.
 
-`drain_timeout = 0` skips both the tokens and the wait and drops every handle: the pre-#176
-behaviour for in-flight runs, exactly. It still reports honestly — `false` when it abandoned a live
-run — because the return value means *was everything settled*, not *did I try*. It does **not**
-opt out of the backlog handling below; see #182.
+`drain_timeout = 0` skips both the tokens and the wait and drops every handle. It still reports
+honestly — `false` when it abandoned a live run — because the return value means *was everything
+settled*, not *did I try*. It does **not** opt out of the backlog handling below; see #182.
 
 # What this does NOT bound
 
@@ -938,11 +925,10 @@ logged there, not rethrown, so the teardown below it always runs
 
 # A queue's backlog is abandoned, not executed (#182)
 
-Closing a queue's channel stops new *submissions*; it never stopped the **processor**, which kept
-`take!`-ing whatever was already buffered. So a teardown used to start runs that were never in the
-drain's snapshot: no token, no wait, and a `RUNNING` record published into a runtime being torn
-down. This now stops fetching first, the way Sidekiq's quiet-then-`-t` and River's `Client.Stop`
-both do.
+Closing a queue's channel stops new *submissions*; it does not stop the **processor**, which would
+go on `take!`-ing whatever is already buffered and start runs that were never in the drain's
+snapshot: no token, no wait, and a `RUNNING` record published into a runtime being torn down. So a
+teardown stops fetching first, the way Sidekiq's quiet-then-`-t` and River's `Client.Stop` both do.
 
 Every queued task still buffered when this is called is recorded **`CANCELLED`** with
 `"Cancelled by worker shutdown"` — the same string an in-flight run parked in its retry backoff
@@ -956,7 +942,7 @@ writes — reusing it would put two causes under one status again.
 
 **This happens at `drain_timeout = 0` too.** That keyword means *do not wait*; abandoning the
 backlog costs no wait, so declining the wait is not a request to execute the backlog on the way
-out. It is the one respect in which `0` is no longer byte-for-byte the pre-#176 behaviour.
+out.
 
 # What a drained run records
 
@@ -974,13 +960,10 @@ wakes a run parked in the retry backoff, so a drain landing inside one ends the 
 Reaching a terminal state there is the useful behaviour — the alternative is a job that restarts
 during teardown.
 
-**The message names the shutdown, and that is new in #183.** The drain sets the token with
-reason `:shutdown` ([`CANCEL_REASONS`](@ref)) and `_cancel_task!` renders the stored text from it,
-so a teardown is distinguishable from a person's `cancel_task` — which is the only thing that
-records `"Cancelled by user"`. Before #183 it was the other way round on the async path: a real
-`cancel_task` claims `CANCELLED` first and the run's own write lost its CAS, so `"Cancelled by
-user"` reached the record *only* when a drain had put it there. Alerting that reads `CANCELLED` as
-"a person did this" can now filter on the message instead.
+**The message names the shutdown** (#183). The drain sets the token with reason `:shutdown`
+([`CANCEL_REASONS`](@ref)) and `_cancel_task!` renders the stored text from it, so a teardown is
+distinguishable from a person's `cancel_task` — which is the only thing that records `"Cancelled by
+user"`. Alerting that reads `CANCELLED` as "a person did this" should filter on the message.
 
 A callback that wants to do something *other* than stop — checkpoint, say — can read
 [`cancel_reason`](@ref cancel_reason(::TaskInfo)) and branch on `:shutdown`.
@@ -1040,7 +1023,7 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
             # exactly the state a busy deploy tears down. The processor racing us for the last
             # item reaches the same throw by a different route.
             #
-            # This is the shape `_start_queue_processor`'s own loop already uses, for the same
+            # `_spawn_queue_processor`'s own loop has the same shape, for the same
             # reason: on a closed channel, `take!` drains what is buffered and then raises.
             while true
                 item = try
@@ -1072,7 +1055,7 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
     # a key's stripe (`_finish_task!`) and then `queue_lock` (its own `finally`); holding
     # `queue_lock` across a store write here is that pair in the opposite order. Each item under
     # its own key's stripe, the shape `recover_zombie_tasks!` uses for a sweep: the abandon is a
-    # fact about one key, and a batch-wide lock is what #711 removed.
+    # fact about one key, so never take one lock for the batch (#711).
     #
     # Unconditional -- this runs at `drain_timeout = 0` too. That keyword means "do not WAIT", and
     # abandoning the backlog costs no wait; letting a teardown silently execute a queue's backlog
@@ -1089,9 +1072,9 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
     end
 
     if iszero(drain_timeout)
-        # The pre-#176 path, unchanged: no tokens, no wait, every handle dropped. Setting tokens
-        # without waiting would be pure harm -- it asks live callbacks to abandon work on the way
-        # out of a teardown that was never going to wait for the answer.
+        # No tokens, no wait, every handle dropped. Setting tokens without waiting would be pure
+        # harm -- it asks live callbacks to abandon work on the way out of a teardown that was
+        # never going to wait for the answer.
         #
         # The return value still has to be honest, though: it means "was everything settled when
         # this returned", and dropping a live run's handle does not settle it. So this reports
@@ -1160,9 +1143,8 @@ than a teardown — a backend that never implements this gets *"my reset did not
 reset deleted production"*. Persistent backends prune through `cleanup_tasks!` on their own
 retention policy instead.
 
-This replaces the `store isa InMemoryWorkerStore` branch `reset_store!` used to carry. The check
-was never merely a predicate — the reset reaches into the backend's own registry, so the *how* has
-to live in the backend regardless.
+It is a method each backend may define, not a `store isa InMemoryWorkerStore` check in the reset:
+a reset reaches into the backend's own registry, so the *how* has to live in the backend.
 """
 clear_records!(::AbstractWorkerStore) = nothing
 
@@ -1183,16 +1165,13 @@ volatile backend, the records themselves. Waiting for a run to report an outcome
 be deleted buys nothing, and would make every test `finally` and every `resetstate()`
 (`src/methods.jl`) pay a drain window for it. Pass `drain_timeout` explicitly to reset *after*
 letting in-flight work finish.
-
-Was `reset_store!`, which took a store. It resets a runtime and takes one, so the old name would
-have named the wrong thing.
 """
 function reset_runtime!(runtime::WorkerRuntime=default_runtime(); drain_timeout::Real = 0)
     shutdown!(runtime; drain_timeout)
 
     lock(runtime.active_lock) do
         empty!(runtime.active_task_infos)
-        # `shutdown!` no longer guarantees this: with a non-zero `drain_timeout` it deliberately
+        # `shutdown!` does not guarantee this: with a non-zero `drain_timeout` it deliberately
         # KEEPS the handles of runs that outlived the wait (#176). A reset is total, so it drops
         # them regardless -- otherwise a reset runtime could still report a run as live.
         empty!(runtime.active_tasks)
@@ -1258,7 +1237,7 @@ end
 
 The backend of the runtime installed on `ctx`, or `nothing`.
 
-Unchanged in meaning: this is still how an app reaches its store to install policy, as in
+This is how an app reaches its store to install policy, as in
 `set_queue_authorizer!(worker_store(app), f)`.
 """
 function worker_store(ctx::App; key::Symbol=DEFAULT_EXTENSION_KEY)
@@ -1317,7 +1296,7 @@ Shut the installed runtime down and drop it from `ctx`.
 This is what `worker_startup`'s `on_shutdown` calls, so `drain_timeout` is the knob that decides
 how long a served app waits for in-flight background work on the way out — and `terminate` runs
 every lifecycle shutdown hook *before* it closes the listener, so this budget and
-`serve(shutdown_timeout = …)` add up. `0` restores the pre-#176 release-immediately behaviour.
+`serve(shutdown_timeout = …)` add up. `0` releases immediately, without waiting.
 """
 function uninstall!(ctx::App; key::Symbol=DEFAULT_EXTENSION_KEY,
                     drain_timeout::Real=WORKER_DRAIN_TIMEOUT_SECONDS)

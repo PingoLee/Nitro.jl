@@ -112,8 +112,8 @@ const CONSUMER_DEFAULT_LEASE = Dates.Second(60)
 # does not wake while every `:default` thread runs a `yield()`ing loop, as long as its timer is the
 # only live libuv handle. A consumer parks both its loops on one-shot `Timer`s, and its jobs are
 # exactly those loops when they follow the "yield every few ms" advice. A consumer never calls
-# `serve`, so it does not get `serve`'s guard (#604): it holds its own never-firing `Timer`, under
-# the same gate, so the gate's upper bound, 1.13.4 since #609, is one line for both.
+# `serve`, so it does not get `serve`'s guard: it holds its own never-firing `Timer`, under the same
+# gate (`_needs_wake_guard`), so the gate's upper bound, 1.13.4, is one line for both.
 _consumer_wake_guard() = (_WAKE_GUARD_FORCED[] || _needs_wake_guard()) ? Timer(typemax(Int32)) : nothing
 
 # An interrupt, however a store wrapped it. PormG hands back a Ctrl-C that landed inside a query as
@@ -198,9 +198,10 @@ scheduler hung the drain too ([#677](https://github.com/PingoLee/Nitro.jl/issues
 `consume!` returns**, so start the app's own background tasks with `Threads.@spawn`, never `@async`
 or `Timer(callback)` from the script's top level, which are tied to thread 1 and would not run.
 
-**Recycling** ([#514](https://github.com/PingoLee/Nitro.jl/issues/514), step 4). A process's
-memory rises to its heaviest run's peak and stays there until a full collection runs, which an
-idle consumer, allocating little, may not trigger for a long time. A long-lived consumer can be told to make way for a fresh one:
+**Recycling** ([#514](https://github.com/PingoLee/Nitro.jl/issues/514)). A process's memory rises to
+its heaviest run's peak and stays there until a full collection runs, which an idle consumer,
+allocating little, may not trigger for a long time. A long-lived consumer can be told to make way for
+a fresh one:
 
 - `max_runs = n`: after it has started `n` runs;
 - `max_rss_mb = m`: once the process's **peak** resident memory, `Sys.maxrss()`, passes `m`
@@ -280,7 +281,7 @@ const _PARK_POLL_MICROSECONDS = UInt32(50_000)
 # times in 300 parked in `wait`, and 0 in 300 parked as here. The cost is that thread 1 runs no task
 # while `consume!` waits, so a task sticky to it, an `@async` or a `Timer(cb)` started from the main
 # task, waits until `consume!` returns. Thread 1 is an interactive thread, so a non-sticky
-# `:interactive` task now shares the heartbeat's thread rather than landing on an idle thread 1.
+# `:interactive` task shares the heartbeat's thread rather than landing on an idle thread 1.
 #
 # What it does not cover: after a normal stop (a recycle, `exit_when_idle`), the drain runs on
 # thread 1 inside the scheduler, so a SIGTERM during that drain can still land where this one did.
@@ -306,7 +307,7 @@ end
 # and 1.13): an adopted thread in the `:foreign` pool, which runs no task and changes no pool's
 # thread count. Once per process, since the loop moves for good: a second caller gets the first
 # one's answer. `false` when the thread cannot be started, or has not joined within a few seconds,
-# and the consumer then waits in the scheduler as before. Parking with the loop still on thread 1
+# and the consumer then waits in the scheduler. Parking with the loop still on thread 1
 # would stop every timer in the process, the heartbeat's included.
 const _IO_THREAD_LOCK = ReentrantLock()
 const _IO_THREAD_STATE = Ref{Union{Nothing, Bool}}(nothing)   # `nothing` until it is tried
@@ -676,8 +677,8 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
                 # Left to the lease instead, an `on_lease_expiry = :requeue` queue would run the
                 # callback again. When that write throws too, the row stays under this process's
                 # lease, as a crash would leave it, and the log line says both writes failed. An
-                # unrecoverable exception (a Ctrl-C) takes `_record_outcome!`'s own arm, on this
-                # path as on the in-process one (#367; a wrapped one too since #917).
+                # unrecoverable exception (a Ctrl-C), wrapped or not, takes `_record_outcome!`'s own
+                # arm, on this path as on the in-process one (#367, #917).
                 on_complete_failed = (info, e) -> _record_unstored_outcome!(c.runtime, info, e,
                                                                             "its lease to expire"))
         end
@@ -795,15 +796,15 @@ function _heartbeat_tick!(c::ConsumerHandle)
     # The tick's adjudication reads the clock HERE, before the renewal (#623). A renewal stamps
     # its leases from the time it was called, and a slow one, a first call that compiles under
     # load or a store waiting on a lock, can return after the lease it wrote has already run out.
-    # Adjudicating against a reading taken after it then took back this process's own runs while
-    # they still ran. Against this earlier one, a lease this tick renewed is never expired yet.
+    # Adjudicating against a reading taken after it would then take back this process's own runs
+    # while they still ran. Against this earlier one, a lease this tick renewed is never expired yet.
     # The renewal keeps its own, later reading, so its lease is as long as it can be: what a slow
     # renewal still risks is another process's adjudicator, the case the lease length exists for.
     now = current_time_utc()
     # Then a claim in flight, then the snapshot, in that order (#666). A claim's row is RUNNING
     # under its lease before the run is in `held`, and a first claim that compiles, or one
     # waiting on the store, can return after that lease has run out: a tick whose snapshot missed
-    # the run took it back from this very process while it was still claiming it. Each run in no
+    # the run would take it back from this very process while it was still claiming it. Each run in no
     # snapshot is one of three: in flight at this read (claiming, or being handed back after a
     # claim the drain refused), so `claiming` is at or before the clock its lease was stamped
     # from and bounds the adjudication below; registered before it, which

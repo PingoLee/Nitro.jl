@@ -1,10 +1,10 @@
-# Named jobs (#514, step 2): a job registered on the App under a name, with a typed argument struct
+# Named jobs (#514): a job registered on the App under a name, with a typed argument struct
 # that crosses the store as JSON. A closure cannot leave the process that built it; a name and
-# its arguments can, so a queue that runs named jobs can later move to a consumer process
+# its arguments can, so a queue that runs named jobs can move to a consumer process
 # (`docs/design/workers-external-consumer.md` §2) by configuration alone.
 #
 # In-process, the queue item carries the arguments encoded at submit, the same text the row
-# records, and the run binds them when it starts. A consumer will build the same `NamedJobRun`
+# records, and the run binds them when it starts. A consumer builds the same `NamedJobRun`
 # from a claimed row's `job_name`/`job_args`, so both placements go through one bind.
 
 """
@@ -206,7 +206,7 @@ end
 
 # A stored `(job_name, job_args)` pair as a run on `ctx`'s registry, with no submit-side check:
 # the arguments came from a row, so they bind or fail when the run starts. This is what a consumer
-# process does with a claimed row (step 3), and how the tests stage a row an older deploy wrote.
+# process does with a claimed row, and how the tests stage a row an older deploy wrote.
 _job_run(ctx::App, name::AbstractString, args_json::AbstractString) =
     NamedJobRun(_job_registry(ctx), String(name), String(args_json))
 
