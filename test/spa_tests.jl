@@ -45,7 +45,6 @@ end
         spafiles(test_dir, "app")
         
         serve(port=port, async=true, show_banner=false)
-        sleep(1)
 
         try
             # 1. Existing file request should return the exact file
@@ -90,7 +89,6 @@ end
         spafiles(empty_dir, "empty")
         
         serve(port=port, async=true, show_banner=false)
-        sleep(1)
 
         try
             # script is served
