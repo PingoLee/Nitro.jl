@@ -290,7 +290,7 @@ Extractor for the file parts of a `multipart/form-data` body, as [`FormFile`](@r
   is empty when there are none.
 
 ```julia
-path("/upload", (req, document::Files{FormFile}) -> Res.json(Dict("size" => length(document.payload.data)));
+path("/upload", (req, document::Files{FormFile}) -> Res.json(Dict("size" => filesize(document.payload)));
      method = "POST")
 ```
 
