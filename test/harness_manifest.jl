@@ -72,6 +72,7 @@ const TEST_FILES = [
     "newapp_tests.jl",
     "install_ai_skills_tests.jl",
     "examples_tests.jl",
+    "openapi_package_tests.jl",
     "precompiled_defaults_tests.jl",
     "precompiled_routes_tests.jl",
     "docs_deploy_tests.jl",

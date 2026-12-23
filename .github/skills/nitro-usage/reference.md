@@ -245,6 +245,7 @@ handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `o
 `max_body_bytes`, `stream_body`,
 `parameters` (`Nitro.ParameterInfo`: `name`, `source`, `type`, `required`, `has_default`) and `body`
 (`:declared`, `:none`, `:unknown`). `Nitro.describe_fields(T, source)` gives the fields of a body's struct.
+For an OpenAPI 3.1 file, `NitroOpenAPI.write(path, app; title, version)`, a separate package in `lib/NitroOpenAPI`.
 `serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted, so an empty
 `access` does not prove a route is public. A guard of your own says what it asks for with
 `Nitro.describe_guard(::typeof(my_guard)) = "…"`.

@@ -54,9 +54,10 @@ the trade-off when you propose a design.
 [Oxygen.jl](https://github.com/OxygenFramework/Oxygen.jl) (MIT, Nathan Ortega — see
 [`LICENSE.md`](LICENSE.md)); a sibling `../Oxygen.jl` checkout is often present locally.
 Capabilities were removed **on purpose**: macro and function route registrars, cron, repeat tasks,
-metrics, and autodoc (generated documentation pages served by the app). `Nitro.describe(app)` (#1102)
-is not a return of the last one: it returns the registered routes as data, on request, and serves
-nothing. Finding one of them in Oxygen — or in a Stack Overflow answer about Oxygen — is
+metrics, and autodoc (generated documentation pages served by the app). `Nitro.describe(app)` and
+`lib/NitroOpenAPI` (#1102) are not a return of the last one. `describe` returns the registered routes
+as data. `NitroOpenAPI` is a separate package that writes an OpenAPI file from that data, in a script
+or a test; `using Nitro` does not load it, and neither serves anything. Finding one of them in Oxygen — or in a Stack Overflow answer about Oxygen — is
 **not** a reason to reintroduce it; check nitro-core §1–§3 first. `serveparallel()` was the last
 survivor, kept for a while as a deprecated shim that forwarded to `serve()`; it was deleted in
 [#579](https://github.com/PingoLee/Nitro.jl/issues/579) once `serve()` lost its `parallel` keyword
@@ -262,6 +263,7 @@ they **shadow** the same-named functions `using .Core` brings in. An `(app, …)
 | `src/aiskills.jl` | `Nitro.install_ai_skills` (#1064) — public, unexported: copies the skills under `.github/skills/` into an application (`<target>/.github/skills/<name>/`) with a Claude Code discovery stub for each, never through a symbolic link, never deleting, and reports stale files and the instruction files that reference the skills. Its shape is PormG's `install_ai_skills`; `test/install_ai_skills_tests.jl` |
 | `src/precompile.jl` | `PrecompileTools` workload — keep in sync when the hot path changes |
 | `ext/` | Weak extensions: `NitroPormGExt`, `NitroReviseExt`, `MustacheExt`, `OteraEngineExt`, `ProtoBufExt`, `TimeZonesExt`. The **only** place a weak dependency may be imported |
+| `lib/NitroOpenAPI/` | A separate package (#1102), with its own `Project.toml` whose `[sources]` point Nitro at this checkout: `document`, `write` and `report` build an OpenAPI 3.1 document from `Nitro.describe` and `Nitro.describe_fields`. It uses only Nitro's public names, so a rule it lacks belongs in `src/describe.jl`. Its schemas are tested against the real extractors in `lib/NitroOpenAPI/test/runtests.jl`, which `test/openapi_package_tests.jl` runs in a child process |
 | `test/` | `@testitem` suite, run by Nitro's own runner (`test/runner/`, #754) through `test/runtests.jl`: one child process under a per-item timeout watchdog, files in lexical path order. In that child (not under `--in-process`), a task started under `errormonitor` and still running after the last item fails the run, by item and call site (`test/runner/monitored.jl`, #772). `TEST_FILES` in `test/harness_manifest.jl` is the list of files the harness checks for completeness, not the run order |
 | `docs/src/` | User documentation (Documenter) |
 | `docs/design/` | Design records — accepted rationale and open proposals that are not user docs |
