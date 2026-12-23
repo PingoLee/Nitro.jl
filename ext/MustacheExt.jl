@@ -20,7 +20,7 @@ The template is parsed **once, here**, not on every render. A malformed template
 open, or a section closed that was never opened or under another name — throws Mustache's
 `ArgumentError` from this call, the way `otera` does, rather than failing every request. A `tags`
 keyword (custom delimiters, e.g. `tags = ("<<", ">>")`) is spent on that parse; every other
-keyword reaches each render, as before.
+keyword reaches each render.
 
 The response's `Content-Type` is a `Content-Type` in the per-call `headers` if there is one, else
 `mime_type`, else a type sniffed from the rendered output (see `Nitro.Util.response`). Sniffing

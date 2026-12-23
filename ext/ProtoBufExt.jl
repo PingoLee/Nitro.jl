@@ -12,7 +12,7 @@ import ProtoBuf: encode, decode, ProtoEncoder
 export protobuf, extract
 
 # A request's body is its bytes; a response's is a `String`, bytes, `EmptyBody` or a `RangeBody`
-# view (#1049 step 5b). Normalize any of these to bytes for protobuf decoding.
+# view. Normalize any of these to bytes for protobuf decoding.
 _pb_body_bytes(body::AbstractVector{UInt8}) = body
 _pb_body_bytes(body::AbstractString) = codeunits(String(body))
 _pb_body_bytes(::EmptyBody) = UInt8[]
@@ -280,7 +280,7 @@ _received!(d::_BoundedDecoder) = (d.pending[end] -= 1; nothing)
 # that ref reads as ASSIGNED before the field is ever seen -- not only for isbits types: a message
 # whose `optional` sub-message field is `Union{Nothing, <isbits>}` is laid out inline too. So
 # upstream merges even the FIRST occurrence into memory nothing wrote, and the result depends on
-# what that memory held: an out-of-range `Union` selector byte gave a `MethodError` (printed as
+# what that memory held: an out-of-range `Union` selector byte gives a `MethodError` (printed as
 # `_merge_structs(::Nothing, ::Nothing)`) at `-O0` and not at `-O2` (#685). For such a `T` the
 # decoder records each ref it fills in `filled` instead, and the first occurrence is decoded here
 # without reading `buffer[]`. Any other `T` has a pointer, its ref reads unassigned until
@@ -398,8 +398,7 @@ Encode a protobuf message into the body of a Request
 - `headers`: The HTTP headers for the request (default is an empty list).
 
 # Returns
-- A `Nitro.Request` with the encoded protobuf message in its body (an `HTTP.Request` until #1049
-  step 5b).
+- A `Nitro.Request` with the encoded protobuf message in its body.
 """
 function protobuf(content::T, target::String; method = "POST", headers = []) :: Request where {T}
     io = IOBuffer()
@@ -431,8 +430,8 @@ function protobuf(content::T; status = 200, headers = Res.NO_HEADERS) :: Respons
     encode(ProtoEncoder(io), content)
     body = take!(io)
     # Format the response through the field constructor, not `Response(status, headers;
-    # body)` (#541). The caller's headers are read as that constructor read them, and the two
-    # below still replace a caller's `Content-Type`/`Content-Length`.
+    # body)` (#541). The caller's headers are read as that constructor reads them, and the two
+    # below replace a caller's `Content-Type`/`Content-Length`.
     h = Res._owned_headers(headers)
     Messages.setheader!(h, "Content-Type" => "application/octet-stream")
     Messages.setheader!(h, "Content-Length" => string(sizeof(body)))
