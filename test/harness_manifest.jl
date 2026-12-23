@@ -85,6 +85,7 @@ const TEST_FILES = [
     "ctrl_c_child_tests.jl",
     "workers_tests.jl",
     "workers_admin_tests.jl",
+    "workers_backlog_tests.jl",
     "workers_consumer_e2e_tests.jl",
     "workers_thread1_hijack_tests.jl",
     "serve_startup_sigterm_tests.jl",

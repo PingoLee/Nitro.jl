@@ -18,7 +18,7 @@ include(joinpath(@__DIR__, "common.jl"))
 using Test
 using UUIDs
 using Nitro.Workers: get_task_info, replace_task!, try_delete_task!, cleanup_tasks!,
-    claim_next!, renew_leases!, requeue_expired!, LeaseRenewal, LeasePolicy
+    claim_next!, renew_leases!, requeue_expired!, LeaseRenewal, LeasePolicy, queue_backlog
 
 const HOLD_S = 2.0
 const DRAIN_CONSUMERS = 3
@@ -403,6 +403,22 @@ end
     # given up by then.
     @test waited("skip-locked") == 0
     @test claim_next!(store, "q", "c1"; lease_seconds = 30).id == "u1::q1"
+end
+
+# ---------------------------------------------------------------------------------------------
+@testset "queue_backlog counts in the database, and reads the oldest as UTC (#1100)" begin
+    reset_rows!()
+    # Whole seconds: that is what a TIMESTAMPTZ read back as a `ZonedDateTime` keeps here.
+    t0 = floor(ago(Hour(1)), Second)
+    @test queue_backlog(store, "q") == (pending = 0, running = 0, oldest_pending = nothing)
+    put_task!(store, "a"; queue = "q", created = t0 + Second(20))
+    put_task!(store, "b"; queue = "q", created = t0 + Second(10), external = true)
+    put_task!(store, "r"; queue = "q", created = t0, status = RUNNING)
+    put_task!(store, "d"; queue = "q", created = t0, status = COMPLETED, completed = t0 + Second(1))
+    put_task!(store, "o"; queue = "other", created = t0)
+    @test queue_backlog(store, "q") == (pending = 2, running = 1, oldest_pending = t0 + Second(10))
+    @test queue_backlog(store, "q"; external = false) == (pending = 1, running = 1, oldest_pending = t0 + Second(20))
+    @test queue_backlog(store, "q"; external = true) == (pending = 1, running = 0, oldest_pending = t0 + Second(10))
 end
 
 # ---------------------------------------------------------------------------------------------

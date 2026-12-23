@@ -23,7 +23,7 @@ import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     _check_page,
     get_task_info, set_task!, replace_task!, add_watcher!, try_transition!,
     delete_task!, try_delete_task!, cleanup_tasks!, get_all_tasks,
-    list_running_task_refs, RunningTaskRef,
+    list_running_task_refs, RunningTaskRef, queue_backlog, QueueBacklog,
     # The optional claim capability (#514) and the helpers both backends share.
     claim_next!, renew_leases!, release_claim!, requeue_expired!, count_external_runs,
     LeaseRenewal, LeasePolicy,
@@ -889,6 +889,16 @@ end
 _running_rows(objects) =
     objects.filter("status" => string(RUNNING)).values("id", "run_id", "started_at", "claimed_by")
 
+# A queue's backlog (`queue_backlog`, #1100): the rows one count covers, and the first of them by
+# `created_at`. `nitro_task_claim_idx` serves both when `external` is given, since its columns are
+# `queue_name, status, external, created_at`: the count reads the index alone, and the oldest row is
+# the index's first entry, with no sort.
+_backlog_rows(objects, queue_name::String, status::TaskStatus) =
+    objects.filter("queue_name" => queue_name, "status" => string(status))
+_backlog_rows(objects, queue_name::String, status::TaskStatus, external::Bool) =
+    objects.filter("queue_name" => queue_name, "status" => string(status), "external" => external)
+_oldest_row(rows) = rows.order_by("created_at").values("id", "created_at")
+
 # The claim's write (`_claim_row!`), fenced on the run it read.
 function _claim_update(objects, task_id::String, read_run_id::String, new_run_id::String,
                        consumer_id::String, expires::DateTime, attempt::Int, now::DateTime;
@@ -1687,6 +1697,46 @@ function list_running_task_refs(store::PormGWorkerStore; after::Union{Nothing, S
         is_unrecoverable(e) && rethrow()
         @warn "PormGWorkerStore: failed to list running tasks" _db_fault(e)...
         rethrow()
+    end
+end
+
+# Three values, and no row decoded: counts, and the `created_at` of the oldest waiting row.
+#
+# Logs and RETHROWS, like the listing: a zero reads as "nothing is waiting". `PENDING` is read before
+# `RUNNING`, as the contract asks.
+function queue_backlog(store::PormGWorkerStore, queue_name::String; external::Union{Nothing, Bool}=nothing)
+    try
+        counted(status) = external === nothing ? _backlog_rows(_task_objects(store), queue_name, status) :
+                          _backlog_rows(_task_objects(store), queue_name, status, external)
+        pending = Int(counted(PENDING).count())
+        oldest = nothing
+        if pending > 0
+            # With `external` open, each of its two values is asked for on its own: ordering the two
+            # together would sort every waiting row, and each alone is the index's first entry.
+            for flag in (external === nothing ? (false, true) : (external,))
+                row = _oldest_row(_backlog_rows(_task_objects(store), queue_name, PENDING, flag)).first()
+                at = isnothing(row) ? nothing : _backlog_created_at(row)
+                at === nothing || oldest !== nothing && oldest <= at || (oldest = at)
+            end
+        end
+        return QueueBacklog((pending, Int(counted(RUNNING).count()), oldest))
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGWorkerStore: failed to count a queue's backlog" _db_fault(e)...
+        rethrow()
+    end
+end
+
+# A timestamp that does not parse costs the answer its time and not the counts, as one hand-edited
+# row costs the zombie scan its start time (`_running_ref_from_row`).
+function _backlog_created_at(row)::Union{Nothing, DateTime}
+    try
+        return _parse_db_datetime(_row_or(row, :created_at, "created_at", nothing))
+    catch e
+        # not a PormG statement (#904): parsing a value already fetched
+        e isa InterruptException && rethrow()
+        @warn "PormGWorkerStore: a PENDING task's created_at does not parse; the backlog has no oldest time for it" task_id=_row_task_id(row)
+        return nothing
     end
 end
 
@@ -2498,6 +2548,7 @@ function _offline_store_workload(key::String = _WORKLOAD_KEY)
             _keyset!(_running_rows(tasks()), nothing, 100).list(; show_query = :sql),
             _keyset!(_running_rows(tasks()), id, 100).list(; show_query = :sql),
             _claim_candidates(tasks(), "queue").first(; show_query = :sql),
+            _oldest_row(_backlog_rows(tasks(), "queue", PENDING, false)).first(; show_query = :sql),
             _claim_update(tasks(), id, string(UUIDs.uuid4()), string(UUIDs.uuid4()), "consumer",
                           now + Dates.Second(30), 1, now; show_query = :sql),
             _cleanup_page(tasks(), _cleanup_eligible(now), nothing).list(; show_query = :sql),

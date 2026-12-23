@@ -330,8 +330,7 @@ function _warn_undeclared_queue(runtime::WorkerRuntime, name::String)
 end
 
 # A slot in `queue`'s buffer, as a compare-and-set loop on its counter -- no lock, because the
-# caller holds a `lock_tasks` stripe, and `queue_lock` is never taken inside one (`TaskLocks`;
-# `get_queue_status` holds `queue_lock` across a store listing).
+# caller holds a `lock_tasks` stripe, and `queue_lock` is never taken inside one (`TaskLocks`).
 function _reserve_queue_slot!(queue::WorkerQueue)
     while true
         n = @atomic queue.reserved

@@ -27,6 +27,8 @@ Nitro.Workers.try_delete_task!
 Nitro.Workers.clear_records!
 Nitro.Workers.list_running_task_refs
 Nitro.Workers.RunningTaskRef
+Nitro.Workers.queue_backlog
+Nitro.Workers.QueueBacklog
 Nitro.Workers.register_run!
 ```
 
