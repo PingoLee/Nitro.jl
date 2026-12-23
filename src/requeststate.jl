@@ -97,6 +97,39 @@ mutable struct _Admission
     body_buffered        :: Bool
 end
 
+# A body its handler reads (`path(…; stream_body = true)`, #1026): one per request with a body to such
+# a route, made by the loop (`_h1_request!`) or by `internalrequest`. `src/core/streambody.jl` reads it.
+#
+# `conn` is typed abstractly for the reason `_H1Peer.conn` is; `nothing` when the body is already in
+# memory. `lock` is held while the body is read, so a task the handler spawned and the end of the
+# request never use the connection at once. `sealed` tells a reader the request is over.
+mutable struct StreamedBody
+    const conn     :: Union{Nothing, AbstractH1Conn}
+    const dir      :: Union{Nothing, SpoolDir}
+    const limits   :: HTTP1Limits
+    const chunked  :: Bool
+    const limit    :: Int64      # the route's body cap, `0` for none
+    const read_ns  :: Int64      # `read_timeout`, from the first read
+    const lock     :: ReentrantLock
+    const spools   :: Vector{SpoolFile}
+    left           :: Int64      # declared bytes not read yet
+    total          :: Int64      # chunked: bytes decoded
+    expect         :: Bool       # a `100 Continue` is owed
+    begun          :: Bool
+    ended          :: Bool       # read to its end: the connection can carry another request
+    failure        :: Union{Nothing, Exception}   # thrown again by every later read
+    out            :: Vector{UInt8}
+    @atomic sealed :: Bool       # no more reads: the response was chosen, or the server gave up
+    @atomic abandoned :: Bool    # the server gave up (a forced close): whoever holds the files removes them
+end
+
+StreamedBody(conn::Union{Nothing, AbstractH1Conn}, dir::Union{Nothing, SpoolDir}, limits::HTTP1Limits,
+             chunked::Bool, declared::Int64, limit::Int64, read_ns::Int64, expect::Bool) =
+    StreamedBody(conn, dir, limits, chunked, limit, read_ns, ReentrantLock(), SpoolFile[], declared,
+                 zero(Int64), expect, false, false, nothing, UInt8[], false, false)
+
+Base.show(io::IO, ::StreamedBody) = print(io, "StreamedBody(…)")
+
 # What five of the fields below carry. They were keys of the request context, each documented
 # where its constant was defined (src/types.jl) until #1049 step 5a:
 #
@@ -160,6 +193,9 @@ mutable struct RequestStateCold
     # as-is, and Nitro's own readers narrow it with `isa` (`with_json_value`, `merge_request_input!`).
     json             :: Any
     json_cached      :: Bool
+    # The transport's, but here: beside another `Bool` it takes no word of its own, which keeps the
+    # struct in the size class it had before `stream` (#1026).
+    ws_taken         :: Bool                        # was REQUEST_WS_TAKEN_KEY
 
     # ── The transport's optional slots ──
     peer_ip          :: Union{Nothing, IPv4, IPv6}  # the socket peer `ExtractIP` saw first (#330)
@@ -167,7 +203,7 @@ mutable struct RequestStateCold
     cancel           :: Union{Nothing, CancelToken} # was REQUEST_CANCEL_STATE_KEY (#466, #661)
     forwarded_proto  :: Union{Nothing, String}      # was REQUEST_FORWARDED_PROTO_KEY (#374)
     ws_origins       :: Union{Nothing, WebSocketOriginPolicy}  # was REQUEST_WS_ORIGINS_KEY (#382)
-    ws_taken         :: Bool                        # was REQUEST_WS_TAKEN_KEY
+    stream           :: Union{Nothing, StreamedBody}  # the body of a `stream_body` route (#1026)
 
     # ── `SessionMiddleware` ──
     session          :: Union{Nothing, Dict{String,Any}}
@@ -189,8 +225,8 @@ mutable struct RequestStateCold
 
     RequestStateCold() = new(
         nothing, nothing, nothing, nothing, nothing, nothing, nothing,     # caches
-        nothing, false, nothing, false,                                    # input, json
-        nothing, nothing, nothing, nothing, nothing, false,                # transport
+        nothing, false, nothing, false, false,                             # input, json, ws_taken
+        nothing, nothing, nothing, nothing, nothing, nothing,              # transport
         nothing, nothing, false, false, false,                             # session
         nothing, nothing, nothing, false, false, false,                    # csrf
         nothing)                                                           # ext
@@ -315,7 +351,8 @@ place of HTTP.jl's `Request{B}`:
 - `body`: the body's bytes, read whole under `serve(max_body_bytes = …)`. An empty body is one shared
   empty vector. **Read it, never mutate it**, and note that `String(req.body)` takes the vector and
   empties it (Julia's `String(::Vector{UInt8})`): read text with `text(req)` or
-  `String(copy(req.body))`;
+  `String(copy(req.body))`. On a route declared `stream_body = true` it is **undefined** until and
+  after the body is read, and reading the field throws an `UndefRefError`: use `multipart(req)`;
 - `host`, `proto_major`, `proto_minor`, `close`: the authority, the HTTP version, and whether the
   connection closes after this request;
 - `state`: what Nitro keeps about the request (a `RequestState`). Internal: read it through the
@@ -330,13 +367,26 @@ mutable struct Request <: Messages.AbstractRequest
     target      :: String
     headers     :: Headers
     trailers    :: Union{Nothing, Headers}
-    body        :: Vector{UInt8}
     host        :: Union{Nothing, String}
     proto_major :: UInt8
     proto_minor :: UInt8
     close       :: Bool
     state       :: RequestState
+    # Last, so it can be left undefined: a streamed body (#1026) is on its connection, and a read of
+    # this field must throw rather than find an empty vector. Julia checks for that on its own.
+    body        :: Vector{UInt8}
+
+    Request(method::String, target::String, headers::Headers, trailers::Union{Nothing, Headers},
+            body::Vector{UInt8}, host::Union{Nothing, String}, proto_major::UInt8, proto_minor::UInt8,
+            close::Bool, state::RequestState) =
+        new(method, target, headers, trailers, host, proto_major, proto_minor, close, state, body)
+    Request(method::String, target::String, headers::Headers, host::Union{Nothing, String},
+            proto_major::UInt8, proto_minor::UInt8, close::Bool, state::RequestState) =
+        new(method, target, headers, nothing, host, proto_major, proto_minor, close, state)
 end
+
+# Whether the request holds body bytes in memory. `false` for a streamed body (#1026).
+_holds_body(req::Request)::Bool = isdefined(req, :body) && !isempty(req.body)
 
 # The body of every request that has none. Shared: nothing writes to a request's body.
 const EMPTY_BODY = UInt8[]
@@ -373,8 +423,8 @@ Request(method::AbstractString, target::AbstractString; headers = nothing, body 
 # A request's headers can carry a cookie or a bearer token, and its body the client's data: show
 # the request line and the shape, never a value (the rule `App`'s and `CancelToken`'s `show` follow).
 function Base.show(io::IO, req::Request)
-    print(io, "Nitro.Request(\"", req.method, " ", req.target, "\", ", length(req.headers),
-          " headers, ", length(req.body), " body bytes)")
+    print(io, "Nitro.Request(\"", req.method, " ", req.target, "\", ", length(req.headers), " headers, ")
+    isdefined(req, :body) ? print(io, length(req.body), " body bytes)") : print(io, "a streamed body)")
 end
 
 Messages._request_type() = Request
@@ -385,6 +435,12 @@ Messages._request_type() = Request
 # The pipeline's scope, for the modules that load before this one (#1073): the body parsers' field
 # cap (`Constants.field_cap`) and the stream builders' shutdown signal (`Res.sse`, `Res.stream`).
 @inline Constants.request_scope(req::Request)::Constants.RequestScope = req.state.scope
+
+@inline function Constants.body_mode(req::Request)::UInt8
+    stream = req.state.stream
+    stream === nothing && return Constants.BODY_ORDINARY
+    return stream.conn === nothing ? Constants.BODY_IN_MEMORY : Constants.BODY_ON_CONNECTION
+end
 
 """
     Nitro.extensions(req) -> Dict{Symbol, Any}

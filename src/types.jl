@@ -22,6 +22,8 @@ using ..Crypto: SecretString, CookieKey, _cookie_secret
 # The state types `requeststate.jl` holds name a Reseau socket and the shutdown signal (#1049 step 5a).
 import Reseau
 import ..Constants
+using ..Util: HTTP1Limits
+using ..Util.BodyParsers: SpoolFile, SpoolDir
 
 export Request, Nullable, Context,
     LifecycleMiddleware, startup, shutdown, stopped, require_fixed_period,
@@ -1890,6 +1892,8 @@ in a `Vector` and prefix them with `include_routes`.
     # `path(…; max_body_bytes = n)`: this route's body cap, in place of `serve`'s (#1026). `0` is no
     # cap; `nothing` defers to the server's.
     max_body_bytes::Nullable{Int64} = nothing
+    # `path(…; stream_body = true)`: the handler reads the body, not the server (#1026).
+    stream_body::Bool = false
 end
 
 """

@@ -1301,3 +1301,81 @@ event = next_event!(p, good, 1, length(good))
 @test_throws ArgumentError MultipartParser("a\r\nb", 0)
 @test_throws ArgumentError MultipartParser("a"^71, 0)
 end
+
+@testitem "stream_body: the parser corpora over a socket, against the same route without it (#1026)" tags=[:core, :network] setup=[NitroCommon, StreamBodyFixtures, MultipartFixtures] begin
+using Test
+using Nitro
+using Random
+using Sockets
+
+function dump_fields(req)
+    m = multipart(req)
+    io = IOBuffer()
+    show_file(f) = print(io, "F", repr((f.name, f.filename, f.content_type)), bytes2hex(read(f)), ";")
+    for name in sort!(collect(keys(m)))
+        v = m[name]
+        print(io, repr(name), ":")
+        v isa FormFile ? show_file(v) : v isa Vector{FormFile} ? foreach(show_file, v) :
+            print(io, bytes2hex(codeunits(v isa String ? v : join(v, "\0"))), v isa String)
+    end
+    return Res.send(String(take!(io)))
+end
+app = App()
+urlpatterns(app, "", path("/s", dump_fields; method = "POST", stream_body = true), path("/w", dump_fields; method = "POST"))
+
+rng = Xoshiro(rand(RandomDevice(), UInt64))
+@info "stream_body corpora" rng
+bodies = [(what, bytes, boundary) for (what, corpus) in
+          (("base", first(base_corpus())), ("aimed", aimed_corpus()), ("folded", folded_corpus()))
+          for (bytes, boundary) in corpus]
+
+function send(port, target, boundary, bytes, split)
+    sock = Sockets.connect("127.0.0.1", port)
+    Sockets.nagle(sock, false)
+    try
+        type = "multipart/form-data; boundary=\"$boundary\""
+        chunky = split && rand(rng, Bool)
+        payload = if chunky
+            io = IOBuffer()
+            k = 1
+            while k <= length(bytes)
+                n = min(rand(rng, 1:max(1, length(bytes) ÷ 2)), length(bytes) - k + 1)
+                print(io, string(n, base = 16), "\r\n"); write(io, view(bytes, k:k+n-1)); print(io, "\r\n")
+                k += n
+            end
+            print(io, "0\r\n\r\n")
+            vcat(Vector{UInt8}(head_for(target, "Transfer-Encoding: chunked"; type)), take!(io))
+        else
+            vcat(Vector{UInt8}(head_for(target, length(bytes); type)), bytes)
+        end
+        if split
+            cuts = sort!(unique!(rand(rng, 1:length(payload), rand(rng, 1:4))))
+            at = 1
+            for cut in cuts
+                write(sock, view(payload, at:cut)); yield()
+                at = cut + 1
+            end
+            write(sock, view(payload, at:length(payload)))
+        else
+            write(sock, payload)
+        end
+        return read_response(sock)[1:2]
+    finally
+        close(sock)
+    end
+end
+
+with_server(app) do port, dir, server
+    different = String[]
+    answers = asyncmap(bodies; ntasks = 8) do (what, bytes, boundary)
+        whole = send(port, "/w", boundary, bytes, false)
+        streamed = send(port, "/s", boundary, bytes, true)
+        # `max_fields` and the parser's refusals carry one body text each, so the pair compares whole.
+        whole == streamed || push!(different, "$what: $(first(whole)) and $(first(streamed))")
+        first(whole)
+    end
+    @test different == String[]
+    @test count(==(200), answers) > 50 && count(==(400), answers) > 50
+    @test Set(answers) == Set([200, 400])
+end
+end

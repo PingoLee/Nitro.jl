@@ -20,13 +20,21 @@ path(pattern::String, handler::Function;
      cookie_names       = (;),            # (param = "cookie-name",) for Cookie{T}/Session{T}
      claims_unauthorized = nothing,       # this route's Claims{T} factories; nothing = the App's
      claims_denied      = nothing,
-     max_body_bytes     = nothing)        # this route's body cap; nothing = serve's, 0 = none
+     max_body_bytes     = nothing,        # this route's body cap; nothing = serve's, 0 = none
+     stream_body        = false)          # middleware first, then a multipart body, large files on disk
 ```
 
 `max_body_bytes` raises or lowers the request-body cap for one route (an upload), over `serve`'s 64 MiB
 default. The server picks it from the path the client sent, **before any middleware, authentication
 included**: with a large one, set `serve(max_concurrent_requests = …)` too. Refused on a `WEBSOCKET`
 route; not applied by `internalrequest`.
+
+`stream_body = true` is for large uploads: middleware and guards run **before** the body is read, and a
+file over 1 MiB goes to `serve(spool_dir = …)` (default `tempdir()`; not a `tmpfs`). `multipart/form-data`
+only, through `multipart`, `getfiles`, `getpost`, `Files{…}` or `MultipartForm{T}`; other body extractors are
+refused at registration, `text`/`json`/`binary`/`formdata` throw, `req.body` is undefined. Read files with
+`open(f)`/`read(f)`, never `f.data`, and **`mv(f, dest)` the ones to keep before returning or queueing a
+job**: the rest are removed with the request. CSRF tokens come from the header only.
 
 A `cookie_names` key that names no `Cookie{T}`/`Session{T}` parameter of the handler is refused at
 registration, and so is a value that is not a valid cookie name.
@@ -217,7 +225,8 @@ ApiError(status, x; headers = ["Retry-After" => "30"])   # added after rendering
 App(error_response = (req, info::Nitro.ErrorInfo) -> Response)   # renders every converted error
 ```
 
-`info.status`, `info.kind` (`:api_error`, `:validation`, `:unsupported_media_type`, `:authorization`,
+`info.status`, `info.kind` (`:api_error`, `:validation`, `:unsupported_media_type`, `:authorization`, `:body_too_large`,
+`:body_timeout`, `:body_incomplete` (the last three: a `stream_body` route),
 `:refresh_token`, `:worker_unavailable`, `:worker_capacity`, `:internal`; for a default refusal `:missing_credentials`, `:invalid_credentials`,
 `:forbidden`, `:csrf`, `:cross_origin`, `:rate_limited`, `:rate_limiter_unavailable`), `info.message` (text for
 `:api_error` and `:validation`, else `""`), `info.payload` (JSON text or `nothing`). Not called for a

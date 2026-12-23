@@ -46,6 +46,11 @@ function _transport_request(
                    RequestState())
 end
 
+# A served request whose handler reads the body (#1026): `req.body` is left undefined.
+_streamed_request(method::String, target::String, headers::Headers, host::Union{Nothing, String},
+                  proto_major::UInt8, proto_minor::UInt8, close::Bool)::Request =
+    Request(method, target, headers, host, proto_major, proto_minor, close, RequestState())
+
 # ── The WebSocket Origin rule (#374, ported in #1049 step 2) ─────────────────────────────────────
 #
 # The browser same-origin rule over (scheme, host, port), with the server's scheme supplied by the
@@ -775,7 +780,7 @@ function _upgrade_websocket!(f::F, req::Request, transport::T) where {F, T}
         # sockets each pin a full body — body memory the request cap exists to bound. Such a socket
         # keeps both slots. Both bodies are checked: the one buffered, and the one on the `req` a
         # middleware may have rebuilt for the handler.
-        adm === nothing || adm.body_buffered || !isempty(req.body) ||
+        adm === nothing || adm.body_buffered || Types._holds_body(req) ||
             _release_request_slot!(adm)
         # The handler's deadline bounds the handshake, not the session (#661): a WebSocket's handler
         # is the socket's loop, so the deadline is disarmed here.

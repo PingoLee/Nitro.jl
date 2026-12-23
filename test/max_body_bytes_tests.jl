@@ -427,9 +427,9 @@ end
     opts = NC.H1Options(NC.H1Timeouts(), NC.Util.HTTP1Limits(), Int64(SERVER_CAP), Pair{String,String}[])
     wire = Vector{UInt8}(declared("POST", "/plain", 4))
     head = NC.Util.parse_request_head!(NC.Util.HTTP1HeadScanner(), wire, 1, length(wire), opts.limits)
-    limit(head, opts) = NC._h1_body_limit(head, opts)
+    limit(head, opts) = first(NC._h1_body_rule(head, opts))
     @test limit(head, opts) == SERVER_CAP
-    allocated(head, opts) = @allocated NC._h1_body_limit(head, opts)
+    allocated(head, opts) = @allocated first(NC._h1_body_rule(head, opts))
     allocated(head, opts)
     @test allocated(head, opts) == 0
 end

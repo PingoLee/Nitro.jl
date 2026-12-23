@@ -257,7 +257,8 @@ This blocks the thread and causes client timeouts.
     `serve(app; max_body_bytes = …)` moves the ceiling of every route that sets none, and `nothing`
     there (`0` on a route) removes it, for when a reverse proxy already caps bodies upstream. The
     whole body is still buffered in memory before staging, so the ceiling you choose is also the
-    memory a single upload can claim.
+    memory a single upload can claim, unless the route sets `stream_body = true`: see
+    [An authenticated upload that is never held in memory](@ref).
 
     **The ceiling applies before your authentication runs.** A client that has not logged in can
     send a route's whole allowance, so set `max_concurrent_requests`
@@ -348,6 +349,36 @@ serve(app; middleware = [worker_startup(app; queues = ["import_queue"])])
 
 Without it the submit is refused with `WorkerUnavailableError`, a `503`: a task call never falls
 back to a runtime the app did not install.
+
+### An authenticated upload that is never held in memory
+
+With `stream_body = true` the guard runs before the body is read, and a file over 1 MiB is written to
+disk as it arrives. The handler above needs no change, because it already moves the file with `mv`:
+
+```julia
+auth = BearerAuth(jwt_validator(ENV["JWT_SECRET"]))
+
+path("/api/import", ImportHandlers.submit_import;
+     method = "POST",
+     stream_body = true,                 # middleware first, then the body, large files on disk
+     max_body_bytes = 2 * 1024^3,        # what this route accepts
+     middleware = [auth, GuardMiddleware(login_required())])
+```
+
+```julia
+serve(app; spool_dir = "/var/lib/myapp/spool",
+      middleware = [worker_startup(app; queues = ["import_queue"])])
+```
+
+**`mv` the file before you submit the task.** A file on disk belongs to its request and is removed when
+the request ends, so a task that got the `FormFile` itself would find nothing to read. When
+`spool_dir` and the destination are on one file system, `mv` is a rename and copies nothing.
+
+A rejected import leaves the staged file behind, as in any handler that stages: remove it when the
+submit throws.
+
+[Reading the body after the middleware](@ref stream-body) has the rules, and
+[Deployment](@ref stream-body-disk) what to plan for on disk.
 
 ## Sending multipart requests (client side)
 

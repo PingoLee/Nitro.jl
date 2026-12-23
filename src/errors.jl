@@ -243,7 +243,8 @@ The kinds an [`ErrorInfo`](@ref) can carry: one per error type the boundary know
 refusals, named as the `reason` their denial factories are called with.
 """
 const ERROR_KINDS = (:api_error, :validation, :unsupported_media_type, :authorization,
-                     :refresh_token, :worker_unavailable, :worker_capacity, :internal,
+                     :refresh_token, :worker_unavailable, :worker_capacity,
+                     :body_too_large, :body_timeout, :body_incomplete, :internal,
                      :missing_credentials, :invalid_credentials, :forbidden,
                      :csrf, :cross_origin, :rate_limited, :rate_limiter_unavailable)
 
@@ -265,6 +266,9 @@ Four fields:
   | `:refresh_token` | a `RefreshTokenError` | `401` |
   | `:worker_unavailable` | a `WorkerUnavailableError` | `503` |
   | `:worker_capacity` | a `WorkerCapacityError` | `503`, or `429` for a per-owner quota |
+  | `:body_too_large` | a body read by the handler (`path(…; stream_body = true)`) passed its cap, or its text fields the memory limit | `413` |
+  | `:body_timeout` | such a body did not arrive within `read_timeout` | `408` |
+  | `:body_incomplete` | such a body ended early, or its chunked framing is malformed | `400` |
   | `:internal` | anything else | `500` |
   | `:missing_credentials` | `BearerAuth` or `CookieAuthMiddleware` found no usable credential; a `Claims` parameter had no token | `401` |
   | `:invalid_credentials` | the validator of `BearerAuth` or `CookieAuthMiddleware` refused the credential | `401` |
@@ -461,6 +465,40 @@ struct SessionStoreFault <: Exception
 end
 
 Base.showerror(io::IO, e::SessionStoreFault) = print(io, "Session Store Fault: ", e.msg)
+
+"""
+    BodyReadError(kind)
+
+A streamed request body (`path(…; stream_body = true)`, #1026) that could not be read to its end.
+The error boundary answers it by its `kind`: `:body_too_large` (`413`), `:body_timeout` (`408`), or
+`:body_incomplete` (`400`: the client left, or its chunked framing is malformed). Every case is the
+client's, so none is logged above `@debug`. It holds nothing from the request.
+
+Internal, not exported: an application learns of it from `ErrorInfo.kind`.
+"""
+struct BodyReadError <: Exception
+    kind::Symbol
+end
+
+body_read_status(e::BodyReadError)::Int =
+    e.kind === :body_too_large ? 413 : e.kind === :body_timeout ? 408 : 400
+
+Base.showerror(io::IO, e::BodyReadError) = print(io, "BodyReadError: ",
+    e.kind === :body_too_large ? "the request body, or what its fields hold in memory, is over the limit" :
+    e.kind === :body_timeout ? "the request body did not arrive within `read_timeout`" :
+                               "the request body ended before it was complete")
+
+"""
+    SpoolFault(msg)
+
+An uploaded file could not be written to `serve(spool_dir = …)`: a full disk, above all (#1026). It
+replaces the file system's own exception, whose message holds the path, and is the server's fault, so
+it is a logged `500` even where an extractor turns other failures into a `400`. Internal.
+"""
+struct SpoolFault <: Exception
+    msg::String
+end
+Base.showerror(io::IO, e::SpoolFault) = print(io, "SpoolFault: ", e.msg)
 
 """
     LoggedException

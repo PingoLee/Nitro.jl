@@ -3,6 +3,7 @@ using ...Messages: Headers, Response
 using ...Types: Request
 
 import ...Messages
+import ...Constants
 import JSON
 
 using ...Types: CookieConfig, Nullable, _trimmed, _state
@@ -410,6 +411,9 @@ function _presented_token(req::Request, header_name::String, form_field::String)
     if !isempty(header_token)
         return String(strip(header_token))
     end
+    # On a route that streams its body (#1026) the header is the only place: reading a field would
+    # read the upload, before the guards inside this layer have run.
+    Constants.body_mode(req) == Constants.BODY_ORDINARY || return nothing
 
     form = try
         getform(req)

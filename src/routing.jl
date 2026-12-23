@@ -89,7 +89,7 @@ end
 
 """
     path(pattern, handler; method="GET", methods=nothing, name=nothing, middleware=nothing,
-         max_body_bytes=nothing)
+         max_body_bytes=nothing, stream_body=false)
 
 Define a single route using Django-style path syntax.
 
@@ -141,6 +141,29 @@ path("/exports", upload; method = "POST", max_body_bytes = 512 * 1024^2)
 - Whether any route has a cap is settled when the server starts. If none had, one registered while
   it runs applies from the next start, and a warning says so.
 - `internalrequest` reads no body from a connection, so no cap applies there.
+
+`stream_body = true` makes the handler read the body, not the server: a large upload is never held
+in memory, and a client that a guard refuses has not sent it (#1026).
+
+```julia
+path("/exports", upload; method = "POST", stream_body = true, max_body_bytes = 2 * 1024^3,
+     middleware = [GuardMiddleware(login_required())])
+```
+
+- The middleware runs first. The body is read when something asks for it: `multipart(req)`,
+  `getfiles`, `getpost`, a `Files{…}` or a `MultipartForm{T}` parameter. A client that
+  sent `Expect: 100-continue` is told to go on only then.
+- `multipart/form-data` only. `text`, `json`, `binary` and `formdata` throw, and `req.body` is
+  undefined. A `Json`, `JsonFragment`, `Form` or `Body` parameter is refused when the route is
+  registered, and so is a `WEBSOCKET` route.
+- A file over 1 MiB is held on disk, in `serve(spool_dir = …)`, and **removed when the request ends**:
+  `mv` it to keep it. See [`FormFile`](@ref).
+- The text fields and the small files share 8 MiB of memory, of which files take at most 6. Past that a
+  file goes to disk whatever its size, and a text field over the 8 MiB is refused with `413`.
+- A body the handler did not read to its end closes the connection.
+- `CSRFMiddleware` takes the token from its header only.
+- As for `max_body_bytes`, the path the client sent decides, and a route registered while the server
+  runs may need a restart (a warning says so).
 """
 function path(pattern::String, handler::Function;
     method::String = "GET",
@@ -150,7 +173,8 @@ function path(pattern::String, handler::Function;
     cookie_names::NamedTuple = NamedTuple(),
     claims_unauthorized = nothing,
     claims_denied = nothing,
-    max_body_bytes = nothing)
+    max_body_bytes = nothing,
+    stream_body::Bool = false)
 
     nitro_path, type_hints = convert_django_path(pattern)
     http_methods = !isnothing(methods) ? methods : [method]
@@ -158,12 +182,14 @@ function path(pattern::String, handler::Function;
     body_cap === nothing || !any(m -> uppercase(m) == "WEBSOCKET", http_methods) || throw(ArgumentError(
         "path(\"$pattern\"; max_body_bytes = …) is on a WEBSOCKET route, whose handshake has no body. " *
         "`Nitro.WebSocket` caps each message it receives on its own."))
+    stream_body && any(m -> uppercase(m) == "WEBSOCKET", http_methods) && throw(ArgumentError(
+        "path(\"$pattern\"; stream_body = true) is on a WEBSOCKET route, whose handshake has no body."))
 
     return RouteDefinition(;
         pattern = nitro_path, handler, methods = http_methods, name, middleware, type_hints,
         cookie_names = _cookie_names(cookie_names),
         claims_unauthorized = _route_factory(claims_unauthorized, :claims_unauthorized),
-        claims_denied = _route_factory(claims_denied, :claims_denied), max_body_bytes = body_cap)
+        claims_denied = _route_factory(claims_denied, :claims_denied), max_body_bytes = body_cap, stream_body)
 end
 
 # `path(max_body_bytes = n)`, checked where the route is declared: `nothing` for the server's cap,
@@ -249,7 +275,8 @@ function include_routes(prefix::String, routes::Vector{RouteDefinition};
         RouteDefinition(;
             pattern = join_url_path(prefix, r.pattern),
             r.handler, r.methods, r.name, middleware = _group_middleware(middleware, r.middleware),
-            r.type_hints, r.cookie_names, r.claims_unauthorized, r.claims_denied, r.max_body_bytes
+            r.type_hints, r.cookie_names, r.claims_unauthorized, r.claims_denied, r.max_body_bytes,
+            r.stream_body
         )
         for r in routes
     ]
@@ -439,7 +466,8 @@ function register_route(ctx::App, prefix::String, route_def::RouteDefinition)
     for method in route_def.methods
         core.register(ctx, method, full_path, route_def.handler; type_hints=route_def.type_hints,
                       options = core.RouteOptions(route_def.cookie_names, route_def.claims_unauthorized,
-                                                  route_def.claims_denied, route_def.max_body_bytes))
+                                                  route_def.claims_denied, route_def.max_body_bytes,
+                                                  route_def.stream_body))
         _record_route!(ctx, core, method, full_path, route_def)
     end
 end
@@ -454,7 +482,7 @@ function _record_route!(ctx::App, core::Module, method::String, full_path::Strin
         RouteDefinition(; route_def.pattern, route_def.handler, route_def.methods, route_def.name,
                         middleware = copy(route_def.middleware), route_def.type_hints,
                         route_def.cookie_names, route_def.claims_unauthorized, route_def.claims_denied,
-                        route_def.max_body_bytes)
+                        route_def.max_body_bytes, route_def.stream_body)
     table = ctx.service.route_table
     Base.lock(table.lock) do
         records = get!(Vector{RouteRecord}, table.records, shape)

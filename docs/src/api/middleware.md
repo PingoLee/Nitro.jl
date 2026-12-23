@@ -32,6 +32,9 @@ message. An `ApiError` is the exception: its message or payload is written for t
 | [`ApiError`](@ref) | `:api_error` | its own, `400` to `599` | `@debug` for a `4xx`, `@error` for a `5xx`; its status only, never its message or payload | `error_response` |
 | `ValidationError` | `:validation` | `400` | `@debug` | `error_response` |
 | `UnsupportedMediaTypeError` | `:unsupported_media_type` | `415` | `@debug` | `error_response` |
+| a [streamed body](@ref stream-body) over the route's `max_body_bytes`, or its text fields over 8 MiB | `:body_too_large` | `413` | `@debug` | `error_response` |
+| a streamed body not received within `read_timeout` | `:body_timeout` | `408` | `@debug` | `error_response` |
+| a streamed body that ended early: the client left, or its chunked framing is malformed | `:body_incomplete` | `400` | `@debug` | `error_response` |
 | `RefreshTokenError` (a refused refresh token, see [Authentication](auth.md)) | `:refresh_token` | `401` | `@debug`, with the refusal's `reason` only, never the token | `error_response` |
 | `AuthorizationError` | `:authorization` | `403` | `@debug`, without the error's message, which can name a caller-chosen queue or task key | `error_response` |
 | `WorkerUnavailableError` (an App-first worker call on an `App` with no worker runtime installed) | `:worker_unavailable` | `503` | `@warn`, without a backtrace | `error_response` |

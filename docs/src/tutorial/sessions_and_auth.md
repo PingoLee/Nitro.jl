@@ -817,7 +817,8 @@ or any run of up to 64 NUL bytes, which HMAC treats as the same empty key — is
 
 The middleware uses a signed double-submit cookie. Unsafe requests (anything but `GET`, `HEAD`,
 `OPTIONS` and `TRACE`) must echo the token in the `X-CSRF-Token` header, in a `_csrf` form field,
-or in a `_csrf` JSON body key, or they are refused with `403`.
+or in a `_csrf` JSON body key, or they are refused with `403`. On a route with
+[`stream_body = true`](@ref stream-body) only the header counts, because the body is not read yet.
 
 ### When a token is issued
 

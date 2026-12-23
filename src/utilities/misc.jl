@@ -2,7 +2,7 @@ import URIs
 using JSON
 using Dates
 
-using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthorizationError, WorkerUnavailableError,
+using ..Errors: BodyReadError, body_read_status, ValidationError, UnsupportedMediaTypeError, AuthorizationError, WorkerUnavailableError,
     WorkerCapacityError, RefreshTokenError, ApiError, ErrorInfo, is_unrecoverable, loggable
 using ..Constants: request_scope
 using ..Messages: hasheader, setheader!, _eqfold
@@ -56,6 +56,8 @@ function _error_info(@nospecialize(error))::ErrorInfo
     # handler in `put!` indefinitely instead.
     error isa WorkerCapacityError &&
         return ErrorInfo(error.kind === :owner ? 429 : 503, :worker_capacity, "", nothing)
+    # A streamed body (#1026) that could not be read: the client's doing in every case.
+    error isa BodyReadError && return ErrorInfo(body_read_status(error), error.kind, "", nothing)
     return ErrorInfo(500, :internal, "", nothing)
 end
 
@@ -74,6 +76,8 @@ _fixed_error_text(status::Int)::String =
     status == 400 ? "400: Bad Request" :
     status == 401 ? "401: Unauthorized" :
     status == 403 ? "403: Forbidden" :
+    status == 408 ? "408: Request Timeout" :
+    status == 413 ? "413: Content Too Large" :
     status == 415 ? "415: Unsupported Media Type" :
     status == 429 ? "429: Too Many Requests" :
     status == 503 ? "503: Service Unavailable" : "500: Internal Server Error"
@@ -248,6 +252,9 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
                 # Back-pressure, not a fault: a burst would otherwise write one line per refused
                 # request at exactly the moment the server is busiest. `kind` only -- no message.
                 show_errors && @debug "Request refused: worker capacity" kind=error.kind
+            elseif error isa BodyReadError
+                # A client that left or sent too much, once per upload that breaks (#1026).
+                show_errors && @debug "Request refused: its streamed body was not read" kind=error.kind
             elseif show_errors && !isa(error, InterruptException)
                 # `showerror` of whatever the handler or a middleware threw, and ONLY that: the
                 # record carries a `LoggedException` (src/errors.jl), never the live exception. A

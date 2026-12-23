@@ -323,4 +323,50 @@ The cap on the object keys of a JSON document read from `req` (#1101): its pipel
 """
 json_field_cap(req::AbstractRequest)::Int64 = request_scope(req).max_json_fields[]
 
+# ── A body its handler reads (`path(…; stream_body = true)`, #1026) ─────────────────────────────
+
+"A file part of a streamed body is held in memory up to this size, then in a file."
+const STREAM_PART_MEMORY_BYTES = 1024 * 1024
+
+"""
+What one streamed request holds in memory, over all its parts: text fields, small files, and each
+part's names. A text field past it is refused with `413`. Files stop filling it earlier, at
+`STREAM_FILE_MEMORY_BYTES`, and go to disk whatever their size.
+"""
+const STREAM_REQUEST_MEMORY_BYTES = 8 * 1024 * 1024
+
+"""
+How much of `STREAM_REQUEST_MEMORY_BYTES` a file's content may fill. The rest is for text fields and for
+what every part counts, so a body of many small files never runs out of room for the next part's name.
+"""
+const STREAM_FILE_MEMORY_BYTES = 6 * 1024 * 1024
+
+"What a part counts for beyond its bytes: its strings' and containers' own size."
+const STREAM_PART_OVERHEAD_BYTES = 256
+
+"How much a streamed body is read at a time."
+const STREAM_READ_BYTES = 64 * 1024
+
+# `body_mode`: an ordinary request; a request to a streaming route whose body is already in memory
+# (`internalrequest`); one whose body is still on its connection, so `req.body` is undefined.
+const BODY_ORDINARY = 0x00
+const BODY_IN_MEMORY = 0x01
+const BODY_ON_CONNECTION = 0x02
+
+"""
+    body_mode(req) -> UInt8
+
+How `req`'s body is reached: `BODY_ORDINARY`, or one of the two above when its route is declared
+`stream_body = true`. The method for a `Request` is in `Types`, as `request_scope`'s is.
+"""
+body_mode(::AbstractRequest)::UInt8 = BODY_ORDINARY
+
+"""
+    streamed_multipart(req)
+
+The fields of a `BODY_ON_CONNECTION` request, read from its connection the first time and cached. The
+method is in `src/core/streambody.jl`.
+"""
+function streamed_multipart end
+
 end

@@ -123,6 +123,9 @@ function routes!(app)
         path("/noworker", req -> throw(Nitro.Errors.WorkerUnavailableError(SECRET))),
         path("/quota", req -> throw(Nitro.Errors.WorkerCapacityError(:owner, SECRET))),
         path("/full", req -> throw(Nitro.Errors.WorkerCapacityError(:queue, SECRET))),
+        path("/toolarge", req -> throw(Nitro.Core.Errors.BodyReadError(:body_too_large))),
+        path("/slowbody", req -> throw(Nitro.Core.Errors.BodyReadError(:body_timeout))),
+        path("/cutshort", req -> throw(Nitro.Core.Errors.BodyReadError(:body_incomplete))),
         path("/ok", req -> "ok"),
     )
     return app
@@ -152,6 +155,9 @@ const CASES = (
     (Request("GET", "/noworker"), 503, :worker_unavailable, "503: Service Unavailable"),
     (Request("GET", "/quota"), 429, :worker_capacity, "429: Too Many Requests"),
     (Request("GET", "/full"), 503, :worker_capacity, "503: Service Unavailable"),
+    (Request("GET", "/toolarge"), 413, :body_too_large, "413: Content Too Large"),
+    (Request("GET", "/slowbody"), 408, :body_timeout, "408: Request Timeout"),
+    (Request("GET", "/cutshort"), 400, :body_incomplete, "400: Bad Request"),
 )
 
 function records(f; level = CL.Debug)

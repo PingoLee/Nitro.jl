@@ -232,6 +232,16 @@ function _handler_timeout_ns(seconds)::Int64
     return max(one(Int64), round(Int64, Float64(seconds) * 1e9))
 end
 
+# `serve(spool_dir = …)` (#1026), checked at the call that names it. `""` is `tempdir()`, read when the
+# first file needs it, so a machine without one still serves an app that takes no upload. Absolute,
+# since the process may change directory later.
+_spool_root(::Nothing)::String = ""
+function _spool_root(dir)::String
+    dir isa AbstractString && isdir(dir) || throw(ArgumentError(
+        "`spool_dir` must be an existing directory, or `nothing` for `tempdir()`"))
+    return abspath(String(dir))
+end
+
 # The pipeline `serve(ctx; kwargs...)` builds with `revise = :none`: what Nitro's own loop serves, and
 # what `precompile_server(app; …)` and Nitro's workload compile the loop for (#1021 step 7), so the
 # type compiled is the one `serve` builds (test/precompilation_test.jl asserts it). Only the keywords
@@ -366,6 +376,7 @@ function _serve_with(ctx::App;
     max_concurrent_requests=nothing,
     max_upgraded_connections=nothing,
     handler_timeout=nothing,
+    spool_dir=nothing,
     # Internal (#834): the blocking `Nitro.serve` wrappers pass a `Ref` and read back the
     # generation of the run THIS call claimed, or `0` if it claimed none, so their cleanup stops
     # exactly that run. Named here so it never reaches the listener through `kwargs`.
@@ -481,6 +492,7 @@ function _serve_with(ctx::App;
     # The handler's deadline (#661), refused here for the same reason: read on every request.
     # Opt-in; `nothing` is no deadline. The loop starts its clock before the body read.
     handler_timeout_ns = _handler_timeout_ns(handler_timeout)
+    spool_root = _spool_root(spool_dir)
 
     # Same reasoning as the checks above (#316): the listener only sees these when it starts, after
     # the App has been mutated, so a typo'd timeout would otherwise fail half-way through.
@@ -572,7 +584,7 @@ function _serve_with(ctx::App;
         if Types._trimmed() || revise == :none
             return _serve_pipeline(ctx, setupmiddleware(ctx; middleware, pipeline_kwargs...),
                                    body_limit, request_limit, upgraded_limit, security_headers,
-                                   handler_timeout_ns, revise, host, port, show_banner, async, kwargs,
+                                   handler_timeout_ns, spool_root, revise, host, port, show_banner, async, kwargs,
                                    claim)
         end
         # Prepended without `insert!`, so the `Tuple` form works too. Dev-only, and dynamic on
@@ -580,7 +592,7 @@ function _serve_with(ctx::App;
         return _serve_pipeline(ctx, setupmiddleware(ctx; middleware = (ReviseHandler(), middleware...),
                                                     pipeline_kwargs...),
                                body_limit, request_limit, upgraded_limit, security_headers,
-                               handler_timeout_ns, revise, host, port, show_banner, async, kwargs,
+                               handler_timeout_ns, spool_root, revise, host, port, show_banner, async, kwargs,
                                claim)
     catch
         claim.owns && _abandon_start!(ctx, claim)
@@ -597,14 +609,14 @@ end
 # `::Function` alone, and the call into `_listener_start` would be dynamic again.
 function _serve_pipeline(ctx::App, configured_middelware::P, body_limit::Int64,
                          request_limit::Int64, upgraded_limit::Int64, security_headers,
-                         handler_timeout_ns::Int64, revise::Symbol, host, port, show_banner, async,
+                         handler_timeout_ns::Int64, spool_root::String, revise::Symbol, host, port, show_banner, async,
                          kwargs, claim::StartClaim) where {P<:Function}
     # The run's shutdown signal goes to the listener as well as to the pipeline (#661): with a
     # `handler_timeout`, the loop creates the request's cancellation state before the pipeline stores
     # its `RequestScope` on the request, and must capture the signal `setupmiddleware` captured.
     start = _listener_start(configured_middelware, body_limit, request_limit,
                             upgraded_limit, security_headers, handler_timeout_ns,
-                            ctx.service, host, port)
+                            ctx.service, host, port, spool_root)
 
     if !Types._trimmed() && revise == :eager
         # Never overwrite a live watcher: its handle is the only way to stop it (#427). `close`
@@ -633,7 +645,8 @@ end
 # keywords `serve` takes for the socket (`_h1_timeouts`, `reuseaddr`), with a backlog of 128, HTTP.jl's.
 function _listener_start(pipeline::P, body_limit::Int64, request_limit::Int64,
                          upgraded_limit::Int64, security_headers, handler_timeout_ns::Int64,
-                         service::AppContext.Service, host, port) where {P<:Function}
+                         service::AppContext.Service, host, port,
+                         spool_root::String) where {P<:Function}
     rejection_headers = security_headers === nothing ? Pair{String,String}[] : security_headers.headers
     shutting_down = service.shutting_down[]
     return function (kwargs)
@@ -644,7 +657,8 @@ function _listener_start(pipeline::P, body_limit::Int64, request_limit::Int64,
                           reuseaddr = kwargs.reuseaddr, max_body_bytes = body_limit,
                           max_concurrent_requests = request_limit,
                           max_upgraded_connections = upgraded_limit, rejection_headers,
-                          handler_timeout_ns, shutting_down, route_caps)
+                          handler_timeout_ns, shutting_down, route_caps,
+                          spool_dir = SpoolDir(spool_root))
     end
 end
 
@@ -1340,7 +1354,7 @@ const _LISTEN_KWARGS = (:reuseaddr, _SERVER_TIMEOUT_KWARGS..., _SERVER_TIMEOUT_N
 const _SERVE_OWN_KWARGS = (:host, :port, :async, :show_banner, :external_url, :prefix, :context,
                            :secret_key, :httponly, :secure, :samesite, :shutdown_timeout,
                            :max_body_bytes, :max_fields, :max_json_fields, :max_concurrent_requests,
-                           :max_upgraded_connections, :handler_timeout)
+                           :max_upgraded_connections, :handler_timeout, :spool_dir)
 
 # Refuse every keyword in `kwargs` that is not a socket keyword (#963). On the key
 # names alone, which are part of the `NamedTuple`'s type: `structdiff` is computed from the type,
