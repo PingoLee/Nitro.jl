@@ -13,10 +13,6 @@
 # `with_json_value`. Recursion that ran back through `with_json_value`'s `f` was a cycle of method
 # instances the trim verifier left unresolved: the trimmed image threw where the first one did.
 
-# The two object types: what `dicttype = Dict{String, Any}` parses into (a JWT's claims, a session
-# a JSON store decoded), and JSON.jl's default.
-const JSONObject = Union{Dict{String, Any}, JSON.Object{String, Any}}
-
 """
     with_json_value(f, v, args...)
 
