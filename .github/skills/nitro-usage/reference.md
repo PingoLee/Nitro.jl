@@ -286,7 +286,7 @@ RateLimiter(; strategy::Symbol = :fixed_window, # or :sliding_window
 # Period keywords (window, cleanup_period) must be fixed-length;
 # Month/Quarter/Year are an ArgumentError.
 
-Cors(; allowed_origins   = ["*"],
+Cors(; allowed_origins   = ["*"],                # else exact origins: no path, no pattern (#1143)
        allowed_headers   = ["*"],
        allowed_methods   = ["GET","POST","OPTIONS"],
        allow_credentials = false,

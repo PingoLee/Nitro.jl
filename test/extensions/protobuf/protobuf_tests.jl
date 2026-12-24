@@ -377,7 +377,7 @@ using .bounds3_pb: Mark, Choice, Grouped
                 return string(data.payload.item.k)
             end, method = "POST"),
         )
-        post(body) = internalrequest(app, Request("POST", "/row", [], body))
+        post(body) = internalrequest(app, Request("POST", "/row", ["Content-Type" => "application/protobuf"], body))
         @test post(UInt8[]).status == 400
         r = post(protobuf(Row(Labeled(nothing, 5))).body)
         @test r.status == 200 && String(r.body) == "5"
@@ -402,5 +402,26 @@ using .bounds3_pb: Mark, Choice, Grouped
     end
 end
 
+@testset "ProtoBuffer{T} needs a protobuf media type (#1145)" begin
+    app = App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/message", (req, m::ProtoBuffer{MyMessage}) -> string(m.payload.a); method = "POST"))
+    body = protobuf(MyMessage(7, ["a"])).body
+    send(headers) = internalrequest(app, Request("POST", "/message", headers, body)).status
+    # What a cross-site page can send without a preflight, and what is simply something else.
+    for headers in ([], ["Content-Type" => ""], ["Content-Type" => "text/plain"],
+                    ["Content-Type" => "application/x-www-form-urlencoded"], ["Content-Type" => "application/json"],
+                    ["Content-Type" => "application/protobufx"], ["Content-Type" => "text/x+protobuf"],
+                    ["Content-Type" => "+protobuf"], ["Content-Type" => String(UInt8[0xff, 0x2f])])
+        @test send(headers) == 415
+    end
+    for type in ("application/octet-stream", "application/protobuf", "application/x-protobuf",
+                 "Application/Protobuf; proto=x.Y", "application/vnd.google.protobuf", "application/vnd.x+proto",
+                 "application/vnd.x+protobuf")
+        @test send(["Content-Type" => type]) == 200
+    end
+    @test Nitro.text(internalrequest(app, protobuf(MyMessage(7, ["a"]), "/message"))) == "7"
+    # The function reads whatever it is given, as `json(req, T)` does.
+    @test protobuf(Request("POST", "/", [], body), MyMessage).a == 7
+end
 
 end

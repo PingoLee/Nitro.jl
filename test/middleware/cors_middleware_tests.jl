@@ -173,3 +173,86 @@ end
 terminate()
 
 end
+
+@testitem "Cors matches origins as a browser sends them, and refuses the rest at construction (#1143)" tags=[:middleware, :network, :security] setup=[NitroCommon] begin
+using Test
+using Nitro
+
+@testset "an origin that can never match, or is unsafe, is refused with what to write" begin
+    for (origin, says) in ("https://app.example.com/" => "drop any trailing `/`",
+                           "https://app.example.com/path" => "no path",
+                           "capacitor://localhost/" => "drop any trailing `/`",
+                           "app.example.com" => "no `scheme://`", "localhost:5173" => "no `scheme://`",
+                           "" => "no `scheme://`",
+                           " https://app.example.com" => "whitespace", "https://app.example.com " => "whitespace",
+                           "tauri://local host" => "whitespace",
+                           "https://*.example.com" => "a pattern never matches",
+                           "wss://app.example.com" => "https", "https://" => "no host", "capacitor://" => "no host",
+                           "https://a.example,https://b.example" => "host", "capacitor://a,b" => "host",
+                           "://localhost" => "scheme", "1app://localhost" => "scheme")
+        message = try Cors(allowed_origins = [origin]); "accepted" catch e; sprint(showerror, e) end
+        @test startswith(message, "ArgumentError: Cors") && occursin(says, message)
+        # The same entry among others is refused as well.
+        @test_throws ArgumentError Cors(allowed_origins = ["https://ok.example", origin])
+    end
+    @test_throws r"any site can send"i Cors(allowed_origins = ["null"], allow_credentials = true)
+    @test Cors(allowed_origins = ["null"]) isa Function
+    @test Cors(allowed_origins = String[]) isa Function
+end
+
+ok(req) = Res.send("ok")
+allowed(cors, lines...) = Nitro.header(cors(ok)(Request("GET", "/", collect(Pair{String, String}, lines))),
+                                       "Access-Control-Allow-Origin")
+
+@testset "one canonical form, and the browser's own text in the answer" begin
+    for listed in (["HTTPS://App.Example.com:443"], ["HTTPS://App.Example.com:443", "https://b.example"])
+        cors = Cors(allowed_origins = listed, allow_credentials = true)
+        @test allowed(cors, "Origin" => "https://app.example.com") == "https://app.example.com"
+        for other in ("http://app.example.com", "https://app.example.com:8443", "https://app.example.com.evil.example",
+                      "https://evil.example", "null", "", "https://app.example.com/", String(UInt8['h', 0xff]),
+                      "https://" * String(UInt8[0xff]) * ".example", "tauri://" * String(UInt8[0xff]))
+            @test allowed(cors, "Origin" => other) == ""
+        end
+    end
+    @test allowed(Cors(allowed_origins = ["http://localhost:80"]), "Origin" => "http://localhost") == "http://localhost"
+    @test allowed(Cors(allowed_origins = ["null"]), "Origin" => "null") == "null"
+end
+
+@testset "app shells" begin
+    shells = ["capacitor://localhost", "tauri://localhost", "ionic://localhost", "file://",
+              "chrome-extension://abcdefghijklmnopabcdefghijklmnop"]
+    cors = Cors(allowed_origins = shells, allow_credentials = true)
+    for shell in shells
+        @test allowed(cors, "Origin" => shell) == shell
+    end
+    @test allowed(cors, "Origin" => "capacitor://evil") == ""
+    @test allowed(cors, "Origin" => "http://localhost") == ""
+    @test allowed(Cors(allowed_origins = ["Capacitor://localhost"]), "Origin" => "capacitor://localhost") ==
+          "capacitor://localhost"
+end
+
+@testset "over a socket: a preflight, and more than one Origin line" begin
+    app = App()
+    urlpatterns(app, "", path("/data", ok; method = "GET"))
+    port = get_free_port()
+    good, evil = "Origin: https://app.example.com", "Origin: https://evil.example"
+    for origins in (["https://app.example.com"], ["https://app.example.com", "https://b.example"])
+        serve(app; port, host = HOST, async = true, show_banner = false, show_errors = false, access_log = nothing,
+              middleware = [Cors(allowed_origins = origins, allow_credentials = true)])
+        try
+            answer(method, lines...) = lowercase(raw_exchange(port, [
+                "$method /data HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" * join(l * "\r\n" for l in lines) * "\r\n"]))
+            for method in ("OPTIONS", "GET")
+                @test occursin("access-control-allow-origin: https://app.example.com\r\n", answer(method, good))
+                for lines in ((evil,), (good, "X-Pad: 1", evil), (evil, "X-Pad: 1", good), (good, evil), (good, good))
+                    reply = answer(method, lines...)
+                    @test startswith(reply, "http/1.1 200") && !occursin("access-control-allow-origin", reply)
+                    @test occursin("vary: origin", reply)
+                end
+            end
+        finally
+            terminate(app)
+        end
+    end
+end
+end
