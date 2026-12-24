@@ -273,6 +273,38 @@ end
     @test !info(req -> "x").stream_body
 end
 
+@testset "returns: what a route declares it answers (#1141)" begin
+    declared(returns; kw...) = info(req -> "x"; returns, kw...).returns
+    @test info(req -> "x").returns == Pair{Int, Type}[]
+    @test declared(Plain) == [200 => Plain] && declared(201 => Plain) == [201 => Plain]
+    @test declared((404 => Kw, 200 => Vector{Plain})) == [200 => Vector{Plain}, 404 => Kw]
+    @test declared([204 => Nothing]; method = "DELETE") == [204 => Nothing]
+    @test declared(Union{Plain, Nothing}) == [200 => Union{Plain, Nothing}]
+    @test isconcretetype(fieldtype(Nitro.RouteDefinition, :returns))
+    @test sprint(show, info(req -> "x"; returns = (200 => Int, 204 => Nothing))) == "POST /x -> 200 Int64, 204 Nothing"
+
+    # A group keeps it, for each method.
+    a = App()
+    urlpatterns(a, "/api", include_routes("/v1", [path("/x", req -> "x"; methods = ["GET", "PUT"], returns = Plain)]))
+    @test [r.returns for r in Nitro.describe(a)] == [[200 => Plain], [200 => Plain]]
+    # What `describe` hands out is a copy.
+    push!(first(Nitro.describe(a)).returns, 500 => Kw)
+    @test [r.returns for r in Nitro.describe(a)] == [[200 => Plain], [200 => Plain]]
+
+    refused(returns, text; kw...) = @test_throws text path("/x", req -> "x"; returns, kw...)
+    for status in (199, 600, 100, true, "200", 200.0)
+        refused(status => Plain, "200 to 599")
+    end
+    refused((200 => Plain, 200 => Kw), "200 is declared twice")
+    refused(200 => "Plain", "must be given a type")
+    refused(200, "must be a type")
+    refused(Dict(200 => Plain), "must be a type")
+    refused((Plain, Kw), "expected a `status => type` pair")
+    refused(204 => Plain, "204 has no body")
+    refused(304 => Plain, "304 has no body")
+    refused(Plain, "WEBSOCKET"; method = "WEBSOCKET")
+end
+
 @testset "a bearer layer that reads another header or scheme says so" begin
     text_of(; kw...) = only(info(req -> "x"; middleware = [BearerAuth(t -> nothing; kw...)]).access).text
     @test text_of(header = "authorization", scheme = "bearer") == "bearer token"
