@@ -632,7 +632,11 @@ streamed file — `Res.file(req, path)` over 8 MiB or with `stream = true`, or a
 `stream_threshold` — writes
 once per 64 KiB chunk, so however large the file, only a client that takes longer than
 `write_timeout` to accept one chunk is cut — about 2 KiB/s at `write_timeout = 30`. An
-`Res.sse` stream writes once per event, so only an event that stalls is cut. An in-memory response
+`Res.sse` stream writes once per event, so only an event that stalls is cut. A WebSocket message is
+sent in 64 KiB pieces under the same rule, and so are the server's automatic answers: past the
+timeout the socket is closed and `send` throws a `WebSocketError`. Without it, one client that stops
+reading holds up every `send` to it, and so a whole broadcast that sends to clients in turn. An
+in-memory response
 with a length (`Res.json`, `Res.send`, a buffered `Res.file`) goes out on HTTP/1.1 as **one** write
 at the end, so for it the timeout bounds the whole transfer: size it for your largest such response
 to your slowest client.

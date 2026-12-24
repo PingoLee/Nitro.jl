@@ -633,3 +633,18 @@ end
     end
 end
 end
+
+@testitem "stream_body: chunk framing is bounded against the data it carries (#1149)" tags=[:core, :network, :security] setup=[NitroCommon, StreamBodyFixtures] begin
+using Test
+using Nitro
+
+app = App()
+urlpatterns(app, "", path("/up", req -> Res.send(string(filesize(multipart(req)["f"]))); method = "POST", stream_body = true))
+body = form(file_part("f", "b"^2_000))
+padded(b; ext) = join("1$ext\r\n$c\r\n" for c in b) * "0\r\n\r\n"
+with_server(app) do port, dir, server
+    ask(ext) = exchange(port, head_for("/up", "Transfer-Encoding: chunked"), padded(body; ext))[1:2]
+    @test ask("") == (200, "2000")              # a byte at a time, no extension
+    @test first(ask(";" * "x"^200)) == 400
+end
+end

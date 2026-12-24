@@ -1330,3 +1330,87 @@ end
     end
 end
 end
+
+@testitem "HTTP/1.1 server: chunk framing is bounded, and write_timeout bounds the interim answers (#1149)" tags=[:core, :network, :security] setup=[NitroCommon, H1Fixtures] begin
+using Test
+import Sockets
+const U = NC.Util
+const R = NC.Reseau
+H = "Host: localhost\r\nTransfer-Encoding: chunked\r\n"
+padded(n) = ("1;" * "x"^200 * "\r\na\r\n")^n
+
+@testset "a buffered body" begin
+    app = Nitro.App()
+    Nitro.urlpatterns(app, "", Nitro.path("/echo", req -> string(length(Nitro.text(req))); method = "POST"))
+    h1 = NC._listen_h1(NC._pipeline_for(app; access_log = nothing), "127.0.0.1", 0; max_body_bytes = 100_000)
+    ask(body) = h1_exchange(h1.port, ["POST /echo HTTP/1.1\r\n$(H)Connection: close\r\n\r\n" * body])
+    try
+        reply = ask("1\r\na\r\n"^20_000 * "0\r\n\r\n")
+        @test h1_statuses(reply) == [200] && endswith(reply, "\r\n\r\n20000")
+        @test h1_statuses(ask(padded(2_000) * "0\r\n\r\n")) == [400]
+    finally
+        stop_h1(h1)
+    end
+end
+
+"A connection accepted from a client that has not read or written anything yet."
+function with_conn(f, args...)
+    listener = R.TCP.listen("tcp", "127.0.0.1:0"; backlog = 4, reuseaddr = false)
+    client = Sockets.connect(Sockets.IPv4(127, 0, 0, 1), Int(R.TCP.addr(listener).port))
+    tcp = R.TCP.accept(listener)
+    try
+        f(NC.H1Conn(tcp, args...), client)
+    finally
+        close(tcp); close(client); close(listener)
+    end
+end
+
+@testset "the discarded rest of a refused body" begin
+    with_conn() do conn, client
+        writer = @async try write(client, padded(8_000)) catch; 0 end     # 1.6 MB, under the budget
+        done = @async NC._h1_swallow_chunked!(conn, U.HTTP1Limits(), NC._MAX_SWALLOW_BYTES)
+        # Refused after some 350 chunks: it returns while the client is still sending, and no last
+        # chunk ever comes.
+        @test timedwait(() -> istaskdone(done), 10.0; pollint = 0.01) === :ok
+        @test !U.chunked_done(conn.decoder)
+    end
+end
+
+@testset "a client that stops reading cannot hold a 100 Continue" begin
+    opts = NC.H1Options(NC.H1Timeouts(), U.HTTP1Limits(), Int64(0), Pair{String,String}[])
+    expecting(client, conn) = begin
+        write(client, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+        NC._h1_read_head!(conn, opts.limits)::U.HTTP1Head
+    end
+    for (timeout, ended) in ((300_000_000, :ok), (0, :timed_out))       # off: it waits, as before
+        with_conn(Int64(timeout)) do conn, client
+            head = expecting(client, conn)
+            # Fill the socket, so the next write has to wait. More than once: a write that waits can
+            # leave free room behind, enough for the 25 bytes of a `100 Continue`.
+            junk, stalls = zeros(UInt8, 1024 * 1024), 0
+            while stalls < 4
+                R.TCP.set_write_deadline!(conn.tcp, Int64(time_ns()) + 200_000_000)
+                try
+                    write(conn.tcp, junk)
+                catch e
+                    e isa R.IOPoll.DeadlineExceededError || rethrow()
+                    stalls += 1
+                end
+            end
+            R.TCP.set_write_deadline!(conn.tcp, Int64(0))
+            read = @async try NC._h1_read_body!(conn, head, opts) catch e; e end
+            @test timedwait(() -> istaskdone(read), 1.5; pollint = 0.01) === ended
+            ended === :ok && @test istaskdone(read) && NC._h1_timed_out(fetch(read))
+        end
+    end
+    # The deadline goes with the interim answer: one left behind would fail the next write.
+    with_conn(Int64(100_000_000)) do conn, client
+        head = expecting(client, conn)
+        body = @async NC._h1_read_body!(conn, head, opts)
+        sleep(0.3)
+        @test write(conn.tcp, "later") == 5
+        write(client, "hello")
+        @test fetch(body) == codeunits("hello")
+    end
+end
+end

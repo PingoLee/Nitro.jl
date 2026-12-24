@@ -257,6 +257,11 @@ urlpatterns("", path("/ws", chat, method = "WEBSOCKET"))
   in fragments: a fragmented message is refused before its assembled bytes pass 16 MiB, however
   many fragments it uses. A client that sends faster than the handler receives is closed with 1008
   once its unread messages pass 64 MiB.
+- `send` returns when the socket has taken the message. A client that stops reading fills the socket's
+  buffers, and then `send` waits. A broadcast that sends to each client in turn stops at that one, and
+  nobody after it gets the message. `serve(write_timeout = 30)` ends the wait: a client that takes
+  longer than that to accept 64 KiB is disconnected, and `send` throws a `WebSocketError`, so catch it
+  per client and go on. It is off by default.
 - permessage-deflate is not negotiated.
 
 A test or a script that needs a *client* uses HTTP.jl's: `HTTP.WebSockets.open(url) do ws … end`.

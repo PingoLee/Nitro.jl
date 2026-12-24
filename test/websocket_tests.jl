@@ -875,3 +875,123 @@ finally
     terminate(ctx)
 end
 end
+
+@testitem "write_timeout bounds what a WebSocket sends to a client that stops reading (#1149)" tags=[:handler, :network, :slow, :security] setup=[NitroCommon] begin
+using Test
+using Sockets
+using Nitro
+const W = Nitro.WebSockets
+const TCP = Nitro.Core.Reseau.TCP
+
+const HANDSHAKE = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" *
+                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+within(f, secs = 20.0) = timedwait(f, secs; pollint = 0.01) === :ok
+
+"Serve `handler` on `/ws` and call `f(port)`; a Reseau client, because libuv reads ahead on its own."
+function with_ws(f, handler; kw...)
+    app = App()
+    urlpatterns(app, "", path("/ws", handler; method = "WEBSOCKET"))
+    port = get_free_port()
+    serve(app; port, host = HOST, async = true, show_errors = false, show_banner = false, access_log = nothing, kw...)
+    try
+        f(port)
+    finally
+        terminate(app)
+    end
+end
+function connected(f, port)
+    sock = TCP.connect("tcp", "127.0.0.1:$port")
+    try
+        write(sock, HANDSHAKE)
+        head = UInt8[]
+        while !endswith(String(copy(head)), "\r\n\r\n")
+            append!(head, read(sock, 1))
+        end
+        @test startswith(String(head), "HTTP/1.1 101")
+        f(sock)
+    finally
+        close(sock)
+    end
+end
+code(f) = try f(); 0 catch e; e isa Nitro.WebSocketError ? e.message.code : rethrow() end
+
+@testset "send throws as on a closed socket, and the other senders are let go" begin
+    codes, returned = Channel{Int}(Inf), Channel{Bool}(Inf)
+    handler = function (ws)
+        flood() = while true; W.send(ws, zeros(UInt8, 1024 * 1024)); end
+        senders = [Threads.@spawn(put!(codes, code(flood))) for _ in 1:2]
+        put!(codes, code(() -> W.receive(ws)))
+        foreach(wait, senders)
+        close(ws)                            # already closed: returns, sends nothing
+        put!(returned, W.isclosed(ws))
+    end
+    with_ws(handler; write_timeout = 0.4) do port
+        connected(port) do _                 # never reads
+            @test within(() -> isready(returned)) && take!(returned)
+            @test [take!(codes) for _ in 1:Base.n_avail(codes)] == [1006, 1006, 1006]
+        end
+    end
+end
+
+@testset "the automatic PONG, and close(ws)" begin
+    ended = Channel{Symbol}(Inf)
+    answers = function (ws)
+        try
+            for _ in ws end
+            put!(ended, :normal)
+        catch e
+            put!(ended, e isa Nitro.WebSocketError ? :closed : :other)
+        end
+    end
+    # A masked ping with 125 bytes, whose answer the client never reads.
+    pings = repeat(vcat(UInt8[0x89, 0x80 | 125, 0, 0, 0, 0], zeros(UInt8, 125)), 1_000)
+    with_ws(answers; write_timeout = 0.4) do port
+        connected(port) do sock
+            @async try while true; write(sock, pings); end catch end
+            @test within(() -> isready(ended)) && take!(ended) === :closed
+        end
+    end
+    closing = function (ws)
+        t = Threads.@spawn try while true; W.send(ws, zeros(UInt8, 1024 * 1024)); end catch end
+        sleep(0.3)                           # the sender is stuck by now, holding the send lock
+        close(ws)
+        wait(t)
+        put!(ended, :returned)
+    end
+    with_ws(closing; write_timeout = 0.4) do port
+        connected(port) do _
+            @test within(() -> isready(ended)) && take!(ended) === :returned
+        end
+    end
+end
+
+@testset "a slow client that keeps reading gets a large message whole" begin
+    size = 32 * 1024 * 1024
+    sent = Channel{Any}(1)
+    handler = function (ws)
+        t0 = time()
+        put!(sent, (code(() -> W.send(ws, zeros(UInt8, size))), time() - t0))
+    end
+    with_ws(handler; write_timeout = 0.4) do port
+        connected(port) do sock
+            got, buf = 0, Vector{UInt8}(undef, 1024 * 1024)
+            while got < size
+                got += readbytes!(sock, buf, length(buf); all = false)
+                sleep(0.02)
+            end
+            result, took = take!(sent)
+            @test result == 0
+            @test took > 0.4                 # longer than the timeout, which is per 64 KiB
+        end
+    end
+end
+
+@testset "off by default: the sender waits, as before" begin
+    blocked = Channel{Any}(1)
+    with_ws(ws -> put!(blocked, code(() -> while true; W.send(ws, zeros(UInt8, 1024 * 1024)); end))) do port
+        connected(port) do _
+            @test timedwait(() -> isready(blocked), 1.5; pollint = 0.01) === :timed_out
+        end
+    end
+end
+end

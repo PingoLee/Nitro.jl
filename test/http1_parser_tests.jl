@@ -160,7 +160,7 @@ for (f, types) in (
         (U._h1_absolute_authority, (Vector{UInt8}, Int, Int)),
         (U._h1_target_ok, (Vector{UInt8}, Int, Int, Bool)),
         (U.decode_chunked!, dsig),
-        (U._h1_chunk_size_line!, (U.HTTP1ChunkedDecoder,)),
+        (U._h1_chunk_size_line!, (U.HTTP1ChunkedDecoder, U.HTTP1Limits)),
         (U._h1_trailer_line!, (U.HTTP1ChunkedDecoder, U.HTTP1Limits)),
     )
     @test (f, dynamic_calls(f, types)) == (f, String[])
@@ -198,4 +198,37 @@ more = req_bytes(["GET / HTTP/1.1", "Host: a", "X-One: 1", "X-Two: 2"])
 fewer = req_bytes(["GET / HTTP/1.1", "Host: a", "X-One: 1"])
 @test allocs(() -> U.parse_request_head!(sc, more, 1, length(more), lim)).count >=
       allocs(() -> U.parse_request_head!(sc, fewer, 1, length(fewer), lim)).count + 2
+end
+
+@testitem "HTTP/1.1 parser -- chunk framing is bounded against the data it carries (#1149)" tags=[:core, :security] setup=[NitroCommon, HTTP1ParserFixtures] begin
+using Test
+# `max_body_bytes` counts decoded bytes, so without this a client sends as many bytes of chunk
+# extensions as it likes for one byte of body. Go's rule: 16 bytes per chunk plus twice its data.
+function decode(piece, count; step = typemax(Int))
+    d, out = U.HTTP1ChunkedDecoder(), UInt8[]
+    wire = Vector{UInt8}(codeunits(piece^count * "0\r\n\r\n"))
+    lo = 1
+    while lo <= length(wire)
+        hi = step > length(wire) ? length(wire) : min(lo + step - 1, length(wire))
+        r = U.decode_chunked!(d, wire, lo, hi, out)
+        r isa U.HTTP1Refused && return r, length(out)
+        lo = hi + 1
+    end
+    return U.chunked_done(d), length(out)
+end
+overhead = U.HTTP1Refused(400, :chunk_overhead)
+ext(n) = ";" * "x"^n
+@test decode("1\r\nx\r\n", 100_000) == (true, 100_000)                      # a byte at a time
+@test decode("1$(ext(10))\r\nx\r\n", 100_000) == (true, 100_000)            # a short extension on each
+refused, decoded = decode("1$(ext(100))\r\nx\r\n", 10_000)
+@test refused == overhead && decoded < 1_000
+@test first(decode("1$(ext(100))\r\nx\r\n", 1_000; step = 7)) == overhead    # however it is split
+# An extension that its data pays for passes, and so does one line up to its own limit.
+@test decode("1000$(ext(8_000))\r\n$("x"^4096)\r\n", 50) == (true, 50 * 4096)
+@test decode("1$(ext(65_532))\r\nx\r\n", 1) == (true, 1)
+@test first(decode("1$(ext(65_532))\r\nx\r\n", 2)) == overhead
+# The largest size a line can name does not overflow the count.
+d = U.HTTP1ChunkedDecoder()
+@test U.decode_chunked!(d, Vector{UInt8}("7fffffffffffffff\r\n"), 1, 18, UInt8[]) == 18
+@test d.excess == 0
 end

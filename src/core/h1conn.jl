@@ -214,19 +214,20 @@ mutable struct H1Conn <: Types.AbstractH1Conn
     # sweeper claims a connection by its `state` (`_h1_sweep!`).
     @atomic deadline_ns::Int64
     @atomic stream::Union{Nothing, Types.StreamedBody}
+    const write_ns::Int64    # `write_timeout`, for the writes made where no `H1Options` is at hand
 end
 
 # What `H1Conn.ws_head` holds until a request asks to upgrade: never read before one does.
 const _H1_NO_WS_HEAD = _transport_request("GET", "/", Headers(), nothing, Types.EMPTY_BODY, nothing,
                                           0x01, 0x01, false)
 
-function H1Conn(tcp::Reseau.TCP.Conn)
+function H1Conn(tcp::Reseau.TCP.Conn, write_ns::Int64 = Int64(0))
     addr = _H1_TCP.remote_addr(tcp)
     # Fail closed (#404, `_UNKNOWN_PEER`): an unreadable peer is `0.0.0.0`, never loopback.
     ip = addr === nothing ? _UNKNOWN_PEER : _socketaddr_ip(addr)
     return H1Conn(tcp, Vector{UInt8}(undef, _H1_READ_BUFFER_BYTES), 1, 0, UInt8[], ip, HTTP1HeadScanner(),
                   HTTP1ChunkedDecoder(), _H1_NEW, floor(Int64, time()), 0, false, Messages._LINGER_NONE, 0,
-                  _H1_NO_WS_HEAD, false, Int64(0), nothing)
+                  _H1_NO_WS_HEAD, false, Int64(0), nothing, write_ns)
 end
 
 # ── Deadlines (#1068) ───────────────────────────────────────────────────────────────────────────
@@ -286,6 +287,15 @@ end
 function _h1_write_deadline!(c::H1Conn, t::H1Timeouts)::Nothing
     t.write_ns > 0 || return nothing
     _H1_TCP.set_write_deadline!(c.tcp, _h1_deadline_after(t.write_ns))
+    return nothing
+end
+
+# A `100 Continue` or a `101`, under a `write_timeout` of its own. Cleared after it: the body read that
+# follows can outlast it, and a passed deadline would then fail the `408` that read ends in.
+function _h1_write_interim!(c::H1Conn, bytes::Vector{UInt8})::Nothing
+    c.write_ns > 0 && _H1_TCP.set_write_deadline!(c.tcp, _h1_deadline_after(c.write_ns))
+    write(c.tcp, bytes)
+    c.write_ns > 0 && _H1_TCP.set_write_deadline!(c.tcp, Int64(0))
     return nothing
 end
 
@@ -472,10 +482,10 @@ function _h1_read_body!(c::H1Conn, head::HTTP1Head, opts::H1Options,
         # Refused before any read: `drain` only when the client is not waiting for a `100 Continue`,
         # since swallowing would invite the very body refused.
         limit > 0 && declared > limit && return _H1Abort(Int16(413), !head.expect_continue)
-        head.expect_continue && write(c.tcp, _H1_CONTINUE)
+        head.expect_continue && _h1_write_interim!(c, _H1_CONTINUE)
         return _h1_read_length_body!(c, declared)
     end
-    head.expect_continue && write(c.tcp, _H1_CONTINUE)
+    head.expect_continue && _h1_write_interim!(c, _H1_CONTINUE)
     return _h1_read_chunked_body!(c, opts, limit)
 end
 

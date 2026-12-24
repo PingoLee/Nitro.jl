@@ -586,6 +586,7 @@ mutable struct WebSocket
     fragment_payload::Vector{UInt8}
     closebody::Union{Nothing, CloseFrameBody}
     const read_idle_timeout_ns::Int64
+    const write_timeout_ns::Int64    # `serve(write_timeout = …)`, `0` for none (#1149)
     # Bytes of received messages waiting in `readchannel` (`_enqueue_message!`).
     @atomic queued_bytes::Int
     # Set once a close frame from the client has been read: the client sends nothing after it
@@ -603,13 +604,14 @@ mutable struct WebSocket
 end
 
 function WebSocket(tcp::_TCP.Conn; maxframesize::Integer = DEFAULT_MAX_FRAME_SIZE,
-                   maxmessagesize::Integer = DEFAULT_MAX_MESSAGE_SIZE, read_idle_timeout_ns::Integer = 0)
+                   maxmessagesize::Integer = DEFAULT_MAX_MESSAGE_SIZE, read_idle_timeout_ns::Integer = 0,
+                   write_timeout_ns::Integer = 0)
     maxframesize > 0 || throw(ArgumentError("maxframesize must be > 0"))
     maxmessagesize > 0 || throw(ArgumentError("maxmessagesize must be > 0"))
     return WebSocket(tcp, _Codec(UInt64(maxframesize), UInt64(maxmessagesize)), Int(maxframesize),
                      Int(maxmessagesize), Channel{Union{String, Vector{UInt8}}}(Inf), nothing, false, false,
-                     ReentrantLock(), ReentrantLock(), 0x00, UInt8[], nothing, Int64(read_idle_timeout_ns), 0,
-                     false, false, false, _LINGER_NONE, 0)
+                     ReentrantLock(), ReentrantLock(), 0x00, UInt8[], nothing, Int64(read_idle_timeout_ns), Int64(write_timeout_ns),
+                     0, false, false, false, _LINGER_NONE, 0)
 end
 
 # Never print the socket or the messages.
@@ -700,7 +702,31 @@ end
 function _flush_locked!(ws::WebSocket)::Nothing
     outgoing = _ws_take_outgoing!(ws.codec)
     isempty(outgoing) && return nothing
+    ws.write_timeout_ns > 0 && return _write_bounded!(ws, outgoing)
     write(ws.tcp, outgoing)
+    return nothing
+end
+
+# `write_timeout` on a WebSocket (#1149): one deadline per 64 KiB, as a streamed file's chunks have, so
+# a large message to a slow client that keeps reading is not cut. Past it the client has stopped
+# reading. A frame cut short cannot be continued, so the connection is over: closed at once, with no
+# close frame and no linger, since the caller holds `sendlock` and the client reads neither.
+const _WRITE_PIECE_BYTES = 64 * 1024
+
+@noinline function _write_bounded!(ws::WebSocket, outgoing::Vector{UInt8})::Nothing
+    try
+        for lo in 1:_WRITE_PIECE_BYTES:length(outgoing)
+            hi = min(lo + _WRITE_PIECE_BYTES - 1, length(outgoing))
+            _TCP.set_write_deadline!(ws.tcp, Int64(time_ns()) + ws.write_timeout_ns)
+            write(ws.tcp, view(outgoing, lo:hi))
+        end
+    catch err
+        err isa Reseau.IOPoll.DeadlineExceededError || rethrow()
+        @atomic ws.writeclosed = true
+        (@atomic ws.readclosed) || _queue_close!(ws, CloseFrameBody(1006, "websocket write timeout"))
+        _close_transport!(ws)
+        _closed_error()
+    end
     return nothing
 end
 
@@ -903,6 +929,10 @@ _is_message(x)::Bool = x isa AbstractVector{UInt8} || x isa AbstractString
 Send one text message (an `AbstractString`) or binary message (an `AbstractVector{UInt8}`). Any
 other iterable is sent as one fragmented message, a frame per item. Returns the payload bytes sent.
 Throws [`WebSocketError`](@ref) once `ws` is closed for writing.
+
+It returns when the socket has taken the message, so a client that stops reading blocks it, and every
+other `send` on `ws`. Under `serve(write_timeout = …)` that ends: a client that takes longer than the
+timeout to accept 64 KiB is disconnected, and `send` throws the same `WebSocketError`, with code 1006.
 """
 function send(ws::WebSocket, x)::Int
     @lock ws.sendlock begin
