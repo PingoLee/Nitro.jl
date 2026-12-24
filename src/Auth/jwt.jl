@@ -411,7 +411,9 @@ function _jwt_segment_json(parse::P, segment::AbstractString) where {P}
         # The decoded bytes are parsed as they are: `String(...)` around them would copy the
         # segment once more per token (#456), and JSON.jl reads a byte vector with the same
         # grammar and the same refusals as a String.
-        return parse(base64url_decode(segment); max_fields = 0)
+        bytes = base64url_decode(segment)
+        _check_json_text(bytes)            # a claim is a `String` the handler gets (#1165)
+        return parse(bytes; max_fields = 0)
     catch e
         # Every byte of the segment is attacker-supplied, and BOTH decoders are sinks:
         # `base64url_decode` throws ArgumentError on a bad alphabet, an impossible length, or

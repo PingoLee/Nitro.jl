@@ -133,7 +133,8 @@ result.strength # :strong
 ```
 
 `min_length` and `max_length` count characters, so `é` is one. A password over 4096 bytes is refused
-as too long whatever `max_length` says, because no encoder takes it.
+as too long whatever `max_length` says, because no encoder takes it. One that is not valid UTF-8 is
+invalid too, with the message `:invalid_utf8`.
 
 Custom validators with localized messages:
 

@@ -16,7 +16,7 @@
 using .Util: MultipartParser, next_event!, finish!, multipart_content, MP_PART_BEGIN, MP_CONTENT,
     MP_PART_END, MP_FINISHED, MultipartPartHead
 using .Util.BodyParsers: SpoolFile, SpoolDir, MultipartFields, FormFile, _create_spool!, _spool_fault,
-    _release_spool!, _spool_owned, _close_spool_dir!, _merge_fields, _throw_multipart_refusal, _multipart_boundary,
+    _release_spool!, _spool_owned, _close_spool_dir!, _merge_fields, _throw_multipart_refusal, _part_text, _multipart_boundary,
     _body_view
 using .Errors: BodyReadError, SpoolFault
 using .Types: StreamedBody
@@ -192,7 +192,7 @@ function _sink_end!(s::PartSink, head::MultipartPartHead)::Nothing
     data = s.data
     s.data = UInt8[]
     if !s.is_file
-        push!(get!(() -> String[], s.texts, head.name), String(data))
+        push!(get!(() -> String[], s.texts, head.name), _part_text(data, head.utf8))
         return nothing
     end
     io, spool = s.io, s.spool

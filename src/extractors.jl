@@ -9,7 +9,7 @@ import ..Messages
 import ..Constants
 using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Util: text, parseparam, parsebody, FormFile
-using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _body_view, is_json_media_type,
+using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _check_json_text, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
 using ..Util: TypeMemo, memoized, reset!
 using ..Reflection: struct_builder, kw_construct, kw_constructible
@@ -527,8 +527,10 @@ end
 # The binder takes the field cap as an argument (#1073): `Json{T}` passes its request's
 # (`json_field_cap(req)`), and `json_bind`, which has only the text, `DEFAULT_MAX_JSON_FIELDS`.
 struct JsonBinder{P} end
-(::JsonBinder{P})(text, max_fields::Int64) where {P} =
-    _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields)
+function (::JsonBinder{P})(text, max_fields::Int64) where {P}
+    _check_json_text(text)                 # a client's text; `StoredJsonBinder` reads the app's own
+    return _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields)
+end
 
 json_binder(::Type{T}) where {T} = binds_by_keyword(T) ? JsonBinder{KwdefBind{T}}() : JsonBinder{T}()
 
@@ -537,8 +539,9 @@ json_binder(::Type{T}) where {T} = binds_by_keyword(T) ? JsonBinder{KwdefBind{T}
 
 `json_bind` for JSON the application stored itself, such as a named job's arguments
 ([#514](https://github.com/PingoLee/Nitro.jl/issues/514)). It is the same bind: the same
-`@kwdef` defaults, Nitro's read style, and the 512-level depth bound. The one difference is that
-it applies **no field cap** (`max_fields = 0`).
+`@kwdef` defaults, Nitro's read style, and the 512-level depth bound. There are two differences:
+it applies **no field cap** (`max_fields = 0`), and it does not refuse a string that is not valid UTF-8
+(#1165), so arguments stored before that check still run.
 
 The cap (#327) guards request bodies, whose keys a client chooses. Stored data is the app's own,
 so every read of it parses with `max_fields = 0`, as the PormG stores do. Through `json_bind` it
@@ -675,7 +678,10 @@ Extracts the body from a request and convert it into a custom type
 function extract(param::Param{Body{T}}, request::LazyRequest) :: Body{T} where {T}
     instance = safe_extract(param) do
         # Never `parseparam`: its JSON fall-through would bind a struct from any body (#345).
-        parsebody(T, textbody(request))
+        body = textbody(request)
+        # `text(req)` gives what was sent; a bound value is text the handler can rely on (#1165).
+        isvalid(body) || throw(ValidationError("Invalid UTF-8 in the request body"))
+        parsebody(T, body)
     end
     valid_instance = try_validate(param, instance)
     return Body{T}(valid_instance)

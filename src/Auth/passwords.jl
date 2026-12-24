@@ -200,6 +200,7 @@ struct PasswordValidator
             :require_digit => "Password must contain at least one digit",
             :require_special => "Password must contain at least one special character",
             :common_password => "Password is too common and easily guessable",
+            :invalid_utf8 => "Password must be valid UTF-8 text",
         )
         if messages !== nothing
             merge!(defaults, messages)
@@ -383,6 +384,11 @@ function validate(validator::PasswordValidator, password::AbstractString)
     # `MAX_PASSWORD_BYTES`.
     if ncodeunits(password) > min(MAX_PASSWORD_BYTES, 4 * widen(validator.max_length))
         push!(errors, Printf.format(Printf.Format(validator.messages[:max_length]), validator.max_length))
+        return ValidationResult(false, errors, :weak)
+    end
+    # `lowercase` and the character classes below throw on a malformed character (#1165).
+    if !isvalid(password)
+        push!(errors, validator.messages[:invalid_utf8])
         return ValidationResult(false, errors, :weak)
     end
     characters = length(password)

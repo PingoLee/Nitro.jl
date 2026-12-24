@@ -172,6 +172,8 @@ when the route is declared. It could only be bound by parsing the body as JSON w
 `Content-Type`, which would accept a cross-site `text/plain` request exactly as it accepts your own
 client. Declare it `Json{T}` instead.
 
+The text must be valid UTF-8, or the request is a `400` ([below](@ref body-utf8)).
+
 ---
 
 ## The `JsonFragment{T}` Extractor
@@ -236,6 +238,27 @@ itself: do not log it, do not put it in a response, do not paste it into a bug r
 !!! warning
     The masking covers display and JSON, not reflection. `err.cause`, `dump`, and serializers other
     than JSON still reach the wrapped exception.
+
+### [Text is valid UTF-8](@id body-utf8)
+
+A `String` or `Char` that Nitro binds from a body is valid UTF-8. A body that would give anything else
+is refused, whichever reader takes it:
+
+| Body | Refused | Answer |
+|---|---|---|
+| JSON | bytes that are not UTF-8, and a surrogate escape without its pair (`"\ud800"`), in any key or value | `400` from `Json{T}`, `JsonFragment{T}` and `json(req, T)`; `getjson(req)` and `json(req)` return `nothing` |
+| a multipart text field | bytes that are not UTF-8, or a part that declares another `charset` | `400` |
+| `Body{T}` | bytes that are not UTF-8 | `400` |
+| a protobuf `string` | bytes that are not UTF-8 | `400` from `ProtoBuffer{T}` |
+| a JWT header or claim | as JSON | `401` |
+
+A client that sends Latin-1 has to convert it first: Nitro does not guess. A multipart text part with
+`Content-Type: text/plain; charset=iso-8859-1` is refused even when its bytes happen to be ASCII;
+`utf-8` and `us-ascii` are accepted. A valid pair of escapes, `"\ud83d\ude00"`, is one character, as
+always.
+
+`text(req)` and `binary(req)` still give the body as it was sent, an uploaded file's bytes are never
+checked, and [`Nitro.MultipartReader`](@ref) hands over raw bytes: decode or check them yourself.
 
 ### Nesting depth
 

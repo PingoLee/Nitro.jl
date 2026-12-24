@@ -27,7 +27,8 @@ using ..Constants: MULTIPART_MAX_PART_HEADERS, MULTIPART_MAX_PART_HEADER_BYTES
 
 One named part of a `multipart/form-data` body: its `name`, its `filename` when the part declares
 one (`has_filename`; a declared empty name is `""` with `has_filename` set), its `content_type`
-(`text/plain` when it declares none), and the `range` of its content in the body it was parsed
+(`text/plain` when it declares none), `utf8` (`false` when that header declares a `charset` that is not
+UTF-8 or its subset US-ASCII), and the `range` of its content in the body it was parsed
 from. The content is not copied: `multipart` copies it into the `FormFile` or `String` it returns.
 """
 struct MultipartPart
@@ -35,6 +36,7 @@ struct MultipartPart
     filename::String
     has_filename::Bool
     content_type::String
+    utf8::Bool
     range::UnitRange{Int}
 end
 
@@ -441,15 +443,15 @@ function _mp_parse_part(bytes::AbstractVector{UInt8}, first::Int, last::Int)::Un
         throw(MultipartHeaderTooLarge("a part has more than $MULTIPART_MAX_PART_HEADERS headers"))
     headers = _mp_part_headers(bytes, first, first + header_end - 1)
     headers === nothing && return nothing
-    name, filename, content_type = headers
+    name, filename, content_type, utf8 = headers
     range = (first + header_end):last
-    return MultipartPart(name, something(filename, ""), filename !== nothing, content_type, range)
+    return MultipartPart(name, something(filename, ""), filename !== nothing, content_type, utf8, range)
 end
 
-# The name, filename (`nothing` when none is declared) and content type the header section
+# The name, filename (`nothing` when none is declared), content type and `utf8` the header section
 # `first:hlast` declares, or `nothing` for a part HTTP.jl skips. No cap applies here: the caller
 # has checked the section against the header cap.
-function _mp_part_headers(bytes::AbstractVector{UInt8}, first::Int, hlast::Int)::Union{Nothing, Tuple{String, Union{Nothing, String}, String}}
+function _mp_part_headers(bytes::AbstractVector{UInt8}, first::Int, hlast::Int)::Union{Nothing, Tuple{String, Union{Nothing, String}, String, Bool}}
     params = _mp_disposition(bytes, first, hlast)
     params === nothing && return nothing
     name = nothing
@@ -489,8 +491,45 @@ function _mp_part_headers(bytes::AbstractVector{UInt8}, first::Int, hlast::Int):
     end
     name === nothing && return nothing
     declared = _mp_content_type(bytes, first, hlast)
-    return name, filename, declared === nothing ? "text/plain" : String(bytes[declared])
+    declared === nothing && return name, filename, "text/plain", true
+    return name, filename, String(bytes[declared]), _mp_charset_is_utf8(bytes, declared.start, hlast)
 end
+
+# Whether the content-type value at `k` declares no `charset`, or one whose text is UTF-8: UTF-8 itself
+# or US-ASCII. The range `_mp_content_type` returns ends at the first space, so `text/plain;
+# charset=x` has its parameter past it: this reads to the end of the header, over folded lines too.
+function _mp_charset_is_utf8(bytes::AbstractVector{UInt8}, k::Int, last::Int)::Bool
+    quoted = false
+    while k <= last
+        b = bytes[k]
+        k += 1
+        if b == UInt8('\n')
+            k <= last && _mp_is_blank(bytes[k]) || return true
+        elseif b == UInt8('"')
+            quoted = !quoted
+        elseif b == UInt8(';') && !quoted
+            value = _mp_caseless(bytes, _mp_skip_folds(bytes, k, last), last, codeunits("charset"))
+            value == 0 && continue
+            value = _mp_skip_folds(bytes, value, last)
+            (value <= last && bytes[value] == UInt8('=')) || continue
+            value = _mp_skip_folds(bytes, value + 1, last)
+            value <= last && bytes[value] == UInt8('"') && (value += 1)
+            stop = value
+            while stop <= last && !(bytes[stop] in b"\"; \t\r\n")
+                stop += 1
+            end
+            stop == value && return true                  # `charset=` names none
+            for name in (codeunits("utf-8"), codeunits("utf8"), codeunits("us-ascii"), codeunits("ascii"))
+                _mp_caseless(bytes, value, stop - 1, name) == stop && return true
+            end
+            return false
+        end
+    end
+    return true
+end
+
+_mp_skip_folds(bytes::AbstractVector{UInt8}, k::Int, last::Int)::Int =
+    something(findnext(b -> !(b in b" \t\r\n"), view(bytes, 1:last), k), last + 1)
 
 @inline function _mp_bytes_equal(bytes::AbstractVector{UInt8}, from::Int, to::Int, lit::Base.CodeUnits{UInt8, String})::Bool
     to - from + 1 == length(lit) || return false
@@ -564,6 +603,7 @@ struct MultipartPartHead
     filename::String
     has_filename::Bool
     content_type::String
+    utf8::Bool
 end
 
 const _MPS_SCAN = 0x01        # the preamble, a part's content, or a skipped part, up to a delimiter
@@ -611,7 +651,7 @@ function MultipartParser(boundary::AbstractString, max_parts::Integer)
         throw(ArgumentError("a multipart boundary holds no CR or LF"))
     delimiter = MultipartDelimiter(boundary)
     return MultipartParser(delimiter, vcat(UInt8[_MP_CR, _MP_LF], delimiter.pattern), Int(max_parts), UInt8[],
-                           _MPS_SCAN, 0, 2, 0, false, 0, 1, 0, MultipartPartHead("", "", false, ""), nothing)
+                           _MPS_SCAN, 0, 2, 0, false, 0, 1, 0, MultipartPartHead("", "", false, "", true), nothing)
 end
 
 @noinline function _mps_refuse!(p::MultipartParser, e::Union{MultipartMalformed, MultipartHeaderTooLarge, MultipartTooManyParts})::Union{}
@@ -883,9 +923,9 @@ function _mps_headers_end!(p::MultipartParser, chunk::AbstractVector{UInt8}, lo:
             if declared === nothing
                 p.named = false
             else
-                name, filename, content_type = declared
+                name, filename, content_type, utf8 = declared
                 p.named = true
-                p.part = MultipartPartHead(name, something(filename, ""), filename !== nothing, content_type)
+                p.part = MultipartPartHead(name, something(filename, ""), filename !== nothing, content_type, utf8)
             end
             p.skip = 2
             p.phase = _MPS_SCAN

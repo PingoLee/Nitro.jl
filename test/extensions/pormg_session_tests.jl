@@ -859,6 +859,19 @@ end
         @test "admin" in result["roles"]
     end
 
+    @testset "a session stored with a string that is not valid UTF-8 stays readable (#1165)" begin
+        # A request can no longer bring one in, but a row written before that check may hold it.
+        m = MockModel()
+        s = RealPormGSessionStore(model=m)
+        for (id, stored) in (("escape", "{\"name\":\"\\ud800\",\"user_id\":42}"), ("raw", "{\"name\":\"\xff\",\"user_id\":42}"))
+            set_session!(s, id, Dict{String,Any}("user_id" => 1); ttl=3600)
+            m._tables["db"][id][:session_data] = stored
+            result = get_session(s, id)
+            @test result !== nothing && result["user_id"] == 42
+            @test result !== nothing && !isvalid(result["name"])
+        end
+    end
+
     @testset "reads swallow persistence failures, writes propagate them" begin
         failing = RealPormGSessionStore(model=FailingMockModel())
 

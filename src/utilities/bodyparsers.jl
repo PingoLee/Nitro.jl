@@ -1040,6 +1040,115 @@ function _check_field_count(s::AbstractString, source::String, cap::Int64)
 end
 
 """
+    _check_json_text(buf) -> nothing
+
+Throw an `ArgumentError` if `buf`, JSON text a client sent, would give a `String` or `Char` that is not
+valid UTF-8 (#1165): the text itself is not, or a string in it holds a surrogate escape without its
+pair. `"\\ud800"` is plain ASCII on the wire, and JSON.jl builds an invalid `String` from it.
+
+Apart from `_parse_json_bounded` on purpose: that one also reads what the application stored and what a
+`Response` holds, and a session written before this check must stay readable. Every reader of request
+JSON calls both. The error never quotes the text.
+"""
+function _check_json_text(bytes::_ContiguousBytes)
+    _utf8_valid(bytes) || _throw_json_not_utf8()
+    n = lastindex(bytes)
+    i = findfirst(==(UInt8('\\')), bytes)
+    # Most documents with escapes have none for a surrogate, and this pass is many times the walk's speed.
+    i === nothing || _may_escape_surrogate(bytes) || return nothing
+    while i !== nothing && i < n
+        if bytes[i+1] != UInt8('u')
+            i += 2                         # `\\` among them, so what follows it is not an escape
+        else
+            unit = _json_hex4(bytes, i + 2, n)
+            i += 6
+            if unit & 0xfc00 == 0xd800
+                # A high surrogate: the low one has to be the very next escape.
+                i + 1 <= n && bytes[i] == UInt8('\\') && bytes[i+1] == UInt8('u') &&
+                    _json_hex4(bytes, i + 2, n) & 0xfc00 == 0xdc00 || _throw_json_surrogate()
+                i += 6
+            elseif unit & 0xfc00 == 0xdc00
+                _throw_json_surrogate()
+            end
+        end
+        i > n && break
+        bytes[i] == UInt8('\\') || (i = findnext(==(UInt8('\\')), bytes, i))
+    end
+    return nothing
+end
+_check_json_text(s::Union{String, SubString{String}}) = _check_json_text(codeunits(s))
+_check_json_text(buf::AbstractVector{UInt8}) = _check_json_text(Vector{UInt8}(buf))
+_check_json_text(s::AbstractString) = _check_json_text(String(s))
+
+# `isvalid(String, bytes)`, whose table walk over text that is not ASCII would add half the time of
+# parsing it. Each loop is byte comparisons with no branch, which the compiler vectorizes: a byte is a
+# continuation exactly when one before it calls for one. The first covers one- and two-byte
+# characters and says whether there is a longer one, which only the second knows how to check.
+# `test/body_utf8_tests.jl` holds the two to `isvalid`.
+function _utf8_valid(bytes::_ContiguousBytes)::Bool
+    isascii(bytes) && return true
+    n = length(bytes)
+    # Too short for a window of four, which is what the loops read.
+    n < 4 && return isvalid(String, bytes)
+    bad = _utf8_continuation(bytes[1]) | (bytes[n] >= 0xc0) | ((bytes[1] & 0xfe) == 0xc0)
+    wide = bytes[1] >= 0xe0
+    @inbounds @simd for i in 2:n
+        c, d = bytes[i-1], bytes[i]
+        bad |= (_utf8_continuation(d) != (c >= 0xc0)) | ((d & 0xfe) == 0xc0)
+        wide |= d >= 0xe0
+    end
+    wide || return !bad
+    # The first three bytes have no full window; the last three must not start a character they cut off.
+    bad = _utf8_bad_byte(0x00, 0x00, 0x00, bytes[1]) | _utf8_bad_byte(0x00, 0x00, bytes[1], bytes[2]) |
+          _utf8_bad_byte(0x00, bytes[1], bytes[2], bytes[3]) |
+          (bytes[n] >= 0xc0) | (bytes[n-1] >= 0xe0) | (bytes[n-2] >= 0xf0)
+    @inbounds @simd for i in 4:n
+        bad |= _utf8_bad_byte(bytes[i-3], bytes[i-2], bytes[i-1], bytes[i])
+    end
+    return !bad
+end
+
+@inline _utf8_continuation(b::UInt8) = (b & 0xc0) == 0x80
+
+# Whether `d`, after `a`, `b` and `c`, cannot be there (the table 3-7 of the Unicode standard).
+@inline function _utf8_bad_byte(a::UInt8, b::UInt8, c::UInt8, d::UInt8)::Bool
+    bad = _utf8_continuation(d) != ((c >= 0xc0) | (b >= 0xe0) | (a >= 0xf0))
+    bad |= ((c == 0xe0) & (d < 0xa0)) | ((c == 0xed) & (d >= 0xa0))      # overlong, surrogate
+    bad |= ((c == 0xf0) & (d < 0x90)) | ((c == 0xf4) & (d >= 0x90))      # overlong, past U+10FFFF
+    return bad | ((d & 0xfe) == 0xc0) | (d > 0xf4)
+end
+
+# Whether `\uD8..` to `\uDF..` is anywhere in the text. An escaped backslash before the `u` counts too:
+# the walk in `_check_json_text` is what tells the two apart.
+function _may_escape_surrogate(bytes::_ContiguousBytes)::Bool
+    found = false
+    @inbounds @simd for i in 4:length(bytes)
+        found |= (bytes[i-3] == UInt8('\\')) & (bytes[i-2] == UInt8('u')) &
+                 ((bytes[i-1] | 0x20) == UInt8('d')) & (bytes[i] >= UInt8('8'))
+    end
+    return found
+end
+
+# The code unit spelled by the four hex digits at `bytes[i:i+3]`. Zero when they are not four hex
+# digits, which is the parser's error to raise.
+@inline function _json_hex4(bytes::_ContiguousBytes, i::Int, n::Int)::UInt32
+    i + 3 <= n || return 0x00000000
+    unit = 0x00000000
+    for k in i:(i + 3)
+        b = bytes[k]
+        digit = UInt8('0') <= b <= UInt8('9') ? b - UInt8('0') :
+                UInt8('a') <= (b | 0x20) <= UInt8('f') ? (b | 0x20) - UInt8('a') + 0x0a : 0xff
+        digit == 0xff && return 0x00000000
+        unit = (unit << 4) | digit
+    end
+    return unit
+end
+
+@noinline _throw_json_not_utf8() = throw(ArgumentError("the JSON text is not valid UTF-8"))
+@noinline _throw_json_surrogate() =
+    throw(ArgumentError("the JSON text holds a surrogate escape (\\ud800 to \\udfff) without its pair"))
+
+"""
     _parse_json_bounded(buf, T = Any; max_fields = DEFAULT_MAX_JSON_FIELDS, kwargs...)
 
 `JSON.parse(buf, T; kwargs...)` after `_check_json_depth`. The one way Nitro parses JSON
@@ -1051,6 +1160,9 @@ The same pass caps the document's object keys at `max_fields`, `0` for none, thr
 `ValidationError` past it (#327). A caller that has the request passes its cap, `json_field_cap(req)`
 (the request's `serve(max_json_fields = …)`, #1101); the default, `DEFAULT_MAX_JSON_FIELDS`, is for a
 document parsed with no request in reach. The `Response` parsers pass `0`: a response is not client input.
+
+It does not check that the strings are valid UTF-8, because stored data comes through here too: a
+reader of request JSON calls `_check_json_text` first (#1165).
 """
 function _parse_json_bounded(buf::Union{AbstractVector{UInt8}, AbstractString}, ::Type{T} = Any;
                              max_fields::Integer = DEFAULT_MAX_JSON_FIELDS, kwargs...) where {T}
@@ -1171,7 +1283,8 @@ end
 Read the body of a Request as JSON with additional arguments for the read/serializer.
 
 Returns `nothing` when the body is empty or is not JSON -- including a document nested deeper
-than 512 arrays/objects, which is rejected before parsing (#314). A document with more object keys
+than 512 arrays/objects, which is rejected before parsing (#314), and one with a string that is not
+valid UTF-8 (#1165). A document with more object keys
 than `serve(max_json_fields = …)` allows is not "not JSON" but a refused request: a `ValidationError`,
 answered `400` (#327).
 """
@@ -1181,6 +1294,7 @@ function json(req::AbstractRequest; kwargs...)
         return nothing
     end
     try
+        _check_json_text(payload)
         # The request's cap (#1073); a caller's own `max_fields` keyword, later, wins.
         return _parse_json_bounded(payload; max_fields = json_field_cap(req), kwargs...)
     catch e
@@ -1221,7 +1335,8 @@ end
 Read the body of a Request as JSON with additional arguments for the read/serializer into a custom struct.
 
 Throws a `ValidationError` -- a `400` when raised in a handler -- when the body does not bind as
-a `T`: not JSON, nested deeper than 512 arrays/objects (#314), or the wrong shape (#326). Its
+a `T`: not JSON, nested deeper than 512 arrays/objects (#314), a string that is not valid UTF-8
+(#1165), or the wrong shape (#326). Its
 message never quotes the body; the parse error is kept on `.cause`. Calling this on a
 `Response` rethrows the parse error itself: a response is not client input.
 
@@ -1245,6 +1360,7 @@ function json(req::AbstractRequest, class_type::Type{T}; kwargs...) where {T}
         return nothing
     end
     try
+        _check_json_text(payload)
         return _parse_json_bounded(payload, class_type; style = NITRO_READ_STYLE,
                                    max_fields = json_field_cap(req), kwargs...)
     catch e
@@ -1302,8 +1418,9 @@ Returns an empty `Dict` if the request is not `multipart/form-data` or has no bo
 
 Throws a `ValidationError`, which a handler answers with a `400`, for a body that is not
 well-formed `multipart/form-data` (a missing closing boundary, a part with no blank line after its
-headers, …), for one with more parts than the field cap (`serve(max_fields = …)`), and for a part
-whose header section is over 32 lines or 16 KiB (#965).
+headers, …), for one with more parts than the field cap (`serve(max_fields = …)`), for a part
+whose header section is over 32 lines or 16 KiB (#965), and for a text field that is not valid UTF-8 or
+declares another `charset` (#1165). A file's bytes are never checked.
 
 # Examples
 
@@ -1366,11 +1483,21 @@ function multipart(req::AbstractRequest) :: Dict{String, Union{FormFile, Vector{
             push!(get!(() -> FormFile[], files, name),
                   FormFile(name, part.filename, part.content_type, _copy_part(bytes, part.range)))
         else
-            push!(get!(() -> String[], texts, name), String(_copy_part(bytes, part.range)))
+            push!(get!(() -> String[], texts, name), _part_text(_copy_part(bytes, part.range), part.utf8))
         end
     end
 
     return _merge_fields(files, texts)
+end
+
+# A text field's bytes, which it takes over, as the `String` the handler gets (#1165). `utf8` is the
+# part's own claim: `false` when it declares a charset that is not UTF-8. The message has neither the
+# value nor the name, which is the client's too.
+function _part_text(data::Vector{UInt8}, utf8::Bool)::String
+    utf8 || throw(ValidationError("A multipart text field declares a charset other than UTF-8"))
+    text = String(data)
+    isvalid(text) || throw(ValidationError("Invalid UTF-8 in a multipart text field"))
+    return text
 end
 
 # A refusal of the parser as the `400` its caller answers. Returns for any other exception.

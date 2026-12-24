@@ -213,6 +213,9 @@ absent, which takes precedence over a default). A missing required field, an unp
 value, or a failing `validate(::T)` all raise a `ValidationError`, which Nitro turns into a
 `400` response. A request that is not `multipart/form-data` at all is a `415` instead.
 
+A text field must be valid UTF-8, and a text part that declares another `charset` is a `400`
+([Text is valid UTF-8](@ref body-utf8)). A file's bytes are never checked.
+
 ## Routes (the "urls")
 
 Wire everything up in `src/Routes.jl`. Handlers are just regular functions referenced by name:

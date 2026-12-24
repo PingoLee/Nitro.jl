@@ -215,6 +215,9 @@ registration. A keyword without a default is required (400 when absent).
   application/json` or `application/*+json` — anything else, including none, is **415**.
   `MultipartForm{T}` needs `multipart/form-data`, also 415. `getjson(req)` and `payload(req)`
   ignore a body that does not declare JSON (#327).
+- **Text is valid UTF-8.** Invalid bytes, or a lone `\ud800` escape in JSON, are a 400 for every
+  extractor (`getjson(req)` gives `nothing`, a JWT is a 401); so is a multipart text part that declares
+  a charset other than UTF-8. `text(req)`, `binary(req)` and files stay raw (#1165).
 - **Floats must be finite.** `NaN`, `inf`, `1e999` are a 400 on every path (#327).
 - **Field count is capped**: `serve(max_fields = 1000)` per source (query, form, multipart parts),
   `serve(max_json_fields = 10_000)` for the object keys of a JSON document → 400 over it; `0` lifts

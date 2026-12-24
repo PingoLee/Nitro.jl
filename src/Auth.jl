@@ -23,7 +23,7 @@ using ..Core.Crypto: _empty_hmac_key, _hmac_sha256, _pbkdf2_hmac_sha256, base64u
                      secure_random_bytes
 using ..Core.Errors: RefreshTokenError
 using ..Core.Middleware.JanitorMiddleware: _janitor
-using ..Core.Util.BodyParsers: _parse_json_bounded, _parse_json_dict_bounded
+using ..Core.Util.BodyParsers: _parse_json_bounded, _parse_json_dict_bounded, _check_json_text
 using ..Core.Util: _auth_credential, _takes_request, BoundedLRU, _count_one, lru_oldest
 
 export AuthError,

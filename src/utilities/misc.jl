@@ -6,7 +6,7 @@ using ..Errors: BodyReadError, body_read_status, ValidationError, UnsupportedMed
     WorkerCapacityError, RefreshTokenError, ApiError, ErrorInfo, is_unrecoverable, loggable
 using ..Constants: request_scope
 using ..Messages: hasheader, setheader!, _eqfold
-using .BodyParsers: _parse_json_bounded
+using .BodyParsers: _parse_json_bounded, _check_json_text
 
 export recursive_merge, parseparam, parsebody, parseparam_checked,
     handlerequest,
@@ -427,6 +427,7 @@ function _parseparam_fallback(::Type{T}, str::String) where {T}
         # Nitro's read style too: `str` is client input, and JSON.jl's default style interns the
         # strings it lifts into a `Symbol` or an enum field (#306).
         is_unrecoverable(e) && rethrow()
+        _check_json_text(str)              # an escape in it can still spell invalid UTF-8 (#1165)
         return _parse_json_bounded(str, T; style = BodyParsers.NITRO_READ_STYLE)
     end
 end
