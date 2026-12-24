@@ -688,7 +688,7 @@ using Nitro.Core.Errors: ERROR_KINDS
 
 const LEAK = "S3NT1NEL"
 const CL = Base.CoreLogging
-const CSRF_SECRET = "csrf-renderer-secret"
+const CSRF_SECRET = "csrf-renderer-secret-0123456789abcdef"
 const RAN = Ref(0)
 ran(req) = (RAN[] += 1; "in")
 

@@ -809,10 +809,10 @@ serve(app; middleware=[
 ])
 ```
 
-Read it with a `nothing` default, as above, not `get(ENV, "CSRF_SECRET", "")`: an empty secret —
-or any run of up to 64 NUL bytes, which HMAC treats as the same empty key — is refused with an
-`ArgumentError` at construction, because a token signed under it is one anyone can sign.
-`issue_csrf_token!` and `validate_csrf_token` refuse it on every call too.
+The secret must be **at least 32 random bytes**. Generate it once, with
+`bytes2hex(Nitro.Crypto.secure_random_bytes(32))`. A shorter one is an `ArgumentError` at
+construction, and on every call to `issue_csrf_token!` and `validate_csrf_token`: one token is enough
+to guess a short secret offline. So is a run of up to 64 NUL bytes, which HMAC treats as an empty key.
 
 The middleware uses a signed double-submit cookie. Unsafe requests (anything but `GET`, `HEAD`,
 `OPTIONS` and `TRACE`) must echo the token in the `X-CSRF-Token` header, in a `_csrf` form field,

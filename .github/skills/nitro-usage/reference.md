@@ -306,7 +306,7 @@ CookieAuthMiddleware(validate_token::Function;
                      secret_key   = nothing,         # String or SecretString, >= 32 bytes
                      unauthorized = <401>)           # (req, reason) -> Response
 
-CSRFMiddleware(secret::Union{AbstractString, SecretString};  # needs SessionMiddleware OUTSIDE it
+CSRFMiddleware(secret::Union{AbstractString, SecretString};  # >= 32 bytes; needs SessionMiddleware OUTSIDE it
                cookie_name = "__Host-csrf_token",   # prefix => Secure + Path=/ + no Domain
                header_name = "X-CSRF-Token",
                form_field  = "_csrf",

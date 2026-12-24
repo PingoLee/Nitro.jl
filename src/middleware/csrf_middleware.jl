@@ -79,12 +79,20 @@ const _EMPTY_SECRET_MESSAGE =
     "get(ENV, \"CSRF_SECRET\", \"\") is the usual cause -- read it with a `nothing` default " *
     "and fail at startup instead"
 
+# One token a visitor holds is enough to test guesses against a short secret offline (#1146), as for
+# a cookie secret (#309) and a JWT key (#321).
+const MIN_CSRF_SECRET_BYTES = 32
+
 # Refuse the key `_csrf_signature` would sign under before any token is minted or checked
 # (#269), by the same HMAC rule `Auth` applies to a JWT secret (#264). Every public entry
 # point calls it: the middleware once at construction, and the two primitives on each call,
 # since a handler may reach them directly. Deliberately no `repr(secret)` in the message.
 function _check_csrf_secret(secret::AbstractString)
     _empty_hmac_key(secret) && throw(ArgumentError(_EMPTY_SECRET_MESSAGE))
+    ncodeunits(secret) >= MIN_CSRF_SECRET_BYTES || throw(ArgumentError(
+        "the CSRF secret is $(ncodeunits(secret)) bytes; it must be at least $MIN_CSRF_SECRET_BYTES " *
+        "random bytes. Generate one once -- e.g. `bytes2hex(Nitro.Crypto.secure_random_bytes(32))` " *
+        "-- and read it from the environment (ENV[\"CSRF_SECRET\"]) rather than writing it in source"))
     return nothing
 end
 
@@ -269,8 +277,8 @@ different on every call, so a compressed body that carries it cannot leak it thr
 `binding` is required and has no default on purpose: an unbound token verifies for any client that
 presents it, so there must be no way to ask for one by omission.
 
-Throws `ArgumentError` when `secret` is empty or equivalent to the empty HMAC key (a run of
-up to 64 NUL bytes) -- a token signed under it is one anyone can sign.
+Throws `ArgumentError` when `secret` is under 32 bytes, or a run of up to 64 NUL bytes, which HMAC
+treats as the empty key.
 """
 function issue_csrf_token!(res::Response, secret::String; binding::AbstractString, cookie_name::String=DEFAULT_COOKIE_NAME, ttl::Int=DEFAULT_TTL, config::CookieConfig=CookieConfig(httponly=false, secure=true, samesite="Lax", path="/", maxage=ttl))
     _check_csrf_secret(secret)
@@ -521,7 +529,7 @@ end
 `false` unless the cookie's signature verifies **under this request's binding** and the presented
 token matches it. With no binding available the answer is `false`, never "unbound but valid".
 
-Throws `ArgumentError` when `secret` is empty or equivalent to the empty HMAC key, on every
+Throws `ArgumentError` when `secret` is one [`issue_csrf_token!`](@ref) refuses, on every
 call -- not `false`, because that is a misconfiguration rather than a bad request.
 """
 function validate_csrf_token(req::Request, secret::String; cookie_name::String=DEFAULT_COOKIE_NAME, header_name::String="X-CSRF-Token", form_field::String="_csrf", binding::Nullable{String}=_binding(req))
@@ -559,7 +567,7 @@ end
                    exempt_bearer = true)
 
 CSRF protection with a signed double-submit cookie, bound to the session. `secret` is a
-`String` or a `SecretString`; an empty one is an `ArgumentError`.
+`String` or a `SecretString` of at least 32 random bytes; a shorter one is an `ArgumentError`.
 
 Every unsafe request (anything but `GET`, `HEAD`, `OPTIONS`, `TRACE`) must send the token back
 in the `X-CSRF-Token` header, a `_csrf` form field, or a `_csrf` JSON key, or it gets `403`.
