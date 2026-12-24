@@ -22,7 +22,7 @@ function list_products(req)
     query = appM.Product.objects
     !isnothing(name) && query.filter("name__@icontains" => name)
 
-    return Res.json(list(query.page(1, limit)))
+    return Res.json(query.page(limit).list())
 end
 ```
 
@@ -121,7 +121,7 @@ function list_products(req, filters::Query{ProductFilters})
     !isempty(f.name)     && query.filter("name__@icontains" => f.name)
     !isempty(f.category) && query.filter("category" => f.category)
 
-    return Res.json(list(query.page(f.skip + 1, f.limit)))
+    return Res.json(query.page(f.limit, f.skip).list())
 end
 ```
 
@@ -158,7 +158,7 @@ function store_products(req, store_id::Int, filters::Query{ProductFilters})
     query = appM.Product.objects.filter("store_id" => store_id)
     !isempty(f.name) && query.filter("name__@icontains" => f.name)
 
-    return Res.json(list(query.page(1, f.limit)))
+    return Res.json(query.page(f.limit).list())
 end
 ```
 
