@@ -104,15 +104,29 @@ const VALUES = Any[nothing, true, 0, 1, 7, -1, 300, 3_000_000_000, 1.5, "", "a",
     Dict("first" => Dict("item" => "x", "count" => 1), "extra" => Dict("item" => "x", "count" => 1)),
     Dict("kids" => [Dict("kids" => [])]), Dict("kids" => [Dict("kid" => [])]),
     Dict("itemId" => 1), Dict("item_id" => 1), Dict("rows" => [Dict("n" => 1)]), Dict("rows" => [Dict("m" => 1)]),
+    Dict("n" => true), Dict("n" => "red"), Dict("n" => nothing), Dict("rows" => [1, "a"]), Dict("a" => "x"),
     Dict("k" => Dict("item" => "x")), Dict("k" => Dict("item" => "x", "count" => 1)), [Dict("item" => "x")], [Dict("item" => "x", "count" => 1)]]
 
 const SCALARS = (String, Bool, Int64, Int32, Int8, UInt8, UInt16, UInt64, Int128, BigInt, Float64, Float32, Char, Date, DateTime, Time, UUID, Color)
+
+# Unions whose members are all bound: `String`, one more type read from a string, and the numbers.
+const UNIONS = (Union{Int, String}, Union{Bool, String}, Union{Bool, Int}, Union{Int, Float64}, Union{Bool, Int, Float64, String},
+                Union{Int32, String}, Union{UInt8, String}, Union{Date, String}, Union{Int, Date}, Union{Int, Color}, Union{Bool, Int, UUID, String},
+                Union{Int, String, Nothing}, Union{Int, String, Missing}, Union{Bool, Date, Nothing})
+struct Mixed
+    n::Union{Int, String}
+end
+@kwdef struct KwMixed
+    n::Union{Bool, Color, Nothing} = nothing
+    rows::Vector{Union{Int, String}} = []
+end
 
 # Every value the schema accepts must bind. The other direction holds for the values in `refused`:
 # the binders take more than a schema should promise, such as "5" for an `Int`.
 @testset "a JSON body: what the schema accepts, Json{$T} binds" for T in (SCALARS..., Any, Vector{Int}, Vector{Union{Int, Nothing}},
         Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, Tree, Renamed, Page{Leaf}, Page{Union{Leaf, Nothing}},
-        Vector{Order}, Dict{String, Order}, @NamedTuple{n::Int}, @NamedTuple{first::Order})
+        Vector{Order}, Dict{String, Order}, @NamedTuple{n::Int}, @NamedTuple{first::Order}, UNIONS...,
+        Vector{Union{Int, String}}, Dict{String, Union{Bool, String}}, Mixed, KwMixed)
     app = one(@eval (req, x::Json{$T}) -> "ok")
     @test isempty(report_of(app))
     doc = doc_of(app)
@@ -129,7 +143,26 @@ const SCALARS = (String, Bool, Int64, Int32, Int8, UInt8, UInt16, UInt64, Int128
     T in (Any, Dict{String, Any}) || @test refused > 0
 end
 
-@testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, Renamed, Dict{String, Int}, Dict{String, Order})
+@testset "a union: `anyOf` its members, and only when each one is bound" begin
+    schema(T) = (app = one(@eval (_, x::Json{$T}) -> "ok");
+        (doc_of(app)["paths"]["/x"]["post"]["requestBody"]["content"]["application/json"]["schema"], report_of(app)))
+    kinds(T) = Set(s["type"] for s in schema(T)[1]["anyOf"])
+    @test kinds(Union{Int, String}) == Set(["integer", "string"]) && isempty(schema(Union{Int, String})[2])
+    @test kinds(Union{Int, String, Nothing}) == Set(["integer", "string", "null"])
+    @test length(schema(Union{Bool, Int, Float64, String})[1]["anyOf"]) == 4
+    # Each of these refuses a value of one of its members, or is not promised: any value, and a line in the report.
+    for T in (Union{Date, DateTime}, Union{Date, UUID}, Union{Char, Color}, Union{Bool, Int32}, Union{Int8, UInt16},
+              Union{Int, Leaf}, Union{String, Leaf, Nothing}, Union{Leaf, Order}, Union{Vector{Int}, Vector{String}},
+              Union{String, Dict{String, Int}}, Union{Int, Vector{Int}})
+        described, notes = schema(T)
+        @test described == Dict() && occursin("no schema for the type", only(notes))
+    end
+    bare = one((_, x::JsonFragment{Union{Int, String}}) -> "ok")
+    @test length(report_of(bare)) == 1
+end
+
+@testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, Renamed, Dict{String, Int}, Dict{String, Order},
+        Mixed, KwMixed, Dict{String, Union{Int, String}})
     app = one(@eval (req, x::JsonFragment{$T}) -> "ok")
     @test isempty(report_of(app))
     doc = doc_of(app)
@@ -242,8 +275,8 @@ end
     # Two types of one name are told apart, and a `@kwdef` default does not count inside a list.
     @test Set(keys(schemas)) == Set(["Order", "Order-nested", "Other.Order", "Page_Leaf", "Leaf", "Tree", "Odd"])
     @test schemas["Tree"]["properties"]["kids"]["items"] == Dict("\$ref" => "#/components/schemas/Tree")
-    @test schemas["Odd"]["properties"]["t"] == Dict() && doc["paths"]["/7"]["post"]["requestBody"]["content"]["application/json"]["schema"] == Dict()
-    @test length(report_of(app)) == 2 && all(contains("no schema for the type"), report_of(app))
+    @test schemas["Odd"]["properties"]["t"] == Dict() && occursin("no schema for the type", only(report_of(app)))
+    @test length(doc["paths"]["/7"]["post"]["requestBody"]["content"]["application/json"]["schema"]["anyOf"]) == 2
 end
 
 @testset "security and text" begin

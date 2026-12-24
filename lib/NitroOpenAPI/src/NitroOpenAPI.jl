@@ -290,8 +290,9 @@ function _request_body(b::Build, route, where_::String)
             media, schema = "application/json", _json_schema(b, p.type, :json, false, what)
         elseif p.source === :json_fragment
             media = "application/json"
-            schema = Data("type" => "object", "required" => Any[p.name], "properties" =>
-                Data(p.name => _json_schema(b, p.type, :json_fragment, false, what)))
+            # A fragment is bound field by field, which takes no union of its own, only one in a field.
+            value = _nonnull(p.type) isa Union ? _open(b, p.type, what) : _json_schema(b, p.type, :json_fragment, false, what)
+            schema = Data("type" => "object", "required" => Any[p.name], "properties" => Data(p.name => value))
         elseif p.source === :form
             media = "application/x-www-form-urlencoded"
             schema = p.type <: AbstractDict ?
@@ -384,7 +385,13 @@ function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, 
     T === Any && return Data()
     if T isa Union
         U = _nonnull(T)
-        (U === Union{} || U isa Union) && return _open(b, T, what)
+        if U isa Union
+            _binds_every_member(U) || return _open(b, T, what)
+            members = Any[_scalar(M) for M in Base.uniontypes(U)]
+            U === T || push!(members, Data("type" => "null"))
+            return Data("anyOf" => members)
+        end
+        U === Union{} && return _open(b, T, what)
         # Nitro's own walk of a fragment goes through a `Union`; JSON.jl's builds what is inside one.
         inner = _json_schema(b, U, source, nested || source === :json, what)
         return isempty(inner) ? inner : Data("anyOf" => Any[inner, Data("type" => "null")])
@@ -399,6 +406,18 @@ function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, 
         return Data("type" => "object", "additionalProperties" => isempty(values) ? true : values)
     end
     return _struct_schema(b, T, source, nested, what)
+end
+
+# Whether a body binds every member of the union `U`, `Nothing` and `Missing` apart. JSON.jl picks one
+# member by the kind of the value and tries no other, so two types read from a string refuse each other's
+# text (a `String` takes any), and two numbers do unless they are among `Bool`, `Int64` and `Float64`. A
+# struct or a container in a union is not promised either. The tests send each value of such a union.
+function _binds_every_member(U::Union)
+    members = Base.uniontypes(U)
+    all(M -> _scalar(M) !== nothing, members) || return false
+    numbers = filter(M -> M <: Number, members)
+    texts = filter(M -> !(M <: Number) && M !== String, members)
+    return length(texts) <= 1 && (length(numbers) <= 1 || all(in((Bool, Int64, Float64)), numbers))
 end
 
 # A struct: a reference to its shared schema, or the schema itself for a `NamedTuple`, which has no name.
