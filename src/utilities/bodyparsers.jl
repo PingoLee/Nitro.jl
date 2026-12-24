@@ -594,6 +594,28 @@ function is_json_media_type(content_type::AbstractString) :: Bool
 end
 
 """
+    is_protobuf_media_type(content_type) :: Bool
+
+Whether a `Content-Type` value may carry a protobuf message: `application/protobuf`,
+`application/x-protobuf`, `application/vnd.google.protobuf`, `application/octet-stream` (what
+`protobuf(content, url)` sends), or any `application/*+proto` or `application/*+protobuf`, compared as
+[`is_json_media_type`](@ref) compares. An empty value is not one (#1145).
+"""
+function is_protobuf_media_type(content_type::AbstractString) :: Bool
+    for lit in ("application/octet-stream", "application/protobuf", "application/x-protobuf",
+                "application/vnd.google.protobuf")
+        _media_type_is(content_type, lit) && return true
+    end
+    bytes = codeunits(content_type)
+    span = _media_type_span(bytes)
+    n = length(span)
+    # As above: the prefix and the suffix cannot overlap.
+    return n >= 18 && _ascii_folds_to(bytes, first(span), "application/") &&
+           (_ascii_folds_to(bytes, last(span) - 5, "+proto") ||
+            (n >= 21 && _ascii_folds_to(bytes, last(span) - 8, "+protobuf")))
+end
+
+"""
     is_multipart_form_media_type(content_type) :: Bool
 
 Whether a `Content-Type` value is `multipart/form-data`, compared case-insensitively with the

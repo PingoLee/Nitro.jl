@@ -6,6 +6,8 @@ import Nitro.Core.Messages
 import Nitro: ProtoBuffer, protobuf, Res
 import Nitro.Types: Param, LazyRequest
 import Nitro.Extractors: extract, try_validate, safe_extract
+using Nitro.Core.Errors: UnsupportedMediaTypeError
+using Nitro.Core.Util.BodyParsers: is_protobuf_media_type
 import ProtoBuf
 import ProtoBuf: encode, decode, ProtoEncoder
 
@@ -442,9 +444,13 @@ end
 Extracts a Protobuf message from a request and converts it into a custom struct.
 
 The body is decoded under the bounds `protobuf(request, T)` documents, and a body that breaks
-them is a `400`.
+them is a `400`. The request must say it carries protobuf, as `Json{T}`'s must say JSON: without a
+`Content-Type` that names it (`is_protobuf_media_type`) the answer is a `415` (#1145).
 """
 function extract(param::Param{ProtoBuffer{T}}, request::LazyRequest) :: ProtoBuffer{T} where {T}
+    is_protobuf_media_type(Messages.header(request.request, "Content-Type", "")) ||
+        throw(UnsupportedMediaTypeError(
+            "parameter '$(param.name)' needs a protobuf body: Content-Type application/protobuf"))
     instance = safe_extract(param) do 
         protobuf(request.request, T)
     end

@@ -4,6 +4,7 @@ using ...Types: Request
 
 import ...Messages
 using ...Types
+using ...Types: Nullable, _parse_origin
 using ...Core: add_response_headers
 
 export Cors
@@ -34,16 +35,23 @@ Creates a middleware function that adds CORS headers to responses and handles pr
 
 Per the CORS specification, `Access-Control-Allow-Origin` must be either the
 literal `*` or a **single origin** that matches the request's `Origin` header.
-When multiple origins are configured, this middleware checks the incoming
-`Origin` against the allowed set and echoes it back if it matches.  A `Vary:
-Origin` header is added so that caches do not serve a response keyed to one
-origin for a different one.
+This middleware checks the incoming `Origin` against the allowed set and echoes
+it back if it matches; a request with more than one `Origin` line matches none.
+A `Vary: Origin` header is added so that caches do not serve a response keyed to
+one origin for a different one.
+
+An entry of `allowed_origins` is an origin exactly as a browser sends it, such as
+`https://app.example.com` or, for a mobile or desktop shell, `capacitor://localhost`.
+Case and a default port do not matter. Anything a browser never sends is an
+`ArgumentError` when the middleware is built (#1143): a path or a trailing `/`, a
+missing scheme, whitespace, a pattern such as `https://*.example.com`.
 
 When `allow_credentials=true`, a wildcard origin (`*`) is rejected at
 construction time with an `ArgumentError`: browsers forbid credentialed
 requests against `Access-Control-Allow-Origin: *`, and reflecting an arbitrary
 Origin alongside credentials would expose responses to any website. Specify the
-explicit origins you trust in `allowed_origins` instead.
+explicit origins you trust in `allowed_origins` instead. `"null"` with
+`allow_credentials=true` is rejected for the same reason: any site can send it.
 
 `Cors` does not govern WebSocket handshakes: an upgrade from another origin is refused by the
 same-origin check whatever `allowed_origins` says. List such a page with
@@ -102,13 +110,7 @@ function Cors(;
 
     format_header(xs::Vector{String}) = ("*" in xs) ? "*" : join(xs, ", ")
 
-    # Determine whether the origin header can be a static value or must be
-    # resolved per-request.  The spec only allows a single origin (or "*")
-    # in the header value, and "*" is forbidden when credentials are enabled.
-    is_wildcard    = "*" in allowed_origins
-    is_single      = !is_wildcard && length(allowed_origins) == 1
-    needs_dynamic  = !is_wildcard && !is_single
-    origin_set     = Set(allowed_origins)
+    is_wildcard = "*" in allowed_origins
 
     # Security: a wildcard origin combined with credentials is forbidden. The
     # only way to satisfy it is to reflect the request's Origin back together
@@ -141,53 +143,85 @@ function Cors(;
         push!(static_headers, "Access-Control-Max-Age" => string(max_age))
     end
 
-    # Fast path: single allowed origin OR wildcard without credentials.
-    # The origin header value never changes, so we can freeze it once.
-    if !needs_dynamic
-        origin_value = is_wildcard ? "*" : allowed_origins[1]
-        frozen_headers = vcat(["Access-Control-Allow-Origin" => origin_value], static_headers)
-
-        # Add Vary: Origin when the response is origin-specific (not "*").
-        if !is_wildcard
-            push!(frozen_headers, "Vary" => "Origin")
-        end
-
-        return function(handle::Function)
-            return function(req::Request)
-                applies(_request_path(req)) || return handle(req)
-                if req.method == "OPTIONS"
-                    return Response(200, frozen_headers)
-                end
-                # Return a fresh response with the CORS headers added — never mutate the
-                # handler's response in place, which may be a shared/`const` object.
-                return _with_cors_headers(handle(req), frozen_headers)
-            end
+    # The spec allows one origin, or `*`, in `Access-Control-Allow-Origin`. `*` never changes, so its
+    # headers are built once.
+    if is_wildcard
+        frozen_headers = vcat(["Access-Control-Allow-Origin" => "*"], static_headers)
+        return handle::Function -> function(req::Request)
+            applies(_request_path(req)) || return handle(req)
+            return _cors_answer(handle, req, frozen_headers)
         end
     end
 
-    # Dynamic path: multiple explicit origins. Echo the request's Origin back
-    # only when it is in the allow-list; otherwise omit Allow-Origin so the
-    # browser blocks the response cleanly.
+    allowed = _cors_allowed(allowed_origins, allow_credentials)
+    push!(static_headers, "Vary" => "Origin")
+    # A request with no `Origin` is not cross-origin. One configured origin is named even so.
+    unasked = length(allowed_origins) == 1 ? allowed_origins[1] : nothing
+
     return function(handle::Function)
         return function(req::Request)
             applies(_request_path(req)) || return handle(req)
-            request_origin = Messages.header(req, "Origin", "")
-            headers = copy(static_headers)
-
-            if request_origin in origin_set
-                push!(headers, "Access-Control-Allow-Origin" => request_origin)
-            end
-
-            push!(headers, "Vary" => "Origin")
-
-            if req.method == "OPTIONS"
-                return Response(200, headers)
-            end
-            # Fresh response with CORS headers added; `headers` carries this request's
-            # echoed Origin, so mutating a shared response in place would leak it to others.
-            return _with_cors_headers(handle(req), headers)
+            origins = Messages.headers(req.headers, "Origin")
+            origin = isempty(origins) ? unasked :
+                     length(origins) == 1 && _cors_matches(allowed, origins[1]) ? origins[1] : nothing
+            # Without `Allow-Origin` the browser blocks the response.
+            headers = origin === nothing ? static_headers :
+                      vcat(["Access-Control-Allow-Origin" => origin], static_headers)
+            return _cors_answer(handle, req, headers)
         end
     end
+end
+
+# The preflight's answer, or the inner layer's with `headers` added to a fresh response: never the
+# handler's response changed in place, which may be a shared/`const` object, and `headers` carries
+# this request's origin.
+_cors_answer(handle::F, req::Request, headers::Vector{Pair{String,String}}) where {F<:Function} =
+    req.method == "OPTIONS" ? Response(200, headers) : _with_cors_headers(handle(req), headers)
+
+# The allow-list as a request is compared with it: each origin as written, so the usual request needs
+# one lookup, and in its canonical form. An origin no browser sends would fail every request in
+# silence, so it is refused here, at startup (#1143).
+function _cors_allowed(origins::Vector{String}, allow_credentials::Bool)::Set{String}
+    allowed = Set{String}()
+    for origin in origins
+        canonical, problem = _cors_origin(origin)
+        canonical === nothing && throw(ArgumentError(
+            "Cors: $(repr(origin)) in `allowed_origins` is not an origin: $problem. An origin is exactly " *
+            "what a browser sends in `Origin`: `https://app.example.com`, `https://app.example.com:8443` " *
+            "on a non-default port, or `capacitor://localhost` from an app shell."))
+        canonical == "null" && allow_credentials && throw(ArgumentError(
+            "Cors: `allowed_origins` has \"null\" with `allow_credentials = true`. Any site can send " *
+            "`Origin: null` from a sandboxed frame, so this would let every site read responses made " *
+            "with the user's cookies. List the page's own origin, or drop the credentials."))
+        push!(allowed, origin, canonical)
+    end
+    return allowed
+end
+
+_cors_matches(allowed::Set{String}, origin::String)::Bool =
+    origin in allowed || something(first(_cors_origin(origin)), "") in allowed
+
+# `(canonical, "")` or `(nothing, reason)`, for an allow-list entry and for a request's `Origin`
+# alike. An `http(s)` origin is `_parse_origin`'s. That one refuses every other scheme, and an app
+# shell sends its own (`capacitor://localhost`, `tauri://localhost`, `chrome-extension://…`).
+function _cors_origin(s::String)::Tuple{Nullable{String}, String}
+    '*' in s && return (nothing, "a pattern never matches; list each origin, or pass `[\"*\"]` to allow " *
+                                 "every site")
+    s == "null" && return ("null", "")
+    sep = findfirst("://", s)
+    (sep === nothing || !isascii(s)) && return _parse_origin(s)
+    folded = lowercase(s)
+    scheme, rest = folded[1:first(sep)-1], folded[last(sep)+1:end]
+    scheme in ("http", "https", "ws", "wss") && return _parse_origin(s)
+    any(c -> c <= ' ' || c == '\x7f', s) && return (nothing, "it contains whitespace or a control character")
+    (!isempty(scheme) && 'a' <= scheme[1] <= 'z' && all(c -> 'a' <= c <= 'z' || isdigit(c) || c in "+-.", scheme)) ||
+        return (nothing, "its scheme is not one")
+    any(c -> c in "/?#", rest) && return (nothing, "an origin has no path, query or fragment (drop any trailing `/`)")
+    # `file://` is what some Android web views send for a local page.
+    isempty(rest) && scheme != "file" && return (nothing, "it has no host")
+    all(c -> 'a' <= c <= 'z' || isdigit(c) || c in ".-_:", rest) ||
+        return (nothing, "its host contains a character no hostname has")
+    return (folded, "")
 end
 
 # The inner layer's result with `headers` added. Only a response has headers: anything else (a raw

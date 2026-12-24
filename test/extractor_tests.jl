@@ -407,7 +407,7 @@ validate(s::BoundedPerson) = s.value < 10
     # tested in test/extensions/protobuf/protobuf_tests.jl.
     groups101 = vcat(fill(0x1b, 101), fill(0x04, 101))
     for body in (groups101, UInt8[0x12, 0x80, 0x80, 0x80, 0x20])
-        @test internalrequest(Request("POST", "/protobuf", [], body)).status == 400
+        @test internalrequest(Request("POST", "/protobuf", ["Content-Type" => "application/protobuf"], body)).status == 400
     end
 
 end
