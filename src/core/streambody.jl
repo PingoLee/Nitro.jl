@@ -34,7 +34,7 @@ function _stream_begin!(b::StreamedBody, c::H1Conn)::Nothing
     if !b.begun
         b.begun = true
         b.chunked || resize!(b.out, Int(min(b.left, Int64(Constants.STREAM_READ_BYTES))))
-        b.expect && write(c.tcp, _H1_CONTINUE)
+        b.expect && _h1_write_interim!(c, _H1_CONTINUE)
     end
     return nothing
 end

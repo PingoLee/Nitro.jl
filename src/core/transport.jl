@@ -734,7 +734,7 @@ function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
         # The handler's deadline bounds the handshake, not the session (#661): a WebSocket's handler
         # is the socket's loop, so the deadline is disarmed here.
         _ws_disarm_deadline!(req)
-        ws = WebSockets.WebSocket(tcp)
+        ws = WebSockets.WebSocket(tcp; write_timeout_ns = transport.write_ns)
         WebSockets._start!(ws, buffered)
         WebSockets._run_handler!(f, ws)
     finally

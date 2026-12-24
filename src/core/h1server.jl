@@ -508,7 +508,7 @@ function _h1_serve_conn(s::H1Server{P}, tcp::Reseau.TCP.Conn)::Nothing where {P}
     try
         # Before the connection is registered, so whoever finds it in `s.conns` finds it set.
         _h1_keepalive!(tcp, s.opts.keepalive)
-        c = H1Conn(tcp)
+        c = H1Conn(tcp, s.opts.timeouts.write_ns)
         conn = c
         lock(s.lock)
         try
@@ -843,7 +843,7 @@ _ws_head_request(c::H1Conn)::Request = c.ws_head
 function _ws_commit!(c::H1Conn, bytes::Vector{UInt8})::Reseau.TCP.Conn
     c.upgraded = true
     c.quiet_close = true
-    write(c.tcp, bytes)
+    _h1_write_interim!(c, bytes)
     return c.tcp
 end
 

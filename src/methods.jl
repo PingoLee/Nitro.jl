@@ -262,7 +262,9 @@ that is explicit introspection, not accidental disclosure.)
   limits each write to the socket. A streamed body — `Res.file(req, path)` of a file over 8 MiB
   or with `stream = true`, a mounted file over `stream_threshold` — is written in 64 KiB chunks,
   so it bounds each chunk: a long download is cut only when the client takes longer than
-  `write_timeout` to accept one of them. For `Res.sse` and `Res.stream` it bounds each write. An
+  `write_timeout` to accept one of them. For `Res.sse` and `Res.stream` it bounds each write. On a
+  WebSocket it bounds each 64 KiB sent, the automatic answers to a ping and a close included: past
+  it the connection is closed and `send` throws a `WebSocketError` (#1149). An
   in-memory body with a length (`Res.json`, `Res.send`, a buffered `Res.file`) is written under
   one deadline per response, so there it bounds the whole body — size it for the largest such
   response to the slowest client. That holds on Windows too: a body over 1 MiB is written in

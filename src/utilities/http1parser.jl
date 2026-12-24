@@ -96,7 +96,7 @@ bytes. The reasons:
 `:te_unsupported` (400, or 501 for a correctly framed body in a coding this server does not
 implement); `:missing_host`, `:duplicate_host`, `:bad_host`, `:host_target_mismatch` (400);
 `:expectation_failed` (417); `:bad_chunk_size`, `:bad_chunk_ext`, `:bad_chunk_crlf`,
-`:forbidden_trailer` (400).
+`:chunk_overhead`, `:forbidden_trailer` (400).
 """
 struct HTTP1Refused <: Exception
     status::Int16
@@ -788,13 +788,14 @@ trailer fields once it is done.
 mutable struct HTTP1ChunkedDecoder
     state::UInt8
     remaining::Int64
+    excess::Int64                       # framing bytes past what the chunks' data allows (#1149)
     line::Vector{UInt8}                 # the size or trailer line being read, CRLF included
     trailer_bytes::Int
     tbuf::Vector{UInt8}                 # the trailer lines read so far, CRLF excluded
     tlines::Vector{NTuple{4,Int}}
     trailers::Headers
 end
-HTTP1ChunkedDecoder() = HTTP1ChunkedDecoder(_H1_CH_SIZE, Int64(0), UInt8[], 0, UInt8[], NTuple{4,Int}[], Headers())
+HTTP1ChunkedDecoder() = HTTP1ChunkedDecoder(_H1_CH_SIZE, Int64(0), Int64(0), UInt8[], 0, UInt8[], NTuple{4,Int}[], Headers())
 
 chunked_done(d::HTTP1ChunkedDecoder)::Bool = d.state == _H1_CH_DONE
 
@@ -851,7 +852,7 @@ function _h1_chunk_ext_ok(line::Vector{UInt8}, a::Int, b::Int)::Bool
 end
 
 "A complete chunk-size line in `d.line` (`_parse_chunk_size`)."
-function _h1_chunk_size_line!(d::HTTP1ChunkedDecoder)::Union{Nothing,HTTP1Refused}
+function _h1_chunk_size_line!(d::HTTP1ChunkedDecoder, limits::HTTP1Limits)::Union{Nothing,HTTP1Refused}
     line = d.line
     n = length(line)
     (n >= 2 && line[n - 1] == _H1_CR) || return HTTP1Refused(400, :bare_lf)
@@ -875,6 +876,13 @@ function _h1_chunk_size_line!(d::HTTP1ChunkedDecoder)::Union{Nothing,HTTP1Refuse
         total > (limit - digit) >> 4 && return HTTP1Refused(400, :bad_chunk_size)
         total = (total << 4) + digit
     end
+    # Go's rule (net/http/internal/chunked.go, `beginChunk`): a chunk may cost 16 bytes of framing plus
+    # twice its data, and what goes over adds up. A sender of one-byte chunks costs 5 and never gets
+    # there; one that pads them with extensions does, and `max_body_bytes`, which counts decoded bytes,
+    # would not see it (#1149). The total allowed is one line's limit, so that no line is refused by
+    # itself; Go's is 16 KiB, with lines of 4 KiB. The size is capped so that doubling cannot overflow.
+    d.excess = max(d.excess + n - 16 - 2 * Int64(min(total, UInt64(1) << 32)), Int64(0))
+    d.excess > limits.max_chunk_line_bytes && return HTTP1Refused(400, :chunk_overhead)
     if total == 0
         d.state = _H1_CH_TRAILER
     else
@@ -944,7 +952,7 @@ function decode_chunked!(d::HTTP1ChunkedDecoder, buf::Vector{UInt8}, lo::Int, hi
             i = stop + 1
             length(d.line) > limit && return HTTP1Refused(431, :header_line_too_long)
             lf == 0 && break
-            r = st == _H1_CH_SIZE ? _h1_chunk_size_line!(d) : _h1_trailer_line!(d, limits)
+            r = st == _H1_CH_SIZE ? _h1_chunk_size_line!(d, limits) : _h1_trailer_line!(d, limits)
             r === nothing || return r
             empty!(d.line)
         else
