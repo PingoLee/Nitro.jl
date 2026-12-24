@@ -79,7 +79,7 @@ function search_products(req, payload::Json{ProductSearch})
     !isempty(q.name)     && query.filter("name__@icontains" => q.name)
     !isempty(q.category) && query.filter("category" => q.category)
 
-    return Res.json(list(query.page(1, q.limit)))
+    return Res.json(query.page(q.limit).list())
 end
 ```
 
