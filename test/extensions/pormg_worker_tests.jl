@@ -2059,6 +2059,10 @@ else
             m._table["alice::report"]["result"] = "{\"n\":2}"
             @test get_task_status("alice::report", Owner("bob"); runtime=rt_v)[:result]["n"] == 2
             @test get_task_status("alice::report", System(); runtime=rt_v)[:result]["n"] == 2
+            # So is a result stored before request JSON had to be valid UTF-8 (#1165).
+            m._table["alice::report"]["result"] = "{\"n\":2,\"name\":\"\\ud800\"}"
+            @test get_task_status("alice::report", Owner("bob"); runtime=rt_v)[:result]["name"] == "\ud800"
+            m._table["alice::report"]["result"] = "{\"n\":2}"
 
             # The projection decides on the watcher column alone, and one that cannot be read authorizes
             # nobody: not a stranger, and not the grantee it used to name. Both get a missing task's answer.

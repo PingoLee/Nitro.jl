@@ -104,6 +104,7 @@ const TEST_FILES = [
     "response_tests.jl",
     "streaming_write_tests.jl",
     "bodyparser_tests.jl",
+    "body_utf8_tests.jl",
     "multipart_parser_tests.jl",
     "formfile_tests.jl",
     "sniff_tests.jl",

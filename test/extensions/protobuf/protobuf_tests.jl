@@ -20,6 +20,27 @@ using .test_pb: MyMessage
     @test decoded_msg.b == ["a", "b"]
 end
 
+@testset "a protobuf string is valid UTF-8, or the body is refused (#1165)" begin
+    encoded(msg) = Vector{UInt8}(protobuf(msg, "/data").body)
+    app = App()
+    seen = Ref{Any}(nothing)
+    urlpatterns(app, "", path("/message", (req, m::ProtoBuffer{MyMessage}) -> (seen[] = m.payload; "ok"); method = "POST"),
+                         path("/people", (req, p::ProtoBuffer{People}) -> (seen[] = p.payload; "ok"); method = "POST"))
+    send(target, bytes) = (seen[] = nothing;
+        internalrequest(app, Request("POST", target, ["Content-Type" => "application/protobuf"], bytes)).status)
+    # A repeated string field, and one in a nested message.
+    for bad in ("\xff", "S3CR3T\xe9", "\xed\xa0\x80")
+        bytes = encoded(MyMessage(-1, ["ok", bad]))
+        @test send("/message", bytes) == 400
+        @test seen[] === nothing
+        @test send("/people", encoded(People([Person(bad, 20)]))) == 400
+        err = try protobuf(Request("POST", "/data", [], bytes), MyMessage); nothing catch e; e end
+        @test err isa ArgumentError && err.msg == "protobuf string field is not valid UTF-8"
+    end
+    @test send("/message", encoded(MyMessage(-1, ["é 😀", ""]))) == 200
+    @test seen[].b == ["é 😀", ""]
+end
+
 @testset "Protobuf People Decoder test" begin
     message = People([
         Person("John Doe", 20),

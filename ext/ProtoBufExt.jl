@@ -136,7 +136,12 @@ end
 
 # -- Length-prefixed scalars -------------------------------------------------------------------
 
-PBC.decode(d::_BoundedDecoder, ::Type{String}) = String(read(d.io, _read_prefix(d.io)))
+# A protobuf `string` is UTF-8 by definition, and the handler is promised text (#1165).
+function PBC.decode(d::_BoundedDecoder, ::Type{String})
+    text = String(read(d.io, _read_prefix(d.io)))
+    isvalid(text) || _throw_protobuf("protobuf string field is not valid UTF-8")
+    return text
+end
 PBC.decode(d::_BoundedDecoder, ::Type{Vector{UInt8}}) = read(d.io, _read_prefix(d.io))
 
 # Packed fixed-width runs. Rewritten rather than wrapped, both for the prefix check and to fill
