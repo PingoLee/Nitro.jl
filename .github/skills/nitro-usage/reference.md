@@ -493,15 +493,29 @@ that is already serving throws; terminate THAT app first, or give the second lis
 
 ```julia
 staticfiles(app::App, folder::String,  mountdir::String="static"; headers=[], loadfile=nothing,
-            include_hidden::Bool=false, allow_symlink_escape::Bool=false)
-spafiles(app::App, folder::String,     mountdir::String="static"; headers=[], loadfile=nothing,
-         include_hidden::Bool=false, allow_symlink_escape::Bool=false)
-dynamicfiles(app::App, folder::String, mountdir::String="static"; headers=[], loadfile=nothing,
-             include_hidden::Bool=false, allow_symlink_escape::Bool=false)
+            include_hidden::Bool=false, allow_symlink_escape::Bool=false,
+            etag=:weak_stat, cache_control=nothing, cache::Symbol=:eager,
+            stream_threshold=8*1024*1024, cache_max_bytes=64*1024*1024)
+spafiles(app::App, folder::String,     mountdir::String="static"; …)   # the same keywords
+dynamicfiles(app::App, folder::String, mountdir::String="static"; …)   # the same, with cache=:none
 ```
 
 `staticfiles` snapshots contents at startup (fast, needs a restart to pick up changes).
 `dynamicfiles` re-reads per request. `spafiles` adds the history-mode fallback to `index.html`.
+
+**Caching.** `cache_control` is sent as given, and there is no default. File names with a content hash
+can be kept for a year; the page that names them must be checked every time:
+
+```julia
+staticfiles(app, "dist/assets", "assets"; cache_control = "public, immutable, max-age=31536000")
+spafiles(app, "dist", "/"; cache_control = "no-cache")
+```
+
+| Keyword | Values |
+|---|---|
+| `etag` | `:weak_stat` (size and time), `:strong` (hash of the body; costs a hash per request under `cache=:none`), a `String`, or `nothing` |
+| `cache` | `:eager` reads at startup, `:lazy` on first request into a cache of `cache_max_bytes`, `:none` on every request |
+| `stream_threshold` | a larger file is sent in chunks; `0` turns that off |
 
 **What a mount refuses.** Evaluated **once, at mount time**, for all three — `dynamicfiles` re-reads
 file *contents* per request, not the rules. A directory untrusted users can write to belongs behind a

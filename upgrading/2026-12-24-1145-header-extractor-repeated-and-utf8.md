@@ -33,6 +33,6 @@ old client).
 # ✓ after: read the lines apart when more than one is expected
 req -> show(last(Nitro.headers(req, "Tenant")))
 
-# ✓ after: read the bytes yourself when a client sends Latin-1
-req -> decode_latin1(codeunits(Nitro.header(req, "X-Name")))
+# ✓ after: decode the bytes yourself when a client sends Latin-1 (each byte is one character)
+req -> Res.json((; name = join(Char.(codeunits(Nitro.header(req, "X-Name"))))))
 ```
