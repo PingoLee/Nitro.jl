@@ -122,6 +122,8 @@ end
 
 Returns the parsed urlencoded form body, or an empty `Dict` when the body is empty, is not
 form-encoded, or declares a `Content-Type` other than `application/x-www-form-urlencoded` (#345).
+Throws a `ValidationError`, a `400`, for a broken form: malformed percent-encoding, or a key or value
+that is not valid UTF-8 (#1164).
 An untyped body is still read. A `multipart/form-data` body is **not** parsed here — use [`getpost`](@ref) and
 [`getfiles`](@ref) for those.
 

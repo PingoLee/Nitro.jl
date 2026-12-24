@@ -36,8 +36,7 @@ hit(m, p, hs = Pair{String,String}[], b = ""; kw...) =
 
 # Each branch yields (request thunk, expected body fragment).
 #
-# The body fragment is not decoration. `formdata` and `multipart` both CATCH a parse failure
-# and return an empty result (`src/utilities/bodyparsers.jl`), so a total parse regression
+# The body fragment is not decoration. A parser that lost its fields but did not throw
 # still answers 200 — and answers it FASTER, which would make the ratio this test computes
 # look better at the moment the parser broke. Asserting the parsed value closes that.
 go, expected = if SHAPE == "dict_int"

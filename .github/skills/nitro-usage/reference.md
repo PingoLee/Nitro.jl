@@ -92,7 +92,7 @@ exported, answering as HTTP.jl's functions of the same names.
 | `getparams(req)` | `Dict` or `nothing` | Path parameters, percent-decoded once; `nothing` before the router runs |
 | `getquery(req)` | `Dict` | Query-string parameters |
 | `getjson(req)` | parsed JSON or `nothing` | **Cached** per request; `nothing` unless the `Content-Type` is JSON (#327) |
-| `getform(req)` | `Dict` | urlencoded body — **cached** |
+| `getform(req)` | `Dict` | urlencoded body — **cached**; bad percent-encoding or UTF-8 is a 400 (#1164) |
 | `getpost(req)` | `Dict{String, Union{String, Vector{String}}}` | Multipart *text* fields (Django `request.POST`) — **cached** |
 | `getfiles(req)` | `Dict{String, Union{FormFile, Vector{FormFile}}}` | Multipart *file* parts (Django `request.FILES`) — **cached** |
 | `payload(req)` | `Dict{String,Any}` | Merged: `params > post > form > json > query` |

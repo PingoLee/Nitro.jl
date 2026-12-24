@@ -1263,8 +1263,8 @@ end
 # request input reaches their guarded block with any of the three types, and the only test that
 # could be written would pass against the unpatched code too. They are covered by
 # `is_unrecoverable`'s own contract and by the regression testitem below, which pins the half
-# that CAN break -- that ordinary malformed input still yields the empty default.
-@testitem "Body parsers -- malformed JSON and form input still yields the empty default (#254)" tags=[:core] setup=[NitroCommon] begin
+# that CAN break -- that input which is not JSON, or not a form, still yields the empty default.
+@testitem "Body parsers -- malformed JSON and a body that is no form still yield the empty default (#254)" tags=[:core] setup=[NitroCommon] begin
 using HTTP
 using Nitro
 
@@ -1279,6 +1279,72 @@ using Nitro
 # cannot read a broken upload as "nothing uploaded". `test/multipart_parser_tests.jl` has the rest.
 @test_throws ValidationError multipart(Request("POST", "/m",
     ["Content-Type" => "multipart/form-data; boundary=xyz"], "garbage"))
+end
+
+@testitem "A broken form is a 400, never an empty form (#1164)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: App, ValidationError
+
+Base.@kwdef struct Search1164
+    limit::Int = 20
+    note::String = ""
+end
+const FORM = ["Content-Type" => "application/x-www-form-urlencoded"]
+form(body, headers = FORM) = Request("POST", "/f", headers, body)
+refusal(f) = try f(); nothing catch e; e end
+
+seen = Ref{Any}(nothing)
+app = App(mod = @__MODULE__)
+urlpatterns(app, "",
+    path("/typed", (req, f::Form{Search1164}) -> (seen[] = f.payload; "ok"); method = "POST"),
+    path("/getform", req -> (seen[] = getform(req); "ok"); method = "POST"),
+    path("/formdata", req -> (seen[] = formdata(req); "ok"); method = "POST"),
+    path("/payload", req -> (seen[] = payload(req); "ok"); method = "POST"))
+
+@testset "$route: $body" for route in ("/typed", "/getform", "/formdata", "/payload"),
+        body in ("limit=5&note=100%", "limit=5&note=%ZZ", "limit=5&no%te=x", "limit=5&note=%FF",
+                 "limit=5&%FF=x", "limit=5&note=\xff", "limit=5&\xff=x")
+    seen[] = nothing
+    r = internalrequest(app, Request("POST", route, FORM, body))
+    @test r.status == 400
+    @test seen[] === nothing
+    # No `Content-Type` is read as a form too.
+    @test internalrequest(app, Request("POST", route, [], body)).status == 400
+end
+
+@testset "the refusal holds no value, and a key only through repr with a cap" begin
+    logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
+    Base.CoreLogging.with_logger(logger) do
+        for body in ("note=S3CR3T%", "note=S3CR3T%FF")
+            @test internalrequest(app, Request("POST", "/typed", FORM, body)).status == 400
+        end
+    end
+    @test !isempty(logger.logs)
+    @test !any(l -> occursin("S3CR3T", string(l.message, l.kwargs)), logger.logs)
+
+    value = refusal(() -> formdata(form("note=%80S3CR3T")))
+    @test value isa ValidationError
+    @test occursin("\"note\"", value.msg) && !occursin("S3CR3T", value.msg)
+    newline = refusal(() -> formdata(form("a%0AFAKE=%80")))
+    @test occursin("a\\nFAKE", newline.msg) && !occursin("\n", newline.msg)
+    badkey = refusal(() -> formdata(form("a%FF=1")))
+    @test badkey isa ValidationError && isvalid(badkey.msg)
+    long = repeat("k", 65)
+    @test occursin("(name too long)", refusal(() -> formdata(form("$long=%80"))).msg)
+    @test !occursin(long, refusal(() -> formdata(form("$long%80=1"))).msg)
+end
+
+@testset "what is not a form, or is a good one, reads as before" begin
+    @test isempty(formdata(form("")))
+    @test isempty(formdata(form("100% \xff no equals sign")))
+    @test isempty(formdata(form("a=100%", ["Content-Type" => "text/plain"])))
+    @test internalrequest(app, Request("POST", "/typed", ["Content-Type" => "text/plain"], "a=100%")).status == 415
+    @test formdata(form("note=100%25&n%C3%A9=%C3%A9+x")) == Dict("note" => "100%", "né" => "é x")
+    # A response is not client input: its form stays empty.
+    @test formdata(Response(200, "a=100%")) == Dict{String,String}()
+    @test formdata(Response(200, "a=%FF")) == Dict("a" => "\xff")
+end
 end
 
 @testitem "json(req, T) in a handler: a bad body is a 400, not a logged 500 (#326)" tags=[:core, :security] setup=[NitroCommon] begin
