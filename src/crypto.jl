@@ -25,8 +25,14 @@ function secure_random_bytes(n::Int)
     buf = Vector{UInt8}(undef, n)
     n == 0 && return buf
     ret = ccall((:RAND_bytes, libcrypto), Cint, (Ptr{UInt8}, Cint), buf, n)
-    ret == 1 || throw(ErrorException("RAND_bytes failed to produce secure random data (code $ret)"))
+    ret == 1 || _random_failed(ret)
     return buf
+end
+
+# Clears the error queue first, as `_hmac_failed` does and for its reason (#1142).
+@noinline function _random_failed(ret::Cint)
+    @ccall libcrypto.ERR_clear_error()::Cvoid
+    throw(ErrorException("RAND_bytes failed to produce secure random data (code $ret)"))
 end
 
 """

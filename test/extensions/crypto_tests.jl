@@ -316,3 +316,34 @@ using Random
 
 end
 end
+
+@testitem "secure_random_bytes leaves no error behind when OpenSSL fails (#1142)" tags=[:extension, :security] setup=[NitroCommon] begin
+using Test
+using OpenSSL_jll: libcrypto
+
+# OpenSSL's queue is per OS thread, so an error left in it is read by whatever libcrypto call runs
+# there next. An empty `RAND_METHOD` makes `RAND_bytes` fail and queue one.
+queued() = (@ccall libcrypto.ERR_peek_error()::Culong) != 0
+method = fill(C_NULL, 6)
+fails() = @ccall libcrypto.RAND_bytes(zeros(UInt8, 4)::Ptr{UInt8}, 4::Cint)::Cint
+task = Threads.@spawn begin
+    current_task().sticky = true
+    GC.@preserve method begin
+        @ccall libcrypto.RAND_set_rand_method(pointer(method)::Ptr{Cvoid})::Cint
+        try
+            control = fails() != 1 && queued()
+            @ccall libcrypto.ERR_clear_error()::Cvoid
+            thrown = try Nitro.Crypto.secure_random_bytes(4); nothing catch e; e end
+            (control, thrown, queued())
+        finally
+            @ccall libcrypto.RAND_set_rand_method(C_NULL::Ptr{Cvoid})::Cint
+            @ccall libcrypto.ERR_clear_error()::Cvoid
+        end
+    end
+end
+control, thrown, left = fetch(task)
+@test control
+@test thrown isa ErrorException && occursin("RAND_bytes", thrown.msg)
+@test !left
+@test length(Nitro.Crypto.secure_random_bytes(8)) == 8
+end
