@@ -1666,7 +1666,7 @@ end
     browser = include_routes("", [
         path("/login", req -> "form"; method = "GET"),
         path("/login", req -> "in"; method = "POST"),
-    ]; middleware = [SessionMiddleware(store = store), CSRFMiddleware("group-csrf-secret")])
+    ]; middleware = [SessionMiddleware(store = store), CSRFMiddleware("group-csrf-secret-0123456789abcdef")])
     api = include_routes("/api", [path("/things", req -> "made"; method = "POST")];
                          middleware = [BearerAuth(t -> t == "api-token" ? Dict("sub" => "svc") : nothing)])
     urlpatterns(app, "", vcat(browser, api))

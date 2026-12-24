@@ -68,10 +68,10 @@ end
     # The handler asks for the token (`csrf_token!`): since #431 a first visit nobody asked a
     # token for gets none, so the const would never be at risk on that path.
     wrapped = SessionMiddleware(cookie_name="sid", max_age=3600, store=store).middleware(
-        CSRFMiddleware("shared-const-secret")(req -> (csrf_token!(req); SHARED)))
+        CSRFMiddleware("shared-const-secret-0123456789abcdef")(req -> (csrf_token!(req); SHARED)))
     # And one that does not ask: the re-issue below is unasked, minted because the session exists.
     unasked = SessionMiddleware(cookie_name="sid", max_age=3600, store=store).middleware(
-        CSRFMiddleware("shared-const-secret")(req -> SHARED))
+        CSRFMiddleware("shared-const-secret-0123456789abcdef")(req -> SHARED))
 
     csrf_cookie(resp) = begin
         hs = filter(h -> lowercase(h.first) == "set-cookie" && startswith(h.second, "__Host-csrf_token="),

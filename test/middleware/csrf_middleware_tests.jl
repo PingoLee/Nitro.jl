@@ -16,7 +16,7 @@ using Nitro.Core.Types: MemoryStore
 const CSRF = Nitro.Core.Middleware.CSRFMiddleware_
 using Nitro.Core.Middleware.CSRFMiddleware_: issue_csrf_token!, validate_csrf_token
 
-const SECRET = "csrf-unit-secret"
+const SECRET = "csrf-unit-secret-0123456789abcdef"
 const SESSION_A = "11111111-1111-4111-8111-111111111111"
 const SESSION_B = "22222222-2222-4222-8222-222222222222"
 
@@ -304,7 +304,38 @@ end
     # Past the 64-byte block HMAC hashes the key, so a NUL run that long is a real key, and a
     # NUL anywhere beside another byte is too. These are accepted, as before.
     @test CSRFMiddleware("\0"^65) isa Function
-    @test CSRFMiddleware("a\0") isa Function
+    @test CSRFMiddleware("a" * "\0"^31) isa Function
+end
+
+@testset "a secret under 32 bytes is refused, and never shown (#1146)" begin
+    refused(f) = try f(); "accepted" catch e; sprint(showerror, e) end
+    short, enough = "zq-short-sentinel"^2 |> s -> first(s, 31), "é"^16     # 31 bytes, and 32 in 16 characters
+    for call in (() -> CSRFMiddleware(short), () -> CSRFMiddleware(Nitro.SecretString(short)),
+                 () -> issue_csrf_token!(Response(200, "ok"), short; binding = SESSION_A),
+                 () -> validate_csrf_token(request("POST"), short))
+        message = refused(call)
+        @test startswith(message, "ArgumentError: the CSRF secret is 31 bytes; it must be at least 32")
+        @test occursin("Nitro.Crypto.secure_random_bytes(32)", message)
+        @test !occursin("zq-short", message)
+    end
+    @test CSRFMiddleware(enough) isa Function
+    @test issue_csrf_token!(Response(200, "ok"), enough; binding = SESSION_A) isa String
+    @test !validate_csrf_token(request("POST"), enough)
+end
+
+@testset "a page opened under the old secret gets one 403, then its retry works (#1146)" begin
+    # What the upgrade entry tells an application that has to change its secret.
+    layer, store = session_layer(handler = token_handler)
+    page = layer(Request("GET", "/form"))
+    session_id = cookie_value(page, "unit_session")
+    old = Response(200, "ok")
+    masked = issue_csrf_token!(old, "the-old-secret-" * "x"^32; binding = session_id)
+    post(cookie, token) = layer(request("POST", Dict("unit_session" => session_id, "__Host-csrf_token" => cookie);
+                                        headers = ["X-CSRF-Token" => token]))
+    refused = post(cookie_value(old, "__Host-csrf_token"), masked)
+    @test refused.status == 403
+    fresh = cookie_value(refused, "__Host-csrf_token")
+    @test post(fresh, raw_half(fresh)).status == 200
 end
 
 # ── validate_csrf_token / CSRFMiddleware ──────────────────────────────────────

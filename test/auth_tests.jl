@@ -288,7 +288,7 @@ end
     # request context, so without it there is nothing to bind to and every mutation is refused.
     store = Nitro.Types.MemoryStore{String, Dict{String,Any}}()
     wrapped = SessionMiddleware(cookie_name="csrf_session", store=store).middleware(
-        CSRFMiddleware("csrf-secret")(req -> (req.method == "GET" && csrf_token!(req); Response(200, "ok"))))
+        CSRFMiddleware("csrf-secret-0123456789abcdefghijklmno")(req -> (req.method == "GET" && csrf_token!(req); Response(200, "ok"))))
 
     set_cookies(res) = join([h.second for h in res.headers if lowercase(h.first) == "set-cookie"], "\n")
     cookie_named(res, name) = String(match(Regex("$(name)=([^;]+)"), set_cookies(res)).captures[1])
