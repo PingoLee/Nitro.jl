@@ -13,6 +13,9 @@ nothing is served: the output is a file.
 
 ## Add the Package
 
+An app made by [`Nitro.newapp`](@ref) already has it, with an `openapi.json` and the test that keeps it
+current.
+
 It is in the `lib/NitroOpenAPI` folder of the Nitro repository. It belongs in the project that runs your
 tests or scripts, not in the app's own dependencies:
 
@@ -21,7 +24,7 @@ using Pkg
 Pkg.add(url = "https://github.com/PingoLee/Nitro.jl", subdir = "lib/NitroOpenAPI")
 ```
 
-Take it from the same revision as your Nitro. It reads `Nitro.describe`, which grows with Nitro.
+Take it from the same revision as your Nitro, and move both together. It reads `Nitro.describe`, which grows with Nitro.
 
 ## Write the File
 
@@ -51,7 +54,8 @@ Commit the file, and let a test fail when it is stale:
 end
 ```
 
-The same app always gives the same bytes. When the test fails, write the file again and read the diff: it
+The same app always gives the same bytes. The test that `Nitro.newapp` writes also replaces the file when you ask:
+`WRITE_OPENAPI=1 julia --project -e 'using Pkg; Pkg.test()'`. When the test fails, write the file again and read the diff: it
 shows what changed for your clients.
 
 ## Say What a Route Answers
@@ -111,8 +115,17 @@ NitroOpenAPI.write("openapi.json", app; title = "Orders", version = "1.2.0", err
 `cookie_name = "auth_token"` to have `CookieAuthMiddleware` described as security. A bearer token needs
 nothing.
 
-**Text.** A handler's docstring becomes the operation's summary and description. The docstrings of a struct's
-fields are not used, since only Julia's internals can read them.
+**Text.** A handler's docstring becomes the operation's summary and description. A field's docstring becomes
+the description of its property, in requests and responses. Julia records it only when the struct has a
+docstring too:
+
+```julia
+"An order, as the shop sees it."
+struct Order
+    "Pieces, never zero."
+    count::Int
+end
+```
 
 **The base URL.** `servers = ["https://api.example.com/v1"]`, with any prefix a proxy or `serve(prefix = …)`
 adds, which the routes do not have.

@@ -78,8 +78,8 @@ What is derived:
   inferred from a handler's code, and Nitro does not check the declaration while serving.
 - **Security** for a bearer token, and for an auth cookie whose name is given. Every other rule, such as a
   role or a guard of yours, is a sentence in the operation's description.
-- **Text** from the handler's docstring: its first paragraph is the summary. The docstrings of a
-  struct's fields can be read only through Julia's internals, so they are not in it.
+- **Text** from the handler's docstring: its first paragraph is the summary. A field's docstring is the
+  description of its property, when the struct has a docstring too: Julia records them together.
 
 Check [`NitroOpenAPI.report`](@ref) for what could not be described. **The document names every route,
 parameter and access rule of the app**, so think before you publish it.
@@ -423,6 +423,7 @@ function _object(b::Build, key::SchemaKey)
             key.source === :form ? _text_schema(b, f.type, what) :
             key.source === :multipart ? _multipart_schema(b, f.type, what) :
             _json_schema(b, f.type, key.source, f.nested || key.nested, what)
+        _describe!(properties[f.name], key.type, f.field)
     end
     out = Data("type" => "object", "properties" => properties)
     required = Any[f.name for f in fields if f.required]
@@ -488,6 +489,7 @@ end
 
 include("written.jl")
 include("mismatches.jl")
+include("fielddocs.jl")
 
 # The document with each reference pointing at its schema's name.
 _named(x, names) = x

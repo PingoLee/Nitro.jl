@@ -16,7 +16,7 @@ end
     for name in ("1x", "my-app", "Foo.jl", "", "end", "struct", "true")
         @test_throws "not a valid Julia module name" Nitro.newapp(name; path = target, pormg = false)
     end
-    for name in ("Nitro", "HTTP", "SQLite", "LibPQ", "Postgres", "PrecompileTools", "Main")
+    for name in ("Nitro", "HTTP", "SQLite", "LibPQ", "Postgres", "PrecompileTools", "NitroOpenAPI", "Main")
         @test_throws "depends on" Nitro.newapp(name; path = target, pormg = false)
     end
     # A module's own name is bound inside it: `App` would make `App(mod = …)` call the module,
@@ -52,7 +52,7 @@ end
     root = Nitro.newapp("DemoApp"; path = joinpath(mktempdir(), "demo"), pormg = false)
     files = sort!([replace(relpath(joinpath(d, f), root), '\\' => '/')
                    for (d, _, fs) in walkdir(root) for f in fs])
-    @test files == sort!(["Project.toml", "main.jl", "dev.jl", "src/DemoApp.jl", "src/Config.jl", "src/Routes.jl",
+    @test files == sort!(["Project.toml", "main.jl", "dev.jl", "openapi.json", "src/DemoApp.jl", "src/Config.jl", "src/Routes.jl",
                           "src/Handlers/HealthHandlers.jl", "test/runtests.jl"])
     @test !isdir(joinpath(root, "db"))
 
@@ -125,7 +125,11 @@ end
     @test project["compat"]["julia"] == nitro_project["compat"]["julia"]
     @test project["deps"]["PrecompileTools"] == nitro_project["deps"]["PrecompileTools"]
     @test project["compat"]["PrecompileTools"] == nitro_project["compat"]["PrecompileTools"]
-    @test project["targets"]["test"] == ["Test"]
+    # The package that writes `openapi.json` (#1141) is for the tests only, from Nitro's own commit.
+    @test project["targets"]["test"] == ["NitroOpenAPI", "Test"]
+    openapi = TOML.parsefile(joinpath(pkgdir(Nitro), "lib", "NitroOpenAPI", "Project.toml"))
+    @test project["extras"]["NitroOpenAPI"] == openapi["uuid"]
+    @test project["sources"]["NitroOpenAPI"] == merge(project["sources"]["Nitro"], Dict("subdir" => "lib/NitroOpenAPI"))
 end
 
 @testset "the generated AppConfig (#1100)" begin
@@ -217,23 +221,26 @@ function run_child(script; timeout = 900)
     return ok
 end
 
-# Pkg refuses to `develop` a package whose `[sources]` entry has a `url` ("`path` and `url` are
-# conflicting specifications"), so the child drops it first.
+# Both packages come from this checkout instead of their `url`.
 @test run_child("""
     using Pkg
     p = Pkg.TOML.parsefile("Project.toml")
-    delete!(p["sources"], "Nitro")
-    isempty(p["sources"]) && delete!(p, "sources")
+    p["sources"] = Dict("Nitro" => Dict("path" => $(repr(checkout))),
+                        "NitroOpenAPI" => Dict("path" => $(repr(joinpath(checkout, "lib", "NitroOpenAPI")))))
     open(io -> Pkg.TOML.print(io, p), "Project.toml", "w")
-    Pkg.develop(path = $(repr(checkout)))
     Pkg.instantiate()
+    # The generated tests pass, `openapi.json` included, and a stale one fails until it is written again.
+    Pkg.test()
+    current = read("openapi.json", String)
+    write("openapi.json", replace(current, "/health" => "/old"))
+    stale = try Pkg.test(); false catch; true end
+    stale || error("a stale openapi.json passed")
+    withenv(Pkg.test, "WRITE_OPENAPI" => "1")
+    read("openapi.json", String) == current || error("WRITE_OPENAPI did not write the file again")
     """)
 
 @test run_child("""
     using DemoApp, Nitro, Sockets, Test
-
-    # The generated test suite passes.
-    include(joinpath(pkgdir(DemoApp), "test", "runtests.jl"))
 
     # Without PormG loaded, the default `pormg = true` is refused before anything is written.
     target = joinpath(mktempdir(), "x")

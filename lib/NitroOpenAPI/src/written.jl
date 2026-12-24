@@ -88,6 +88,7 @@ function _written_object(b::Build, key::SchemaKey)
             haskey(tags, :dateformat) && _nonnull(F) <: TimeType ?
                 _written(b, F <: TimeType ? String : Union{String, Nothing}, what) :
             haskey(tags, :lower) ? _unknown(b, F, what) : _written(b, F, what)
+        _describe!(properties[wire], T, name)
         # Code of the app may answer `JSON.Omit()`, which drops the field.
         left_out = (null && (no_null || no_empty)) || (no_empty && _can_be_empty(F)) ||
                    haskey(tags, :lower) || any(U -> U === JSON.Omit || _own_writer(U), Base.uniontypes(F))
