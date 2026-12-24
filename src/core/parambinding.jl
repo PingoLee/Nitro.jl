@@ -121,7 +121,6 @@ function (s::QueryParamStrategy{T})(lr::LazyRequest) where {T}
     haskey(raw_queryparams, s.name) || return s.default
     return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)::T
 end
-_query_strategy(param::Param{T}, name::String) where {T} = QueryParamStrategy{T}(name, param.default)
 
 struct RequiredQueryParamStrategy{T}
     param::Param{T}
@@ -134,6 +133,43 @@ function (s::RequiredQueryParamStrategy{T})(lr::LazyRequest) where {T}
     haskey(raw_queryparams, s.name) ||
         throw(ValidationError("Missing required query parameter '$(s.name)'"))
     return parseparam_checked(T, raw_queryparams[s.name], s.name, :query)
+end
+
+# A `Vector{E}` parameter: every value of a repeated key, in the order sent (#1167). Chosen from the
+# declared type at registration, so a route without a list never reads the pairs. The two mirror the
+# scalar strategies above: an absent key binds the default, or is a 400.
+struct QueryListStrategy{T, E}
+    name::String
+    default::T
+end
+function (s::QueryListStrategy{T, E})(lr::LazyRequest) where {T, E}
+    haskey(Types.queryvars(lr), s.name) || return s.default
+    return _query_list(E, lr, s.name)::T
+end
+
+struct RequiredQueryListStrategy{T, E}
+    name::String
+end
+function (s::RequiredQueryListStrategy{T, E})(lr::LazyRequest) where {T, E}
+    haskey(Types.queryvars(lr), s.name) ||
+        throw(ValidationError("Missing required query parameter '$(s.name)'"))
+    return _query_list(E, lr, s.name)::T
+end
+
+function _query_list(::Type{E}, lr::LazyRequest, name::String) where {E}
+    out = E[]
+    for value in Reflection.repeated_values(Types.querypairs(lr), name, "query parameter")
+        push!(out, parseparam_checked(E, value, name, :query))
+    end
+    return out
+end
+
+function _query_strategy(param::Param{T}, name::String) where {T}
+    E = Reflection.list_eltype(T)
+    if E !== nothing
+        return param.hasdefault ? QueryListStrategy{T, E}(name, param.default) : RequiredQueryListStrategy{T, E}(name)
+    end
+    return param.hasdefault ? QueryParamStrategy{T}(name, param.default) : RequiredQueryParamStrategy(param, name)
 end
 
 # The function barrier that makes the whole thing pay off. `strats` is assembled
@@ -171,6 +207,8 @@ _keywords_strategy(::Type{NT}, strats::S) where {NT <: NamedTuple, S <: Tuple} =
 # extractor the parameter declares (`Json{T}`, `Cookie{T}`, …); the context strategy, inferred.
 _bound_type(::QueryParamStrategy{T}) where {T} = T
 _bound_type(::RequiredQueryParamStrategy{T}) where {T} = T
+_bound_type(::QueryListStrategy{T}) where {T} = T
+_bound_type(::RequiredQueryListStrategy{T}) where {T} = T
 _bound_type(::PathParamStrategy{T}) where {T} = T
 _bound_type(::ExtractorStrategy{T}) where {T} = T
 _bound_type(::CookieStrategy{T}) where {T} = T
@@ -210,8 +248,7 @@ function _param_strategy(ctx::App, func_details, param::Param)
     elseif name in func_details.pathnames
         return PathParamStrategy(param, str_name)
     elseif name in func_details.querynames
-        return param.hasdefault ? _query_strategy(param, str_name) :
-                                  RequiredQueryParamStrategy(param, str_name)
+        return _query_strategy(param, str_name)
     end
     # `parse_func_params` sorts every parameter into one of the branches above.
     throw(ArgumentError("no binding for parameter '$name'"))

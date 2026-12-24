@@ -80,6 +80,40 @@ get_orders(req; customer_id::Int) = Res.json(Dict("customer" => customer_id))
 `request` and `context` are the exception: they are the keywords Nitro passes itself, never bound
 from the query string.
 
+### [Lists](@id query-lists)
+
+A `Vector{T}` takes every value of a repeated key, in the order sent:
+
+```julia
+# GET /products?ids=1&ids=20    ->  [1, 20]
+# GET /products?ids=1           ->  [1]
+# GET /products?ids=1&ids=abc   ->  400
+# GET /products                 ->  400, or the default when there is one
+by_ids(req, ids::Vector{Int}) = Res.json(ids)
+```
+
+Each value is read as a scalar parameter of type `T` would be. No other form is read as a list:
+
+| A client sends | `ids::Vector{Int}` |
+|---|---|
+| `ids=1&ids=20` | `[1, 20]` |
+| `ids=[1,20]` | `400` |
+| `ids=1,20` | `400` |
+| `ids[]=1&ids[]=20` | the key is `ids[]`, so `ids` was not sent |
+
+For a `Vector{String}`, `tags=a,b` is one tag with a comma in it. In JavaScript, append each value:
+
+```js
+const query = new URLSearchParams();
+for (const id of ids) query.append("ids", id);
+```
+
+An empty list sends no key, so give the parameter a default if a client may send none: a `const`
+(`const NO_IDS = Int[]`), or a field of a `Query{T}` struct with `= Int[]`. A `Nullable{Vector{Int}}`
+field binds `nothing`. Each repeated key counts toward `max_fields`.
+
+For a parameter that is not a `Vector`, and in `getquery(req)`, a repeated key still gives its last value.
+
 ### Defaults Are Literals
 
 A default is read when the route is registered, and only when it is a **literal** (`20`, `"asc"`,
@@ -126,7 +160,8 @@ end
 ```
 
 Each field binds by its name, under the same rules as a scalar parameter of its type:
-`Nullable{Int}`, an `@enum` (by integer value or by name), `UUID`, `Date`. A query key that is not
+`Nullable{Int}`, an `@enum` (by integer value or by name), `UUID`, `Date`. A `Vector{T}` field takes a
+repeated key ([Lists](@ref query-lists)). A query key that is not
 a field of the struct is ignored. Nitro only ever looks up the struct's own field names, so what a
 client sends beyond them costs nothing. A plain struct (no `@kwdef`) works too: an absent field
 binds `nothing` if its type admits it, and is otherwise a `400`.

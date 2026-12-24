@@ -266,6 +266,7 @@ function _parameters(b::Build, route, where_::String, renamed)
         else
             # A cookie may be sealed, so its text is not the type's own.
             entry["schema"] = p.source === :cookie ? Data("type" => "string") :
+                              p.source === :query ? _repeated_schema(b, p.type, p.required, "$where_: $source parameter `$(p.name)`") :
                               _text_schema(b, p.type, "$where_: $source parameter `$(p.name)`")
         end
         p.required && (entry["required"] = true)
@@ -368,6 +369,16 @@ function _text_schema(b::Build, @nospecialize(T), what::String)
                 "contentSchema" => _json_schema(b, U, :json, true, what))
 end
 
+# A value of the query string or of a form, where a `Vector` is one key sent once per value: what an array
+# means to OpenAPI there by default. No key is sent for an empty list, so a required one has a value.
+function _repeated_schema(b::Build, @nospecialize(T), required::Bool, what::String)
+    U = _nonnull(T)
+    U isa Type && U !== Union{} && !(U isa Union) && U <: Vector || return _text_schema(b, T, what)
+    out = Data("type" => "array", "items" => _text_schema(b, eltype(U), "$what, in a list"))
+    required && (out["minItems"] = 1)
+    return out
+end
+
 # A value inside JSON. `source` and `nested` say who binds it, as `Nitro.describe_fields` defines them.
 function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, what::String)
     T === Any && return Data()
@@ -420,7 +431,7 @@ function _object(b::Build, key::SchemaKey)
     for f in fields
         what = "$(key.type), field `$(f.name)`"
         properties[f.name] =
-            key.source === :form ? _text_schema(b, f.type, what) :
+            key.source === :form ? _repeated_schema(b, f.type, f.required, what) :
             key.source === :multipart ? _multipart_schema(b, f.type, what) :
             _json_schema(b, f.type, key.source, f.nested || key.nested, what)
         _describe!(properties[f.name], key.type, f.field)

@@ -163,6 +163,10 @@ must send as `note=100%25`), or a key or value that is not valid UTF-8. `getform
 `formdata(req)` and `payload(req)` throw the same `ValidationError`, so a handler cannot mistake a
 broken form for one that was left blank.
 
+A `Vector{T}` field takes every value of a repeated key, `ids=1&ids=20`, as an HTML form sends a
+`<select multiple>` or a group of checkboxes. The rules are the query string's
+([Lists](@ref query-lists)); JSON text in a field (`ids=[1,20]`) is a `400`.
+
 ---
 
 ## The `Body{T}` Extractor

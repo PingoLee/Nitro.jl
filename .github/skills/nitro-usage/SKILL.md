@@ -274,13 +274,15 @@ end
 
 Available extractors: `Path{T}`, `Query{T}`, `Header{T}`, `Json{T}`, `JsonFragment{T}`, `Form{T}`,
 `Body`, `Cookie`, `Session`, `Files{...}`, `MultipartForm{T}`, `Claims{T}`. Full binding rules in
-[`reference.md`](reference.md). Five that bite (#306, #327):
+[`reference.md`](reference.md). Six that bite (#306, #327, #1167):
 
 - **JSON needs a JSON `Content-Type`.** `Json{T}`/`JsonFragment{T}` answer **415** to anything
   else, including no header; `getjson`/`payload` ignore such a body. Send
   `Content-Type: application/json` from clients *and* from tests.
 - **Never a `Symbol` from input.** `x::Symbol` or a `Symbol` field in a bound struct is refused when
   the route is declared. Use an `@enum` (binds by integer or name) or a `String` + allow-list.
+- **A list in a query string or a form is a repeated key**, `ids=1&ids=20`, for a `Vector{T}`. Never
+  `ids=[1,20]`, `ids=1,20` or `ids[]=1`.
 - **Floats are finite.** `NaN`/`inf`/`1e999` are a 400 everywhere.
 - **At most `max_fields` (1000) fields per query string, form or multipart body, and at most
   `max_json_fields` (10,000) object keys per JSON document**, nested ones included. Set both on
