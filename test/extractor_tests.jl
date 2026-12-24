@@ -2690,3 +2690,59 @@ end
     @test open_(app, "/x").status == 500
 end
 end
+
+@testitem "A repeated header reaches Header{T} whole, and invalid UTF-8 is a 400 (#1145, #1144)" tags=[:core, :security, :network] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: Header
+
+struct TenantHeader
+    tenant::String
+end
+struct CountHeader
+    count::Int
+end
+@kwdef struct CookieHeader
+    cookie::String = "none"
+    accept::String = "none"
+end
+
+app = App()
+urlpatterns(app, "", [
+    path("/tenant", (req, h::Header{TenantHeader}) -> Res.json(Dict("guard" => Nitro.header(req, "Tenant"),
+                                                                    "bound" => h.payload.tenant)); method = "GET"),
+    path("/count", (req, h::Header{CountHeader}) -> Res.send(string(h.payload.count)); method = "GET"),
+    path("/cookie", (req, h::Header{CookieHeader}) -> Res.send(h.payload.cookie * "|" * h.payload.accept); method = "GET"),
+    path("/all", (req, h::Header{Dict{String, String}}) -> Res.send(string(length(h.payload))); method = "GET"),
+])
+port = get_free_port()
+serve(app; port, host = HOST, async = true, show_banner = false, show_errors = false, access_log = nothing)
+ask(target, lines...) = raw_exchange(port, [codeunits("GET $target HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" *
+                                                      join((l * "\r\n" for l in lines)) * "\r\n")])
+status(reply) = parse(Int, split(reply, ' ')[2])
+BAD = String(UInt8['a', 0xff])
+try
+    @testset "every line of a repeated header is bound, adjacent or not" begin
+        apart = ask("/tenant", "Tenant: allowed", "X-Other: 1", "tenant: forbidden")
+        @test occursin("\"bound\":\"allowed,forbidden\"", apart)
+        @test occursin("\"bound\":\"allowed,forbidden\"", ask("/tenant", "Tenant: allowed", "Tenant: forbidden"))
+        # A list is no number: refused, not the last value.
+        @test status(ask("/count", "Count: 1", "X-Other: 1", "Count: 2")) == 400
+    end
+    @testset "Cookie lines join with their own separator" begin
+        req = Request("GET", "/cookie", ["Cookie" => "a=1", "Accept" => "x", "cookie" => "b=2", "accept" => "y"])
+        @test Nitro.text(internalrequest(app, req)) == "a=1; b=2|x,y"
+    end
+    @testset "invalid UTF-8 is refused only in a header the handler binds" begin
+        refused = ask("/tenant", "Tenant: $BAD")
+        @test status(refused) == 400
+        @test !occursin(BAD, refused)
+        @test status(ask("/tenant", "Tenant: ok", "X-Other: $BAD")) == 200
+        # A dictionary binds every header.
+        @test status(ask("/all", "X-Other: ok")) == 200
+        @test status(ask("/all", "X-Other: $BAD")) == 400
+    end
+finally
+    terminate(app)
+end
+end

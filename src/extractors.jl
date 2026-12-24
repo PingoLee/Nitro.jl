@@ -138,6 +138,9 @@ Extractor that binds request headers into a struct `T`. Header names are lowerca
 matching, and are matched to field names exactly: `Accept` binds a field `accept`. A hyphenated
 header binds only a field spelled the same way, `var"x-api-key"`; `Nitro.header(req, "X-Api-Key")`
 is usually simpler.
+
+A header sent on several lines binds as one value, the lines joined with `,` (`; ` for `Cookie`), so a
+second value is never hidden. A bound value that is not valid UTF-8 is a `400`.
 """
 Header
 
@@ -723,10 +726,24 @@ Extracts Headers from a request and convert it into a custom struct
 function extract(param::Param{Header{T}}, request::LazyRequest) :: Header{T}  where {T}
     headers = Types._header_map(request)
     instance = safe_extract(param) do 
+        _check_header_utf8(T, headers)
         struct_builder(T, headers) 
     end
     valid_instance = try_validate(param, instance)
     return Header{T}(valid_instance)
+end
+
+# A header is bytes on the wire, and the handler is promised text (#1144). Only a header `T` binds:
+# one nobody reads must not fail the request. The value is never quoted.
+function _check_header_utf8(::Type{T}, headers::Dict{String, String}) where {T}
+    for (name, value) in headers
+        isvalid(value) && continue
+        # Unnamed for a dictionary, which binds names the client chose.
+        T <: AbstractDict && throw(ValidationError("Invalid UTF-8 in a request header"))
+        any(field -> String(field) == name, fieldnames(T)) &&
+            throw(ValidationError("Invalid UTF-8 in header $name"))
+    end
+    return nothing
 end
 
 """

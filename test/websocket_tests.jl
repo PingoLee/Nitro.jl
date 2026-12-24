@@ -588,6 +588,42 @@ end
     end
 end
 
+@testset "a handshake header sent on two lines is refused (#1145)" begin
+    ctx, port = _ws_context(), get_free_port()
+    _serve(ctx, port; middleware = [WebSocketOrigins([SPA])])
+    head(extra...) = join(("GET /ws HTTP/1.1", "Host: $PUBLIC_HOST", "Upgrade: websocket", "Connection: Upgrade",
+                           extra...), "\r\n") * "\r\n\r\n"
+    ask(extra...) = readuntil_line(port, head(extra...))
+    function readuntil_line(port, bytes)
+        sock = Sockets.connect(Sockets.localhost, port)
+        try
+            write(sock, bytes)
+            reader = @async try readline(sock) catch e; read_failed(e) end
+            timedwait(() -> istaskdone(reader), 15.0; pollint = 0.05)
+            return istaskdone(reader) ? fetch(reader) : "(no reply within 15s)"
+        finally
+            close(sock)
+        end
+    end
+    key, version, pad = "Sec-WebSocket-Key: $WS_KEY", "Sec-WebSocket-Version: 13", "X-Pad: 1"
+    evil = "Origin: https://evil.example"
+    try
+        @test upgraded(ask(key, version, "Origin: $SPA"))
+        # Listed or same-origin first, another page second.
+        @test forbidden(ask(key, version, "Origin: $SPA", pad, evil))
+        @test forbidden(ask(key, version, "Origin: http://$PUBLIC_HOST", pad, evil))
+        for (first, second) in ((pad, pad), (pad, "X-Pad: 2"))   # two lines apart
+            @test !upgraded(ask(key, first, key, second, version))
+            @test !upgraded(ask(key, version, first, version, second))
+        end
+        # Adjacent lines, which the parser joins.
+        @test !upgraded(ask(key, key, version))
+        @test !upgraded(ask(key, version, version))
+    finally
+        Nitro.Core.terminate(ctx)
+    end
+end
+
 @testset "it composes with a trusted proxy's scheme" begin
     ctx, port = _ws_context(), get_free_port()
     trusted = ExtractIP(forwarded_proto = :x_forwarded_proto, trusted_proxies = [ip"127.0.0.1"])

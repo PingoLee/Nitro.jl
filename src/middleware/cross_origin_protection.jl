@@ -4,8 +4,7 @@ using ...Types: Request
 
 using ...Types: _parse_origin
 using ...Res: json
-using ...Core: header_name_isequal
-using ...Util: _ows_strip, _refused
+using ...Util: _single_header, _refused
 using ..CSRFMiddleware_: _is_safe_method
 using ..RateLimiterMiddleware: _is_exempt
 
@@ -146,21 +145,6 @@ function _same_host(origin::String, host::Union{Nothing, String})::Bool
     sep !== nothing && SubString(origin, nextind(origin, last(sep))) == host && return true
     scheme = parsed[1:first(findfirst("://", parsed))-1]
     return first(_parse_origin(string(scheme, "://", host))) == parsed
-end
-
-# A header that appears more than once becomes one value joined with `,`: the request parser folds
-# ADJACENT duplicates that way itself, and this joins non-adjacent ones. No such value matches anything
-# allowed, so a duplicated `Sec-Fetch-Site` or `Origin` fails closed. `nothing` when absent; OWS
-# trimmed otherwise.
-function _single_header(req::Request, name::String)::Union{Nothing, String}
-    value = nothing
-    for (k, v) in req.headers
-        # Safe to case-fold: the parser refuses a field name that is not a token on the wire.
-        header_name_isequal(k, name) || continue
-        value === nothing || return string(value, ",", _ows_strip(v))
-        value = String(_ows_strip(v))
-    end
-    return value
 end
 
 end

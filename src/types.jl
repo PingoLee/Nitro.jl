@@ -1766,7 +1766,20 @@ end
 # Header names are case-insensitive per RFC 9110, and downstream consumers (the
 # `Header` extractor's `struct_builder`, cookie lookups) match against lowercase
 # keys, so normalize to lowercase here for stable, case-insensitive access.
-_headers_uncached(req::AbstractRequest) = Dict(lowercase(String(k)) => String(v) for (k, v) in req.headers)
+#
+# A name sent on several lines keeps every value (#1145), joined as the parser joins adjacent lines:
+# with `,`, and `Cookie` with `; `. Binding one of them would hide the rest from the handler, and a
+# guard that calls `Nitro.header` reads the first.
+function _headers_uncached(req::AbstractRequest)
+    map = Dict{String, String}()
+    for (k, v) in req.headers
+        name = lowercase(String(k))
+        first_value = Base.get(map, name, nothing)
+        map[name] = first_value === nothing ? String(v) :
+                    string(first_value, name == "cookie" ? "; " : ",", v)
+    end
+    return map
+end
 
 # The cached accessors, each over its field of the request's state.
 function pathparams(req::AbstractRequest) :: Nullable{Dict{String,String}}

@@ -226,7 +226,7 @@ Strips surrounding quotes from values according to RFC 6265.
 
 Reads the request `Cookie` header(s) only -- every one of them, since HTTP/2 may split the
 cookie list across several. A name sent twice keeps its **first** value, as `get_cookie` does
-(#329), so the two helpers agree on the same request.
+(#329), so the two helpers agree on the same request. A value that is not valid UTF-8 is left out.
 """
 function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, Headers})
     cookies = Dict{SubString{String}, SubString{String}}()
@@ -240,8 +240,12 @@ function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, Header
         end
     end
 
-    return cookies
+    return _drop_invalid_utf8!(cookies)
 end
+
+# After the whole list is read, not entry by entry: the first occurrence of a name is the client's
+# cookie even when it is unusable, and `get_cookie` does not go on to a second one either.
+_drop_invalid_utf8!(cookies::Dict{SubString{String}, SubString{String}}) = filter!(p -> isvalid(p.second), cookies)
 
 function _parse_cookie_header!(cookies::Dict{SubString{String}, SubString{String}}, cookie_header::AbstractString)
     for pair in eachsplit(String(cookie_header), ';')
@@ -482,6 +486,8 @@ cookie name**. One that does not open — tampered, sealed under another key, co
 cookie, expired, or written before the current token format — reads as **absent**: the default
 is returned and the rejection is logged at `@debug`, never with the value (#309). Encrypting
 with no key at all is still a `CookieError`, since that is configuration rather than a bad cookie.
+
+A value that is not valid UTF-8, or longer than `max_cookie_size`, reads as absent too.
 """
 function get_cookie(
     source::Any, 
@@ -518,6 +524,10 @@ function get_cookie(
     end
 
     raw_value = String(found_value)
+
+    # Another application on the same domain can set a cookie this one cannot read, and a store or
+    # a decoder would throw on it: it is a cookie the client does not have (#1144).
+    isvalid(raw_value) || return final_default
 
     final_max_cookie_size = isnothing(max_cookie_size) ? config.max_cookie_size : max_cookie_size
 
