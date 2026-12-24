@@ -179,11 +179,11 @@ function _admin_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
         queue.concurrency
     end
     # What waits first and what executes second, as in `get_queue_status`.
-    backlog = queue_backlog(runtime.store, name)
+    depth = _queue_depth(runtime, name)
     waiting = include_ids ? _admin_ids(runtime, name, PENDING) : _ADMIN_NO_IDS
     doing = queue === nothing ? (ids = String[], running = false) : _executing_now(runtime, queue)
     counts = (; name, external = false, doing.running, concurrency, executing = length(doing.ids),
-                pending = backlog.pending, oldest_pending_at = backlog.oldest_pending)
+                depth.pending, depth.oldest_pending_at)
     include_ids || return counts
     executing = (ids = first(doing.ids, _ADMIN_MAX_IDS), truncated = length(doing.ids) > _ADMIN_MAX_IDS)
     return _admin_with_ids(counts, (; ids = filter(!in(doing.ids), waiting.ids), waiting.truncated), executing)
@@ -191,9 +191,9 @@ end
 
 # An external queue is run by other processes, so the store is all there is to read.
 function _admin_external_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
-    backlog = queue_backlog(runtime.store, name; external = true)
-    counts = (; name, external = true, running = backlog.running > 0, concurrency = nothing,
-                executing = backlog.running, pending = backlog.pending, oldest_pending_at = backlog.oldest_pending)
+    depth = _queue_depth(runtime, name)
+    counts = (; name, external = true, running = depth.running > 0, concurrency = nothing,
+                executing = depth.running, depth.pending, depth.oldest_pending_at)
     include_ids || return counts
     waiting = _admin_ids(runtime, name, PENDING; external = true)
     return _admin_with_ids(counts, waiting, _admin_ids(runtime, name, RUNNING; external = true))

@@ -59,6 +59,8 @@ Nitro.Workers.queue_metrics
 Nitro.Workers.QueueMetrics
 Nitro.Workers.DurationHistogram
 Nitro.Workers.RUN_TIME_BUCKETS
+Nitro.Workers.queue_depth
+Nitro.Workers.QueueDepth
 Nitro.Workers.admin_routes
 Nitro.Workers.task_events
 Nitro.Workers.update_progress!

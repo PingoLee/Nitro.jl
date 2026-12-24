@@ -560,6 +560,7 @@ set_queue_authorizer!(store, authorizer)                      # (queue, user_id)
 set_watch_authorizer!(store, authorizer)                      # (task_key, watchers, user_id) -> Bool
 runtime_status(app, System())                                 # queues, runs in progress, abandoned runs; reads no store, so fit for /health
 queue_metrics(app, System())                                  # finished runs per queue, with wait and run time histograms; this process only, reads no store
+queue_depth(app, System())                                    # pending, running and oldest pending per queue, External ones included; reads the store on every call, and throws if it cannot
 Workers.task_events(req, app, task_id, Owner(user_id))        # one task live, as SSE, until it ends: return it from a guarded GET handler instead of letting the browser poll
 worker_startup(app; log_runs = true)                          # one @info line per finished run; same keyword on consume!, where it is the only view of its runs
 Workers.admin_routes(app; middleware = [auth, guard])         # JSON routes over every user's tasks; mount with include_routes. An empty list throws
