@@ -380,7 +380,8 @@ heartbeat.
 **A closed page is noticed at the next write**, so a stream of a quiet task can stay open for about
 30 seconds after the page is gone. A phone that loses its network closes nothing: its stream stays until
 the operating system gives up on the connection, which can take many minutes. A runtime serves 1,000 streams at once (`max_task_streams` on
-[`WorkerRuntime`](@ref Nitro.Workers.WorkerRuntime)) and answers `503` past that.
+[`WorkerRuntime`](@ref Nitro.Workers.WorkerRuntime)) and answers `503` past that. One user has at most 100 of them
+(`max_task_streams_per_owner`), and gets a `429` past that.
 
 **Task ids are strings, not UUIDs.** `submit_task` returns `"<user_id>::<task_key>"` for a
 user-scoped task, so the route converter is `<str:task_id>`. Do not split the id on `:` in the

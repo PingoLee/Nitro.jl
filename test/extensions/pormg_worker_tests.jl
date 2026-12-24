@@ -2060,18 +2060,14 @@ else
             @test get_task_status("alice::report", Owner("bob"); runtime=rt_v)[:result]["n"] == 2
             @test get_task_status("alice::report", System(); runtime=rt_v)[:result]["n"] == 2
 
-            # The projection decides on the watcher column alone, and a bad one still throws:
-            # authorizing a caller from a list that cannot be read is not an option.
+            # The projection decides on the watcher column alone, and one that cannot be read authorizes
+            # nobody: not a stranger, and not the grantee it used to name. Both get a missing task's answer.
             m._table["alice::report"]["watchers"] = "not json"
-            thrown = nothing
-            _rendered_logs() do
-                try
-                    get_task_status("alice::report", Owner("mallory"); runtime=rt_v)
-                catch e
-                    thrown = e
-                end
+            for who in ("mallory", "bob")
+                logged, answer = _rendered_logs(() -> get_task_status("alice::report", Owner(who); runtime=rt_v))
+                @test answer == missing_id
+                @test occursin("do not decode", logged) && !occursin("not json", logged)
             end
-            @test thrown isa ErrorException && occursin("`watchers`", thrown.msg)
         end
 
         @testset "one undecodable row is skipped, not the whole listing (#267)" begin

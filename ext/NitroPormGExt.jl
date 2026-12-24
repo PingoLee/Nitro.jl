@@ -1135,10 +1135,22 @@ function _may_read_durable(store::PormGWorkerStore, authority::Owner, task_id::S
         rethrow()
     end
     row === nothing && return false
-    watchers_str = string(_row_or(row, :watchers, "watchers", ""))
-    isempty(watchers_str) && return false
-    watchers = _parse_stored_json(v -> convert(Vector{String}, v), watchers_str, "watchers", task_id)
-    return authority.user_id in watchers
+    return _watches(authority, row, task_id)
+end
+
+# Whether a row's `watchers` name this user. A list that does not decode grants nobody: throwing would
+# answer a stranger a `500` where a missing task answers "not found", which tells them it exists.
+function _watches(authority::Owner, row, task_id::String)::Bool
+    watchers = string(_row_or(row, :watchers, "watchers", ""))
+    isempty(watchers) && return false
+    try
+        return authority.user_id in _parse_stored_json(v -> convert(Vector{String}, v), watchers, "watchers", task_id)
+    catch e
+        # not a PormG statement (#904): parsing a value already fetched
+        (e isa InterruptException || is_unrecoverable(e)) && rethrow()
+        @warn "PormGWorkerStore: a task's stored watchers do not decode, so they grant nobody" task_id exception_type=typeof(e)
+        return false
+    end
 end
 
 # What a `task_events` stream reads once per second (#11): the row without `result`, in one read. The
@@ -1153,21 +1165,7 @@ function get_task_state(store::PormGWorkerStore, task_id::String, authority::Tas
         rethrow()
     end
     row === nothing && return nothing
-    if authority isa Owner && !_owns(authority, task_id)
-        watchers = string(_row_or(row, :watchers, "watchers", ""))
-        isempty(watchers) && return nothing
-        # A list that does not decode grants nobody. Throwing would answer a stranger a 500 where a
-        # missing task answers a 404.
-        granted = try
-            _parse_stored_json(v -> convert(Vector{String}, v), watchers, "watchers", task_id)
-        catch e
-            # not a PormG statement (#904): parsing a value already fetched
-            (e isa InterruptException || is_unrecoverable(e)) && rethrow()
-            @warn "PormGWorkerStore: a task's stored watchers do not decode, so they grant nobody" task_id exception_type=typeof(e)
-            return nothing
-        end
-        authority.user_id in granted || return nothing
-    end
+    authority isa Owner && !_owns(authority, task_id) && !_watches(authority, row, task_id) && return nothing
     return TaskState((UUIDs.UUID(string(_row_or(row, :run_id, "run_id", ""))),
                       _stored_status(string(_row_or(row, :status, "status", "")), task_id),
                       Float64(_row_or(row, :progress, "progress", 0.0)),
