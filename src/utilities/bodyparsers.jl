@@ -1039,6 +1039,40 @@ function _check_field_count(s::AbstractString, source::String, cap::Int64)
     return nothing
 end
 
+# How much of a client-supplied field NAME may be echoed into a `ValidationError.msg`, which is
+# reachable from the `@debug` line in `handlerequest` (#72).
+const MAX_FIELD_NAME_REPORT = 64
+
+"""
+    _check_fields_utf8(fields, source; check_keys) -> nothing
+
+Throw a `ValidationError` naming `source` (`"query parameter"`, `"form field"`) and the field when a
+percent-decoded value, or with `check_keys` a key, is not valid UTF-8. The value is never in the message.
+"""
+function _check_fields_utf8(fields::Dict{String,String}, source::String; check_keys::Bool)
+    for (k, v) in fields
+        isvalid(v) && (!check_keys || isvalid(k)) && continue
+        _throw_field_utf8(source, k)
+    end
+    return nothing
+end
+
+# #132: unlike a path parameter, whose name the ROUTE declares, this key is percent-decoded client
+# input -- and `.msg` is on a log path (`@debug "Request rejected (400 Bad Request)"
+# message=error.msg`). Interpolating it raw would let `?a%0AFAKE=%80` put a literal newline into a
+# log field.
+#
+# `repr` rather than `isvalid(k)`: a control character IS valid UTF-8, so a UTF-8 check alone leaves
+# the newline. `repr` escapes control characters and invalid bytes alike, which makes the escaping a
+# property of this boundary rather than of whichever logger the app happened to install --
+# `ConsoleLogger` escapes through `show` today, a structured JSON logger interpolating the value need
+# not. The cap bounds how much one request can write into one log line; a key that long is not a
+# useful diagnostic anyway.
+@noinline function _throw_field_utf8(source::String, key::String)
+    name = ncodeunits(key) > MAX_FIELD_NAME_REPORT ? "(name too long)" : repr(key)
+    throw(ValidationError("Invalid UTF-8 in $source $name"))
+end
+
 """
     _parse_json_bounded(buf, T = Any; max_fields = DEFAULT_MAX_JSON_FIELDS, kwargs...)
 
@@ -1107,7 +1141,12 @@ end
 """
     formdata(request::Request)
 
-Read the html form data from the body of a Request
+Read the html form data from the body of a Request.
+
+Returns an empty `Dict` when there is no form: no body, a body with no `=`, or a `Content-Type` that
+is not a form's. Throws a `ValidationError`, which a handler answers with a `400`, for a form that is
+broken: malformed percent-encoding (`note=100%`), or a key or value that is not valid UTF-8 (#1164).
+The message never holds a value.
 """
 function formdata(req::AbstractRequest) :: Dict{String,String}
     _refuse_streamed(req)
@@ -1122,16 +1161,19 @@ function formdata(req::AbstractRequest) :: Dict{String,String}
     if isnothing(body) || !occursin('=', body)
         return copy(EMPTY_FORM_DATA)
     end
-    # Outside the `try`: too many fields is a refused request (a 400), not "no form" (#327).
+    # Outside the `try`, so its own message arrives (#327).
     _check_field_count(body, "The form body", field_cap(req))
-    try
-        return URIs.queryparams(body)
+    form = try
+        URIs.queryparams(body)
     catch e
-        # An unparseable form is "no form", which is this function's contract. A corrupted
-        # process is not (#254) -- see `is_unrecoverable` (src/errors.jl).
+        # A broken form is refused, as a broken query string is: read as "no form" it would bind every
+        # default, and the handler could not tell (#1164). The decode error quotes the body, so it
+        # stays on `.cause`. A corrupted process is not the client's error (#254).
         is_unrecoverable(e) && rethrow()
-        return copy(EMPTY_FORM_DATA)
+        throw(ValidationError("Malformed percent-encoding in form body", e))
     end
+    _check_fields_utf8(form, "form field"; check_keys = true)
+    return form
 end
 
 function formdata(res::Response) :: Dict{String,String}

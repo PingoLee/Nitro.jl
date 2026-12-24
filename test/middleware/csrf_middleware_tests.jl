@@ -769,6 +769,29 @@ end
     @test layer(request("POST", jar; headers = ["X-CSRF-Token" => raw_half(token_cookie)])).status == 200
 end
 
+@testset "a broken form carries no token: 403, or the handler's own 400 (#1164)" begin
+    ran = Ref(false)
+    app = Nitro.App(mod = @__MODULE__)
+    urlpatterns(app, "", path("/form", req -> (ran[] = true; string(length(getform(req)))); method = "POST"))
+    bind_session(handle) = r -> (Nitro.Core._state(r).session_id = SESSION_A; handle(r))
+    probe = Response(200, "ok")
+    masked = issue_csrf_token!(probe, SECRET; binding = SESSION_A)
+    cookie = "__Host-csrf_token=" * cookie_value(probe, "__Host-csrf_token")
+    send(body, extra...) = internalrequest(app, Request("POST", "/form",
+        ["Content-Type" => "application/x-www-form-urlencoded", "Cookie" => cookie, extra...], body);
+        middleware = [bind_session, CSRFMiddleware(SECRET)])
+
+    # Even one that names the right token: it cannot be read.
+    for body in ("note=100%", "_csrf=$masked&note=100%", "_csrf=$masked&note=%FF")
+        ran[] = false
+        @test send(body).status == 403
+        @test !ran[]
+        @test send(body, "X-CSRF-Token" => masked).status == 400
+        @test ran[]
+    end
+    @test send("_csrf=$masked&note=ok").status == 200      # the same request, well formed
+end
+
 @testset "after the handler, getcsrftoken(req) is the value it was handed (#436)" begin
     # An outer layer reading the context sees what the handler put in its body, not a re-mask:
     # the middleware re-masks only a token it minted itself after the handler.

@@ -158,6 +158,11 @@ that declares any other type — `text/plain`, XML, JSON, multipart — is a `41
 returns an empty `Dict` for it, so its `key=value` pieces never reach `getform` or `payload(req)`
 either. The untyped case stays readable for hand-built `Request`s and clients that send no type.
 
+A broken form is a `400`, never an empty one: malformed percent-encoding (`note=100%`, which a client
+must send as `note=100%25`), or a key or value that is not valid UTF-8. `getform(req)`,
+`formdata(req)` and `payload(req)` throw the same `ValidationError`, so a handler cannot mistake a
+broken form for one that was left blank.
+
 ---
 
 ## The `Body{T}` Extractor

@@ -1706,12 +1706,6 @@ function _pathparams_verbatim(raw::Dict{String,String})
     end
     return true
 end
-# Upper bound on how much of a client-supplied query-parameter NAME may be echoed into a
-# `ValidationError.msg`, which is reachable from the `@debug` line in `handlerequest` (#72).
-# Same shape as `MAX_REGEX_PARAM_LENGTH` in `src/utilities/misc.jl`: a cap defined beside the
-# guard it serves, so the reason travels with it.
-const MAX_QUERY_KEY_REPORT = 64
-
 # The raw (still percent-encoded) query of a request-target: everything after the first `?`, up
 # to a `#` -- RFC 3986's delimiting, which is what `URIs.URI(target).query` returns, but without
 # parsing the authority. An absolute-form target with a malformed authority
@@ -1744,22 +1738,7 @@ function _queryvars_uncached(req::AbstractRequest)
     end
     # Same UTF-8 rule as `pathparams` — the two accessors must not disagree about what counts
     # as a well-formed value, which is the whole point of #70.
-    for (k, v) in vars
-        isvalid(v) && continue
-        # #132: unlike `pathparams`, whose `k` is a ROUTE-DECLARED name, this key is
-        # percent-decoded client input -- and `.msg` is on a log path
-        # (`@debug "Request rejected (400 Bad Request)" message=error.msg`). Interpolating it
-        # raw would let `?a%0AFAKE=%80` put a literal newline into a log field.
-        #
-        # `repr` rather than `isvalid(k)`: a control character IS valid UTF-8, so a UTF-8 check
-        # alone leaves the newline. `repr` escapes control characters and invalid bytes alike,
-        # which makes the escaping a property of this boundary rather than of whichever logger
-        # the app happened to install -- `ConsoleLogger` escapes through `show` today, a
-        # structured JSON logger interpolating the value need not. The cap bounds how much one
-        # request can write into one log line; a key that long is not a useful diagnostic anyway.
-        name = ncodeunits(k) > MAX_QUERY_KEY_REPORT ? "(name too long)" : repr(k)
-        throw(ValidationError("Invalid UTF-8 in query parameter $name"))
-    end
+    Util.BodyParsers._check_fields_utf8(vars, "query parameter"; check_keys = false)
     return vars
 end
 # The server's parser canonicalizes header field names to Title-Case (e.g. "Content-Type").

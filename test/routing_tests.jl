@@ -617,7 +617,7 @@ end
 
     # An over-long key degrades to a positional report rather than writing 4 KB into one log
     # line. The value must still be the thing that fails, so the key is well-formed here.
-    longkey = repeat("k", Nitro.Types.MAX_QUERY_KEY_REPORT + 1)
+    longkey = repeat("k", Nitro.Core.Util.BodyParsers.MAX_FIELD_NAME_REPORT + 1)
     longerr = try
         Nitro.Types.queryvars(Request("GET", "/mq?$longkey=%80"))
         nothing
