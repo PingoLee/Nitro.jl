@@ -602,10 +602,25 @@ header_name_isequal(a::AbstractString, b::AbstractString) = _eqfold(a, b)
 # category.
 #
 # Internal, not exported: import what you need, e.g. `using ...Util: _ows_strip, _auth_credential`.
-# They live here because `ExtractIP` (`_ows_strip`), `CrossOriginProtection`
-# (`_ows_strip`), and `CSRFMiddleware`, `BearerAuth`, `extract_auth_token` (`_auth_credential`)
+# They live here because `ExtractIP` (`_ows_strip`), `CrossOriginProtection` and the WebSocket
+# handshake (`_single_header`), and `CSRFMiddleware`, `BearerAuth`, `extract_auth_token` (`_auth_credential`)
 # all read header values.
 _ows_strip(s::AbstractString) = strip(c -> c == ' ' || c == '\t', s)
+
+# A header that appears more than once becomes one value joined with `,`: the request parser folds
+# ADJACENT duplicates that way itself, and this joins non-adjacent ones. No such value matches anything
+# allowed, so a duplicated `Sec-Fetch-Site`, `Origin` or `Sec-WebSocket-Key` fails closed. `nothing`
+# when absent; OWS trimmed otherwise.
+function _single_header(req::Messages.AbstractRequest, name::String)::Union{Nothing, String}
+    value = nothing
+    for (k, v) in req.headers
+        # Safe to case-fold: the parser refuses a field name that is not a token on the wire.
+        header_name_isequal(k, name) || continue
+        value === nothing || return string(value, ",", _ows_strip(v))
+        value = String(_ows_strip(v))
+    end
+    return value
+end
 
 # RFC 9110 §5.6.2 `tchar`, the alphabet of a `token`: ASCII letters, digits and these 15 marks.
 # One predicate for both readers of that grammar -- `ExtractIP` (a `Forwarded` parameter name)

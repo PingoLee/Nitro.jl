@@ -267,9 +267,11 @@ scheme matches the server's (`server_secure` for https/wss) and its host (ASCII 
 port equal the request's `Host`, each scheme's default port filled in where one is omitted.
 """
 function _origin_allowed_default(req::Request, server_secure::Bool)::Bool
-    origin = Messages.header(req.headers, "Origin", nothing)
-    origin === nothing && return true
-    parsed = _origin_address(String(origin))
+    origins = Messages.headers(req.headers, "Origin")
+    isempty(origins) && return true
+    # No page sends two (#1145), and reading either one would ignore the other.
+    length(origins) == 1 || return false
+    parsed = _origin_address(String(origins[1]))
     parsed === nothing && return false
     secure, address = parsed
     # The Origin's scheme must match the server's transport.
@@ -536,14 +538,16 @@ end
 
 A valid client handshake (RFC 6455 §4.2.1): `GET`, `Upgrade: websocket`, the `upgrade` connection
 option, `Sec-WebSocket-Version: 13`, and a `Sec-WebSocket-Key` of 16 base64 bytes. HTTP.jl 2.16's
-`isupgrade(::Request)`, ported.
+`isupgrade(::Request)`, ported, except that a version or key sent on more than one line is refused
+(#1145).
 """
 function _ws_is_upgrade(req::Request)::Bool
     uppercase(req.method) == "GET" || return false
     Messages.headercontains(req, "Upgrade", "websocket") || return false
     Messages.headercontains(req, "Connection", "upgrade") || return false
-    WebSockets._valid_handshake_key(Messages.header(req, "Sec-WebSocket-Key", "")) || return false
-    return strip(Messages.header(req, "Sec-WebSocket-Version", ""), (' ', '\t')) == "13"
+    key = Util._single_header(req, "Sec-WebSocket-Key")
+    (key !== nothing && WebSockets._valid_handshake_key(key)) || return false
+    return Util._single_header(req, "Sec-WebSocket-Version") == "13"
 end
 
 # HTTP.jl 2.16's `_upgrade_response`, ported for the server half: 400 for a malformed handshake, 403
@@ -554,15 +558,12 @@ function _ws_handshake(head::Request, origin_allowed::Bool)::Tuple{Int, Vector{U
     uppercase(head.method) == "GET" || return bad
     Messages.headercontains(head, "Upgrade", "websocket") || return bad
     Messages.headercontains(head, "Connection", "upgrade") || return bad
-    version = Messages.header(head, "Sec-WebSocket-Version", nothing)
-    version === nothing && return bad
-    strip(version, (' ', '\t')) == "13" || return bad
-    raw_key = Messages.header(head, "Sec-WebSocket-Key", nothing)
-    raw_key === nothing &&
+    Util._single_header(head, "Sec-WebSocket-Version") == "13" || return bad
+    key = Util._single_header(head, "Sec-WebSocket-Key")
+    key === nothing &&
         return (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\n\r\nmissing websocket key"))
     origin_allowed ||
         return (403, Vector{UInt8}("HTTP/1.1 403 Forbidden\r\nContent-Length: 25\r\n\r\nwebsocket origin rejected"))
-    key = strip(raw_key, (' ', '\t'))
     WebSockets._valid_handshake_key(key) ||
         return (400, Vector{UInt8}("HTTP/1.1 400 Bad Request\r\nContent-Length: 21\r\n\r\ninvalid websocket key"))
     return (101, Vector{UInt8}(string("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n",
@@ -642,8 +643,8 @@ function _not_an_upgrade(req::Request)::Response
         return Response(426, ["Upgrade" => "websocket", "Connection" => "Upgrade"],
             "This route only accepts WebSocket upgrades")
     end
-    version = strip(Messages.header(req, "Sec-WebSocket-Version", ""))
-    if uppercase(req.method) == "GET" && !isempty(version) && version != "13"
+    version = Util._single_header(req, "Sec-WebSocket-Version")
+    if uppercase(req.method) == "GET" && version !== nothing && !isempty(version) && version != "13"
         @warn("Answering WebSocket handshakes for a version other than 13 with 426 (detail at " *
               "debug level)", maxlog = 1)
         _log_not_an_upgrade(req, 426)
@@ -699,7 +700,7 @@ function _upgrade_websocket!(f::F, req::Request) where {F<:Function}
         # route, since each layer replaces the field — consulted only after same-origin said no.
         listed = st.ws_origins
         origin_allowed = _origin_allowed_default(head, secure) ||
-            (listed !== nothing && Types._origin_listed(listed, Messages.header(head, "Origin", "")))
+            (listed !== nothing && Types._origin_listed(listed, something(Util._single_header(head, "Origin"), "")))
         status, bytes = _ws_handshake(head, origin_allowed)
         tcp = _ws_commit!(transport, bytes)
         # The connection is the WebSocket's now: what the handler returns reaches no client.

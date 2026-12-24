@@ -2417,3 +2417,63 @@ end
 @test_throws ArgumentError S(CookieConfig(), Vector{UInt8}(key), nothing, nothing, nothing)
 @test_throws ArgumentError S(CookieConfig(), "", nothing, nothing, nothing)
 end
+
+@testitem "A cookie that is not valid UTF-8 reads as a missing one (#1144)" tags=[:core, :security, :network] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: Cookie, get_cookie, parse_cookies
+
+const BAD = String(UInt8['x', 0xff])
+
+# A store that fails on an id it cannot encode, as a database driver does.
+struct PickyStore <: Nitro.AbstractSessionStore{String, Dict{String, Any}}
+    inner::MemoryStore{String, Dict{String, Any}}
+end
+checked(id) = isvalid(id) ? id : error("invalid byte sequence")
+Nitro.get_session(s::PickyStore, id::String) = Nitro.get_session(s.inner, checked(id))
+Nitro.set_session!(s::PickyStore, id::String, v::Dict{String, Any}; kw...) = Nitro.set_session!(s.inner, checked(id), v; kw...)
+Nitro.delete_session!(s::PickyStore, id::String) = Nitro.delete_session!(s.inner, checked(id))
+Nitro.cleanup_expired_sessions!(s::PickyStore) = Nitro.cleanup_expired_sessions!(s.inner)
+
+@testset "the readers agree, and only the bad cookie is lost" begin
+    req = Request("GET", "/", ["Cookie" => "a=$BAD; b=2; a=1"])
+    @test get_cookie(req, "a") === nothing
+    @test get_cookie(req, "a", "default") == "default"
+    @test get_cookie(req, "b") == "2"
+    # The first `a` is the client's `a` (#329): dropping it does not promote the second.
+    @test parse_cookies(req) == Dict("b" => "2")
+end
+
+app = App()
+urlpatterns(app, "", [
+    path("/cookie", (req, a::Cookie{String}) -> Res.json(Dict("a" => a.value)); method = "GET"),
+    path("/number", (req, a::Cookie{Int}) -> Res.json(Dict("a" => a.value)); method = "GET"),
+    path("/session", req -> Res.send("in"); method = "GET",
+         middleware = [SessionMiddleware(store = PickyStore(MemoryStore()), cookie_name = "sid")]),
+    path("/auth", req -> Res.send("in"); method = "GET",
+         middleware = [CookieAuthMiddleware(t -> isvalid(t) ? Dict("sub" => t) : error("bytes"); cookie_name = "tok")]),
+    path("/csrf", req -> Res.send("in"); method = "POST",
+         middleware = [SessionMiddleware(store = MemoryStore(), cookie_name = "sid"),
+                       CSRFMiddleware("csrf-secret-for-the-invalid-utf8-test-0123456789")]),
+])
+port = get_free_port()
+serve(app; port, host = HOST, async = true, show_banner = false, show_errors = false, access_log = nothing)
+function ask(target, cookie; method = "GET")
+    reply = raw_exchange(port, [codeunits("$method $target HTTP/1.1\r\nHost: x\r\nConnection: close\r\n" *
+                                          "Cookie: $cookie\r\nContent-Length: 0\r\n\r\n")])
+    return parse(Int, split(reply, ' ')[2]), last(split(reply, "\r\n\r\n"; limit = 2))
+end
+try
+    @testset "over a socket: a missing cookie, never a 500" begin
+        @test ask("/cookie", "a=$BAD") == (200, "{\"a\":null}")
+        @test ask("/cookie", "other=$BAD; a=1") == (200, "{\"a\":\"1\"}")
+        @test ask("/number", "a=$BAD") == (200, "{\"a\":null}")
+        @test ask("/session", "sid=$BAD") == (200, "in")
+        @test first(ask("/auth", "tok=$BAD")) == 401
+        @test ask("/auth", "other=$BAD; tok=me") == (200, "in")
+        @test first(ask("/csrf", "__Host-csrf_token=$BAD"; method = "POST")) == 403
+    end
+finally
+    terminate(app)
+end
+end
