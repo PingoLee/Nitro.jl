@@ -1744,7 +1744,8 @@ end
 
 # Every pair of the query string and of a form body, in the order sent, for a list that a repeated key
 # fills (#1167). Not cached: only a route with a list reads them. Call `queryvars` or `getform` first:
-# they own the refusals (the field cap, broken percent-encoding), so nothing here can fail.
+# they own the refusals (the field cap, broken percent-encoding), so nothing here can fail. `getform`
+# gives an empty form, with neither check made, for a body with no `=`: do not ask for its pairs.
 querypairs(req::AbstractRequest) :: Vector{Pair{String,String}} = URIs.queryparampairs(_target_query(req.target))
 formpairs(req::AbstractRequest) :: Vector{Pair{String,String}} = URIs.queryparampairs(text(req))
 

@@ -689,7 +689,9 @@ function extract(param::Param{Form{T}}, request::LazyRequest) :: Form{T} where {
     # The cached `getform`, so a handler that also reads `getform`/`payload` -- or CSRFMiddleware,
     # which reads the form for its token -- does not parse the body again (#327).
     form = getform(request.request)::Dict{String,String}   # the cache is untyped; keep `Any` off the hot path
-    source = has_list_field(T) ? RepeatedFields(form, Types.formpairs(request), "form field") : form
+    # No pairs for an empty form: its body may have no `=`, which `getform` neither counts nor decodes.
+    source = has_list_field(T) ?
+        RepeatedFields(form, isempty(form) ? Pair{String,String}[] : Types.formpairs(request), "form field") : form
     instance = safe_extract(param) do 
         struct_builder(T, source) 
     end

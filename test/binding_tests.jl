@@ -987,6 +987,17 @@ end
     @test capped.status == 400
 end
 
+@testset "a body with no `=` is an empty form, list or not" begin
+    # `getform` returns before it counts or decodes such a body, so its pairs must not be read: the first
+    # was a 500, and the last was split into a million pairs, past the field cap.
+    for body in ("100%", "a%ZZ&b", "%FF", "abc", repeat("a&", 1_000_000))
+        @test post("/form", body) == 200 && seen[].ids == [9] && isempty(seen[].tags)
+        @test post("/pform", body) == 400                           # `ids` is required there
+    end
+    pieces() = post("/form", repeat("a&", 1_000_000))
+    @test pieces() == 200 && (@allocated pieces()) < 20_000_000
+end
+
 @testset "a struct without a list never reads the pairs" begin
     R = Nitro.Core.Reflection
     @test R.has_list_field(Filters1167) && R.has_list_field(Plain1167)
