@@ -3,7 +3,7 @@ using JSON
 using ..Types
 using ..Errors: ValidationError
 using ..Util: parseparam, TypeMemo, memoized, reset!
-using ..Util.BodyParsers: NITRO_READ_STYLE
+using ..Util.BodyParsers: NITRO_READ_STYLE, _throw_field_utf8
 
 export splitdef, struct_builder, extract_struct_info
 
@@ -530,7 +530,8 @@ if its type admits one. Any other absent field is a `ValidationError` naming the
 that is itself a dictionary type keeps every key and binds each value the same way.
 
 The binding is generated per type (#537): one unrolled step per field, with its key a literal and
-its type folded, so nothing about `T` is looked up per request. A plain struct ends in a static
+its type folded, so nothing about `T` is looked up per request. A `Vector` field takes every value of a
+repeated key when `source` is a `RepeatedFields`, which only `Query{T}` and `Form{T}` pass (#1167). A plain struct ends in a static
 `T(v1, …, vn)`. A `@kwdef` struct with every field present ends in a static `T(; a = v1, …)`. With a
 field absent, the present ones go to `kw_construct`, which leaves declared defaults to the
 constructor: which fields are absent is known only per request, and a default can only apply by
@@ -542,9 +543,68 @@ function struct_builder(::Type{T}, source::AbstractDict) :: T where {T}
     return bind_positionally(T, source)
 end
 
+"""
+    list_eltype(T) -> Union{Type, Nothing}
+
+The element type when `T` is a list the query string or a form fills from a repeated key (#1167): a
+`Vector{E}`, or one that also admits `nothing` or `missing`. `nothing` for any other type.
+"""
+function list_eltype(@nospecialize(T))
+    U = Base.typesplit(Base.typesplit(T, Nothing), Missing)
+    return U !== Union{} && !(U isa Union) && U <: Vector ? eltype(U) : nothing
+end
+
+# A query string or a form for a struct with a list field: `last` is what every other field reads, one
+# value per key, and `pairs` is every value in the order sent.
+struct RepeatedFields <: AbstractDict{String, String}
+    last::Dict{String, String}
+    pairs::Vector{Pair{String, String}}
+    source::String      # what a refusal calls a field: "query parameter", "form field"
+end
+Base.haskey(r::RepeatedFields, key::String) = haskey(r.last, key)
+Base.getindex(r::RepeatedFields, key::String) = r.last[key]
+Base.length(r::RepeatedFields) = length(r.last)
+Base.iterate(r::RepeatedFields, state...) = iterate(r.last, state...)
+
+# Every value sent for `key`, in order. The `Dict` was checked for UTF-8 and holds only the last value,
+# so the others are checked here.
+function repeated_values(pairs::Vector{Pair{String, String}}, key::String, source::String)
+    values = String[]
+    for (k, v) in pairs
+        k == key || continue
+        isvalid(v) || _throw_field_utf8(source, key)
+        push!(values, v)
+    end
+    return values
+end
+
+function bind_list(::Type{E}, r::RepeatedFields, key::String) where {E}
+    out = E[]
+    for value in repeated_values(r.pairs, key, r.source)
+        push!(out, parseparam(E, value))
+    end
+    return out
+end
+
+# How the generated binders read one field that is present. Any source but a `RepeatedFields` gets the
+# plain expression, so a struct without a list costs what it did.
+function _field_expr(source::Type, @nospecialize(FT), key::String)
+    E = source <: RepeatedFields ? list_eltype(FT) : nothing
+    return E === nothing ? :(bind_value($FT, source[$key])) : :(bind_list($E, source, $key))
+end
+
 # What the generated binders need of `T`: a concrete struct whose fields have names. Anything
 # else (a `Tuple`, an abstract type) takes the reflective walk, which fails for it.
 _generated_binder_target(T) = T isa DataType && !isabstracttype(T) && all(n -> n isa Symbol, fieldnames(T))
+
+"""
+    has_list_field(T) :: Bool
+
+Whether the struct `T` has a field that a repeated key fills. A constant per type, so a struct without
+one takes the plain path at no cost.
+"""
+@generated has_list_field(::Type{T}) where {T} =
+    !(T <: AbstractDict) && _generated_binder_target(T) && any(F -> list_eltype(F) !== nothing, fieldtypes(T))
 
 @generated function bind_by_keyword(::Type{T}, source::AbstractDict) where {T}
     _generated_binder_target(T) || return :(reflective_struct_builder(T, source, true))
@@ -555,8 +615,8 @@ _generated_binder_target(T) = T isa DataType && !isabstracttype(T) && all(n -> n
     lookups = [:($(present[i]) = haskey(source, $(keys[i]))) for i in eachindex(names)]
     all_present = isempty(names) ? true : foldl((a, b) -> :($a && $b), present)
     # Keyword values evaluate left to right, so the fields bind in declaration order.
-    kws = [Expr(:kw, names[i], :(bind_value($(types[i]), source[$(keys[i])]))) for i in eachindex(names)]
-    pushes = [:($(present[i]) && push!(kwargs, $(QuoteNode(names[i])) => bind_value($(types[i]), source[$(keys[i])])))
+    kws = [Expr(:kw, names[i], _field_expr(source, types[i], keys[i])) for i in eachindex(names)]
+    pushes = [:($(present[i]) && push!(kwargs, $(QuoteNode(names[i])) => $(_field_expr(source, types[i], keys[i]))))
               for i in eachindex(names)]
     return quote
         $(lookups...)
@@ -576,7 +636,7 @@ end
         absent = Nothing <: FT ? nothing :
                  Missing <: FT ? missing :
                  :(throw(ValidationError($("Missing required field '$(names[i])'"))))
-        :($(values[i]) = haskey(source, $key) ? bind_value($FT, source[$key]) : $absent)
+        :($(values[i]) = haskey(source, $key) ? $(_field_expr(source, FT, key)) : $absent)
     end
     # A `NamedTuple` from a tuple of its values, as in `reflective_struct_builder`.
     construct = T <: NamedTuple ? :(T(($(values...),))) : :(T($(values...)))

@@ -12,7 +12,7 @@ using ..Util: text, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _check_json_text, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
 using ..Util: TypeMemo, memoized, reset!
-using ..Reflection: struct_builder, kw_construct, kw_constructible
+using ..Reflection: struct_builder, kw_construct, kw_constructible, has_list_field, RepeatedFields
 using ..Util: _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
     SpoolFault, is_unrecoverable
@@ -695,8 +695,11 @@ function extract(param::Param{Form{T}}, request::LazyRequest) :: Form{T} where {
     # The cached `getform`, so a handler that also reads `getform`/`payload` -- or CSRFMiddleware,
     # which reads the form for its token -- does not parse the body again (#327).
     form = getform(request.request)::Dict{String,String}   # the cache is untyped; keep `Any` off the hot path
+    # No pairs for an empty form: its body may have no `=`, which `getform` neither counts nor decodes.
+    source = has_list_field(T) ?
+        RepeatedFields(form, isempty(form) ? Pair{String,String}[] : Types.formpairs(request), "form field") : form
     instance = safe_extract(param) do 
-        struct_builder(T, form) 
+        struct_builder(T, source) 
     end
     valid_instance = try_validate(param, instance)
     return Form{T}(valid_instance)
@@ -719,8 +722,9 @@ Extracts query parameters from a request and convert it into a custom struct
 """
 function extract(param::Param{Query{T}}, request::LazyRequest) :: Query{T} where {T}
     params = Types.queryvars(request)
+    source = has_list_field(T) ? RepeatedFields(params, Types.querypairs(request), "query parameter") : params
     instance = safe_extract(param) do 
-        struct_builder(T, params) 
+        struct_builder(T, source) 
     end
     valid_instance = try_validate(param, instance)
     return Query{T}(valid_instance)

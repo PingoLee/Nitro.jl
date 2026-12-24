@@ -871,3 +871,141 @@ fallback_by_invoke(T, s) = invoke(Nitro.parseparam, Tuple{Type{T}, String} where
 @test_throws ValidationError Nitro.parseparam(Union{Float32, Float64}, "inf")
 @test_throws ArgumentError Nitro.parseparam(Float64, "abc")   # the bounded JSON parse refuses it
 end
+
+@testitem "a repeated key fills a list, in the query string and in a form (#1167)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test, Dates
+using Nitro
+using Nitro: parseparam
+
+@enum Tone low high
+const NONE = Int[]
+const WANTED = [7, 8]
+@kwdef struct Filters1167
+    ids::Vector{Int} = [9]
+    tags::Vector{String} = String[]
+    page::Int = 1
+    maybe::Nullable{Vector{Int}} = nothing
+end
+struct Plain1167
+    ids::Vector{Int}
+    maybe::Nullable{Vector{Tone}}
+end
+struct Scalars1167
+    a::Int
+    b::String
+end
+
+seen = Ref{Any}(nothing)
+keep(x) = (seen[] = x; "ok")
+app = App()
+urlpatterns(app, "",
+    path("/bare",    (req, ids::Vector{Int}) -> keep(ids)),
+    path("/default", (req, ids::Vector{Int} = WANTED) -> keep(ids)),
+    path("/keyword", (req; ids::Vector{Int} = NONE, page::Int = 1) -> keep((ids, page))),
+    path("/null",    (req, ids::Nullable{Vector{Int}} = nothing) -> keep(ids)),
+    path("/strings", (req, tags::Vector{String}) -> keep(tags)),
+    path("/dates",   (req, d::Vector{Date}) -> keep(d)),
+    path("/tones",   (req, t::Vector{Tone}) -> keep(t)),
+    path("/nested",  (req, m::Vector{Vector{Int}}) -> keep(m)),
+    path("/scalar",  (req, id::Int) -> keep(id)),
+    path("/dict",    (req, q::Query{Dict{String, String}}) -> keep(q.payload)),
+    path("/raw",     (req) -> keep((getquery(req), payload(req)))),
+    path("/path/{ids}", (req, ids::Vector{Int}) -> keep(ids)),
+    path("/query",   (req, q::Query{Filters1167}) -> keep(q.payload)),
+    path("/plain",   (req, q::Query{Plain1167}) -> keep(q.payload)),
+    path("/named",   (req, q::Query{@NamedTuple{ids::Vector{Int}, page::Int}}) -> keep(q.payload)),
+    path("/form",    (req, f::Form{Filters1167}) -> keep(f.payload); method = "POST"),
+    path("/pform",   (req, f::Form{Plain1167}) -> keep(f.payload); method = "POST"),
+    path("/json",    (req, j::Json{Filters1167}) -> keep(j.payload); method = "POST"))
+get(target) = (seen[] = nothing; internalrequest(app, Request("GET", target)).status)
+post(target, body; type = "application/x-www-form-urlencoded") =
+    (seen[] = nothing; internalrequest(app, Request("POST", target, ["Content-Type" => type], body)).status)
+
+@testset "a parameter" begin
+    @test get("/bare?ids=3&x=1&ids=1&ids=2") == 200 && seen[] == [3, 1, 2] && seen[] isa Vector{Int}
+    @test get("/bare?ids=3") == 200 && seen[] == [3]
+    @test get("/bare") == 400 && get("/bare?x=1") == 400
+    @test get("/default") == 200 && seen[] == [7, 8]
+    @test get("/default?ids=1") == 200 && seen[] == [1]
+    @test get("/keyword?ids=1&ids=2&page=4") == 200 && seen[] == ([1, 2], 4)
+    @test get("/keyword") == 200 && seen[] == (Int[], 1)
+    @test get("/null") == 200 && seen[] === nothing
+    @test get("/null?ids=5&ids=6") == 200 && seen[] == [5, 6]
+    @test get("/dates?d=2026-01-02&d=2026-01-01") == 200 && seen[] == [Date(2026, 1, 2), Date(2026, 1, 1)]
+    @test get("/tones?t=high&t=0") == 200 && seen[] == [high, low]
+    # An element is read as a scalar parameter of its type, which for a list is JSON text.
+    @test get("/nested?m=[1,2]&m=[]") == 200 && seen[] == [[1, 2], Int[]]
+end
+
+@testset "a text is taken as it was sent" begin
+    @test get("/strings?tags=[%22a%22]&tags=&tags=x%26y+z&tags=1,2") == 200
+    @test seen[] == ["[\"a\"]", "", "x&y z", "1,2"]
+end
+
+@testset "one bad value is a 400, wherever it is" begin
+    for q in ("ids=1&ids=x", "ids=x&ids=1", "ids=1&ids=&ids=2", "ids", "ids=1.5", "ids=[1,20]", "ids=1,20", "ids[]=1")
+        @test get("/bare?$q") == 400
+        @test get("/plain?$q") == 400
+        @test post("/pform", q) == 400
+        q == "ids[]=1" || q == "ids" || @test post("/form", q) == 400
+    end
+    # The map keeps the last value only, so the ones before it have a check of their own.
+    for q in ("tags=%FF&tags=ok", "tags=ok&tags=S3CR3T%FF&tags=ok")
+        @test get("/strings?$q") == 400 && get("/query?$q") == 400 && post("/form", q) == 400
+        for run in (() -> Nitro.Core.Reflection.repeated_values(Nitro.Types.formpairs(Request("POST", "/", [], q)), "tags", "form field"),)
+            err = try run(); nothing catch e; e end
+            @test err isa ValidationError && err.msg == "Invalid UTF-8 in form field \"tags\""
+        end
+    end
+end
+
+@testset "Query{T} and Form{T}" begin
+    for send in (q -> get("/query?$q"), q -> post("/form", q))
+        @test send("ids=3&tags=b&ids=1&tags=a&page=2") == 200
+        @test seen[].ids == [3, 1] && seen[].tags == ["b", "a"] && seen[].page == 2 && seen[].maybe === nothing
+        @test send("page=2&page=3&maybe=4") == 200                  # a scalar field keeps the last value
+        @test seen[].ids == [9] && isempty(seen[].tags) && seen[].page == 3 && seen[].maybe == [4]
+        @test send("") == 200 && seen[].ids == [9]
+        @test send("ids=1&ids=2&tags=a&page=3&maybe=5&maybe=6") == 200 && seen[].ids == [1, 2] && seen[].maybe == [5, 6]
+    end
+    for send in (q -> get("/plain?$q"), q -> post("/pform", q))
+        @test send("ids=1&ids=2") == 200 && seen[].ids == [1, 2] && seen[].maybe === nothing
+        @test send("ids=1&maybe=high&maybe=low") == 200 && seen[].maybe == [high, low]
+        @test send("maybe=high") == 400
+    end
+    @test get("/named?ids=1&ids=2&page=3") == 200 && seen[] == (ids = [1, 2], page = 3)
+end
+
+@testset "what does not change" begin
+    @test get("/scalar?id=1&id=2") == 200 && seen[] == 2
+    @test get("/dict?a=1&a=2") == 200 && seen[] == Dict("a" => "2")
+    @test get("/raw?ids=1&ids=2") == 200 && seen[][1] == Dict("ids" => "2") && seen[][2]["ids"] == "2"
+    @test get("/path/[1,20]") == 200 && seen[] == [1, 20]
+    @test get("/path/1?ids=2") == 400
+    @test post("/json", "{\"ids\":[1,2],\"tags\":[\"a\"]}"; type = "application/json") == 200 && seen[].ids == [1, 2]
+    capped = internalrequest(app, Request("GET", "/bare?" * join(("ids=$i" for i in 1:1001), '&')))
+    @test capped.status == 400
+end
+
+@testset "a body with no `=` is an empty form, list or not" begin
+    # `getform` returns before it counts or decodes such a body, so its pairs must not be read: the first
+    # was a 500, and the last was split into a million pairs, past the field cap.
+    for body in ("100%", "a%ZZ&b", "%FF", "abc", repeat("a&", 1_000_000))
+        @test post("/form", body) == 200 && seen[].ids == [9] && isempty(seen[].tags)
+        @test post("/pform", body) == 400                           # `ids` is required there
+    end
+    pieces() = post("/form", repeat("a&", 1_000_000))
+    @test pieces() == 200 && (@allocated pieces()) < 20_000_000
+end
+
+@testset "a struct without a list never reads the pairs" begin
+    R = Nitro.Core.Reflection
+    @test R.has_list_field(Filters1167) && R.has_list_field(Plain1167)
+    @test R.has_list_field(@NamedTuple{ids::Vector{Int}})
+    # A `Dict` is a struct with vectors inside, and not a struct of fields here.
+    @test !any(R.has_list_field, (Scalars1167, Dict{String, Vector{Int}}, @NamedTuple{a::Int}))
+    @test R.list_eltype.((Vector{Int}, Nullable{Vector{Int}}, Union{Vector{Int}, Missing})) == (Int, Int, Int)
+    @test all(T -> R.list_eltype(T) === nothing, (Int, Any, Nothing, String, Set{Int}, Dict{String, Int},
+                                                 Union{Int, Vector{Int}}, Union{Vector{Int}, Vector{String}}))
+end
+end

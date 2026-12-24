@@ -179,10 +179,13 @@ function get_date(req, date::Date)
 end
 
 function get_list(req, list::Vector{Int})
-    # Nitro will try to parse this as a JSON array from the URL
+    # /list/[1,2,3]: a path has one value, read as a JSON array
     return length(list)
 end
 ```
+
+That is a list in the **path** only. In the query string and in a form, a list is one key sent once per
+value: `ids=1&ids=20` ([Lists](@ref query-lists)).
 
 An `@enum` binds by its integer value or by its name: `/fruit/2` and `/fruit/orange` both bind
 `orange`, and anything else is a `400`. The name is compared against the enum's own members, never

@@ -207,6 +207,10 @@ registration. A keyword without a default is required (400 when absent).
 - **Fields are looked up by name**, from `T`'s field list (never the client's keys). Each binds
   like a scalar parameter of its type: `Nullable{T}`, `UUID`, `Date`, an `@enum` by integer
   **or** name. StructTypes customizations (`StructTypes.names`) are not consulted (#306).
+- **A list is a repeated key** in the query string and in a form: `ids=1&ids=20` fills a `Vector{T}`
+  parameter, or a `Vector{T}` field of `Query{T}`/`Form{T}`, in order. `ids=[1,20]` and `ids=1,20` are
+  a 400 for a `Vector{Int}`; `ids[]=1` is another key. No key gives the default, else 400. A path
+  parameter still takes a JSON array (#1167).
 - **No `Symbol` from request input.** A `::Symbol` parameter, `Body{Symbol}`, or a `Symbol`
   (or `Vector{Symbol}`, `Dict{Symbol,…}`, enum-keyed `Dict`) field of a bound struct is refused
   when the route is declared (`ArgumentError`): Julia never frees an interned `Symbol`. Use an

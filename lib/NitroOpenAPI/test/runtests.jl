@@ -145,20 +145,46 @@ end
     @test n > 0 && !valid(schema, Dict(), doc)
 end
 
-@testset "a query parameter: what the schema accepts, $T binds" for T in (SCALARS..., Vector{Int}, Dict{String, Int}, Order, Union{Int, Nothing})
+percent(text) = join("%" * string(b; base = 16, pad = 2) for b in codeunits(text))
+as_text(v) = v isa AbstractString ? v : JSON.json(v)
+# The text of a query or a form is read as the schema's type, as a client library does.
+as_sent(s, text) = get(s, "type", "") in ("integer", "number", "boolean") ? (try JSON.parse(text) catch; text end) : text
+const LISTS = (Vector{Int}, Vector{String}, Vector{Color}, Vector{Date}, Vector{Leaf}, Vector{Vector{Int}}, Union{Vector{Int}, Nothing})
+
+@testset "a list: what the schema accepts, $T binds from a repeated key" for T in LISTS
+    Filled, Optional = @NamedTuple{x::T}, @NamedTuple{x::Union{T, Nothing}}
+    query, form = one(@eval (_, x::$T) -> "ok"), one(@eval (_, f::Form{$Filled}) -> "ok")
+    optional = one(@eval (_, q::Query{$Optional}) -> "ok")
+    sent = "application/x-www-form-urlencoded"
+    at_query(app) = (doc = doc_of(app); (only(doc["paths"]["/x"]["post"]["parameters"])["schema"], doc))
+    at_form(app) = (doc = doc_of(app); (doc["paths"]["/x"]["post"]["requestBody"]["content"][sent]["schema"]["properties"]["x"], doc))
+    by_query(app, body) = internalrequest(app, Request("POST", "/x?" * body)).status
+    by_form(app, body) = internalrequest(app, Request("POST", "/x", ["Content-Type" => sent], body)).status
+    for (app, (schema, doc), send) in ((query, at_query(query), by_query), (form, at_form(form), by_form), (optional, at_query(optional), by_query))
+        @test isempty(report_of(app)) && schema["type"] == "array"
+        n = 0
+        for v in VALUES, texts in ([as_text(v)], [as_text(v), as_text(v)], v isa AbstractVector ? as_text.(v) : ["7", as_text(v)])
+            ok = valid(schema, Any[as_sent(schema["items"], t) for t in texts], doc)
+            status = send(app, join(("x=" * percent(t) for t in texts), '&'))
+            ok && status != 200 && @error "the schema accepts what the binder refuses" T texts
+            @test !ok || status == 200
+            n += ok
+        end
+        @test n > 0
+    end
+end
+
+@testset "a query parameter: what the schema accepts, $T binds" for T in (SCALARS..., Dict{String, Int}, Order, Union{Int, Nothing})
     app = one(@eval (_, x::$T) -> "ok")
     @test isempty(report_of(app))
     doc = doc_of(app)
     parameter = only(doc["paths"]["/x"]["post"]["parameters"])
     @test parameter["required"] && parameter["in"] == "query"
     n = 0
-    texts = (v isa AbstractString ? v : JSON.json(v) for v in VALUES)
-    for text in texts
-        r = internalrequest(app, Request("POST", "/x?x=" * join("%" * string(b; base = 16, pad = 2) for b in codeunits(text))))
-        # The text of a query is read as the schema's type, as a client library does.
+    for text in (as_text(v) for v in VALUES)
+        r = internalrequest(app, Request("POST", "/x?x=" * percent(text)))
         s = parameter["schema"]
-        v = get(s, "type", "") in ("integer", "number", "boolean") ? (try JSON.parse(text) catch; text end) : text
-        ok = valid(s, v, doc)
+        ok = valid(s, as_sent(s, text), doc)
         ok && r.status != 200 && @error "the schema accepts what the binder refuses" T text
         @test !ok || r.status == 200
         n += ok

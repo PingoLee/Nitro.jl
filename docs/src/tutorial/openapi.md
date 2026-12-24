@@ -134,10 +134,12 @@ adds, which the routes do not have.
 
 In a request, a value that matches a schema binds to your type. Nitro accepts more than the schema says: the text `"5"`
 also binds an `Int` field in a JSON body. In a response, every value `Res.json` writes for the declared type
-matches, for dates in the years 0 to 9999. Three rules may surprise you:
+matches, for dates in the years 0 to 9999. Four rules may surprise you:
 
 - A `@kwdef` default makes a field optional in the body's own struct, and not inside a `Vector`, a `Dict` or a
   `Union`. Such a struct has a second schema, named with `-nested`.
+- A `Vector` in the query string or a form is an array, sent as [one key per value](@ref query-lists). An empty array
+  sends no key, so a required one has `minItems: 1`.
 - A `DateTime` is a string with a pattern, not the `date-time` format. That format requires an offset, which `DateTime`
   refuses.
 - A `validate` method of yours is not in the schema.
