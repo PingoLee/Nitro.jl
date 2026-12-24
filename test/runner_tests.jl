@@ -215,9 +215,10 @@ function tree(files::Pair...)
     return dir
 end
 
-# A child of its own per tree, sharing nothing with the others, so three run at a time. `probe`
-# starts one and returns the task that ends with its result.
-const PROBE_SLOTS = Base.Semaphore(3)
+# A child of its own per tree, sharing nothing with the others, so CI runs three at a time. Elsewhere
+# they run one by one: with `--watch` each is two Julia processes, and a developer's machine may be
+# short of memory. `probe` starts one and returns the task that ends with its result.
+const PROBE_SLOTS = Base.Semaphore(haskey(ENV, "CI") ? 3 : 1)
 
 probe(args...; limit = 180) = Threads.@spawn Base.acquire(PROBE_SLOTS) do
     cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no --project=$(Base.active_project()) $PROBE $args`
