@@ -6652,12 +6652,39 @@ function linked_run(body, path::Symbol, key::String)
     end
 end
 
-@testset "a throw in _backoff_wait: the retry runs and the run COMPLETES ($path)" for path in (:async, :queued)
-    r = linked_run(path, "backoff-$path") do task_info, token, attempt
+const CALLBACKS = (
+    backoff = function (task_info, token, attempt)
         attempt == 1 || return :second
         probe_now!(token)                  # the first check after this failure probes, and throws
         error("first attempt fails")
-    end
+    end,
+    after = function (task_info, token, attempt)
+        attempt == 1 || return :second
+        # Every check inside the backoff is throttled; the one after its 2 s is the first to probe.
+        probe_after!(token, 1.0)
+        error("first attempt fails")
+    end,
+    # A `TaskCancelledError` the callback built itself, with the token unset: the loop asks the
+    # token whether it is a real cancellation, and that ask is what probes.
+    selfcancel = function (task_info, token, attempt)
+        attempt == 1 || return :second
+        probe_now!(token)
+        throw(TaskCancelledError(:user))
+    end,
+    # The callback's OWN check meets the throwing probe: that is an attempt failing, recorded as
+    # one. The loop's checks between the attempts meet it too, and read it as no cause.
+    allfail = function (task_info, token, attempt)
+        probe_now!(token)
+        cancel_requested(task_info)        # throws FileClosingError, inside the callback
+        return :unreachable
+    end,
+)
+# Every run has a runtime and a token of its own, so they all wait out their backoff at once.
+const RUNS = Dict((name, path) => Threads.@spawn(linked_run(CALLBACKS[name], path, "$name-$path"))
+                  for name in keys(CALLBACKS), path in (:async, :queued))
+
+@testset "a throw in _backoff_wait: the retry runs and the run COMPLETES ($path)" for path in (:async, :queued)
+    r = fetch(RUNS[:backoff, path])
     @test r.settled
     @test r.status == COMPLETED
     @test r.attempts == 2
@@ -6665,38 +6692,21 @@ end
 end
 
 @testset "a throw at the check after the backoff: the run COMPLETES ($path)" for path in (:async, :queued)
-    r = linked_run(path, "after-$path") do task_info, token, attempt
-        attempt == 1 || return :second
-        # Every check inside the backoff is throttled; the one after its 2 s is the first to probe.
-        probe_after!(token, 1.0)
-        error("first attempt fails")
-    end
+    r = fetch(RUNS[:after, path])
     @test r.settled
     @test r.status == COMPLETED
     @test r.attempts == 2
 end
 
 @testset "a throw at the TaskCancelledError test: not a cancellation, retried ($path)" for path in (:async, :queued)
-    # A `TaskCancelledError` the callback built itself, with the token unset: the loop asks the
-    # token whether it is a real cancellation, and that ask is what probes.
-    r = linked_run(path, "selfcancel-$path") do task_info, token, attempt
-        attempt == 1 || return :second
-        probe_now!(token)
-        throw(TaskCancelledError(:user))
-    end
+    r = fetch(RUNS[:selfcancel, path])
     @test r.settled
     @test r.status == COMPLETED
     @test r.attempts == 2
 end
 
 @testset "every attempt fails: FAILED with the callback's own error, never RUNNING ($path)" for path in (:async, :queued)
-    # The callback's OWN check meets the throwing probe: that is an attempt failing, recorded as
-    # one. The loop's checks between the attempts meet it too, and read it as no cause.
-    r = linked_run(path, "allfail-$path") do task_info, token, attempt
-        probe_now!(token)
-        cancel_requested(task_info)        # throws FileClosingError, inside the callback
-        return :unreachable
-    end
+    r = fetch(RUNS[:allfail, path])
     @test r.settled
     @test r.status == FAILED
     @test r.attempts == 2
@@ -6991,9 +7001,20 @@ messages(logs) = [string(r.message) for r in logs]
 retries(logs) = count(m -> occursin("completing write failed; retrying", m), messages(logs))
 unstored_logged(logs) = count(m -> occursin("could not be stored", m), messages(logs))
 
+# Every scenario has a store, a runtime and a logger of its own, so they all wait out the retries'
+# pauses at once. Each test set below reads its own outcome and resets its own runtime.
+const DRIVEN = Dict((name, path) => Threads.@spawn(driven(path; kw...)) for (name, kw) in (
+        :once          => (; completion = :once),
+        :thrice        => (; completion = 3),
+        :committed     => (; completion = :once, committed = true),
+        :both          => (; completion = :always, failure = true),
+        :unrecoverable => (; completion = :always, exc = InterruptException()),
+    ), path in (:async, :queued))
+const SUBMITTED = Dict(path => Threads.@spawn(submitted(path; completion = :always)) for path in (:async, :queued))
+
 # #1015: the WRITE is retried, never the callback. A store that blinks once records `COMPLETED`.
 @testset "the completing write throws once: retried, COMPLETED, the callback run once ($path)" for path in (:async, :queued)
-    r = driven(path; completion = :once)
+    r = fetch(DRIVEN[:once, path])
     try
         @test r.escaped === nothing
         @test r.ran == 1
@@ -7016,7 +7037,7 @@ end
 
 # Three attempts in all, then `FAILED` as before #1015, through the public path too.
 @testset "the completing write throws three times: FAILED with the type only, the callback run once ($path)" for path in (:async, :queued)
-    r = driven(path; completion = 3)
+    r = fetch(DRIVEN[:thrice, path])
     try
         @test r.escaped === nothing
         @test r.ran == 1
@@ -7028,7 +7049,7 @@ end
     finally
         reset_runtime!(r.rt)
     end
-    r = submitted(path; completion = :always)
+    r = fetch(SUBMITTED[path])
     @test r.settled
     @test r.ran == 1
     @test r.writes == 3
@@ -7040,7 +7061,7 @@ end
 # A write that committed and then threw: the retry loses the `run_id`-fenced CAS, which counts as
 # done. The `COMPLETED` record stands and nothing is logged as a failure (#1015).
 @testset "the completing write commits, then throws: the retry loses the CAS, COMPLETED stands ($path)" for path in (:async, :queued)
-    r = driven(path; completion = :once, committed = true)
+    r = fetch(DRIVEN[:committed, path])
     try
         @test r.escaped === nothing
         @test r.ran == 1
@@ -7056,7 +7077,7 @@ end
 
 # The wait is cancellation-aware, as `_backoff_wait` is: a cancel during the second wait ends the
 # retries at once, with no third attempt, and the run goes to `on_complete_failed`.
-@testset "a cancel during the wait ends the retries, with no third write ($path)" for path in (:async, :queued)
+function cancelled_run(path::Symbol)
     store = SharedStore()
     rt = WorkerRuntime(store; queues = ["q"])
     owner = Owner("u")
@@ -7075,20 +7096,27 @@ end
         id = path === :async ?
             submit_task(key, counted(ran), owner; runtime = rt, options = OPTIONS) :
             submit_queued_task("q", key, counted(ran), owner; runtime = rt, options = OPTIONS)
-        @test waitfor(() -> terminal(get_task_info(store, id).status))
-        @test waitfor(() -> cancelled[] !== nothing && istaskdone(cancelled[]))
+        settled = waitfor(() -> terminal(get_task_info(store, id).status))
+        cancel_returned = waitfor(() -> cancelled[] !== nothing && istaskdone(cancelled[]))
         # Past the end of the 1 s wait a third attempt would have been made by now.
         sleep(1.5)
-        @test writes[] == 2
-        @test ran[] == 1
-        @test get_task_info(store, id).status == CANCELLED
+        return (; settled, cancel_returned, writes = writes[], ran = ran[], status = get_task_info(store, id).status)
     finally
         reset_runtime!(rt)
     end
 end
+const CANCELLED_RUNS = Dict(path => Threads.@spawn(cancelled_run(path)) for path in (:async, :queued))
+@testset "a cancel during the wait ends the retries, with no third write ($path)" for path in (:async, :queued)
+    r = fetch(CANCELLED_RUNS[path])
+    @test r.settled
+    @test r.cancel_returned
+    @test r.writes == 2
+    @test r.ran == 1
+    @test r.status == CANCELLED
+end
 
 @testset "the completing and the failure write both throw: left RUNNING for the sweep ($path)" for path in (:async, :queued)
-    r = driven(path; completion = :always, failure = true)
+    r = fetch(DRIVEN[:both, path])
     try
         @test r.escaped === nothing
         @test r.ran == 1
@@ -7108,7 +7136,7 @@ end
 
 @testset "an unrecoverable exception from the completing write: FAILED, never rethrown ($path)" for path in (:async, :queued)
     # #367's terminal arm, applied to the completing write's own catch.
-    r = driven(path; completion = :always, exc = InterruptException())
+    r = fetch(DRIVEN[:unrecoverable, path])
     try
         @test r.escaped === nothing
         @test r.ran == 1

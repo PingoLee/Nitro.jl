@@ -172,7 +172,6 @@ end
 
     # Test via internalrequest
     serve(port=port, async=true, show_banner=false)
-    sleep(1)
 
     try
         # GET /api/items
@@ -350,7 +349,6 @@ end
     )
 
     serve(port=port, async=true, show_banner=false)
-    sleep(1)
 
     try
         r = internalrequest(Request("GET", "/user/profile"))

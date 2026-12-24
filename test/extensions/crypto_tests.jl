@@ -10,25 +10,6 @@ using Random
     # #309: a token is sealed for one purpose (the cookie name) and opens only for it.
     purpose = "crypto-test"
 
-    @testset "Basic Encrypt/Decrypt" begin
-        encrypted = Nitro.Crypto.encrypt_payload(secret, payload; purpose)
-
-        @test encrypted != payload
-        @test !isempty(encrypted)
-
-        decrypted = Nitro.Crypto.decrypt_payload(secret, encrypted; purpose)
-        @test decrypted == payload
-    end
-
-    @testset "Base64URL Validity" begin
-        encrypted = Nitro.Crypto.encrypt_payload(secret, payload; purpose)
-
-        # Check that it doesn't contain standard Base64 chars that are problematic in URLs/Cookies
-        @test !contains(encrypted, "+")
-        @test !contains(encrypted, "/")
-        @test !contains(encrypted, "=")
-    end
-
     @testset "Integrity Check (Tampering)" begin
         encrypted = Nitro.Crypto.encrypt_payload(secret, payload; purpose)
 

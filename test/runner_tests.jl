@@ -215,7 +215,12 @@ function tree(files::Pair...)
     return dir
 end
 
-function probe(args...; limit = 180)
+# A child of its own per tree, sharing nothing with the others, so CI runs three at a time. Elsewhere
+# they run one by one: with `--watch` each is two Julia processes, and a developer's machine may be
+# short of memory. `probe` starts one and returns the task that ends with its result.
+const PROBE_SLOTS = Base.Semaphore(haskey(ENV, "CI") ? 3 : 1)
+
+probe(args...; limit = 180) = Threads.@spawn Base.acquire(PROBE_SLOTS) do
     cmd = `$(Base.julia_cmd()) --code-coverage=none --startup-file=no --project=$(Base.active_project()) $PROBE $args`
     out = IOBuffer()
     p = run(pipeline(ignorestatus(cmd); stdout = out, stderr = out); wait = false)
@@ -225,8 +230,12 @@ function probe(args...; limit = 180)
     return (; code = p.exitcode, out = String(take!(out)), seconds = t)
 end
 
-@testset "a hung item is killed at the timeout, named, and the run fails" begin
-    dir = tree("hang_tests.jl" => """
+# `scenario(name, probes...) do results... end`: the probes are already running when it is called;
+# the checks run at the end of the item, each in a test set of that name.
+const SCENARIOS = Tuple{Function, String, Vector{Task}}[]
+scenario(check::Function, name::String, probes::Task...) = push!(SCENARIOS, (check, name, collect(probes)))
+
+scenario("a hung item is killed at the timeout, named, and the run fails", probe(tree("hang_tests.jl" => """
         @testitem "quick" begin
             @test true
         end
@@ -239,8 +248,7 @@ end
         @testitem "never reached" begin
             @test true
         end
-        """)
-    r = probe(dir, "--watch", "5")
+        """), "--watch", "5")) do r
     @test r.code == 1
     @test occursin("TIMEOUT", r.out)
     @test occursin("test item \"sleeper\" at hang_tests.jl:5", r.out)
@@ -251,17 +259,17 @@ end
     r.code == 1 || println(r.out)
 end
 
-@testset "a watched run that passes exits 0, and one that fails exits 1" begin
-    ok = probe(tree("ok_tests.jl" => "@testitem \"fine\" begin\n@test true\nend\n"), "--watch", "60")
+scenario("a watched run that passes exits 0, and one that fails exits 1",
+         probe(tree("ok_tests.jl" => "@testitem \"fine\" begin\n@test true\nend\n"), "--watch", "60"),
+         probe(tree("bad_tests.jl" => "@testitem \"red\" begin\n@test 1 == 2\nend\n"), "--watch", "60")) do ok, bad
     @test ok.code == 0
-    bad = probe(tree("bad_tests.jl" => "@testitem \"red\" begin\n@test 1 == 2\nend\n"), "--watch", "60")
     @test bad.code == 1
     @test occursin("\"red\" at bad_tests.jl:1", bad.out)
 end
 
-@testset "a child that ends mid-run fails the run and names the item, whatever its exit code" begin
+scenario("a child that ends mid-run fails the run and names the item, whatever its exit code",
     # `exit(0)` inside an item: the child's exit code says success, but the run did not end.
-    quits = probe(tree("a_tests.jl" => """
+    probe(tree("a_tests.jl" => """
         @testitem "fine" begin
             @test true
         end
@@ -274,40 +282,39 @@ end
         @testitem "red, never reached" begin
             @test false
         end
-        """), "--watch", "60")
-    @test quits.code == 1
-    @test occursin("ended before the run did", quits.out)
-    @test occursin("test item \"quits\" at a_tests.jl:5", quits.out)
-    @test occursin("quitting early", quits.out)        # its capture is printed
+        """), "--watch", "60"),
     # A crash: the process dies under the item, and the item is still named.
-    crash = probe(tree("b_tests.jl" => """
+    probe(tree("b_tests.jl" => """
         @testitem "dies" begin
             println("last words")
             flush(stdout)
             ccall(:abort, Cvoid, ())
         end
-        """), "--watch", "60")
+        """), "--watch", "60")) do quits, crash
+    @test quits.code == 1
+    @test occursin("ended before the run did", quits.out)
+    @test occursin("test item \"quits\" at a_tests.jl:5", quits.out)
+    @test occursin("quitting early", quits.out)        # its capture is printed
     @test crash.code == 1
     @test occursin("test item \"dies\" at b_tests.jl:1", crash.out)
     @test occursin("last words", crash.out)
 end
 
-@testset "an item's stdin is at EOF, not the watchdog's pipe" begin
+scenario("an item's stdin is at EOF, not the watchdog's pipe",
     # ReTestItems gave its worker `devnull`; a process an item starts with `run` inherits stdin,
     # and one that reads it must not block until the timeout.
-    r = probe(tree("a_tests.jl" => """
+    probe(tree("a_tests.jl" => """
         @testitem "reads stdin" begin
             @test read(stdin, String) == ""
             @test success(`\$(Base.julia_cmd()) --startup-file=no -e 'read(stdin)'`)
         end
-        """), "--watch", "60")
+        """), "--watch", "60")) do r
     @test r.code == 0
     @test r.seconds < 50
     r.code == 0 || println(r.out)
 end
 
-@testset "a setup that throws errors every item that names it" begin
-    dir = tree("a_tests.jl" => """
+scenario("a setup that throws errors every item that names it", probe(tree("a_tests.jl" => """
         @testsetup module Broken
         error("setup probe failure")
         end
@@ -323,8 +330,7 @@ end
         @testitem "bystander" begin
             @test true
         end
-        """)
-    r = probe(dir)
+        """))) do r
     @test r.code == 1
     @test occursin("setup probe failure", r.out)
     @test occursin("SetupError", r.out)   # the second user names the first failure
@@ -333,20 +339,18 @@ end
                    "  \"second user\" at a_tests.jl:9\n\n", r.out)
 end
 
-@testset "a TEST_END that throws does not replace the item's own failure" begin
-    dir = tree("a_tests.jl" => "@testitem \"red\" begin\n@test 1 == 2\nend\n")
-    r = probe(dir, "--test-end-throws")
+scenario("a TEST_END that throws does not replace the item's own failure",
+         probe(tree("a_tests.jl" => "@testitem \"red\" begin\n@test 1 == 2\nend\n"), "--test-end-throws"),
+         probe(tree("b_tests.jl" => "@testitem \"green\" begin\n@test true\nend\n"), "--test-end-throws")) do r, g
     @test r.code == 1
     @test occursin("TEST_END failed", r.out)
     @test occursin("Test Failed", r.out)
     @test occursin("Expression: 1 == 2", r.out)
     # ...and a TEST_END that throws after a PASSING item does not turn it red.
-    g = probe(tree("b_tests.jl" => "@testitem \"green\" begin\n@test true\nend\n"), "--test-end-throws")
     @test g.code == 0
 end
 
-@testset "an errormonitor'd task left running fails the watched run, named by item and site (#772)" begin
-    leak = """
+const LEAK = """
         @testitem "tidy" begin
             @test true
         end
@@ -367,20 +371,12 @@ end
             @test true
         end
         """
-    r = probe(tree("a_tests.jl" => leak), "--watch", "60")
-    @test r.code == 1
-    # The loop's late task is started during the grace wait, and still counted.
-    @test occursin("3 background tasks were still running at the end of the run.", r.out)
-    # The item that started it, then the call site as the first frame: not Base's
-    # `errormonitor`, the runner's replacement of it, or `Threads.@spawn`'s expansion.
-    @test occursin(r"started during test item \"leaks\" at a_tests\.jl:5:\n    start at \S*a_tests\.jl:7\n", r.out)
-    @test !occursin("started during test item \"tidy\"", r.out)
-    r.code == 1 || println(r.out)
+scenario("an errormonitor'd task left running fails the watched run, named by item and site (#772)",
+    probe(tree("a_tests.jl" => LEAK), "--watch", "60"),
     # The same item unwatched: the record is never installed, so nothing is checked.
-    @test probe(tree("b_tests.jl" => leak)).code == 0
-
+    probe(tree("b_tests.jl" => LEAK)),
     # Stopped by its item, or still on its way out when the run ends: both pass.
-    ok = probe(tree("c_tests.jl" => """
+    probe(tree("c_tests.jl" => """
         @testitem "stops its task" begin
             ev = Base.Event()
             t = errormonitor(Threads.@spawn wait(ev))
@@ -393,15 +389,24 @@ end
             errormonitor(Threads.@spawn sleep(2))
             @test true
         end
-        """), "--watch", "60")
+        """), "--watch", "60")) do r, unwatched, ok
+    @test r.code == 1
+    # The loop's late task is started during the grace wait, and still counted.
+    @test occursin("3 background tasks were still running at the end of the run.", r.out)
+    # The item that started it, then the call site as the first frame: not Base's
+    # `errormonitor`, the runner's replacement of it, or `Threads.@spawn`'s expansion.
+    @test occursin(r"started during test item \"leaks\" at a_tests\.jl:5:\n    start at \S*a_tests\.jl:7\n", r.out)
+    @test !occursin("started during test item \"tidy\"", r.out)
+    r.code == 1 || println(r.out)
+    @test unwatched.code == 0
     @test ok.code == 0
     ok.code == 0 || println(ok.out)
 end
 
-@testset "a failed errormonitor'd task prints as Base prints it, with the item's own methods" begin
+scenario("a failed errormonitor'd task prints as Base prints it, with the item's own methods",
     # The replacement calls Base's method in the current world, so a `showerror` the item
     # defined after the record was installed is the one that prints.
-    r = probe(tree("a_tests.jl" => """
+    probe(tree("a_tests.jl" => """
         @testitem "prints" begin
             struct ProbeError <: Exception end
             Base.showerror(io::IO, ::ProbeError) = print(io, "probe error, shown by the item's method")
@@ -417,9 +422,15 @@ end
             # Base upper-cases the banner when the stream has no color.
             @test occursin(r"unhandled task error: probe error, shown by the item's method"i, out)
         end
-        """), "--watch", "60")
+        """), "--watch", "60")) do r
     @test r.code == 0
     r.code == 0 || println(r.out)
+end
+
+for (check, name, probes) in SCENARIOS
+    @testset "$name" begin
+        check(fetch.(probes)...)
+    end
 end
 
 end

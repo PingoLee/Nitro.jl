@@ -494,7 +494,6 @@ function start_app(routes...)
     app = App(mod = @__MODULE__)
     urlpatterns(app, "", routes...)
     serve(app; port=port, async=true, show_banner=false)
-    sleep(2)
     return app, port
 end
 

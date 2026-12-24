@@ -1767,18 +1767,21 @@ end
     # and be parsed within `window` of the first response, or the idle deadline closes the
     # connection first. At 0.5 s a loaded runner missed that (#483: Windows at 1 thread, macOS at 2).
     window = 2.0
-    for kw in ((; read_header_timeout = 0, idle_timeout = window),
-               (; read_header_timeout = window, idle_timeout = window))
+    # Two servers, waited out together: each reply is almost all `gap`.
+    replies = map(((; read_header_timeout = 0, idle_timeout = window),
+                   (; read_header_timeout = window, idle_timeout = window))) do kw
         ctx = _echo_context()
         port = get_free_port()
         _serve(ctx, port; kw...)
-        try
-            reply = _second_request_late_body(port; gap = 2window)
-            @test startswith(reply, "HTTP/1.1 200")
-            @test endswith(reply, "second")
+        @async try
+            _second_request_late_body(port; gap = 2window)
         finally
             Nitro.Core.terminate(ctx)
         end
+    end
+    for reply in fetch.(replies)
+        @test startswith(reply, "HTTP/1.1 200")
+        @test endswith(reply, "second")
     end
 end
 
@@ -1815,6 +1818,20 @@ end
     port = get_free_port()
     _serve(ctx, port; read_header_timeout = header, idle_timeout = idle)
     try
+        # A connection left idle past the idle timeout closes without a response. It waits
+        # beside the exchange below, on a connection of its own.
+        left_idle = @async begin
+            idle_sock = Sockets.connect(Sockets.localhost, port)
+            try
+                first = first_exchange(idle_sock)
+                tail = read_rest(idle_sock)
+                closed = timedwait(() -> istaskdone(tail), idle + 15.0; pollint = 0.05)
+                (; first, closed, rest = closed === :ok ? fetch(tail) : nothing)
+            finally
+                close(idle_sock)
+            end
+        end
+
         sock = Sockets.connect(Sockets.localhost, port)
         try
             @test startswith(first_exchange(sock), "HTTP/1.1 200")
@@ -1831,16 +1848,10 @@ end
             close(sock)
         end
 
-        # And past the idle timeout the connection closes without a response.
-        sock = Sockets.connect(Sockets.localhost, port)
-        try
-            @test startswith(first_exchange(sock), "HTTP/1.1 200")
-            rest = read_rest(sock)
-            @test timedwait(() -> istaskdone(rest), idle + 15.0; pollint = 0.05) === :ok
-            @test fetch(rest) == ""
-        finally
-            close(sock)
-        end
+        r = fetch(left_idle)
+        @test startswith(r.first, "HTTP/1.1 200")
+        @test r.closed === :ok
+        @test r.rest == ""
     finally
         Nitro.Core.terminate(ctx)
     end

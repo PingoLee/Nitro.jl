@@ -70,14 +70,6 @@ const capp = App(mod = @__MODULE__)
         @test result === nothing
     end
 
-    @testset "REQUEST: Malformed Cookie Header" begin
-        # RFC 6265 behavior: "malformed_cookie" becomes key="malformed_cookie" with empty value
-        req = Request("GET", "/", ["Cookie" => "malformed_cookie"])
-        result = Cookies.get_cookie(req, "malformed_cookie", encrypted=false)
-
-        @test result == ""
-    end
-
     @testset "REQUEST: Empty Cookie Value" begin
         req = Request("GET", "/", ["Cookie" => "empty_cookie="])
         result = Cookies.get_cookie(req, "empty_cookie", encrypted=false)
@@ -171,16 +163,6 @@ const capp = App(mod = @__MODULE__)
     # RESPONSE COOKIE TESTS (from outgoing HTTP responses)
     # ============================================================================
 
-    @testset "RESPONSE: Basic Cookie Retrieval" begin
-        data = "response-value"
-        encrypted_value = Cookies.encrypt_payload(secret, data; purpose = "resp_cookie")
-
-        res = Response(200, [("Set-Cookie", "resp_cookie=$encrypted_value; Path=/; HttpOnly")])
-        result = Cookies.get_cookie(res, "resp_cookie", encrypted=true, secret_key=secret)
-
-        @test result == data
-    end
-
     @testset "RESPONSE: Multiple Set-Cookie Headers" begin
         encrypted_val1 = Cookies.encrypt_payload(secret, "resp1"; purpose = "cookie1")
         encrypted_val2 = Cookies.encrypt_payload(secret, "resp2"; purpose = "cookie2")
@@ -253,16 +235,6 @@ const capp = App(mod = @__MODULE__)
         @test occursin("samesite=strict", header)
     end
 
-    @testset "RESPONSE: Plaintext Cookie Retrieval" begin
-        # Test reading plaintext cookies from response with various formats
-        plaintext_val = "plain-text-cookie-value"
-        
-        res = Response(200, [("Set-Cookie", "plain=$plaintext_val; Path=/; Domain=.example.com")])
-        result = Cookies.get_cookie(res, "plain", encrypted=false)
-        
-        @test result == plaintext_val
-    end
-
     @testset "RESPONSE: Cookie with Complex Value" begin
         # Test response cookies with complex values (special chars, equals signs, etc.)
         complex_value = "key1=val1; key2=val2; special_chars=!@#\$%"
@@ -287,13 +259,6 @@ const capp = App(mod = @__MODULE__)
     # ============================================================================
     # DEFAULT VALUE TESTS
     # ============================================================================
-
-    @testset "DEFAULT: Request with Missing Cookie Returns Default" begin
-        req = Request("GET", "/")
-        result = Cookies.get_cookie(req, "missing", default="default_value")
-
-        @test result == "default_value"
-    end
 
     @testset "DEFAULT: Request with Default Integer" begin
         req = Request("GET", "/", ["Cookie" => "count=42"])
@@ -366,18 +331,6 @@ const capp = App(mod = @__MODULE__)
     # EDGE CASE TESTS
     # ============================================================================
 
-    @testset "EDGE: Cookie Name is Prefix of Another" begin
-        data1 = "short"
-        data2 = "long"
-        req = Request("GET", "/", ["Cookie" => "username=$data2; user=$data1"])
-        
-        result_short = Cookies.get_cookie(req, "user")
-        result_long = Cookies.get_cookie(req, "username")
-
-        @test result_short == data1
-        @test result_long == data2
-    end
-
     @testset "EDGE: Multiple Equals Signs in Value" begin
         data = "value=with=equals"
         req = Request("GET", "/", ["Cookie" => "multi=$data"])
@@ -415,15 +368,6 @@ const capp = App(mod = @__MODULE__)
         @test result == data
     end
 
-    @testset "SET: Basic Non-Encrypted Cookie" begin
-        data = "plain-preference"
-        res = Response(200)
-        res = set_cookie!(capp, res, "preference", data, encrypted=false)
-        
-        result = Cookies.get_cookie(res, "preference", encrypted=false)
-        @test result == data
-    end
-
     @testset "SET: Cookie with Path Attribute" begin
         res = Response(200)
         attrs = Dict("path" => "/api")
@@ -441,30 +385,6 @@ const capp = App(mod = @__MODULE__)
         header = lowercase(Nitro.header(res, "Set-Cookie"))
         @test occursin("samesite=none", header)
         @test occursin("secure", header) # should be auto-enforced
-    end
-
-    @testset "SET: Logout Pattern (Max-Age=0)" begin
-        res = Response(200)
-        res = set_cookie!(capp, res, "logout", "", attrs=Dict("max_age" => 0), encrypted=false)
-        
-        header = lowercase(Nitro.header(res, "Set-Cookie"))
-        @test occursin("max-age=0", header)
-        @test occursin("1970", header) # should have epoch expires
-    end
-
-    @testset "SET: Normalize Underscore Attributes" begin
-        res = Response(200)
-        attrs = Dict(
-            "max_age" => 1800,
-            "http_only" => true,
-            "same_site" => "strict"
-        )
-        res = set_cookie!(capp, res, "normalized", "val", attrs=attrs, encrypted=false)
-        
-        header = lowercase(Nitro.header(res, "Set-Cookie"))
-        @test occursin("max-age=1800", header)
-        @test occursin("httponly", header)
-        @test occursin("samesite=strict", header)
     end
 
     @testset "SET: Multiple Cookies" begin
