@@ -99,20 +99,22 @@ end
 end
 
 @testset "workflows read no secret the repository does not define" begin
-    # The repository defines no Actions secrets; every workflow runs on the job token. A
-    # `secrets.<NAME>` reference to anything else resolves to an empty string with no error:
-    # CompatHelper read a PAT and a deploy key that did not exist and died with a 401 every
-    # night, unnoticed (#389). Comment lines are dropped first, as for `CI_SRC`.
-    for file in ("ci.yml", "CompatHelper.yml")
-        path = joinpath(pkgdir(Nitro), ".github", "workflows", file)
-        @test isfile(path)
-        src = isfile(path) ? read(path, String) : ""
-        code = join(filter(l -> !occursin(r"^\s*#", l), split(replace(src, "\r\n" => "\n"), '\n')), '\n')
+    # Every file, so a new workflow is held to it too (#1150). The repository defines no Actions
+    # secrets; every workflow runs on the job token. A `secrets.<NAME>` reference to anything else
+    # resolves to an empty string with no error: CompatHelper read a PAT and a deploy key that did
+    # not exist and died with a 401 every night, unnoticed (#389). Comment lines are dropped first,
+    # as for `CI_SRC`.
+    files = filter(f -> endswith(f, ".yml") || endswith(f, ".yaml"), readdir(dirname(CI_YML); join = true))
+    @test CI_YML in files
+    read_by = map(files) do path
+        code = join(filter(l -> !occursin(r"^\s*#", l), split(replace(read(path, String), "\r\n" => "\n"), '\n')), '\n')
         # Both spellings GitHub accepts: `secrets.NAME` and `secrets['NAME']` / `secrets["NAME"]`.
         refs = eachmatch(r"secrets(?:\.([A-Za-z0-9_]+)|\[\s*['\"]([^'\"]+)['\"]\s*\])", code)
-        names = unique(something(m[1], m[2]) for m in refs)
-        @test names == ["GITHUB_TOKEN"]
+        basename(path) => sort!(unique(String(something(m[1], m[2])) for m in refs))
     end
+    @test filter(p -> p.second ⊈ ["GITHUB_TOKEN"], read_by) == []
+    # The two that do read the token, so a pattern that matches nothing cannot pass.
+    @test ["ci.yml" => ["GITHUB_TOKEN"], "CompatHelper.yml" => ["GITHUB_TOKEN"]] ⊆ read_by
 end
 
 @testset "the docs job does not leave the job token on disk" begin

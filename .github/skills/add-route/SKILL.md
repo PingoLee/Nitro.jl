@@ -55,7 +55,7 @@ path("/api/admin/items", ItemHandlers.list_items, method="GET",
 ### 4. Tests
 
 - Add tests under `test/` (or the app's test suite).
-- Cover success (expected status and body shape) and failure (401/403/422 when guards or validation apply).
+- Cover success (expected status and body shape) and failure (401 or 403 from auth and guards, 400 from a failed extractor or validation).
 - In an app with `returns` on the route, compare the response with it: `@test NitroOpenAPI.response_mismatches(app, "item-detail", resp) == []`.
 - If the app has an `openapi.json`, write it again and commit it: `WRITE_OPENAPI=1 julia --project -e 'using Pkg; Pkg.test()'` in an app made by `Nitro.newapp`.
 - For framework changes, extend an existing test file when the domain matches.

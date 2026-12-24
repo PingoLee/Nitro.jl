@@ -514,7 +514,7 @@ const _NEWAPP_ROUTES = """
     import ..HealthHandlers
 
     urlpatterns() = RouteDefinition[
-        path("/health", HealthHandlers.health, method = "GET"),
+        path("/health", HealthHandlers.health, method = "GET", returns = HealthHandlers.Health),
     ]
 
     end # module
@@ -525,7 +525,12 @@ const _NEWAPP_HEALTH = """
 
     using Nitro
 
-    health(req::Request) = Res.json(Dict("status" => "ok"))
+    # What `/health` answers. `returns = Health` in Routes.jl puts it in openapi.json.
+    struct Health
+        status::String
+    end
+
+    health(req::Request) = Res.json(Health("ok"))
 
     end # module
     """
@@ -556,6 +561,21 @@ end
 # depends on Nitro. The generated test, which `test/newapp_tests.jl` runs, compares them.
 _newapp_openapi(name::String) = """
     {
+      "components": {
+        "schemas": {
+          "Health": {
+            "properties": {
+              "status": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status"
+            ],
+            "type": "object"
+          }
+        }
+      },
       "info": {
         "title": "$name",
         "version": "0.1.0"
@@ -565,6 +585,16 @@ _newapp_openapi(name::String) = """
         "/health": {
           "get": {
             "responses": {
+              "200": {
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "\$ref": "#/components/schemas/Health"
+                    }
+                  }
+                },
+                "description": "A JSON body."
+              },
               "default": {
                 "description": "Not described."
               }
