@@ -260,6 +260,25 @@ using Nitro: GuardMiddleware, login_required, role_required, permission_required
             @test guard(req_scalar).status == 403
         end
 
+        @testset "a Bool and a number are two claims (#1148)" begin
+            admits(claim, value; kind = :equals) = begin
+                req = Request("GET", "/test")
+                Nitro.Core._state(req).user = Dict{String,Any}("c" => claim)
+                isnothing(claim_required("c", value; kind)(req))
+            end
+            for (a, b) in ((true, 1), (false, 0), (true, 1.0), (false, -0.0))
+                @test !admits(a, b) && !admits(b, a)
+                @test !admits(Any[a], b; kind = :contains) && !admits(Any[b], a; kind = :contains)
+                @test !admits([a], b; kind = :contains) && !admits([b], a; kind = :contains)
+                @test admits(a, a) && admits(Any["x", b, a], a; kind = :contains)
+            end
+            @test admits(1, 1.0) && admits(1.0, 1) && admits(Any[1], 1.0; kind = :contains) && admits([1], 1.0; kind = :contains)
+            # `missing` still never admits, and does not hide a later match.
+            @test_throws TypeError admits(missing, true)
+            @test_throws TypeError admits(Any[missing], true; kind = :contains)
+            @test admits(Any[missing, true], true; kind = :contains) && admits([missing, true], true; kind = :contains)
+        end
+
         @testset "invalid kind" begin
             @test_throws ArgumentError claim_required("role", "admin"; kind=:matches)
         end

@@ -31,13 +31,23 @@ _claim_value(claims::Dict{String, Any}, key::AbstractString, default=nothing) = 
 # to `_claim_int_abstract`.
 function _claim_int(@nospecialize(value), field::String)::Int
     value isa Int && return value
-    value isa Float64 && return trunc(Int, value)
+    value isa Float64 && return _claim_int_trunc(value, field)
     value isa String && return _claim_int_parse(value, field)
+    # Before the `Integer` branch, which a `Bool` is: `true` is no time (#1148).
+    value isa Bool && throw(AuthError("Invalid $field claim"))
     # `Int(value)` on an abstract `Integer` resolves statically only while few `Integer` methods are
     # loaded, so it is out of line too: in a full test run, it is a dynamic call.
     (value isa Integer || value isa AbstractFloat || value isa AbstractString) &&
         return _claim_int_abstract(value, field)
     throw(AuthError("Invalid $field claim"))
+end
+
+# `trunc` throws `InexactError` on what no `Int` holds (`NaN`, `Inf`, `1e300`), which a caller of
+# `decode_jwt` that catches `AuthError` would miss (#1148). The bounds are exact as floats, and `NaN`
+# fails both.
+function _claim_int_trunc(value::AbstractFloat, field::String)::Int
+    -2.0^63 <= value < 2.0^63 || throw(AuthError("Invalid $field claim"))
+    return trunc(Int, value)
 end
 
 function _claim_int_parse(value::String, field::String)::Int
@@ -49,8 +59,11 @@ end
 @noinline function _claim_int_abstract(@nospecialize(value), field::String)::Int
     _trimmed() && throw(ArgumentError(
         "Nitro: a trimmed image reads a time claim as an Int64, a Float64 or a String; got a $(nameof(typeof(value)))"))
-    value isa Integer && return Int(value)
-    value isa AbstractFloat && return trunc(Int, value)
+    if value isa Integer
+        typemin(Int) <= value <= typemax(Int) || throw(AuthError("Invalid $field claim"))
+        return Int(value)
+    end
+    value isa AbstractFloat && return _claim_int_trunc(value, field)
     parsed = tryparse(Int, value)
     isnothing(parsed) && throw(AuthError("Invalid $field claim"))
     return parsed

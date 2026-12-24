@@ -162,7 +162,12 @@ end
 _claim_equals(claims, claim::String, value) = with_json_value(_is_equal_to, get(claims, claim, nothing), value)
 # Not asserted `Bool`: `missing == value` is `missing`, which reaches the guard's `||` and throws
 # there, so a `missing` claim never admits.
+#
+# `true == 1` in Julia, but a claim that says `true` and one that says `1` are two claims (#1148).
 _is_equal_to(actual, value) = actual == value
+_is_equal_to(::Bool, ::Number) = false
+_is_equal_to(::Number, ::Bool) = false
+_is_equal_to(actual::Bool, value::Bool) = actual == value
 
 function _claim_contains(claims, claim::String, value)
 	container = get(claims, claim, nothing)
@@ -171,8 +176,8 @@ function _claim_contains(claims, claim::String, value)
 	return _foreign_contains(container, value)
 end
 
-# `value in container`, which is `any(x -> x == value, container)`, element by element through the
-# closed dispatch. Including `any`'s three-valued answer: a compare that answers `missing` (a
+# `any(item -> _is_equal_to(item, value), container)`, element by element through the closed
+# dispatch. Including `any`'s three-valued answer: a compare that answers `missing` (a
 # `missing` element, which only an app's own claims dict can hold) does not stop a later match, and
 # with no match it makes the answer `missing`, which the guard refuses by throwing, as above.
 function _vector_contains(container::Vector{Any}, value)
@@ -191,7 +196,7 @@ end
 @noinline function _foreign_contains(@nospecialize(container), value)
 	_trimmed() && throw(ArgumentError(
 		"Nitro: a trimmed image reads a :contains claim as a JSON array; got a $(nameof(typeof(container)))"))
-	return value in container
+	return any(item -> _is_equal_to(item, value), container)
 end
 
 # The session as a claims source, at its concrete type (`with_session`).
@@ -300,6 +305,8 @@ with `:forbidden`, replaces that `403` (see [`GuardMiddleware`](@ref)).
 
 - `kind = :equals` — the claim's value must `==` `value` (e.g. a role or action claim).
 - `kind = :contains` — the claim must be a list containing `value` (e.g. permissions/scopes).
+
+A `Bool` never matches a number, though Julia says `true == 1`: a claim of `1` is not `true`.
 
 The claims are resolved in three steps: the request's user (`getuser(req)`) when an auth
 middleware set something dict-like there (a `Principal`, or your own claims dict); otherwise the

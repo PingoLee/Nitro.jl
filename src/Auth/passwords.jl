@@ -352,7 +352,7 @@ end
 
 function _password_strength(password::AbstractString)
     score = 0
-    len = ncodeunits(password)
+    len = length(password)
     if len >= 16
         score += 3
     elseif len >= 12
@@ -378,10 +378,18 @@ end
 
 function validate(validator::PasswordValidator, password::AbstractString)
     errors = String[]
-    if ncodeunits(password) < validator.min_length
+    # Counting characters walks the password, and the checks below walk it again, so one that cannot be
+    # valid is refused on its size alone: a character is at most 4 bytes, and no encoder takes more than
+    # `MAX_PASSWORD_BYTES`.
+    if ncodeunits(password) > min(MAX_PASSWORD_BYTES, 4 * widen(validator.max_length))
+        push!(errors, Printf.format(Printf.Format(validator.messages[:max_length]), validator.max_length))
+        return ValidationResult(false, errors, :weak)
+    end
+    characters = length(password)
+    if characters < validator.min_length
         push!(errors, Printf.format(Printf.Format(validator.messages[:min_length]), validator.min_length))
     end
-    if ncodeunits(password) > validator.max_length
+    if characters > validator.max_length
         push!(errors, Printf.format(Printf.Format(validator.messages[:max_length]), validator.max_length))
     end
     if validator.require_uppercase && !any(isuppercase, password)

@@ -654,10 +654,11 @@ end
     # spellings (#456). Each spelling it accepted before still means the same number, and each
     # it refused is still refused.
     claim_int(v) = try; Nitro.Auth._claim_int(v, "exp"); catch err; sprint(showerror, err); end
-    for (value, expected) in ((NOW_TS, NOW_TS), (Int32(7), 7), (true, 1), (UInt8(9), 9),
+    for (value, expected) in ((NOW_TS, NOW_TS), (Int32(7), 7), (UInt8(9), 9),
                               (5.9, 5), (-5.9, -5), ("123", 123), ("1.5", "Invalid exp claim"),
                               ("", "Invalid exp claim"), (nothing, "Invalid exp claim"),
-                              (Any[1], "Invalid exp claim"), (Dict("a" => 1), "Invalid exp claim"))
+                              (Any[1], "Invalid exp claim"), (Dict("a" => 1), "Invalid exp claim"),
+                              (true, "Invalid exp claim"), (false, "Invalid exp claim"))
         @test (value, claim_int(value)) == (value, expected)
     end
     @test Base.return_types(Nitro.Auth._claim_int, (Any, String)) == [Int]
@@ -1133,6 +1134,29 @@ end
     validation = Nitro.Auth.validate_password("weak")
     @test !validation.valid
     @test !isempty(validation.errors)
+end
+
+@testset "Password length is counted in characters (#1142)" begin
+    long, short = "Password must not exceed 128 characters", "Password must be at least 8 characters long"
+    validator = PasswordValidator()
+    errors(p) = validate(validator, p).errors
+    @test short in errors("Çã1éõü")                       # 6 characters, 11 bytes
+    @test isempty(errors("Çã1éõüàb"))                      # 8
+    @test isempty(errors("Aa1" * "é"^125))                 # 128 characters, 253 bytes
+    @test errors("Aa1" * "é"^126) == [long]
+    @test isempty(errors("Aa1" * "🔑"^125))                # 128 characters, 503 bytes
+    # The strength counts them too: 8 characters are 8, not the 16 bytes a long password has.
+    @test validate(validator, "éàüõçãíó").strength == validate(validator, "abcdefgh").strength
+    # Refused on its size, before anything walks it: the same answer, and next to no allocation, at
+    # 1 MB and at 64 MB.
+    big, bigger = "Aa1" * "x"^1_000_000, "Aa1" * "x"^64_000_000
+    @test errors(big) == errors(bigger) == [long]
+    @testset let once = allocs(() -> validate(validator, big)), more = allocs(() -> validate(validator, bigger))
+        @test more.bytes == once.bytes < 10_000
+    end
+    # No encoder takes more than 4096 bytes, whatever `max_length` allows.
+    @test !validate(PasswordValidator(max_length = typemax(Int)), "Aa1" * "x"^4094).valid
+    @test validate(PasswordValidator(max_length = typemax(Int)), "Aa1" * "x"^4093).valid
 end
 
 @testset "Password Validation i18n" begin
@@ -2096,4 +2120,22 @@ end
     @test internalrequest(open_app, Request("GET", "/me", ["Authorization" => "Bearer " * old])).status == 200
 end
 
+end
+
+@testitem "decode_jwt: an unusable time claim is an AuthError (#1148)" tags=[:auth, :security, :core] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro.Auth: encode_jwt, decode_jwt, jwt_validator, AuthError
+
+key = jwtkey("time-claims")
+now_ts = trunc(Int, time())
+# Signed by the issuer, so only its mistake sends one; a caller of `decode_jwt` catches `AuthError`.
+app = App()
+urlpatterns(app, "", path("/me", req -> "me"; method = "GET", middleware = [BearerAuth(jwt_validator(key))]))
+for claim in ("iat", "exp", "nbf"), bad in (true, 1e300, big(10)^30, -1e19)
+    claims = Dict{String, Any}("sub" => "1", "iat" => now_ts, "exp" => now_ts + 600, claim => bad)
+    token = encode_jwt(claims, key)
+    @test_throws AuthError decode_jwt(token, key)
+    @test internalrequest(app, Request("GET", "/me", ["Authorization" => "Bearer $token"])).status == 401
+end
 end

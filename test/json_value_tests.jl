@@ -113,11 +113,13 @@ using Nitro
 # did, through the branch for its JSON type or the fallback for anything else.
 A = Nitro.Auth
 @testset "_claim_int" begin
-    for (v, expected) in ((7, 7), (7.9, 7), (-7.9, -7), ("12", 12), (true, 1), (Int32(5), 5),
+    for (v, expected) in ((7, 7), (7.9, 7), (-7.9, -7), ("12", 12), (Int32(5), 5),
                           (big(9), 9), (Float32(2.5), 2), (SubString("x13", 2), 13))
         @test A._claim_int(v, "exp") === expected
     end
-    for bad in ("x", nothing, Any[1], Dict{String, Any}(), SubString("x", 1))
+    for bad in ("x", nothing, Any[1], Dict{String, Any}(), SubString("x", 1),
+                # No `Int` holds these: `InexactError` before #1148.
+                true, false, NaN, Inf, -Inf, 1e300, 2.0^63, NaN32, Inf16, big(2)^70, big"1e400", typemax(UInt64))
         @test_throws A.AuthError A._claim_int(bad, "exp")
     end
 end
