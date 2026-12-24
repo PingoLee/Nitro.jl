@@ -12,7 +12,7 @@ It serves nothing, and it reads the app only through Nitro's public names. None 
 """
 module NitroOpenAPI
 
-using Dates: Date, DateTime, Time
+using Dates: Date, DateTime, Time, TimeType
 using JSON: JSON
 using Nitro: Nitro, App, FormFile
 using UUIDs: UUID
@@ -20,8 +20,9 @@ using UUIDs: UUID
 public document, write, report
 
 # A struct's schema is shared under `components`, one for each way the struct can bind: `source` and
-# `nested` are the arguments `Nitro.describe_fields` takes. The key stands in the document as the
-# value of `\$ref` until every schema is known, and only then gets its name.
+# `nested` are the arguments `Nitro.describe_fields` takes. One more `source`, `:response`, is what the
+# app writes. The key stands in the document as the value of `\$ref` until every schema is known, and
+# only then gets its name.
 struct SchemaKey
     type::Type
     source::Symbol
@@ -42,7 +43,8 @@ const Data = Dict{String, Any}
 
 """
     NitroOpenAPI.document(app; title, version, description = nothing, servers = String[],
-                          cookie_name = nothing, responses = Dict()) -> Dict{String, Any}
+                          cookie_name = nothing, responses = Dict(),
+                          error_body = nothing) -> Dict{String, Any}
 
 The OpenAPI 3.1 document of what is registered on `app`, as dictionaries, vectors, strings, numbers
 and booleans. The same app gives an equal document.
@@ -53,8 +55,11 @@ and booleans. The same app gives an equal document.
 - `cookie_name`: the cookie `CookieAuthMiddleware` reads. `Nitro.describe` does not tell it, so without
   this keyword the routes behind one say so in their text only.
 - `responses`: your own responses, by route name, each a dictionary from status to an OpenAPI Response
-  Object. Nitro does not know what a handler returns, and nothing is inferred: an operation has one generic
-  `default` response, and these are added to it. A name that no route has is an `ArgumentError`.
+  Object, for what `path(…; returns = …)` cannot say. For a status both declare, this one is used. A name
+  that no route has is an `ArgumentError`.
+- `error_body`: the type of your app's error bodies, which then describes the `default` response of every
+  operation. Without it that response is "Not described.", since Nitro's own refusals do not all have the
+  same body.
 
 ```julia
 NitroOpenAPI.document(app; title = "Orders", version = "1.2.0", responses = Dict(
@@ -64,9 +69,12 @@ NitroOpenAPI.document(app; title = "Orders", version = "1.2.0", responses = Dict
 
 What is derived:
 
-- **Paths, methods and parameters**, and one schema under `components` for each struct a body binds. A
+- **Paths, methods and parameters**, and one schema under `components` for each struct a body binds or a
+  response holds: two when the struct is not written as it is read. A
   `GET` route's own `HEAD` is left out. A `WEBSOCKET` route, a `"*"` method and a wildcard path have no
   OpenAPI form, and are left out and reported.
+- **Responses** from `path(…; returns = …)`, as the JSON that `Res.json` writes for the type. Nothing is
+  inferred from a handler's code, and Nitro does not check the declaration while serving.
 - **Security** for a bearer token, and for an auth cookie whose name is given. Every other rule, such as a
   role or a guard of yours, is a sentence in the operation's description.
 - **Text** from the handler's docstring: its first paragraph is the summary. The docstrings of a
@@ -110,7 +118,8 @@ const METHODS = ("GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TR
 
 function _build(app::App; title::AbstractString, version::AbstractString,
                 description::Union{Nothing, AbstractString} = nothing, servers = String[],
-                cookie_name::Union{Nothing, AbstractString} = nothing, responses::AbstractDict = Data())
+                cookie_name::Union{Nothing, AbstractString} = nothing, responses::AbstractDict = Data(),
+                error_body::Union{Nothing, Type} = nothing)
     b = Build(Dict{SchemaKey, Any}(), SchemaKey[], String[])
     routes = Nitro.describe(app)
     names = Dict{String, Int}()
@@ -131,10 +140,10 @@ function _build(app::App; title::AbstractString, version::AbstractString,
         end
         template, renamed = _template!(templates, route.pattern)
         operation = _operation(b, route, where_, renamed, cookie_name, schemes)
+        added = route.name === nothing ? Data() : _plain(get(responses, route.name, Data()))
+        operation["responses"] = _responses(b, route, where_, added, error_body)
         if route.name !== nothing
             operation["operationId"] = names[route.name] == 1 ? route.name : "$(route.name)-$(lowercase(route.method))"
-            added = get(responses, route.name, nothing)
-            added === nothing || merge!(operation["responses"], _plain(added))
         end
         get!(Data, paths, template)[lowercase(route.method)] = operation
     end
@@ -144,11 +153,14 @@ function _build(app::App; title::AbstractString, version::AbstractString,
     doc = Data("openapi" => "3.1.0", "info" => info, "paths" => paths)
     isempty(servers) || (doc["servers"] = Any[Data("url" => String(url)) for url in servers])
     components = Data()
-    shared = _shared_schemas!(b)
-    isempty(shared) || (components["schemas"] = shared)
+    _finish_schemas!(b)
+    schema_names = _schema_names(b.schemas)
+    # Requests last: a schema that serves both directions is written as the request's.
+    keys_ = sort!(collect(keys(b.schemas)); by = k -> k.source !== :response)
+    isempty(keys_) || (components["schemas"] = Data(schema_names[key] => b.schemas[key] for key in keys_))
     isempty(schemes) || (components["securitySchemes"] = schemes)
     isempty(components) || (doc["components"] = components)
-    return _named(doc, _schema_names(b)), unique!(b.notes)
+    return _named(doc, schema_names), unique!(b.notes)
 end
 
 # The caller's own responses, copied into the document's types.
@@ -172,7 +184,7 @@ end
 # ── One operation ─────────────────────────────────────────────────────────────────────────────────
 
 function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data)
-    operation = Data("responses" => Data("default" => Data("description" => "Not described.")))
+    operation = Data()
     summary, about = _texts(route.doc)
     summary === nothing || (operation["summary"] = summary)
 
@@ -202,6 +214,22 @@ function _operation(b::Build, route, where_::String, renamed, cookie_name, schem
     route.body === :unknown && route.method in ("POST", "PUT", "PATCH") &&
         push!(b.notes, "$where_: the handler receives the request, and may read a body or a parameter that is not described")
     return operation
+end
+
+# `added` is what the caller of `document` declares for this route, and wins.
+function _responses(b::Build, route, where_::String, added::Data, error_body)
+    out = copy(added)
+    for (status, T) in route.returns
+        haskey(out, string(status)) || (out[string(status)] = _response(b, T, "$where_: response $status"))
+    end
+    haskey(out, "default") || (out["default"] = error_body === nothing ? Data("description" => "Not described.") :
+        merge!(_response(b, error_body, "`error_body`"), Data("description" => "An error.")))
+    return out
+end
+
+function _response(b::Build, @nospecialize(T), what::String)
+    T === Nothing && return Data("description" => "No body.")
+    return Data("description" => "A JSON body.", "content" => Data("application/json" => Data("schema" => _body_schema(b, T, what))))
 end
 
 # The docstring's first paragraph and the rest. A leading call signature, as `f(req, id)`, is dropped.
@@ -366,7 +394,10 @@ function _struct_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool
     source in (:json, :json_fragment) && T isa Type && T <: FormFile && return _open(b, T, what)
     isempty(Nitro.describe_fields(T, source; nested)) && return _open(b, T, what)
     T <: NamedTuple && return _object(b, SchemaKey(T, source, nested))
-    key = SchemaKey(T, source, nested && !_same_nested(T, source))
+    return _shared(b, SchemaKey(T, source, nested && !_same_nested(T, source)))
+end
+
+function _shared(b::Build, key::SchemaKey)
     if !haskey(b.schemas, key)
         b.schemas[key] = nothing
         push!(b.pending, key)
@@ -408,39 +439,53 @@ function _multipart_schema(b::Build, @nospecialize(T), what::String)
     return scalar === nothing ? _open(b, T, what) : scalar
 end
 
-# Each struct reached so far, and the ones those reach. A struct is entered before its fields are
-# read, so one that holds itself refers to itself.
-function _shared_schemas!(b::Build)
-    out = Dict{SchemaKey, Any}()
+# The schema of each struct reached so far, and of the ones those reach. A struct is entered before its
+# fields are read, so one that holds itself refers to itself.
+function _finish_schemas!(b::Build)
     while !isempty(b.pending)
         key = popfirst!(b.pending)
-        out[key] = _object(b, key)
+        b.schemas[key] = key.source === :response ? _written_object(b, key) : _object(b, key)
     end
-    names = _schema_names(b)
-    return Data(names[key] => schema for (key, schema) in out)
 end
 
 # `Order`, or `shop.Order` for each of two types of that name. How it binds is a suffix, so that adding
-# a route does not rename a schema another route uses.
-function _schema_names(b::Build)::Dict{SchemaKey, String}
-    types = unique!(sort!([k.type for k in keys(b.schemas)]; by = string))
-    short = Dict(T => _type_name(T, false) for T in types)
-    taken = Dict{String, Int}()
-    foreach(T -> taken[short[T]] = get(taken, short[T], 0) + 1, types)
-    names = Dict(k => (taken[short[k.type]] == 1 ? short[k.type] : _type_name(k.type, true)) * _suffix(k) for k in keys(b.schemas))
+# a route does not rename a schema another route uses. Requests are named first and alone, for the same
+# reason: a response takes the name of an equal request schema, or one that no request uses.
+function _schema_names(schemas::Dict{SchemaKey, Any})::Dict{SchemaKey, String}
+    shared = _shared_with_requests(schemas)
+    requests = filter(k -> k.source !== :response, collect(keys(schemas)))
+    base = _base_names(unique!([k.type for k in requests]), Set{String}())
+    others = unique!([k.type for k in keys(schemas) if !haskey(base, k.type)])
+    merge!(base, _base_names(others, Set(values(base))))
+    names = Dict(k => base[k.type] * _suffix(k) for k in requests)
+    for k in keys(schemas)
+        k.source === :response && !haskey(shared, k) || continue
+        names[k] = base[k.type] * (haskey(schemas, SchemaKey(k.type, :json, false)) ? "-response" : "")
+    end
     allunique(values(names)) || error("two types of the app have the same full name, so their schemas cannot be told apart")
+    foreach(((response, request),) -> names[response] = names[request], shared)
     return names
+end
+
+function _base_names(types::Vector, used::Set{String})
+    short = Dict{Any, String}(T => _type_name(T, false) for T in types)
+    taken = Dict{String, Int}(name => 1 for name in used)
+    foreach(name -> taken[name] = get(taken, name, 0) + 1, values(short))
+    return Dict{Any, String}(T => taken[name] == 1 ? name : _type_name(T, true) for (T, name) in short)
 end
 
 _suffix(k::SchemaKey) = (k.source === :json ? "" : k.source === :json_fragment ? "-fragment" : "-$(k.source)") *
                         (k.nested ? "-nested" : "")
 
 function _type_name(@nospecialize(T), qualified::Bool)
+    T isa Union && return join((_type_name(U, qualified) for U in Base.uniontypes(T)), "_or_")
     name = T isa Type ? string(nameof(T)) : string(T)
     qualified && T isa Type && (name = join([filter(!=(:Main), collect(fullname(parentmodule(T)))); name], "."))
     T isa DataType && (name = join([name; [_type_name(P, qualified) for P in T.parameters]], "_"))
     return replace(name, r"[^A-Za-z0-9._-]" => "_")
 end
+
+include("written.jl")
 
 # The document with each reference pointing at its schema's name.
 _named(x, names) = x

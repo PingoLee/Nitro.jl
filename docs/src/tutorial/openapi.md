@@ -1,7 +1,7 @@
 # An OpenAPI Document
 
 `NitroOpenAPI` writes an [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) description of your app from
-what you registered: its paths, parameters, bodies and access rules. Other tools can then build a client,
+what you registered: its paths, parameters, bodies, access rules and declared responses. Other tools can then build a client,
 a mock server or a reference page from the file.
 
 It is a separate package in Nitro's repository. An app that does not add it pays nothing for it, and
@@ -54,17 +54,44 @@ end
 The same app always gives the same bytes. When the test fails, write the file again and read the diff: it
 shows what changed for your clients.
 
-## What to Add Yourself
+## Say What a Route Answers
 
-**Responses.** Nitro does not know what a handler returns, and does not guess. Each operation has one
-generic `default` response. Add yours by route name:
+A handler returns a finished response, so its type says nothing, and Nitro does not guess. Declare the
+JSON on the route, with the type the handler gives to `Res.json`:
 
 ```julia
-NitroOpenAPI.write("openapi.json", app; title = "Orders", version = "1.2.0",
-    responses = Dict("order-detail" => Dict(
-        "200" => Dict("description" => "The order"),
-        "404" => Dict("description" => "No such order"))))
+path("/orders/<int:id>", show_order; name = "order-detail", returns = (200 => Order, 404 => Problem))
+path("/orders", create_order; method = "POST", returns = 201 => Order)
+path("/orders/<int:id>", delete_order; method = "DELETE", returns = 204 => Nothing)
 ```
+
+A type alone means `200`, and `Nothing` means no body. **Nitro does not check the declaration while
+serving**: it is what you say, so test it.
+
+What is written is not what is accepted, so a struct can have two schemas, `Order` for a request and
+`Order-response`. In a response:
+
+- a field with a default is **required**: `Res.json` writes every field;
+- a field that admits `nothing` or `missing` is required and can be `null`;
+- a type that asks JSON.jl to leave out empty values (`JSON.omit_null`, `JSON.omit_empty`) has optional fields;
+- a type with its own JSON code, as a `StructUtils.lower` method, has the schema that accepts anything, and
+  a line in the report: Nitro cannot know what that code writes.
+
+When both are equal, one schema serves both.
+
+**Your errors.** `error_body = Problem` describes the `default` response of every operation with your
+app's error type. Without it, `default` says "Not described.": Nitro's own refusals do not all have the same body.
+
+**Anything else**, such as a file, a header or a description, goes in `responses`, by route name. It wins
+over `returns` for a status both have:
+
+```julia
+NitroOpenAPI.write("openapi.json", app; title = "Orders", version = "1.2.0", error_body = Problem,
+    responses = Dict("invoice" => Dict("200" => Dict(
+        "description" => "The invoice", "content" => Dict("application/pdf" => Dict())))))
+```
+
+## What to Add Yourself
 
 **The auth cookie's name.** [`Nitro.describe`](@ref Nitro.Core.Describe.describe) does not reveal it. Pass
 `cookie_name = "auth_token"` to have `CookieAuthMiddleware` described as security. A bearer token needs
@@ -78,8 +105,9 @@ adds, which the routes do not have.
 
 ## What the Schemas Promise
 
-A value that matches a schema binds to your type. Nitro accepts more than the schema says: the text `"5"`
-also binds an `Int` field in a JSON body. Three rules may surprise you:
+In a request, a value that matches a schema binds to your type. Nitro accepts more than the schema says: the text `"5"`
+also binds an `Int` field in a JSON body. In a response, every value `Res.json` writes for the declared type
+matches, for dates in the years 0 to 9999. Three rules may surprise you:
 
 - A `@kwdef` default makes a field optional in the body's own struct, and not inside a `Vector`, a `Dict` or a
   `Union`. Such a struct has a second schema, named with `-nested`.

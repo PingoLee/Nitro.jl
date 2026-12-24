@@ -60,6 +60,52 @@
           "file"
         ],
         "type": "object"
+      },
+      "Problem": {
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      },
+      "Product": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Category"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "enum": [
+              "small",
+              "large"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "size",
+          "category"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -97,8 +143,28 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Product"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "A JSON body."
+          },
           "default": {
-            "description": "Not described."
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An error."
           }
         },
         "summary": "List the products, a page at a time."
@@ -117,8 +183,35 @@
           "required": true
         },
         "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Product"
+                }
+              }
+            },
+            "description": "A JSON body."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "A JSON body."
+          },
           "default": {
-            "description": "Not described."
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An error."
           }
         },
         "security": [
@@ -151,7 +244,14 @@
             "description": "No such product"
           },
           "default": {
-            "description": "Not described."
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An error."
           }
         },
         "summary": "Show one product."
@@ -182,8 +282,18 @@
           "required": true
         },
         "responses": {
+          "204": {
+            "description": "No body."
+          },
           "default": {
-            "description": "Not described."
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An error."
           }
         },
         "security": [

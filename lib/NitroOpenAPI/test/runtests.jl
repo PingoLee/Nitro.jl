@@ -18,7 +18,7 @@ end
 # ── A validator of the JSON Schema words the package writes, and an error for any other word ──
 const WORDS = Set(["type", "properties", "required", "items", "additionalProperties", "anyOf", "allOf", "enum", "format",
                    "pattern", "minLength", "maxLength", "minimum", "maximum", "\$ref", "description",
-                   "contentMediaType", "contentSchema"])
+                   "contentMediaType", "contentSchema", "prefixItems", "minItems", "maxItems"])
 is_type(t, v) = t == "null" ? v === nothing : t == "boolean" ? v isa Bool : t == "string" ? v isa AbstractString :
     t == "integer" ? v isa Integer && !(v isa Bool) : t == "number" ? v isa Real && !(v isa Bool) :
     t == "array" ? v isa AbstractVector : t == "object" ? v isa AbstractDict : error("unknown type $t")
@@ -44,6 +44,8 @@ function valid(s, v, doc)
         get(s, "format", "") == "int64" && !(typemin(Int64) <= v <= typemax(Int64)) && return false
         get(s, "format", "") == "int32" && !(typemin(Int32) <= v <= typemax(Int32)) && return false
     elseif v isa AbstractVector
+        get(s, "minItems", 0) <= length(v) <= get(s, "maxItems", typemax(Int)) || return false
+        haskey(s, "prefixItems") && !all(((x, y),) -> valid(x, y, doc), zip(s["prefixItems"], v)) && return false
         haskey(s, "items") && !all(x -> valid(s["items"], x, doc), v) && return false
     elseif v isa AbstractDict
         all(k -> haskey(v, k), get(s, "required", [])) || return false
@@ -109,7 +111,7 @@ const SCALARS = (String, Bool, Int64, Int32, Int8, UInt8, UInt16, UInt64, Int128
 # Every value the schema accepts must bind. The other direction holds for the values in `refused`:
 # the binders take more than a schema should promise, such as "5" for an `Int`.
 @testset "a JSON body: what the schema accepts, Json{$T} binds" for T in (SCALARS..., Any, Vector{Int}, Vector{Union{Int, Nothing}},
-        Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, Tree, Renamed, Page{Leaf},
+        Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, Tree, Renamed, Page{Leaf}, Page{Union{Leaf, Nothing}},
         Vector{Order}, Dict{String, Order}, @NamedTuple{n::Int}, @NamedTuple{first::Order})
     app = one(@eval (req, x::Json{$T}) -> "ok")
     @test isempty(report_of(app))
@@ -268,6 +270,8 @@ end
     @test read(a) != read(b)
     @test JSON.parse(read(a, String)) == NitroOpenAPI.document(Sample.build(); Sample.OPTIONS...)
 end
+
+include("responses.jl")
 
 # The parts of the OpenAPI 3.1 schema this output can break, checked by hand: every operation has
 # responses with descriptions, each `{name}` of a path has its parameter, ids are unique, and refs resolve.

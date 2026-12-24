@@ -11,7 +11,7 @@ package = copy_example("NitroOpenAPI", (".",); from = joinpath(pkgdir(Nitro), "l
     """)
 
 # It reaches Nitro through its public names only.
-source = read(joinpath(package, "src", "NitroOpenAPI.jl"), String)
+source = join(read(file, String) for file in readdir(joinpath(package, "src"); join = true))
 used = unique(Symbol(m[1]) for m in eachmatch(r"(?<![\w./])Nitro\.([A-Za-z_]\w*!?)", source))
 @test :describe in used && :describe_fields in used
 @test all(name -> Base.ispublic(Nitro, name), used)
