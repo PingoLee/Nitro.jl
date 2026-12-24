@@ -28,7 +28,8 @@ no `Origin` is answered as before.
 grep -rnE -A3 'Cors\(|allowed_origins' --include=*.jl .
 ```
 
-Look at where the list comes from too: an environment variable split on `,` often leaves a space.
+Look at where the list comes from too: an environment variable split on `,` often leaves a space, and an
+empty variable or a trailing comma leaves an empty item. An empty item is refused at startup as well.
 
 ### Migrate your app
 
@@ -40,5 +41,5 @@ Cors(allowed_origins = ["https://app.example.com/", "https://*.example.org"])
 Cors(allowed_origins = ["https://app.example.com", "https://a.example.org", "https://b.example.org"])
 
 # ✓ after: a list from the environment
-Cors(allowed_origins = String.(strip.(split(ENV["CORS_ORIGINS"], ','))))
+Cors(allowed_origins = String.(filter(!isempty, strip.(split(ENV["CORS_ORIGINS"], ',')))))
 ```
