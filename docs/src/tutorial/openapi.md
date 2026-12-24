@@ -141,3 +141,8 @@ matches, for dates in the years 0 to 9999. Three rules may surprise you:
 - A `DateTime` is a string with a pattern, not the `date-time` format. That format requires an offset, which `DateTime`
   refuses.
 - A `validate` method of yours is not in the schema.
+
+A union in a JSON body is `anyOf` its members when Nitro binds a value of each one: `Union{Int, String}`, or
+`Union{Bool, Date, Nothing}`. Any other union is described as accepting any value, and `report` lists it: two types
+read from a string (`Union{Date, UUID}`), most mixes of number types (`Union{Bool, Int32}`), and a struct or a container
+beside another type.
