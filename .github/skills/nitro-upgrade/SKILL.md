@@ -54,6 +54,13 @@ Nitro = "0.9"
   fails to resolve or admits code nothing fetches.
 - `OLD` is still the **lower bound of `[compat]`**. If `[compat]` is missing, read `version` from
   `Manifest.toml`.
+- A repository with **several `Project.toml` files** that pin Nitro (a host app and its packages) moves all of them
+  together. Afterwards `grep -rn --include=Project.toml '<old SHA>' .` must print nothing. **A pin left behind is not an
+  error**: the app's own `rev` wins, so its tests pass on the old Nitro and the guide prints *"nothing to port"*.
+
+**Unreleased Nitro (a commit of `main` that no release tag names).** The `rev` is that commit's SHA. `NEW` has no number
+of its own: `main` keeps the last release's `version` until the next one is cut, so `[compat]` stays as it is. Step 2
+says what changes.
 
 ## 2. Resolve `NEW` in the working tree, then read the guide from it
 
@@ -73,8 +80,11 @@ julia --project -e 'using Nitro; println(pkgversion(Nitro)); Nitro.upgrade_guide
 
 - The first line must print `NEW`. If it prints `OLD`, the dependency did not move. Fix that first:
   the guide would answer *"nothing to port"*, which is not true.
-- `to = pkgversion(Nitro)` scopes the list to the release you resolved. Leave `to` out only when the
-  app tracks Nitro's unreleased `main`: the default also prints the entries marked `Unreleased`.
+- `to = pkgversion(Nitro)` scopes the list to the release you resolved.
+- **For a commit of unreleased `main`, leave `to` out.** The changes since the last release are marked `Unreleased`, and
+  only the default prints them. The version can still read `OLD`, so check the commit instead: `rev` in the
+  `[sources]` of `Project.toml`, and `repo-rev` under `[[deps.Nitro]]` in `Manifest.toml`, must both be the new SHA.
+  An app that already ran on an earlier commit of `main` gets every `Unreleased` entry again: skip those it has done.
 - **Any distance works.** An app on `0.5` moving to `0.9` runs one call, `from = v"0.5.0"`, and gets
   every entry of every train in between.
 - `structured = true` returns `(; version, title, body)` named tuples, newest first, for a scripted

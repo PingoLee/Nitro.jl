@@ -3,7 +3,7 @@
 - **Version**: Unreleased
 - **Nitro ref**: [#1175](https://github.com/PingoLee/Nitro.jl/issues/1175) ; `src/extractors.jl`, `src/reflection.jl`
 - **Recorded**: 2026-12-24
-- **Severity**: behavior
+- **Severity**: behavior change, also for authorization: a token `Claims{T}` refused with a `403` can now be admitted.
 
 ### What changed
 
@@ -40,6 +40,9 @@ grep -rnE '::\s*(Vector|Dict|Union|Nullable)\{' --include=*.jl .
 # Code or tests that count on the refusal.
 grep -rnE '(Json|JsonFragment|Claims)\{' --include=*.jl .
 ```
+
+Start with `Claims{T}`: a default inside a list of permissions is what a token without that field now gets. No search
+finds a client that sends a struct by position, so read the code that builds the body of each `Json{T}` route.
 
 ### Migrate your app
 

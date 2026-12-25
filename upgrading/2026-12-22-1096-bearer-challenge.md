@@ -32,7 +32,7 @@ Tests that compare all the headers of a response, and clients or proxies that re
 ```bash
 grep -rnE 'isempty\([^)]*\.headers\)|\.headers *==|length\([^)]*\.headers\)' test/
 grep -rniE 'www-authenticate' src/ test/ frontend/ deploy/
-grep -rnE 'BearerAuth\(.*scheme' src/
+grep -rn -A4 'BearerAuth(' src/     # look for `scheme =`
 ```
 
 ### Migrate your app
