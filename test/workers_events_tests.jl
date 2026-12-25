@@ -19,7 +19,7 @@ function events_app(rt; kw...)
     app = App()
     Workers.install!(app, rt)
     show(req::Request, id::String) =
-        Workers.task_events(req, app, id, Owner(Nitro.header(req, "X-User", "ana")); kw...)
+        Workers.task_events(app, req, id, Owner(Nitro.header(req, "X-User", "ana")); kw...)
     urlpatterns(app, "", path("/t/<str:id>", show))
     return app
 end
@@ -368,9 +368,23 @@ end
 
 @testset "an app with no runtime" begin
     app = App()
-    ask(req::Request) = Workers.task_events(req, app, "ana::x", ana)
+    ask(req::Request) = Workers.task_events(app, req, "ana::x", ana)
     urlpatterns(app, "", path("/t", ask))
     @test internalrequest(app, Request("GET", "/t")).status == 503
+end
+
+# `register_job!` is the one exception: its first argument is the job, for the `do` block.
+@testset "every Workers function that takes an app takes it first" begin
+    misplaced = Symbol[]
+    for name in names(Workers)
+        f = getfield(Workers, name)
+        f isa Function && name !== :register_job! || continue
+        for m in methods(f)
+            at = findfirst(==(App), collect(Base.unwrap_unionall(m.sig).parameters))
+            at in (nothing, 2) || push!(misplaced, name)
+        end
+    end
+    @test isempty(misplaced)
 end
 end
 

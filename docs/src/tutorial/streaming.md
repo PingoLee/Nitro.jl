@@ -308,7 +308,7 @@ function start_import(req::Request)
 end
 
 import_events(req::Request, task_id::String) =
-    Workers.task_events(req, app, task_id, owner_for(req))
+    Workers.task_events(app, req, task_id, owner_for(req))
 
 signed_in = [GuardMiddleware(login_required())]
 urlpatterns(app, "/api", [
