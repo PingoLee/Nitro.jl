@@ -19,8 +19,10 @@ PormG.Configuration.load("db"; env = something(sync_pormg_env!(), current_env())
 PormG.@import_models "db/models.jl" models
 import .models as M
 
-# 2. One-call database session setup (creates table if needed)
-store = pormg_nitro_session(db_key="db")
+# 2. What handlers need at run time. `main` builds it once, when the app starts.
+struct Services
+    sessions::AbstractSessionStore{String, Dict{String, Any}}
+end
 
 # 3. Define handlers
 function login_handler(req::Request)
@@ -41,7 +43,7 @@ function login_handler(req::Request)
     getsession(req)["role"]     = user[:is_staff] ? "staff" : "user"
 
     # Rotate the session ID after authentication to prevent fixation.
-    regenerate_session!(req, store; ttl=3600)
+    regenerate_session!(req, getcontext(req, Services).sessions; ttl=3600)
 
     return Res.json(Dict("message" => "Welcome $(user[:username])!"))
 end
@@ -60,7 +62,7 @@ end
 
 function logout_handler(req::Request)
     empty!(getsession(req))
-    regenerate_session!(req, store; ttl=3600)
+    regenerate_session!(req, getcontext(req, Services).sessions; ttl=3600)
     return Res.json(Dict("message" => "Logged out"))
 end
 
@@ -71,13 +73,17 @@ urlpatterns(app, "/api",
     path("/logout", logout_handler, method="POST"),
 )
 
-# 5. Serve
-serve(app; middleware=[
-    SessionMiddleware(store=store, cookie_name="nitro_sess", secure=false, samesite="Lax"),
-])
+# 5. Start: one call sets up the database sessions (it creates the table if needed)
+function main()
+    store = pormg_nitro_session(db_key="db")
+    serve(app; context=Services(store), middleware=[SessionMiddleware(store=store)])
+end
+
+main()
 ```
 
-The `secure=false` example is for local HTTP development only. Keep `secure=true` in production.
+A handler reads the store from the app's context, with [`getcontext(req, Services)`](@ref getcontext). The session cookie is `Secure`.
+When you develop over plain HTTP, see [when `secure=false` is needed](cookies/sessions.md#Plain-HTTP-in-development).
 
 With the default `rotate_on_auth=true` and `auth_key="user_id"`, `SessionMiddleware`
 also rotates an existing session automatically when `getsession(req)["user_id"]` is added,
@@ -99,7 +105,7 @@ store = MemoryStore()                          # up to 100_000 sessions
 store = MemoryStore(max_sessions = 500_000)    # raise the bound
 
 serve(app; middleware=[
-    SessionMiddleware(store=store, secure=false),
+    SessionMiddleware(store=store),
 ])
 ```
 
@@ -156,9 +162,13 @@ sizing, see
 
 ### Custom Stores
 
-Five methods are **required** for your store type `S <: AbstractSessionStore{String, Dict{String,Any}}`:
+Five methods are **required** for your store type `S <: AbstractSessionStore{String, Dict{String,Any}}`.
+Each one adds a method to Nitro's function, and `using Nitro` does not bring those names, so import them
+first. Without the import you define functions of your own that Nitro never calls:
 
 ```julia
+import Nitro.Types: set_session!, update_session!, rotate_session!, delete_session!
+
 Base.get(store::S, session_id::String, default)                     # → SessionPayload or default
 set_session!(store::S, session_id::String, data; ttl)               # → persist data with TTL (insert or overwrite)
 update_session!(store::S, session_id::String, data; ttl)            # → overwrite a LIVE session only; Bool
@@ -223,6 +233,8 @@ Pass the second argument when sweeping a whole store, so the clock is read once 
 sweep rather than once per row:
 
 ```julia
+import Nitro.Types: cleanup_expired_sessions!
+
 function cleanup_expired_sessions!(store::S)
     current_time = now(UTC)
     for (id, payload) in rows(store)
@@ -389,7 +401,7 @@ end
 ```julia
 function logout_handler(req::Request)
     empty!(getsession(req))
-    regenerate_session!(req, store; ttl=3600)
+    regenerate_session!(req, getcontext(req, Services).sessions; ttl=3600)
     return Res.json(Dict("message" => "Logged out"))
 end
 ```
@@ -410,7 +422,7 @@ function login_handler(req::Request)
     getsession(req)["user_id"] = user[:id]
 
     # Cycle the session ID — works with any store backend.
-    regenerate_session!(req, store; ttl=3600)
+    regenerate_session!(req, getcontext(req, Services).sessions; ttl=3600)
 
     return Res.json(Dict("status" => "ok"))
 end
@@ -781,7 +793,7 @@ using Nitro.Auth
 
 res = Response(200)
 token = encode_jwt(Dict("sub" => "42"), secret; expires_in = 900)
-set_auth_cookie!(res, token; ttl = 900, secure = false)
+set_auth_cookie!(res, token; ttl = 900)
 ```
 
 **`ttl` is required and has no default.** `set_auth_cookie!` is handed an opaque string and
@@ -999,12 +1011,13 @@ subdomain from overwriting it — without it, an attacker who can write cookies 
 plant their own validly-signed token as the victim's. Browsers only accept the prefix on a
 `Secure`, `Path=/`, `Domain`-less cookie, so `CSRFMiddleware` throws an `ArgumentError` at
 construction if the config would violate that, rather than letting the browser discard the cookie
-in silence. Serving over plain HTTP in development? Pass a plain name:
+in silence. If you need `secure=false` in development (see
+[when that is](cookies/sessions.md#Plain-HTTP-in-development)), pass a plain name too:
 
 ```julia
 CSRFMiddleware(csrf_secret;
     cookie_name = "csrf_token",
-    config = CookieConfig(httponly=false, secure=false, samesite="Lax", path="/"))
+    config = Nitro.CookieConfig(httponly=false, secure=false, samesite="Lax", path="/"))
 ```
 
 Because the cookie is deliberately readable by JavaScript, only the *HMAC* of the session id

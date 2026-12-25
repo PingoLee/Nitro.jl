@@ -555,6 +555,8 @@ That is a *degradation*, not a vulnerability — which is the trade-off Nitro pi
 To read a forwarding header you must declare two things together:
 
 ```julia
+using Sockets      # gives `ip"…"`; a standard library, but add it to your Project.toml
+
 serve(app; middleware = [
     ExtractIP(forwarded_header = :x_forwarded_for,
               trusted_proxies  = [ip"127.0.0.1"]),

@@ -208,14 +208,14 @@ serve(app; middleware=[
     SessionMiddleware(
         store=store,
         max_age=3600,
-        secure=false,          # local HTTP only; with secure=true the cookie is __Host-nitro_session
         httponly=true,
         samesite="Lax",
     ),
 ])
 ```
 
-`secure=false` is useful for local HTTP development. Production deployments should keep `secure=true`.
+The cookie is `Secure` by default. See [when `secure=false` is needed](tutorial/cookies/sessions.md#Plain-HTTP-in-development)
+in development over plain HTTP.
 
 ## Middleware Execution Order
 

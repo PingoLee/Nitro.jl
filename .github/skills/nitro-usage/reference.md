@@ -321,8 +321,8 @@ CSRFMiddleware(secret::Union{AbstractString, SecretString};  # >= 32 bytes; need
                header_name = "X-CSRF-Token",
                form_field  = "_csrf",
                ttl::Int    = 604800,                # 7 days = SessionMiddleware absolute_max_age (#441)
-               config      = CookieConfig(httponly=false, secure=true,
-                                          samesite="Lax", path="/", maxage=ttl),
+               config      = Nitro.CookieConfig(httponly=false, secure=true,
+                                                samesite="Lax", path="/", maxage=ttl),
                exempt_bearer::Bool = true)          # #438: see below
 # Tokens are HMAC'd over (raw_token | getsessionid(req)). No session id => no token
 # issued and 403 on every unsafe method. Throws ArgumentError if a __Host-/__Secure- name is
@@ -365,7 +365,7 @@ SessionMiddleware(; store,                           # REQUIRED -- no default (#
                     validator        = nothing,      # identity fallback when auth_key is absent
                     session_auth_hash = nothing,     # identity -> string|nothing; sign out
                                                      # everywhere (#391), see below
-                    config           = CookieConfig(…))   # or the attributes above, not both
+                    config           = Nitro.CookieConfig(…))   # or the attributes above, not both
 # No `secret_key`: the cookie is a random id, so there is nothing to encrypt. Passing one is a
 # MethodError; a `config` carrying one is an ArgumentError (#339).
 # A session older than `absolute_max_age` is absent, however active. Rotation keeps its clock;

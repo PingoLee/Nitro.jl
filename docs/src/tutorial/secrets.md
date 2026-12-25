@@ -111,6 +111,8 @@ This holds in any **value** position: bare, as a struct field, or nested inside 
 Read the value only where it is actually used, via `reveal`:
 
 ```julia
+import SHA
+
 signature = SHA.hmac_sha256(Vector{UInt8}(reveal(config.secret_key)), payload)
 ```
 

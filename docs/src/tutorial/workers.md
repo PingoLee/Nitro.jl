@@ -464,18 +464,16 @@ using Nitro.Workers
 
 app = App(mod = @__MODULE__)
 
-function create_report(req::Request)
-    report_id = string(getparams(req)["id"])
-    task_id = submit_queued_task(app, "reports", "report-" * report_id, task_info -> begin
+function create_report(req::Request, id::String)
+    task_id = submit_queued_task(app, "reports", "report-" * id, task_info -> begin
         sleep(3)
-        return Dict("report_id" => report_id, "status" => "ready")
+        return Dict("report_id" => id, "status" => "ready")
     end, Owner("user-1"))
 
     return Res.json(Dict("task_id" => task_id); status=202)
 end
 
-function report_status(req::Request)
-    task_id = string(getparams(req)["task_id"])
+function report_status(req::Request, task_id::String)
     status = get_task_status(app, task_id, Owner("user-1"))
     # "NOT_FOUND" covers a task that does not exist AND one this caller may not see -- the
     # same answer on purpose, so a 404 either way never tells a client which ids exist.

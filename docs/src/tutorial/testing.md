@@ -129,6 +129,57 @@ request(app, req) = internalrequest(app, req; middleware = global_middleware(Mem
 end
 ```
 
+### Logging in
+
+A session needs its cookie on the next request, and `internalrequest` keeps none. A dictionary is enough of a cookie
+jar: send what it holds, and store what the response sets.
+
+```julia
+login(req::Request) = (getsession(req)["user_id"] = 7; Res.status(204))
+token(req::Request) = Res.json(Dict("token" => csrf_token!(req)))
+rename(req::Request) = Res.json(Dict("user" => getsession(req)["user_id"]))
+
+shop = App()
+urlpatterns(shop, "",
+    path("/csrf", token; method = "GET"),
+    path("/login", login; method = "POST"),
+    path("/name", rename; method = "POST", middleware = [GuardMiddleware(login_required())]),
+)
+
+# Build the stack once: the sessions live in its store.
+const STACK = (SessionMiddleware(store = MemoryStore()), CSRFMiddleware("a-csrf-secret-of-32-bytes-or-more"))
+
+function send!(jar, method, target; headers = Pair{String,String}[])
+    isempty(jar) || (headers = [headers; "Cookie" => join(("$k=$v" for (k, v) in jar), "; ")])
+    resp = internalrequest(shop, Request(method, target, headers); middleware = STACK)
+    for (name, value) in resp.headers
+        lowercase(name) == "set-cookie" || continue
+        key, content = split(first(split(value, ';')), '='; limit = 2)
+        isempty(content) ? delete!(jar, key) : (jar[key] = content)
+    end
+    return resp
+end
+
+csrf(jar) = ["X-CSRF-Token" => Nitro.json(send!(jar, "GET", "/csrf"))["token"]]
+
+@testset "a login, and a request made with it" begin
+    jar = Dict{String,String}()
+    @test send!(jar, "POST", "/login").status == 403                         # no token
+    @test send!(jar, "POST", "/login"; headers = csrf(jar)).status == 204
+    @test send!(jar, "POST", "/name"; headers = csrf(jar)).status == 200     # a login retires the token: ask again
+    @test send!(Dict{String,String}(), "POST", "/name").status == 403        # another visitor
+end
+```
+
+The jar ignores a cookie's attributes, `Secure` and `Path` among them. What a browser does with those needs a browser.
+
+### Rate limits
+
+[`RateLimiter`](@ref) counts an `internalrequest` like any other request, and every test has the same client address.
+A suite that logs in more often than the limit allows gets a `429` from its own tests. Build the app, and the limiter
+with it, anew in each test set, or take the limit from the configuration and raise it for the suite. Keep one test that
+expects the `429`.
+
 ### When the handler throws
 
 An exception becomes the response a client would get, a logged `500`. Pass `catch_errors = false` to

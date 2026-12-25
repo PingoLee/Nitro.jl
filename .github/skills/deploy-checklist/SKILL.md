@@ -143,7 +143,7 @@ traffic* section (`docs/src/tutorial/reverse_proxy.md`), not here:
       arbitrary clients. Behind a reverse proxy this means every client collapses onto
       the proxy's socket IP and shares one rate-limit bucket. Restore per-client limits
       by declaring **both** the trust boundary and the one header your proxy writes:
-      `RateLimiter(...; forwarded_header=:x_forwarded_for, trusted_proxies=[ip"127.0.0.1"])`.
+      `RateLimiter(...; forwarded_header=:x_forwarded_for, trusted_proxies=[ip"127.0.0.1"])` (`ip"…"` needs `using Sockets`).
       Setting either alone is an `ArgumentError` at startup, by design. Only the header
       you name is read, so a proxy that forgets to strip `CF-Connecting-IP` cannot be
       used to bypass an `X-Forwarded-For` setup.
