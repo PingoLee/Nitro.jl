@@ -44,7 +44,7 @@ const Data = Dict{String, Any}
 
 """
     NitroOpenAPI.document(app; title, version, description = nothing, servers = String[],
-                          cookie_name = nothing, responses = Dict(),
+                          cookie_name = nothing, responses = Dict(), operations = Dict(),
                           error_body = nothing, no_body = String[]) -> Dict{String, Any}
 
 The OpenAPI 3.1 document of what is registered on `app`, as dictionaries, vectors, strings, numbers
@@ -58,18 +58,31 @@ and booleans. The same app gives an equal document.
 - `responses`: your own responses, by route name, each a dictionary from status to an OpenAPI Response
   Object, for what `path(…; returns = …)` cannot say. For a status both declare, this one is used. A name
   that no route has is an `ArgumentError`.
+- `operations`: what you add to an operation, by route name, each a dictionary in the form of an OpenAPI
+  Operation Object: `tags`, `deprecated`, an example, a parameter the handler reads by hand. It is **merged
+  last** into what was derived, by the rules below, and its content is not checked. A name that no route has
+  is an `ArgumentError`, and a name several methods share applies to each.
 - `error_body`: the type of your app's error bodies, which then describes the `default` response of every
   operation. Without it that response is "Not described.", since Nitro's own refusals do not all have the
   same body.
 - `no_body`: the names of the `POST`, `PUT` and `PATCH` routes whose handler receives the request and reads
   no body. Nitro cannot see that, so [`NitroOpenAPI.report`](@ref) lists every such route that is not named here.
-  A name that no route has, or whose route binds a body, is an `ArgumentError`.
+  A name that no route has, whose route binds a body, or that has a `requestBody` in `operations`, is an
+  `ArgumentError`.
 
 ```julia
-NitroOpenAPI.document(app; title = "Orders", version = "1.2.0", responses = Dict(
-    "order-detail" => Dict("200" => Dict("description" => "The order"),
-                           "404" => Dict("description" => "No such order"))))
+NitroOpenAPI.document(app; title = "Orders", version = "1.2.0", operations = Dict(
+    "order-detail" => Dict("tags" => ["orders"],
+                           "responses" => Dict("404" => Dict("description" => "No such order")))))
 ```
+
+How `operations` is merged:
+
+- **a dictionary into a dictionary**: key by key, at any depth. Above, the `404` keeps the schema that
+  `returns` gave it;
+- **`parameters`**: each one into the derived parameter with the same `in` and `name`, or added at the end;
+- **anything else replaces what was derived**, any other list included: `tags`, `security`, a schema's
+  `required`. A `nothing` is written as `null`, and removes nothing.
 
 What is derived:
 
@@ -81,6 +94,8 @@ What is derived:
   inferred from a handler's code, and Nitro does not check the declaration while serving.
 - **Security** for a bearer token, and for an auth cookie whose name is given. Every other rule, such as a
   role or a guard of yours, is a sentence in the operation's description.
+- **A route's own size limit**, `path(…; max_body_bytes = n)`, as a sentence in the operation's description.
+  The limit given to `serve` is not in it.
 - **Text** from the handler's docstring: its first paragraph is the summary. A field's docstring is the
   description of its property, when the struct has a docstring too: Julia records them together.
 
@@ -123,18 +138,20 @@ const METHODS = ("GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TR
 function _build(app::App; title::AbstractString, version::AbstractString,
                 description::Union{Nothing, AbstractString} = nothing, servers = String[],
                 cookie_name::Union{Nothing, AbstractString} = nothing, responses::AbstractDict = Data(),
-                error_body::Union{Nothing, Type} = nothing, no_body = String[])
+                operations::AbstractDict = Data(), error_body::Union{Nothing, Type} = nothing, no_body = String[])
     b = Build(Dict{SchemaKey, Any}(), SchemaKey[], String[])
     routes = Nitro.describe(app)
     names = Dict{String, Int}()
     foreach(r -> r.name === nothing || (names[r.name] = get(names, r.name, 0) + 1), routes)
-    for name in sort!(String[string(k) for k in keys(responses)])
-        haskey(names, name) || throw(ArgumentError("`responses` has \"$name\", and no route has that name"))
-    end
+    responses = _by_route_name("responses", responses, names)
+    operations = _by_route_name("operations", operations, names)
+    servers, no_body = _string_list("servers", servers), _string_list("no_body", no_body)
     for name in no_body
         haskey(names, name) || throw(ArgumentError("`no_body` has \"$name\", and no route has that name"))
         any(r -> r.name == name && r.body === :declared, routes) &&
             throw(ArgumentError("`no_body` has \"$name\", and that route binds a body"))
+        haskey(_given_for(operations, name), "requestBody") &&
+            throw(ArgumentError("`no_body` has \"$name\", and `operations` gives that route a `requestBody`"))
     end
 
     paths, templates, schemes = Data(), Dict{Vector{String}, String}(), Data()
@@ -148,19 +165,20 @@ function _build(app::App; title::AbstractString, version::AbstractString,
             continue
         end
         template, renamed = _template!(templates, route.pattern)
-        operation = _operation(b, route, where_, renamed, cookie_name, schemes, no_body)
-        added = route.name === nothing ? Data() : _plain(get(responses, route.name, Data()))
-        operation["responses"] = _responses(b, route, where_, added, error_body)
+        added = _given_for(operations, route.name)
+        answered = haskey(added, "requestBody") || route.name in no_body      # what its handler reads is answered
+        operation = _operation(b, route, where_, renamed, cookie_name, schemes, answered)
+        operation["responses"] = _responses(b, route, where_, _given_for(responses, route.name), error_body)
         if route.name !== nothing
             operation["operationId"] = names[route.name] == 1 ? route.name : "$(route.name)-$(lowercase(route.method))"
         end
-        get!(Data, paths, template)[lowercase(route.method)] = operation
+        get!(Data, paths, template)[lowercase(route.method)] = _add_to_operation!(operation, added)
     end
 
     info = Data("title" => String(title), "version" => String(version))
     description === nothing || (info["description"] = String(description))
     doc = Data("openapi" => "3.1.0", "info" => info, "paths" => paths)
-    isempty(servers) || (doc["servers"] = Any[Data("url" => String(url)) for url in servers])
+    isempty(servers) || (doc["servers"] = Any[Data("url" => url) for url in servers])
     components = Data()
     _finish_schemas!(b)
     schema_names = _schema_names(b.schemas)
@@ -172,7 +190,10 @@ function _build(app::App; title::AbstractString, version::AbstractString,
     return _named(doc, schema_names), unique!(b.notes)
 end
 
-# The caller's own responses, copied into the document's types.
+# What the caller says under one route's name, copied into the document's types.
+_given_for(given::Dict{String, Any}, name::Union{Nothing, String}) =
+    name === nothing ? Data() : _plain(get(given, name, Data()))
+
 _plain(x::AbstractDict) = Data(string(k) => _plain(v) for (k, v) in x)
 _plain(x::Union{AbstractVector, Tuple}) = Any[_plain(v) for v in x]
 _plain(x::Union{Symbol, AbstractString}) = String(x)
@@ -192,7 +213,7 @@ end
 
 # ── One operation ─────────────────────────────────────────────────────────────────────────────────
 
-function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data, no_body)
+function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data, body_answered::Bool)
     operation = Data()
     summary, about = _texts(route.doc)
     summary === nothing || (operation["summary"] = summary)
@@ -213,6 +234,9 @@ function _operation(b::Build, route, where_::String, renamed, cookie_name, schem
         end
     end
     isempty(needs) || push!(about, "Requires: $(join(needs, "; ")).")
+    # A sentence and no `413`: a streamed route's refusal is the app's to shape, or never comes when the
+    # handler reads nothing (#1187).
+    something(route.max_body_bytes, 0) > 0 && push!(about, "The request body may be at most $(route.max_body_bytes) bytes.")
     isempty(requirement) || (operation["security"] = Any[requirement])
     isempty(about) || (operation["description"] = join(about, "\n\n"))
 
@@ -220,7 +244,7 @@ function _operation(b::Build, route, where_::String, renamed, cookie_name, schem
     isempty(parameters) || (operation["parameters"] = parameters)
     body = _request_body(b, route, where_)
     body === nothing || (operation["requestBody"] = body)
-    route.body === :unknown && route.method in ("POST", "PUT", "PATCH") && !(route.name in no_body) &&
+    route.body === :unknown && route.method in ("POST", "PUT", "PATCH") && !body_answered &&
         push!(b.notes, "$where_: the handler receives the request, and may read a body or a parameter that is not described")
     return operation
 end
@@ -539,6 +563,7 @@ function _type_name(@nospecialize(T), qualified::Bool)
     return replace(name, r"[^A-Za-z0-9._-]" => "_")
 end
 
+include("operations.jl")
 include("written.jl")
 include("mismatches.jl")
 include("fielddocs.jl")

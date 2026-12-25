@@ -262,6 +262,9 @@ handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `o
 For an OpenAPI 3.1 file, `NitroOpenAPI.write(path, app; title, version, error_body = Problem)`, a separate package in `lib/NitroOpenAPI`, for tests and scripts. Its responses come from `returns`, and a field's
 docstring becomes its description when the struct has one too. `NitroOpenAPI.report(app)` lists what it could not describe.
 A `POST` whose handler takes the request and reads no body is listed too: answer with `no_body = ["route-name"]`.
+`operations = Dict("route-name" => Dict("tags" => […], "deprecated" => true, "responses" => Dict("409" => Dict("description" => "…"))))`
+adds to an operation: merged last into what was derived, `parameters` by `in` and `name`, any other list replaced. `responses` replaces a whole status.
+A `GET` that reads `getquery(req)` by hand is not reported: `[r.pattern for r in Nitro.describe(app) if r.body === :unknown]` finds it.
 `NitroOpenAPI.response_mismatches(app, name, response; method, error_body)` compares one response with the declaration.
 `serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted, so an empty
 `access` does not prove a route is public. A guard of your own says what it asks for with
