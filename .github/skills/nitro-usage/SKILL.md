@@ -491,12 +491,13 @@ or a JWT with `exp`.
 
 ```julia
 staticfiles(app, "public", "static")   # serve ./public at /static
-spafiles(app, "dist", "/")             # SPA history-mode fallback; "" and "/" both mean the root
+spafiles(app, "dist", "/"; except = ["/api"])   # history-mode fallback; an unknown /api path stays a 404
 dynamicfiles(app, "build", "media")    # re-read from disk per request
 ```
 
 `staticfiles` snapshots file contents at startup; `dynamicfiles` reads per request. Use `spafiles`
-for a Vue/React/Quasar build so client-side routes fall back to `index.html`. `mountdir` is
+for a Vue/React/Quasar build so client-side routes fall back to `index.html`, and list the API's prefix in
+`except`: without it a wrong `GET /api/…` is a 200 with the page. `mountdir` is
 canonicalized, so `"static"`, `"/static"` and `"static/"` name the same mount.
 
 **Mounts do not serve everything in the folder.** Hidden entries (any path component starting with

@@ -409,7 +409,9 @@ function spafiles(
     cache::Symbol=:eager,
     stream_threshold::Integer=Constants.FILE_STREAM_THRESHOLD,
     cache_max_bytes::Integer=MOUNT_CACHE_MAX_BYTES,
+    except::AbstractVector{<:AbstractString}=String[],
 )
+    excepted = Util.except_prefixes(except, Util.mount_segments(mountdir))
     files  = Dict{String,String}()
     table  = Dict{String,MountedFile}()
     policy = MountPolicy(cache, stream_threshold, cache_max_bytes, etag)
@@ -478,6 +480,8 @@ function spafiles(
             _is_mount_method(req.method) ||
                 return mf === nothing ? _mount_miss(router, misses, req) :
                                         _mount_method_not_allowed(router, misses, req)
+            # No client route lives under an `except` prefix, so a miss there is the router's (#1169).
+            mf === nothing && Util.under_prefix(req.target, excepted) && return _mount_miss(router, misses, req)
             target = mf === nothing ? index_mf : mf
             return _serve_mounted(req, target, policy, lru, headers, loadfile, cache_control)
         end

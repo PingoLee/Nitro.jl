@@ -385,7 +385,7 @@ DELETE /api/products  →  405, Allow: GET, HEAD, POST
   including a root one, a method mismatch on an app route is still a `405` with the route's
   `Allow`. A mounted file answers `GET` and `HEAD`, so its `405` lists those plus any app route
   at the same path. The one exception is `spafiles` history mode, which answers a `GET` or `HEAD`
-  miss with the app shell.
+  miss with the app shell, except under the paths given in `spafiles(…; except = ["/api"])`.
 - **A custom 404 or 405 is a response value on the `App`.** Pass it when you build the app:
 
   ```julia

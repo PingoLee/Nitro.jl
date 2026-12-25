@@ -663,7 +663,7 @@ Note this runs **before** enumeration: [`mountfolder`](@ref) calls this function
 `staticfiles("does_not_exist", "*")` reports the bad `mountdir`, not the missing folder. Both are
 `ArgumentError`.
 """
-function mount_segments(mountdir::AbstractString)::Vector{String}
+function mount_segments(mountdir::AbstractString; what::String="mountdir")::Vector{String}
     segments = String[]
     for raw in split(mountdir, '/')
         segment = String(strip(raw))
@@ -672,20 +672,20 @@ function mount_segments(mountdir::AbstractString)::Vector{String}
         # Order matters: `*` is a perfectly legal `pchar`, so the pattern test has to run first or a
         # wildcard mount would be reported as an encoding problem, which is not what is wrong with it.
         _is_route_pattern(segment) && throw(ArgumentError(
-            "mountdir segment $(repr(segment)) would register as a route pattern rather than a " *
+            "$what segment $(repr(segment)) would register as a route pattern rather than a " *
             "literal path: a mount may not claim URLs other than its own. Use a literal prefix."))
 
         # `.` and `..` are `pchar`-clean — `.` is unreserved — so the encoding test below waves them
         # through, and they are still unreachable: RFC 3986 §5.2.4 dot-segment removal is done by the
         # client, so nothing that would match `/../x` ever reaches the router.
         (segment == "." || segment == "..") && throw(ArgumentError(
-            "mountdir segment $(repr(segment)) is a relative dot-segment. Clients remove `.` and " *
+            "$what segment $(repr(segment)) is a relative dot-segment. Clients remove `.` and " *
             "`..` from a path before sending it, so this mount would register routes no request " *
             "could reach. Spell the prefix without it."))
 
         bad = _first_unroutable(segment)
         bad === nothing || throw(ArgumentError(
-            "mountdir segment $(repr(segment)) contains $(repr(bad)), which must be " *
+            "$what segment $(repr(segment)) contains $(repr(bad)), which must be " *
             "percent-encoded to appear in a URL path. The router matches raw path segments, so " *
             "this mount would register routes no request could reach. Write the prefix " *
             "pre-encoded (e.g. \"my%20static\") or choose a different one."))
@@ -694,7 +694,7 @@ function mount_segments(mountdir::AbstractString)::Vector{String}
         # still produce a pattern or a dot segment the checks above could not see (#351).
         canonical = _canonical_segment(segment)::String
         (_is_route_pattern(canonical) || _is_dot_segment(canonical)) && throw(ArgumentError(
-            "mountdir segment $(repr(segment)) decodes to $(repr(canonical)), which a mount " *
+            "$what segment $(repr(segment)) decodes to $(repr(canonical)), which a mount " *
             "may not use as a literal prefix: request paths are decoded to that same form " *
             "before routing. Choose a different prefix."))
 
@@ -800,6 +800,40 @@ function mount_remainder(target::AbstractString, n_prefix::Int)::Union{String,No
         parts[i - n_prefix] = decoded
     end
     return join(parts, "/")
+end
+
+"""
+    except_prefixes(except, mount::Vector{String}) -> Vector{Vector{String}}
+
+`spafiles`' `except`: each path as decoded segments. A path is written as in `path()`, from the app's root, so
+one that is not below `mount` would never apply, and one equal to it would turn the fallback off. Both are an
+`ArgumentError`.
+"""
+function except_prefixes(except::AbstractVector{<:AbstractString}, mount::Vector{String})::Vector{Vector{String}}
+    prefixes = Vector{String}[]
+    for entry in except
+        segments = mount_segments(entry; what="except")
+        length(segments) > length(mount) && segments[1:length(mount)] == mount || throw(ArgumentError(
+            "spafiles: except = $(repr(entry)) is not a path below the mount, `/$(join(mount, '/'))`. " *
+            "Write it from the app's root, as in `path()`."))
+        push!(prefixes, String[URIs.unescapeuri(segment) for segment in segments])
+    end
+    return prefixes
+end
+
+"""
+    under_prefix(target, prefixes) -> Bool
+
+Whether the request path is one of `prefixes` or below one, by whole segments: `/api` covers `/api/x`, not
+`/apiary`. A request segment is decoded like `mount_remainder`'s, which has already refused a malformed one.
+"""
+function under_prefix(target::AbstractString, prefixes::Vector{Vector{String}})::Bool
+    isempty(prefixes) && return false
+    segments = split(_target_path(target), '/'; keepempty=false)
+    return any(prefixes) do prefix
+        length(segments) >= length(prefix) &&
+            all(i -> URIs.unescapeuri(String(segments[i])) == prefix[i], eachindex(prefix))
+    end
 end
 
 """

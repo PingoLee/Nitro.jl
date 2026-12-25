@@ -505,19 +505,21 @@ staticfiles(app::App, folder::String,  mountdir::String="static"; headers=[], lo
             include_hidden::Bool=false, allow_symlink_escape::Bool=false,
             etag=:weak_stat, cache_control=nothing, cache::Symbol=:eager,
             stream_threshold=8*1024*1024, cache_max_bytes=64*1024*1024)
-spafiles(app::App, folder::String,     mountdir::String="static"; …)   # the same keywords
+spafiles(app::App, folder::String,     mountdir::String="static"; except=String[], …)   # and the same keywords
 dynamicfiles(app::App, folder::String, mountdir::String="static"; …)   # the same, with cache=:none
 ```
 
 `staticfiles` snapshots contents at startup (fast, needs a restart to pick up changes).
 `dynamicfiles` re-reads per request. `spafiles` adds the history-mode fallback to `index.html`.
+Under an `except` path, written from the app's root and matched by whole segments, a miss is the router's own
+404 or 405.
 
 **Caching.** `cache_control` is sent as given, and there is no default. File names with a content hash
 can be kept for a year; the page that names them must be checked every time:
 
 ```julia
 staticfiles(app, "dist/assets", "assets"; cache_control = "public, immutable, max-age=31536000")
-spafiles(app, "dist", "/"; cache_control = "no-cache")
+spafiles(app, "dist", "/"; except = ["/api"], cache_control = "no-cache")
 ```
 
 | Keyword | Values |
