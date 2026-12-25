@@ -392,20 +392,34 @@ function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, 
             return Data("anyOf" => members)
         end
         U === Union{} && return _open(b, T, what)
-        # Nitro's own walk of a fragment goes through a `Union`; JSON.jl's builds what is inside one.
-        inner = _json_schema(b, U, source, nested || source === :json, what)
+        inner = _json_schema(b, U, source, nested, what)
         return isempty(inner) ? inner : Data("anyOf" => Any[inner, Data("type" => "null")])
     end
     scalar = _scalar(T)
     scalar === nothing || return scalar
     if T isa DataType && T <: AbstractVector
-        return Data("type" => "array", "items" => _json_schema(b, eltype(T), source, true, "$what, in a list"))
+        # Nitro walks a `Vector` for the `@kwdef` structs in it; JSON.jl builds any other list, and a plain struct
+        # in one, even in a fragment, whose other plain structs Nitro walks.
+        inside = nested || !(T <: Vector) || (source === :json_fragment && !_walked(eltype(T)))
+        return Data("type" => "array", "items" => _json_schema(b, eltype(T), source, inside, "$what, in a list"))
     elseif T isa DataType && T <: AbstractDict
         keytype(T) in (String, Any) || return _open(b, T, what)
-        values = _json_schema(b, valtype(T), source, nested || source === :json, "$what, in a dictionary")
+        inside = nested || (source === :json && !(T <: Dict))
+        values = _json_schema(b, valtype(T), source, inside, "$what, in a dictionary")
         return Data("type" => "object", "additionalProperties" => isempty(values) ? true : values)
     end
     return _struct_schema(b, T, source, nested, what)
+end
+
+# Whether Nitro walks a list of `E` itself: `E` is a `@kwdef` struct, or a container or a nullable of one.
+# The fields of a struct Nitro binds by keyword are never `nested`, and those of any other always are.
+function _walked(@nospecialize(E))::Bool
+    U = _nonnull(E)
+    (U === Union{} || U isa Union) && return false
+    U <: Vector && return _walked(eltype(U))
+    U <: Dict && return _walked(valtype(U))
+    fields = Nitro.describe_fields(U, :json)
+    return !isempty(fields) && !any(f -> f.nested, fields)
 end
 
 # Whether a body binds every member of the union `U`, `Nothing` and `Missing` apart. JSON.jl picks one

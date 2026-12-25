@@ -83,6 +83,29 @@ function search_products(req, payload::Json{ProductSearch})
 end
 ```
 
+### Defaults of nested structs
+
+The defaults of a `@kwdef` struct also apply when it is a field of another `@kwdef` struct, or is inside a
+`Vector`, a `Dict` or a `Union` with `Nothing` or `Missing`, at any depth:
+
+```julia
+@kwdef struct OrderItem
+    sku   :: String
+    count :: Int = 1
+end
+
+@kwdef struct NewOrder
+    items :: Vector{OrderItem}
+    gift  :: Union{OrderItem, Nothing} = nothing
+end
+
+# {"items": [{"sku": "lamp"}, {"sku": "bulb", "count": 4}]} binds, with `count = 1` in the first item
+create_order(req, order::Json{NewOrder}) = Res.json(order.payload)
+```
+
+They do not apply inside a plain `struct`, which needs every field in the body, its own and those of the structs
+in it. Declare the outer type with `@kwdef` too.
+
 ### Validation
 
 Put the check on the type: add a method of [`validate`](@ref) that returns a `Bool`. Every

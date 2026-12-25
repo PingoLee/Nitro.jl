@@ -2746,3 +2746,118 @@ finally
     terminate(app)
 end
 end
+
+
+# A `@kwdef` default used to count in the body's own struct and in one directly a field of it, and a
+# missing field was a 400 inside a `Vector`, a `Dict` or a `Union`. The describe side of the same rule is
+# in test/describe_tests.jl, against the real binder.
+@testitem "@kwdef defaults apply inside containers in Json{T}, JsonFragment{T} and Claims{T}" tags=[:core, :auth] setup=[NitroCommon] begin
+using Test
+using JSON
+using Nitro, Nitro.Auth
+
+const E, R, SU = Nitro.Core.Extractors, Nitro.Core.Reflection, JSON.StructUtils
+
+@kwdef struct Item; name::String; count::Int = 1; end
+Base.:(==)(a::Item, b::Item) = a.name == b.name && a.count == b.count
+@kwdef struct Box{T}; x::T; after::Int = 7; end
+struct Plain{T}; x::T; end
+@kwdef struct Node; v::Int = 0; kids::Vector{Node} = Node[]; end
+@kwdef struct Pair2; t::Tuple{Int, Int} = (0, 0); end
+
+const MAYBE = Union{Nothing, Item}
+# Each container, a JSON value that leaves `count` out, and what it binds.
+const SHAPES = (
+    (Item, """{"name":"a"}""", Item("a", 1)),
+    (Vector{Item}, """[{"name":"a"},{"name":"b","count":2}]""", [Item("a", 1), Item("b", 2)]),
+    (Vector{Item}, "[]", Item[]),
+    (Dict{String, Item}, """{"k":{"name":"a"}}""", Dict("k" => Item("a", 1))),
+    (Dict{Int, Item}, """{"3":{"name":"a"}}""", Dict(3 => Item("a", 1))),
+    (MAYBE, """{"name":"a"}""", Item("a", 1)),
+    (MAYBE, "null", nothing),
+    (Union{Missing, Item}, "null", missing),
+    (Union{Missing, Nothing, Item}, "null", missing),        # as StructUtils decides it
+    (Vector{MAYBE}, """[null,{"name":"a"}]""", MAYBE[nothing, Item("a", 1)]),
+    (Union{Nothing, Vector{Item}}, """[{"name":"a"}]""", [Item("a", 1)]),
+    (Dict{String, Vector{Dict{String, MAYBE}}}, """{"k":[{"j":{"name":"a"},"n":null}]}""",
+        Dict("k" => [Dict{String, MAYBE}("j" => Item("a", 1), "n" => nothing)])),
+)
+
+@testset "Json: $T" for (T, text, value) in SHAPES
+    @test R.reaches_keyword(T)
+    bound = E.json_bind(T, text)
+    @test bound isa T && isequal(bound, value)
+    # As a field, and the walk resumes at the right byte: the member after it binds too.
+    boxed = E.json_bind(Box{T}, """{"x":$text,"after":9}""")
+    @test isequal(boxed.x, value) && boxed.after == 9
+    @test isequal(E.stored_json_bind(Box{T}, """{"x":$text}""").x, value)
+end
+
+@testset "Claims and JsonFragment: $T" for (T, text, value) in SHAPES
+    source = JSON.parse("""{"x":$text}"""; dicttype = Dict{String, Any})
+    # Neither lifts a decoded object's keys to a number, whatever the values are.
+    T <: Dict{Int} && continue
+    @test isequal(E.claims_bind(Box{T}, source).x, value)
+    # A fragment keeps a decoded `nothing` that the type admits.
+    @test isequal(R.struct_builder(Box{T}, source).x, value === missing && Nothing <: T ? nothing : value)
+end
+
+@testset "a struct that holds itself" begin
+    tree = E.json_bind(Node, """{"kids":[{"v":2,"kids":[{}]}]}""")
+    @test tree.v == 0 && tree.kids[1].v == 2 && tree.kids[1].kids[1].v == 0
+end
+
+@testset "over a route: 400 for a bad element, unknown keys ignored, the last repeated key" begin
+    app = App()
+    urlpatterns(app, "", path("/x", (req, b::Json{Box{Vector{Item}}}) -> Res.json(b.payload.x); method = "POST"))
+    post(body; kw...) = internalrequest(app, Request("POST", "/x", ["Content-Type" => "application/json"], body); kw...)
+    @test Nitro.json(post("""{"x":[{"name":"a","zzz":[1]}]}"""))[1]["count"] == 1
+    @test Nitro.json(post("""{"x":[{"name":"a","count":2,"count":3}]}"""))[1]["count"] == 3
+    @test Nitro.json(post("""{"x":[{"name":"no"}],"x":[{"name":"yes"}]}"""))[1]["name"] == "yes"
+    for x in ("""[{"count":2}]""", """[{"name":"a","count":"x"}]""", """[{"name":"a","count":null}]""", "[null]", "[3]",
+              """["a"]""", "[[1]]", "3", "null", "\"a\"", """[{"name":"a"}""")
+        @test post("""{"x":$x}""").status == 400
+    end
+    # The caps are checked on the text, before any walk.
+    deep = "["^600 * "]"^600
+    @test post("""{"x":[{"name":"a","zzz":$deep}]}""").status == 400
+    wide = "[" * join(("""{"name":"a"}""" for _ in 1:Nitro.Core.Constants.DEFAULT_MAX_JSON_FIELDS), ",") * "]"
+    @test post("""{"x":$wide}""").status == 400
+end
+
+@testset "a scalar claim is not an empty collection or an all-defaults struct" begin
+    for T in (Vector{Item}, Dict{String, Item}, MAYBE, Vector{MAYBE}), claim in ("a", 5, true)
+        @test_throws ArgumentError E.claims_bind(Box{T}, Dict{String, Any}("x" => claim))
+    end
+    @test_throws ArgumentError E.claims_bind(Box{Vector{Item}}, Dict{String, Any}("x" => nothing))
+    @test E.claims_mismatch(Box{Vector{Item}}, Dict{String, Any}("x" => Any[Dict{String, Any}()])) ==
+          "claim 'x' is not of type Vector{$Item}"
+end
+
+# What must stay JSON.jl's: a plain struct, a StructUtils type, a type with a construction of its own,
+# and a union of two types.
+JSON.@kwarg struct Speaks; name::String; count::Int = 5; end
+@kwdef struct Own; a::Int = 1; end
+SU.make(st::SU.StructStyle, ::Type{Own}, source) = (Own(99), last(SU.make(st, Any, source)))
+@kwdef struct Lifted; a::Int = 1; end
+SU.structlike(::SU.StructStyle, ::Type{Lifted}) = false
+SU.lift(::SU.StructStyle, ::Type{Lifted}, x::AbstractString) = (Lifted(parse(Int, x)), nothing)
+
+@testset "the types Nitro leaves to JSON.jl" begin
+    @test E.json_bind(Box{Vector{Speaks}}, """{"x":[{"name":"a"}]}""").x[1].count == 5
+    @test E.json_bind(Box{Vector{Own}}, """{"x":[{"a":5}]}""").x == [Own(99)]
+    @test E.json_bind(Box{Vector{Lifted}}, """{"x":["7"]}""").x == [Lifted(7)]
+    for T in (Vector{Speaks}, Vector{Own}, Vector{Lifted}, Plain{Item}, Vector{Plain{Item}}, Union{Item, Node},
+              Vector{Union{Item, Node}}, Union{Vector{Item}, String}, Set{Item}, Tuple{Item}, Vector{Tuple{Int, Int}},
+              Vector, Dict, Vector{Any}, Dict{String, Any}, Vector{Int}, Vector{Nothing}, Union{Nothing, Missing}, Union{}, Any)
+        @test !R.reaches_keyword(T)
+    end
+    @test_throws ArgumentError E.json_bind(Plain{Item}, """{"x":{"name":"a"}}""")
+    @test_throws ArgumentError E.json_bind(Vector{Plain{Item}}, """[{"x":{"name":"a"}}]""")
+end
+
+@testset "a tuple field of a @kwdef struct binds" begin
+    @test E.json_bind(Pair2, """{"t":[1,2]}""").t == (1, 2)
+    @test E.json_bind(Tuple{Int, Int}, "[1,2]") == (1, 2)
+end
+end

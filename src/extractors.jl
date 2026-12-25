@@ -11,8 +11,8 @@ using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Util: text, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _check_json_text, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
-using ..Util: TypeMemo, memoized, reset!
-using ..Reflection: struct_builder, kw_construct, kw_constructible, has_list_field, RepeatedFields
+using ..Reflection: struct_builder, kw_build, kw_constructible, has_list_field, RepeatedFields,
+    binds_by_keyword, reaches_keyword, non_null
 using ..Util: _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
     SpoolFault, is_unrecoverable
@@ -498,9 +498,12 @@ A `@kwdef` struct is bound in one `JSON.parse` over the body, through the `Kwdef
 present field is parsed against its own declared type, with JSON.jl's own read style, so field
 values bind exactly as they do for a plain struct, and the parse rejects a malformed or
 trailing-garbage body. Do not parse it twice, once to learn which fields are present and then each
-field again: that makes a large `@kwdef` body slower to bind than an untyped `getjson` (#493). A
-`@kwdef` struct nested directly as a field is bound the same way; one inside a container or a
-`Union` follows JSON.jl's own rules.
+field again: that makes a large `@kwdef` body slower to bind than an untyped `getjson` (#493).
+
+The defaults apply at every depth Nitro walks (`reaches_keyword`): a `@kwdef` struct that is the
+target, a field of one, or inside a `Vector`, a `Dict` or a `Union` with `Nothing`/`Missing`, in any
+combination of these. A plain struct is built by JSON.jl, and so is everything inside it. A `Union` of
+two other types follows JSON.jl's rules too: Nitro never guesses which member a value is.
 
 A struct that already speaks StructUtils -- field tags or defaults, as `StructUtils.@kwarg`,
 `@tags` and `@defaults` declare -- is left to `JSON.parse` whole: JSON.jl honors those itself, and
@@ -532,7 +535,7 @@ function (::JsonBinder{P})(text, max_fields::Int64) where {P}
     return _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields)
 end
 
-json_binder(::Type{T}) where {T} = binds_by_keyword(T) ? JsonBinder{KwdefBind{T}}() : JsonBinder{T}()
+json_binder(::Type{T}) where {T} = reaches_keyword(T) ? JsonBinder{KwdefBind{T}}() : JsonBinder{T}()
 
 """
     stored_json_bind(T, text) :: T
@@ -561,27 +564,15 @@ struct StoredJsonBinder{P} end
     _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields = 0)
 
 stored_json_binder(::Type{T}) where {T} =
-    binds_by_keyword(T) ? StoredJsonBinder{KwdefBind{T}}() : StoredJsonBinder{T}()
+    reaches_keyword(T) ? StoredJsonBinder{KwdefBind{T}}() : StoredJsonBinder{T}()
 
-# Asked once per `Json{T}` request and once per field of a keyword-bound struct, so the answer is
-# memoized per type (#493): uncached, the `hasmethod` behind `kw_constructible` costs ~1 µs, three
-# times the parse of a small body. StructUtils is reached through JSON, whose typed-parse API is
-# built on it, so it is not a dependency of Nitro's own.
 const _SU = JSON.StructUtils
-const BINDS_BY_KEYWORD = TypeMemo()
-__init__() = reset!(BINDS_BY_KEYWORD)
-binds_by_keyword(::Type{T}) where {T} = memoized(_binds_by_keyword, BINDS_BY_KEYWORD, T)
-function _binds_by_keyword(::Type{T}) :: Bool where {T}
-    T isa DataType && isstructtype(T) || return false
-    style = _SU.DefaultStyle()
-    isempty(_SU.fieldtags(style, T)) && isempty(_SU.fielddefaults(style, T)) || return false
-    return kw_constructible(T)
-end
 
 """
     KwdefBind{T}
 
-Parse target standing in for a keyword-bound `T` (see `json_bind`). Overloading `StructUtils.make`
+Parse target standing in for a `T` that `reaches_keyword` (see `json_bind`): a keyword-bound struct,
+or a `Vector`, `Dict` or nullable `Union` of one. Overloading `StructUtils.make`
 for a type Nitro owns is JSON.jl's hook for custom construction, and JSON.jl hands the method its
 **own** read style: every field parsed with that style binds exactly as `JSON.parse(·, FT; style)`
 would, and returns the position after it, so the body is walked once. No JSON.jl internals are
@@ -590,18 +581,67 @@ named.
 struct KwdefBind{T} end
 (::KwdefBind{T})(style, source) where {T} = _SU.make(style, KwdefBind{T}, source)
 
-# The fields a `KwdefBind{T}` walk has seen, as keyword arguments for `kw_construct`.
+# The fields a `KwdefBind{T}` walk has seen, as keyword arguments for `kw_build`.
 struct KwdefFields{T, S}
     style::S
     kwargs::Vector{Pair{Symbol, Any}}
 end
 
 @noinline _throw_not_an_object() = throw(ArgumentError("expected a JSON object"))
+@noinline _throw_scalar_for_collection() = throw(ArgumentError("expected a JSON array or object"))
 
+# StructUtils walks whatever source it is handed, so a decoded claim that is a scalar would read as a
+# struct or a collection with nothing in it, and bind every default (#765). These are the scalars a
+# claim can be. A JSON body's value is JSON.jl's own lazy one, whose walk refuses a scalar itself.
+const DECODED_SCALAR = Union{AbstractString, Number, Nothing}
+
+# `T` is a static parameter, so only the branch it takes is compiled.
 function _SU.make(st::_SU.StructStyle, ::Type{KwdefBind{T}}, source) where {T}
+    T isa Union && return walk_nullable(st, T, source)
+    T <: Vector && return walk_vector(st, T, source)
+    T <: Dict && return walk_dict(st, T, source)
+    source isa DECODED_SCALAR && _throw_not_an_object()
     fields = KwdefFields{T, typeof(st)}(st, Pair{Symbol, Any}[])
     pos = _SU.applyeach(st, fields, source)
-    return kw_construct(T, fields.kwargs), pos
+    return kw_build(T, fields.kwargs), pos
+end
+
+# `null` binds what StructUtils binds for the same `Union`: `missing` when `T` admits it, else `nothing`.
+function walk_nullable(st, ::Type{T}, source) where {T}
+    _SU.nulllike(st, source) && return _SU.make(st, Missing <: T ? Missing : Nothing, source)
+    return _SU.make(st, KwdefBind{non_null(T)}, source)
+end
+
+# The two containers, filled as StructUtils fills them, except that an element is a `KwdefBind` too.
+# Its call is static: a container is walked only when its element is one Nitro binds.
+struct VectorFill{E, S}
+    style::S
+    out::Vector{E}
+end
+function (fill::VectorFill{E})(_, value) where {E}
+    element, pos = _SU.make(fill.style, KwdefBind{E}, value)
+    push!(fill.out, element)
+    return pos
+end
+function walk_vector(st, ::Type{Vector{E}}, source) where {E}
+    source isa DECODED_SCALAR && _throw_scalar_for_collection()
+    out = E[]
+    return out, _SU.applyeach(st, VectorFill{E, typeof(st)}(st, out), source)
+end
+
+struct DictFill{K, V, S}
+    style::S
+    out::Dict{K, V}
+end
+function (fill::DictFill{K, V})(key, value) where {K, V}
+    element, pos = _SU.make(fill.style, KwdefBind{V}, value)
+    fill.out[_SU.liftkey(fill.style, K, key)] = element
+    return pos
+end
+function walk_dict(st, ::Type{Dict{K, V}}, source) where {K, V}
+    source isa DECODED_SCALAR && _throw_scalar_for_collection()
+    out = Dict{K, V}()
+    return out, _SU.applyeach(st, DictFill{K, V, typeof(st)}(st, out), source)
 end
 
 # An array hands its elements over with integer keys, an object its field names. JSON.jl would bind
@@ -631,10 +671,10 @@ end
 # A field's type takes one of the same two parses as `json_bind`'s `T`, with the same problem:
 # compiled for every field type, an `Int` field's would hold a keyword walk it never takes, and a
 # `Vector` field's would recurse into `Vector`'s own fields (#508). Only that branch is behind a
-# barrier. It is the one a field rarely takes -- a `@kwdef` struct nested directly as a field --
-# so a plain field keeps its static call and only a nested `@kwdef` field pays the dynamic one.
+# barrier. It is the one a field rarely takes -- a `@kwdef` struct, or a container of them -- so a
+# plain field keeps its static call and only such a field pays the dynamic one.
 function bind_field!(fields::KwdefFields, name::Symbol, ::Type{FT}, value) where {FT}
-    bound, pos = binds_by_keyword(FT) ?
+    bound, pos = reaches_keyword(FT) ?
         bind_nested(FT, fields.style, value) :
         _SU.make(fields.style, FT, value)
     # A repeated key replaces the earlier value, so the last one binds. Every occurrence is parsed,
@@ -833,16 +873,11 @@ struct ClaimsBinder{P} end
 # would bind `aud::Vector{String}` as `String[]`, and a deny-list check on it admit everything --
 # where `Json{T}` refuses the same `{"aud":"api"}`. These are the scalars a decoded claim can be. A
 # JSON body never reaches this method: JSON.jl hands `make` its own lazy values, not Julia scalars.
-@noinline _throw_scalar_for_collection() = throw(ArgumentError("expected a JSON array or object"))
 _SU.make(::NitroReadStyle, ::Type{T}, ::Union{AbstractString, Number, Nothing}) where
     {T <: Union{AbstractArray, AbstractSet, AbstractDict}} = _throw_scalar_for_collection()
-# The same for a nested `@kwdef` field, which takes only an object: StructUtils walks a scalar as a
-# struct with no fields, so `"inner" => "x"` would bind every default where `Json{T}` refuses it
-# (#765).
-_SU.make(::NitroReadStyle, ::Type{KwdefBind{T}}, ::Union{AbstractString, Number, Nothing}) where {T} =
-    _throw_not_an_object()
+# `KwdefBind` makes the same check itself.
 
-claims_binder(::Type{T}) where {T} = binds_by_keyword(T) ? ClaimsBinder{KwdefBind{T}}() : ClaimsBinder{T}()
+claims_binder(::Type{T}) where {T} = reaches_keyword(T) ? ClaimsBinder{KwdefBind{T}}() : ClaimsBinder{T}()
 
 # Which claim made `claims_bind` fail, for the refusal: the first field whose claim does not bind
 # as the field's type, else the first required field with no claim. Runs on the refusal path only,
@@ -892,7 +927,7 @@ end
 # (#755).
 # The value is a decoded claim, not JSON text, so `make` reports no position: assert on the value.
 claims_field_bind(::Type{FT}, value) where {FT} =
-    binds_by_keyword(FT) ?
+    reaches_keyword(FT) ?
         first(Base.inferencebarrier(KwdefBind{FT}())(NITRO_READ_STYLE, value)) :: FT :
         first(_SU.make(NITRO_READ_STYLE, FT, value))
 
