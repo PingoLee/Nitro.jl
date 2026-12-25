@@ -21,9 +21,11 @@ end
 
 tagged(tag) = handler -> (req::Request -> Res.send(tag * "|" * text(handler(req))))
 
-# A handler type and a middleware type of this item's own, for the #726 testset below.
+# A handler type and a middleware type of this item's own, for the #726 and #1181 testsets below.
 struct Issue726Handler <: Function end
 (::Issue726Handler)(req::Request) = Res.send("726")
+struct Issue1181Handler <: Function end
+(::Issue1181Handler)(req::Request) = Res.send("1181")
 struct Issue726Layer <: Function end
 (::Issue726Layer)(handler) = req -> handler(req)
 
@@ -86,6 +88,23 @@ end
     @test text(Nitro.Core.internalrequest(app, Request("GET", "/726lf"))) == "726"
     for f in (T._lifecycle_symbol, T._export_lifecycle_thunk)
         @test isempty(named(f, Issue726Layer))
+    end
+end
+
+@testset "path() compiles nothing for its handler's type (#1181)" begin
+    # `path` only stores the handler. Specialized on it, its whole body compiled again for every route, and
+    # each option added to it made every route of an app slower to register.
+    mentions(@nospecialize(t), H) =
+        t === H || (t isa DataType && any(p -> mentions(p, H), t.parameters))
+    named(m::Method, H) = [mi for mi in Base.specializations(m)
+                           if mi isa Core.MethodInstance && mentions(mi.specTypes, H)]
+    path("/1181", Issue1181Handler())
+    path("/1181", Issue1181Handler(); method = "POST", middleware = [tagged("m")])
+    body = only(methods(Base.bodyfunction(which(path, Tuple{String, Function}))))
+    @test !isempty(collect(Base.specializations(body)))           # the method the calls above ran
+    for m in (body, which(path, Tuple{String, Function}),
+              which(Core.kwcall, Tuple{NamedTuple, typeof(path), String, Function}))
+        @test isempty(named(m, Issue1181Handler))
     end
 end
 

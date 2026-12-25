@@ -179,7 +179,7 @@ path("/orders/<int:id>", delete_order; method = "DELETE", returns = (204 => Noth
 - Refused here: a status outside 200-599, a status given twice, something that is not a type, a body on
   a `204` or `304` (HTTP allows none), and any `returns` on a `WEBSOCKET` route.
 """
-function path(pattern::String, handler::Function;
+function path(pattern::String, @nospecialize(handler::Function);   # else each handler compiles this body again (#1181)
     method::String = "GET",
     methods::Nullable{Vector{String}} = nothing,
     name::Nullable{String} = nothing,
