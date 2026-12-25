@@ -42,6 +42,21 @@ What cannot be described is logged as one warning, and `NitroOpenAPI.report(app)
 a `WEBSOCKET` route, a wildcard path, a type with no schema, or a handler that receives the request and
 may read a body on its own. A schema that accepts any value stands in for a type Nitro cannot describe.
 
+**A `POST`, `PUT` or `PATCH` that reads no body** is in that list while its handler receives the request, because Nitro
+does not read your code. There are two ways to answer:
+
+- leave the request argument unnamed, when the handler does not use it: `cancel(::Request, id::Int) = …`;
+- name the route in `no_body`, when the handler needs the request for the user or the session:
+
+```julia
+path("/orders/<int:id>/cancel", cancel_order; method = "POST", name = "order-cancel")
+
+@test isempty(NitroOpenAPI.report(app; no_body = ["order-cancel"]))
+```
+
+Pass the same `no_body` to `write`. A route you do not name stays in the list, and a name whose route binds a body is an
+error.
+
 ## Keep It Current
 
 Commit the file, and let a test fail when it is stale:

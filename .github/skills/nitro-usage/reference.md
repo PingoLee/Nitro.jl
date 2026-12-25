@@ -261,6 +261,7 @@ handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `o
 (`:declared`, `:none`, `:unknown`). `Nitro.describe_fields(T, source)` gives the fields of a body's struct.
 For an OpenAPI 3.1 file, `NitroOpenAPI.write(path, app; title, version, error_body = Problem)`, a separate package in `lib/NitroOpenAPI`, for tests and scripts. Its responses come from `returns`, and a field's
 docstring becomes its description when the struct has one too. `NitroOpenAPI.report(app)` lists what it could not describe.
+A `POST` whose handler takes the request and reads no body is listed too: answer with `no_body = ["route-name"]`.
 `NitroOpenAPI.response_mismatches(app, name, response; method, error_body)` compares one response with the declaration.
 `serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted, so an empty
 `access` does not prove a route is public. A guard of your own says what it asks for with

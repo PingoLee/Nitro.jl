@@ -45,7 +45,7 @@ const Data = Dict{String, Any}
 """
     NitroOpenAPI.document(app; title, version, description = nothing, servers = String[],
                           cookie_name = nothing, responses = Dict(),
-                          error_body = nothing) -> Dict{String, Any}
+                          error_body = nothing, no_body = String[]) -> Dict{String, Any}
 
 The OpenAPI 3.1 document of what is registered on `app`, as dictionaries, vectors, strings, numbers
 and booleans. The same app gives an equal document.
@@ -61,6 +61,9 @@ and booleans. The same app gives an equal document.
 - `error_body`: the type of your app's error bodies, which then describes the `default` response of every
   operation. Without it that response is "Not described.", since Nitro's own refusals do not all have the
   same body.
+- `no_body`: the names of the `POST`, `PUT` and `PATCH` routes whose handler receives the request and reads
+  no body. Nitro cannot see that, so [`NitroOpenAPI.report`](@ref) lists every such route that is not named here.
+  A name that no route has, or whose route binds a body, is an `ArgumentError`.
 
 ```julia
 NitroOpenAPI.document(app; title = "Orders", version = "1.2.0", responses = Dict(
@@ -120,13 +123,18 @@ const METHODS = ("GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TR
 function _build(app::App; title::AbstractString, version::AbstractString,
                 description::Union{Nothing, AbstractString} = nothing, servers = String[],
                 cookie_name::Union{Nothing, AbstractString} = nothing, responses::AbstractDict = Data(),
-                error_body::Union{Nothing, Type} = nothing)
+                error_body::Union{Nothing, Type} = nothing, no_body = String[])
     b = Build(Dict{SchemaKey, Any}(), SchemaKey[], String[])
     routes = Nitro.describe(app)
     names = Dict{String, Int}()
     foreach(r -> r.name === nothing || (names[r.name] = get(names, r.name, 0) + 1), routes)
     for name in sort!(String[string(k) for k in keys(responses)])
         haskey(names, name) || throw(ArgumentError("`responses` has \"$name\", and no route has that name"))
+    end
+    for name in no_body
+        haskey(names, name) || throw(ArgumentError("`no_body` has \"$name\", and no route has that name"))
+        any(r -> r.name == name && r.body === :declared, routes) &&
+            throw(ArgumentError("`no_body` has \"$name\", and that route binds a body"))
     end
 
     paths, templates, schemes = Data(), Dict{Vector{String}, String}(), Data()
@@ -140,7 +148,7 @@ function _build(app::App; title::AbstractString, version::AbstractString,
             continue
         end
         template, renamed = _template!(templates, route.pattern)
-        operation = _operation(b, route, where_, renamed, cookie_name, schemes)
+        operation = _operation(b, route, where_, renamed, cookie_name, schemes, no_body)
         added = route.name === nothing ? Data() : _plain(get(responses, route.name, Data()))
         operation["responses"] = _responses(b, route, where_, added, error_body)
         if route.name !== nothing
@@ -184,7 +192,7 @@ end
 
 # ── One operation ─────────────────────────────────────────────────────────────────────────────────
 
-function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data)
+function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data, no_body)
     operation = Data()
     summary, about = _texts(route.doc)
     summary === nothing || (operation["summary"] = summary)
@@ -212,7 +220,7 @@ function _operation(b::Build, route, where_::String, renamed, cookie_name, schem
     isempty(parameters) || (operation["parameters"] = parameters)
     body = _request_body(b, route, where_)
     body === nothing || (operation["requestBody"] = body)
-    route.body === :unknown && route.method in ("POST", "PUT", "PATCH") &&
+    route.body === :unknown && route.method in ("POST", "PUT", "PATCH") && !(route.name in no_body) &&
         push!(b.notes, "$where_: the handler receives the request, and may read a body or a parameter that is not described")
     return operation
 end
