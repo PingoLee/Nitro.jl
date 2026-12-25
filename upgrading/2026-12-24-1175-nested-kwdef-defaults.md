@@ -25,6 +25,9 @@ body's own struct:
 A field with no default is still required, unless its type admits `nothing` or `missing`: then it binds that, as it
 does in the body's own struct.
 
+**One form is now refused.** An element written by position, `{"items": [["a", 2]]}`, was `[Item("a", 2)]` and is now a
+`400`, as an array already was for the body's own `@kwdef` struct. Send an object.
+
 A plain `struct`, a struct that declares StructUtils tags or defaults, and a type with its own `StructUtils.make` or
 `lift` bind as before. An OpenAPI document written by NitroOpenAPI changes with this: such a struct loses its
 `-nested` schema.
@@ -40,7 +43,7 @@ grep -rnE '(Json|JsonFragment|Claims)\{' --include=*.jl .
 
 ### Migrate your app
 
-Nothing, unless a missing field had to be a `400` or a `403`. Then take its default away:
+Nothing on the server, unless a missing field had to be a `400` or a `403`. Then take its default away:
 
 ```julia
 # ✗ before: refused inside a list, although it has a default
@@ -48,4 +51,14 @@ Nothing, unless a missing field had to be a `400` or a `403`. Then take its defa
 
 # ✓ after: refused everywhere
 @kwdef struct Item; name::String; count::Int; end
+```
+
+A client that sends such a struct by position sends an object instead:
+
+```js
+// ✗ before
+{ items: [["a", 2]] }
+
+// ✓ after
+{ items: [{ name: "a", count: 2 }] }
 ```
