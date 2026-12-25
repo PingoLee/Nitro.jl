@@ -72,7 +72,40 @@ request(app, req) = internalrequest(app, req; middleware = global_middleware(Mem
     headers = [bearer(Dict(&quot;sub&quot; =&gt; &quot;ana&quot;)); &quot;Origin&quot; =&gt; &quot;https://shop.example&quot;]
     resp = request(app, Request(&quot;GET&quot;, &quot;/api/orders/7&quot;, headers))
     @test Nitro.header(resp, &quot;Access-Control-Allow-Origin&quot;) == &quot;https://shop.example&quot;
-end</code></pre><h3 id="When-the-handler-throws"><a class="docs-heading-anchor" href="#When-the-handler-throws">When the handler throws</a><a id="When-the-handler-throws-1"></a><a class="docs-heading-anchor-permalink" href="#When-the-handler-throws" title="Permalink"></a></h3><p>An exception becomes the response a client would get, a logged <code>500</code>. Pass <code>catch_errors = false</code> to see the exception itself, with its backtrace:</p><pre><code class="language-julia hljs">@testset &quot;a route that reads the config needs one&quot; begin
+end</code></pre><h3 id="Logging-in"><a class="docs-heading-anchor" href="#Logging-in">Logging in</a><a id="Logging-in-1"></a><a class="docs-heading-anchor-permalink" href="#Logging-in" title="Permalink"></a></h3><p>A session needs its cookie on the next request, and <code>internalrequest</code> keeps none. A dictionary is enough of a cookie jar: send what it holds, and store what the response sets.</p><pre><code class="language-julia hljs">login(req::Request) = (getsession(req)[&quot;user_id&quot;] = 7; Res.status(204))
+token(req::Request) = Res.json(Dict(&quot;token&quot; =&gt; csrf_token!(req)))
+rename(req::Request) = Res.json(Dict(&quot;user&quot; =&gt; getsession(req)[&quot;user_id&quot;]))
+
+shop = App()
+urlpatterns(shop, &quot;&quot;,
+    path(&quot;/csrf&quot;, token; method = &quot;GET&quot;),
+    path(&quot;/login&quot;, login; method = &quot;POST&quot;),
+    path(&quot;/name&quot;, rename; method = &quot;POST&quot;, middleware = [GuardMiddleware(login_required())]),
+)
+
+# Build the stack once: the sessions live in its store.
+const STACK = (SessionMiddleware(store = MemoryStore()), CSRFMiddleware(&quot;a-csrf-secret-of-32-bytes-or-more&quot;))
+
+function send!(jar, method, target; headers = Pair{String,String}[])
+    isempty(jar) || (headers = [headers; &quot;Cookie&quot; =&gt; join((&quot;$k=$v&quot; for (k, v) in jar), &quot;; &quot;)])
+    resp = internalrequest(shop, Request(method, target, headers); middleware = STACK)
+    for (name, value) in resp.headers
+        lowercase(name) == &quot;set-cookie&quot; || continue
+        key, content = split(first(split(value, &#39;;&#39;)), &#39;=&#39;; limit = 2)
+        isempty(content) ? delete!(jar, key) : (jar[key] = content)
+    end
+    return resp
+end
+
+csrf(jar) = [&quot;X-CSRF-Token&quot; =&gt; Nitro.json(send!(jar, &quot;GET&quot;, &quot;/csrf&quot;))[&quot;token&quot;]]
+
+@testset &quot;a login, and a request made with it&quot; begin
+    jar = Dict{String,String}()
+    @test send!(jar, &quot;POST&quot;, &quot;/login&quot;).status == 403                         # no token
+    @test send!(jar, &quot;POST&quot;, &quot;/login&quot;; headers = csrf(jar)).status == 204
+    @test send!(jar, &quot;POST&quot;, &quot;/name&quot;; headers = csrf(jar)).status == 200     # a login retires the token: ask again
+    @test send!(Dict{String,String}(), &quot;POST&quot;, &quot;/name&quot;).status == 403        # another visitor
+end</code></pre><p>The jar ignores a cookie&#39;s attributes, <code>Secure</code> and <code>Path</code> among them. What a browser does with those needs a browser.</p><h3 id="Rate-limits"><a class="docs-heading-anchor" href="#Rate-limits">Rate limits</a><a id="Rate-limits-1"></a><a class="docs-heading-anchor-permalink" href="#Rate-limits" title="Permalink"></a></h3><p><a href="../../api/middleware/#Nitro.Core.Middleware.RateLimiterMiddleware.RateLimiter"><code>RateLimiter</code></a> counts an <code>internalrequest</code> like any other request, and every test has the same client address. A suite that logs in more often than the limit allows gets a <code>429</code> from its own tests. Build the app, and the limiter with it, anew in each test set, or take the limit from the configuration and raise it for the suite. Keep one test that expects the <code>429</code>.</p><h3 id="When-the-handler-throws"><a class="docs-heading-anchor" href="#When-the-handler-throws">When the handler throws</a><a id="When-the-handler-throws-1"></a><a class="docs-heading-anchor-permalink" href="#When-the-handler-throws" title="Permalink"></a></h3><p>An exception becomes the response a client would get, a logged <code>500</code>. Pass <code>catch_errors = false</code> to see the exception itself, with its backtrace:</p><pre><code class="language-julia hljs">@testset &quot;a route that reads the config needs one&quot; begin
     req() = Request(&quot;POST&quot;, &quot;/api/orders/&quot;, [bearer(Dict(&quot;sub&quot; =&gt; &quot;ana&quot;)); JSON_TYPE],
                     &quot;&quot;&quot;{&quot;item&quot;:&quot;widget&quot;,&quot;quantity&quot;:2}&quot;&quot;&quot;)
     @test_throws Exception internalrequest(app, req(); catch_errors = false)   # no `context` given
@@ -146,4 +179,4 @@ end</code></pre><p>A route&#39;s <code>access</code> holds what its guards and a
     finally
         terminate(served)
     end
-end</code></pre><p>One such test per behavior is enough. A suite that starts a server for every route is slower, and fails for reasons that have nothing to do with the route.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../bigger_applications/">« -</a><a class="docs-footer-nextpage" href="../openapi/">An OpenAPI Document »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 25 December 2026 15:31">Friday 25 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+end</code></pre><p>One such test per behavior is enough. A suite that starts a server for every route is slower, and fails for reasons that have nothing to do with the route.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../bigger_applications/">« -</a><a class="docs-footer-nextpage" href="../openapi/">An OpenAPI Document »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Friday 25 December 2026 15:42">Friday 25 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
