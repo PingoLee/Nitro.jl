@@ -26,6 +26,11 @@ struct Issue726Handler <: Function end
 (::Issue726Handler)(req::Request) = Res.send("726")
 struct Issue1181Handler <: Function end
 (::Issue1181Handler)(req::Request) = Res.send("1181")
+# Bound by one route of the registration testset below, and used nowhere else.
+struct BoundOnly
+    a::Int
+end
+create_bound_only(req::Request, id::Int, body::Json{BoundOnly}) = Res.send("bound")
 struct Issue726Layer <: Function end
 (::Issue726Layer)(handler) = req -> handler(req)
 
@@ -105,6 +110,23 @@ end
     for m in (body, which(path, Tuple{String, Function}),
               which(Core.kwcall, Tuple{NamedTuple, typeof(path), String, Function}))
         @test isempty(named(m, Issue1181Handler))
+    end
+end
+
+@testset "registering a route compiles only its parser for the struct it binds" begin
+    # An untyped comprehension or a `Dict` built from pairs made each parameter's type a new list or pair
+    # type, so Julia compiled them again for every struct an app binds.
+    mentions(@nospecialize(t), T) =
+        t === T || (t isa DataType && any(p -> mentions(p, T), t.parameters)) ||
+        (t isa Union && (mentions(t.a, T) || mentions(t.b, T)))
+    compiled(f, T) = [mi for m in methods(f) for mi in Base.specializations(m)
+                      if mi isa Core.MethodInstance && mentions(mi.specTypes, T)]
+    urlpatterns(App(), "", [path("/bound/<int:id>", create_bound_only; method = "POST")])
+    C = Nitro.Core
+    @test !isempty(compiled(C._param_strategy, BoundOnly))       # the scan sees what is compiled for the type
+    for f in (Pair, setindex!, Base.setindex_widen_up_to, C.pathparam_type, C.refuse_client_symbols,
+              C.refuse_json_body_type)
+        @test isempty(compiled(f, BoundOnly))
     end
 end
 
