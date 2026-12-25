@@ -11,8 +11,10 @@ using Nitro
 
 const app = App(mod = @__MODULE__)
 
-# Use the in-memory store for local development.
-store = MemoryStore()
+# What handlers need at run time. `main` builds it once, when the app starts.
+struct Services
+    sessions::AbstractSessionStore{String, Dict{String, Any}}
+end
 
 function login_handler(req::Request)
     body = getjson(req)
@@ -50,7 +52,7 @@ end
 function logout_handler(req::Request)
     # Clear the payload, then rotate so the previous authenticated ID is retired.
     empty!(getsession(req))
-    regenerate_session!(req, store; ttl=3600)
+    regenerate_session!(req, getcontext(req, Services).sessions; ttl=3600)
     return Res.json(Dict("message" => "logged out"))
 end
 
@@ -60,12 +62,32 @@ urlpatterns(app, "/api",
     path("/logout", logout_handler, method="POST"),
 )
 
-serve(app; middleware=[
-    SessionMiddleware(store=store, max_age=3600, secure=false),
-])
+function main()
+    store = MemoryStore()          # in memory, for local development
+    serve(app; context=Services(store), middleware=[
+        SessionMiddleware(store=store, max_age=3600),
+    ])
+end
+
+main()
 ```
 
-The `secure=false` example is only for local HTTP development. Keep `secure=true` in production.
+The middleware and the handlers get the same store: the middleware as an argument, a handler through
+[`getcontext(req, Services)`](@ref getcontext). Do not make it a global: in a package, a module's top level runs when the
+package is precompiled, not when the app starts. If your app already has a config struct as its context, add the store to
+it as a field.
+
+### Plain HTTP in development
+
+The session cookie is `Secure` by default, and browsers limit such cookies to HTTPS. Your own machine is an exception
+in Chromium: it keeps a `Secure` cookie, `__Host-` name included, set by `http://127.0.0.1`, `http://localhost` or a
+name that ends in `.localhost` (tested with Chrome for Testing 153). [MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie#secure)
+describes the exception for `localhost`. There the default works, and you do not need `secure=false`.
+
+You need `SessionMiddleware(…; secure=false)` when the page has any other plain-HTTP address, such as your machine's
+name or its address on the network, opened from a phone. There Chromium drops the cookie, and a login seems to succeed
+but the next request is anonymous. Try it too if a login does not last in another browser, which we have not tested.
+Take the value from the configuration, with `true` as its default, and never turn it off in production.
 
 ## What SessionMiddleware Does
 
@@ -134,7 +156,7 @@ function elevate_handler(req::Request)
     getsession(req)["role"] = "admin"
 
     # Use explicit rotation if the handler must retire the old ID immediately.
-    regenerate_session!(req, store; ttl=3600)
+    regenerate_session!(req, getcontext(req, Services).sessions; ttl=3600)
 
     return Res.json(Dict("status" => "elevated"))
 end
@@ -282,7 +304,7 @@ For local development:
 store = MemoryStore()
 
 serve(app; middleware=[
-    SessionMiddleware(store=store, secure=false),
+    SessionMiddleware(store=store),
 ])
 ```
 
@@ -333,9 +355,13 @@ than ending at once.
 
 ### Custom Store Interface
 
-Implement these methods for your own backend:
+Implement these methods for your own backend. They add methods to Nitro's functions, which `using Nitro`
+does not bring, so import them first:
 
 ```julia
+import Nitro.Types: set_session!, update_session!, rotate_session!, delete_session!,
+                    cleanup_expired_sessions!, session_store_full
+
 Base.get(store::S, session_id::String, default)
 set_session!(store::S, session_id::String, data; ttl=3600)
 update_session!(store::S, session_id::String, data; ttl=3600)                 # -> Bool
@@ -417,7 +443,7 @@ app_sessions = SessionMiddleware(; store, session_auth_hash = session_hash)
 function logout_everywhere(req::Request)
     bump_session_version!(getsession(req)["user_id"])   # every other session ends
     empty!(getsession(req))                             # ...and so does this one
-    regenerate_session!(req, store)
+    regenerate_session!(req, getcontext(req, Services).sessions)
     return Res.json(Dict("message" => "Signed out everywhere"))
 end
 ```

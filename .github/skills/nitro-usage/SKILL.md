@@ -318,6 +318,8 @@ the status only. A header the answer needs goes on the error, and is added after
 chain, without CORS headers or the session cookie. A `BearerAuth` validator that throws one is a 401.
 
 ```julia
+import JSON
+
 function error_envelope(req::Request, info)          # info: status, kind, message, payload (JSON text or nothing)
     details = info.payload === nothing ? nothing : JSON.JSONText(info.payload)
     message = info.kind === :api_error ? info.message : ""   # a :validation message is for developers
@@ -345,6 +347,8 @@ computed one is refused too. Keyword parameters bind from the query like positio
 ## 6. Auth: middleware authenticates, guards authorize
 
 ```julia
+using Sockets, Nitro.Auth      # `ip"…"`; `jwt_validator`
+
 serve(app; middleware=[
     ExtractIP(forwarded_header=:x_forwarded_for, trusted_proxies=[ip"127.0.0.1"]),
     SessionMiddleware(store=MemoryStore()),

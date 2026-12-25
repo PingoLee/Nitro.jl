@@ -146,7 +146,7 @@ messages = Dict(
 )
 
 validator = PasswordValidator(min_length=10, messages=messages)
-result = validate(validator, "curta")
+result = Nitro.Auth.validate(validator, "curta")   # a plain `validate` is the extractors' function
 # result.errors includes the Portuguese messages
 ```
 
