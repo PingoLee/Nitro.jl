@@ -61,6 +61,8 @@ reports it:
 - `required::Bool`: whether a request without it is refused.
 - `has_default::Bool`: whether the handler or the struct declares a default. Its value is never
   reported, since it can be a secret.
+- `struct_type::Union{Nothing, Type}`, `field::Union{Nothing, Symbol}`: for a field of the `T` in `Path{T}`,
+  `Query{T}` or `Header{T}`, that `T` and the field's name in it. Both are `nothing` for anything else.
 
 | `source` | From | One entry for |
 |---|---|---|
@@ -85,7 +87,11 @@ struct ParameterInfo
     type::Type
     required::Bool
     has_default::Bool
+    struct_type::Union{Nothing, Type}
+    field::Union{Nothing, Symbol}
 end
+ParameterInfo(name, source, type, required, has_default) =
+    ParameterInfo(name, source, type, required, has_default, nothing, nothing)
 
 Base.show(io::IO, p::ParameterInfo) =
     print(io, p.source, " ", p.name, "::", p.type, p.required ? "" : "?")
@@ -285,7 +291,7 @@ end
 function _push_fields!(out::Vector{ParameterInfo}, name::String, source::Symbol, @nospecialize(T))
     _has_fields(T) || return push!(out, ParameterInfo(name, source, T, false, false))
     for f in describe_fields(T, source)
-        push!(out, ParameterInfo(f.name, source, f.type, f.required, f.has_default))
+        push!(out, ParameterInfo(f.name, source, f.type, f.required, f.has_default, T, f.field))
     end
     return out
 end

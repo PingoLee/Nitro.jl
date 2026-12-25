@@ -257,10 +257,10 @@ handshake, nor what the server answers before the middleware (`413`, the request
 `Nitro.describe(app)` returns a `Vector{Nitro.RouteInfo}`: `method`, `pattern`, `name`, `doc` (the
 handler's docstring), `access` (`Nitro.AccessRule(kind, text)` in run order), `other_layers`, `head`,
 `max_body_bytes`, `stream_body`, `returns`,
-`parameters` (`Nitro.ParameterInfo`: `name`, `source`, `type`, `required`, `has_default`) and `body`
+`parameters` (`Nitro.ParameterInfo`: `name`, `source`, `type`, `required`, `has_default`, and `struct_type` with `field` for a field of a `Query{T}`, `Header{T}` or `Path{T}`) and `body`
 (`:declared`, `:none`, `:unknown`). `Nitro.describe_fields(T, source)` gives the fields of a body's struct.
 For an OpenAPI 3.1 file, `NitroOpenAPI.write(path, app; title, version, error_body = Problem)`, a separate package in `lib/NitroOpenAPI`, for tests and scripts. Its responses come from `returns`, and a field's
-docstring becomes its description when the struct has one too. `NitroOpenAPI.report(app)` lists what it could not describe.
+docstring becomes its description, in a body or as a parameter, when the struct has one too. `NitroOpenAPI.report(app)` lists what it could not describe.
 A `POST` whose handler takes the request and reads no body is listed too: answer with `no_body = ["route-name"]`.
 `NitroOpenAPI.response_mismatches(app, name, response; method, error_body)` compares one response with the declaration.
 `serve(middleware = …)` is not in it, and a layer Nitro does not know is only counted, so an empty

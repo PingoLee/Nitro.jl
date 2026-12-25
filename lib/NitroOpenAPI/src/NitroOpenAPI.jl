@@ -82,7 +82,8 @@ What is derived:
 - **Security** for a bearer token, and for an auth cookie whose name is given. Every other rule, such as a
   role or a guard of yours, is a sentence in the operation's description.
 - **Text** from the handler's docstring: its first paragraph is the summary. A field's docstring is the
-  description of its property, when the struct has a docstring too: Julia records them together.
+  description of its property, or of its parameter, when the struct has a docstring too: Julia records them
+  together.
 
 Check [`NitroOpenAPI.report`](@ref) for what could not be described. **The document names every route,
 parameter and access rule of the app**, so think before you publish it.
@@ -278,9 +279,11 @@ function _parameters(b::Build, route, where_::String, renamed)
                               _text_schema(b, p.type, "$where_: $source parameter `$(p.name)`")
         end
         p.required && (entry["required"] = true)
+        p.field === nothing || _describe!(entry, p.struct_type, p.field)
         key = (entry["name"], source)
         if haskey(seen, key)       # two extractors that read the same name
             p.required && (seen[key]["required"] = true)
+            haskey(entry, "description") && get!(seen[key], "description", entry["description"])
             continue
         end
         seen[key] = entry

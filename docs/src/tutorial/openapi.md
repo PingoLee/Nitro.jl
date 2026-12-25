@@ -131,8 +131,8 @@ NitroOpenAPI.write("openapi.json", app; title = "Orders", version = "1.2.0", err
 nothing.
 
 **Text.** A handler's docstring becomes the operation's summary and description. A field's docstring becomes
-the description of its property, in requests and responses. Julia records it only when the struct has a
-docstring too:
+the description of its property, in requests and responses, or of its parameter when the struct is bound by
+`Query{T}`, `Header{T}` or `Path{T}`. Julia records it only when the struct has a docstring too:
 
 ```julia
 "An order, as the shop sees it."
