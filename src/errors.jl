@@ -24,6 +24,11 @@ those exceptions quote their input, so a rejected JSON body puts the submitted p
 All three of Nitro's output paths mask it — `showerror`, `show`, and `JSON.lower` — which keeps
 `@error … exception=err`, Julia's own exception display, and `Res.json(err)` value-free by
 construction rather than by convention. Each renders the cause's *type* and never its message.
+`detail` says which field of a struct was missing or did not convert, as `items[2].name is missing`,
+when Nitro knows: it is looked for only while debug logging is on, and is `nothing` otherwise. Like
+`msg` it holds no submitted value, and it is for the log only: neither the JSON form nor
+[`ErrorInfo`](@ref) carries it.
+
 Reaching the cause itself is opt-in, per call:
 
 ```julia
@@ -43,8 +48,10 @@ bug report (#130).
 struct ValidationError <: Exception
     msg::String
     cause::Union{Nothing, Exception}
-    ValidationError(msg::String) = new(msg, nothing)
-    ValidationError(msg::String, cause::Exception) = new(msg, cause)
+    detail::Union{Nothing, String}
+    ValidationError(msg::String) = new(msg, nothing, nothing)
+    ValidationError(msg::String, cause::Exception) = new(msg, cause, nothing)
+    ValidationError(e::ValidationError, detail::String) = new(e.msg, e.cause, detail)
 end
 
 # The 2-arg form is what Base's exception display, `sprint(showerror, e)` and -- under a

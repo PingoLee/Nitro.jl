@@ -410,8 +410,12 @@ validator_fault(param::Param, ::Type{T}, identity::String) where {T} = Validator
 """
 A helper utility function to safely extract data from a function. If the function fails, a ValidationError is thrown
 which is caught and results with a 400 status code.
+
+`find_field()` names the field at fault, for the debug record of the refusal, or answers `nothing`. It is
+called after `f` failed, and only while debug logging is on. `F` is a type parameter so that a call that
+succeeds does not box it.
 """
-function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extractor{T}} 
+function safe_extract(f::Function, param::Param{U}, find_field::F = Returns(nothing)) :: T where {T, U <: Extractor{T}, F <: Function}
     try 
         return f()
     catch e
@@ -434,9 +438,10 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         # A further wrap site must copy this line too.
         is_unrecoverable(e) && rethrow()
         # A streamed body that broke off, or a spool directory that is full, has a status of its own (#1026).
-        if e isa ValidationError || e isa UnsupportedMediaTypeError || e isa BodyReadError || e isa SpoolFault
+        if e isa UnsupportedMediaTypeError || e isa BodyReadError || e isa SpoolFault
             throw(e)
         end
+        e isa ValidationError && throw(with_field(e, find_field))
         # If the function fails, we throw a ValidationError with the parameter name and type.
         #
         # `e` becomes `.cause`, and it is NOT value-free: for a body-bound extractor it is the
@@ -445,9 +450,33 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         # a cause. Keeping it attached is safe because none of `showerror`, `show` or `JSON.lower`
         # renders a cause by default (#130); it is reachable only through an explicit `showerror(io,
         # err; cause=true)` or `Errors.cause_report`. Never log it.
-        throw(ValidationError("Failed to serialize data for | parameter: $(param.name) | extractor: $U | type: $T", e))
+        refusal = ValidationError("Failed to serialize data for | parameter: $(param.name) | extractor: $U | type: $T", e)
+        throw(with_field(refusal, find_field))
     end
 end
+
+# `refusal` with the field at fault, when the debug record will be written and one field explains it. The
+# walk reads the input again and is compiled for each type, so it runs behind both checks and a barrier.
+# A trimmed build writes no record (`Types._trimmed_note`), so it does not look.
+function with_field(refusal::ValidationError, @nospecialize(find_field::Function))::ValidationError
+    (Types._trimmed() || !debug_logging()) && return refusal
+    detail = try
+        Base.inferencebarrier(find_field)()
+    catch e
+        is_unrecoverable(e) && rethrow()
+        nothing
+    end
+    return detail isa String ? ValidationError(refusal, detail) : refusal
+end
+
+# Whether an `@debug` record may be written: by the logger's level, or by JULIA_DEBUG, which overrides it.
+debug_logging() = Base.CoreLogging.min_enabled_level(Base.CoreLogging.current_logger()) <= Base.CoreLogging.Debug ||
+                  !isempty(get(ENV, "JULIA_DEBUG", ""))
+
+# In src/rejectedfield.jl, which needs `describe_fields` and so loads after this file.
+function rejected_json end
+function rejected_fragment end
+function rejected_text end
 
 # A form body must say it is a form, or say nothing (#345). The untyped case is kept for
 # hand-built requests; a body declared as anything else is not read as a form by `getform` either,
@@ -474,7 +503,7 @@ Extracts a JSON object from a request and converts it into a custom struct
 """
 function extract(param::Param{Json{T}}, request::LazyRequest) :: Json{T} where {T}
     require_json_media_type(param, request)
-    instance = safe_extract(param) do
+    instance = safe_extract(param, () -> rejected_json(T, request)) do
         # Straight from the body's bytes: `textbody` would copy the whole body into a `String`
         # first, only for JSON.jl to read it back as bytes (#327). One dynamic call, on purpose (see
         # `json_binder`). The key cap is the request's own (#327, #1101).
@@ -699,7 +728,7 @@ Extracts a part of a json object from the body of a request and converts it into
 """
 function extract(param::Param{JsonFragment{T}}, request::LazyRequest) :: JsonFragment{T} where {T}
     require_json_media_type(param, request)
-    instance = safe_extract(param) do
+    instance = safe_extract(param, () -> rejected_fragment(T, request, string(param.name))) do
         # The fragment lookup belongs INSIDE the guard: a body that is not a JSON object
         # (`MethodError` on `getindex(::Nothing, ::String)`) or one missing this fragment's
         # key (`KeyError`) is client input, so it is a 400 as in every sibling extractor, not a
@@ -738,7 +767,7 @@ function extract(param::Param{Form{T}}, request::LazyRequest) :: Form{T} where {
     # No pairs for an empty form: its body may have no `=`, which `getform` neither counts nor decodes.
     source = has_list_field(T) ?
         RepeatedFields(form, isempty(form) ? Pair{String,String}[] : Types.formpairs(request), "form field") : form
-    instance = safe_extract(param) do 
+    instance = safe_extract(param, () -> rejected_text(T, source, :form)) do
         struct_builder(T, source) 
     end
     valid_instance = try_validate(param, instance)
@@ -763,7 +792,7 @@ Extracts query parameters from a request and convert it into a custom struct
 function extract(param::Param{Query{T}}, request::LazyRequest) :: Query{T} where {T}
     params = Types.queryvars(request)
     source = has_list_field(T) ? RepeatedFields(params, Types.querypairs(request), "query parameter") : params
-    instance = safe_extract(param) do 
+    instance = safe_extract(param, () -> rejected_text(T, source, :query)) do
         struct_builder(T, source) 
     end
     valid_instance = try_validate(param, instance)

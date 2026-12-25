@@ -200,6 +200,7 @@ through `using Nitro`. Add it here.
 | `src/routeendpoint.jl` | Included into `Types`: `RouteEndpoint`, the one erasure point per route, `LifecycleEntry` and `ErrorRenderer` beside it, `with_body`, and the value-free failure lines of a trimmed image. Calls are direct under the JIT and a `ccall` to an exported thunk under `juliac --trim` (`docs/design/juliac-trim.md`) |
 | `src/jsonvalue.jl` | Included into `Types`: `with_json_value`, the closed dispatch over the types JSON.jl parses into, and the walks a trimmed image needs. Each walk stays one self-recursive method: recursion back through `with_json_value` fails `--trim` |
 | `src/describe.jl` | `Nitro.describe(app)`: an app's routes as data. It serves nothing, and never returns a validator, a key, a denial factory or a default's value |
+| `src/rejectedfield.jl` | Which field a refused `Json`, `JsonFragment`, `Query` or `Form` got wrong, for the debug record. Runs only after a refusal with debug logging on, and never repeats a value or a key the client sent |
 | `src/websockets.jl` | `Nitro.WebSocket`, the server half of RFC 6455: frame codec, read task, close handshake. No permessage-deflate, no client. Oracle test: `test/websocket_codec_tests.jl` |
 | `src/environment.jl` | `current_env()` and the `NITRO_ENV`/`GENIE_ENV` precedence. Reports the environment; deliberately gates nothing |
 | `src/response.jl` | `Res`, the response builders handlers use (`json`, `html`, `send`, `status`, `file`, `redirect`, `stream`, `sse`), and the methods of the streamed bodies |

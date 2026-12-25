@@ -106,6 +106,22 @@ create_order(req, order::Json{NewOrder}) = Res.json(order.payload)
 They do not apply inside a plain `struct`, which needs every field in the body, its own and those of the structs
 in it. Declare the outer type with `@kwdef` too.
 
+### Finding out why a body was refused
+
+The client gets a fixed `400`. The reason is in the server's log, at the debug level: start the server with
+`JULIA_DEBUG=Nitro` to see it.
+
+```text
+┌ Debug: Request rejected (400 Bad Request)
+│   message = "Missing required field 'sku'"
+└   detail = "items[2].sku is missing"
+```
+
+`detail` names the first field that is missing or does not convert, for `Json{T}`, `JsonFragment{T}`, `Query{T}`
+and `Form{T}`. List positions count from 1, and the key of a `Dict` is written `[*]`. The record never holds a
+value or a key the client sent. It has no `detail` when no single field explains the refusal, such as JSON that
+does not parse.
+
 ### Validation
 
 Put the check on the type: add a method of [`validate`](@ref) that returns a `Bool`. Every

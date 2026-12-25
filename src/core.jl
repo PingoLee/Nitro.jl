@@ -127,5 +127,6 @@ include("core/parambinding.jl")
 include("core/registration.jl")
 include("core/staticfiles.jl")
 include("describe.jl"); using .Describe
+include("rejectedfield.jl")
 
 end # module Core
