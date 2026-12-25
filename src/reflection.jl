@@ -3,7 +3,7 @@ using JSON
 using ..Types
 using ..Errors: ValidationError
 using ..Util: parseparam, TypeMemo, memoized, memoized_type, reset!
-using ..Util.BodyParsers: NITRO_READ_STYLE, _throw_field_utf8
+using ..Util.BodyParsers: NITRO_READ_STYLE, _throw_field_utf8, binds_from_text
 
 export splitdef, struct_builder, extract_struct_info
 
@@ -498,10 +498,12 @@ function extract_struct_info(T::Type)
 end
 
 const KW_CONSTRUCTIBLE = TypeMemo()
+const TAKES_FORM_TEXT = TypeMemo()
 const BINDS_BY_KEYWORD = TypeMemo()
 const REACHES_KEYWORD = TypeMemo()
 function __init__()
     reset!(KW_CONSTRUCTIBLE)
+    reset!(TAKES_FORM_TEXT)
     reset!(BINDS_BY_KEYWORD)
     reset!(REACHES_KEYWORD)
 end
@@ -515,6 +517,16 @@ Memoized per type (`TypeMemo`).
 """
 kw_constructible(::Type{T}) where {T} = memoized(_kw_constructible, KW_CONSTRUCTIBLE, T)
 _kw_constructible(@nospecialize(T)) = hasmethod(T, Tuple{}, fieldnames(T))
+
+"""
+    takes_form_text(T) :: Bool
+
+Whether one text value of a multipart form binds a field of type `T`, a type with one member (#1185): the
+text itself, or what `binds_from_text` names. Never a struct or a container, which `parseparam` would read
+as JSON. Memoized: `binds_from_text` searches the method table.
+"""
+takes_form_text(::Type{T}) where {T} = memoized(_takes_form_text, TAKES_FORM_TEXT, T)
+_takes_form_text(@nospecialize(T)) = String <: T || binds_from_text(T)
 
 # StructUtils is reached through JSON, whose typed-parse API is built on it, so it is not a dependency
 # of Nitro's own.

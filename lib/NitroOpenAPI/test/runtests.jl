@@ -256,6 +256,24 @@ end
     @test haskey(doc_of(one((req, x::Body{String}) -> "ok"))["paths"]["/x"]["post"]["requestBody"]["content"], "text/plain")
 end
 
+@testset "a multipart field: what the schema accepts, $T binds" for T in (SCALARS..., Any, Union{Color, Nothing})
+    f = @NamedTuple{x::T}
+    app = one(@eval (_, x::MultipartForm{$f}) -> "ok")
+    doc = doc_of(app)
+    schema = doc["paths"]["/x"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["x"]
+    @test isempty(report_of(app)) && haskey(schema, "type")
+    n = 0
+    for text in (as_text(v) for v in VALUES)
+        ok = valid(schema, as_sent(schema, text), doc)
+        parsed = Dict{String, Any}("x" => text)
+        binds = try (Nitro.Core.Extractors.multipart_bind("x", T, parsed); true) catch; false end
+        ok && !binds && @error "the schema accepts what the binder refuses" T text
+        @test !ok || binds
+        n += ok
+    end
+    @test n > 0
+end
+
 @testset "paths, methods and parameters" begin
     app = App()
     urlpatterns(app, "",

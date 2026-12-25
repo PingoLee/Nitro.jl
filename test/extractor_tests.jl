@@ -865,6 +865,114 @@ r = Nitro.Core.internalrequest(ctx, bad)
 
 end
 
+@testitem "MultipartForm binds the text types Form binds (#1185)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test, Nitro, Dates, UUIDs
+using Nitro: Request, FormFile, internalrequest
+import URIs
+
+@enum Kind stock prices
+struct Code; n::Int; end
+Base.parse(::Type{Code}, s::String) = startswith(s, "C") ? Code(parse(Int, s[2:end])) : throw(ArgumentError("bad code: $s"))
+struct Broken; n::Int; end
+Base.parse(::Type{Broken}, ::String) = throw(StackOverflowError())
+struct Nested; x::Int; end
+struct Handled; x::Dict{String, Int}; end
+Nitro.Core.Extractors.extract(p::Nitro.Param{MultipartForm{Handled}}, ::Nitro.LazyRequest) =
+    MultipartForm(Handled(Dict("own" => 1)))
+@kwdef struct Defaulted
+    v::Vector{Int} = Int[]
+    file::Union{FormFile, Nothing}
+end
+struct One{T}; v::T; end
+
+# The handler is built by `eval`: Julia erases a static parameter from a closure's own signature.
+function app_for(P)
+    app = App()
+    handler = Core.eval(@__MODULE__, :((req, x::$P) -> Res.send(repr(x.payload.v))))
+    Base.invokelatest(urlpatterns, app, "", path("/x", handler; method = "POST"))
+    return app
+end
+ask(app, req) = (r = Base.invokelatest(internalrequest, app, req); (r.status, r.status == 200 ? Nitro.text(r) : ""))
+part(name, value; file = "") = "--B\r\nContent-Disposition: form-data; name=\"$name\"$file\r\n\r\n$value\r\n"
+multipart_body(parts...) = Request("POST", "/x", ["Content-Type" => "multipart/form-data; boundary=B"], join(parts) * "--B--\r\n")
+by_multipart(app, value) = ask(app, multipart_body(part("v", value)))
+by_form(app, value) = ask(app, Request("POST", "/x", ["Content-Type" => "application/x-www-form-urlencoded"], "v=" * URIs.escapeuri(value)))
+
+const TEXTS = ["", "stock", "nope", "0", "9", "ab", " 2026-01-31", "2026-01-31", "2026-13-31", "2026-01-31T10:20:30", "10:20:30",
+               "0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f", "C7", "\"2026-01-31\"", "[1,2]", "{\"x\":1}", "null"]
+
+@testset "$T: one text, one answer" for T in (Kind, Date, DateTime, Time, UUID, Char, Code, AbstractString, Any,
+                                              Union{Kind, Nothing}, Union{Date, String}, Union{Int, Kind})
+    multipart, form = app_for(MultipartForm{One{T}}), app_for(Form{One{T}})
+    answers = [by_multipart(multipart, text) for text in TEXTS]
+    @test answers == [by_form(form, text) for text in TEXTS]
+    @test any(a -> a[1] == 200, answers)
+end
+
+# What `Form` reads another way, and `MultipartForm` keeps.
+@testset "numbers, Bool and lists bind as before" begin
+    int, float, bool, list = (app_for(MultipartForm{One{T}}) for T in (Int, Float64, Bool, Vector{String}))
+    @test by_multipart(int, " 5 ") == (200, "5") && by_multipart(int, "1.5")[1] == 400
+    @test by_multipart(float, "1.5") == (200, "1.5") && by_multipart(float, "nan")[1] == by_multipart(float, "1e999")[1] == 400
+    @test by_multipart(bool, "yes") == (200, "true") && by_multipart(bool, "no") == (200, "false") && by_multipart(bool, "stock")[1] == 400
+    @test ask(list, multipart_body(part("v", "a"), part("v", "b"))) == (200, "[\"a\", \"b\"]")
+    # Beside a String, a number is still tried first, and no other type is.
+    @test by_multipart(app_for(MultipartForm{One{Union{Int, String}}}), "5") == (200, "5")
+    @test by_multipart(app_for(MultipartForm{One{Union{Date, String}}}), "2026-01-31") == (200, "\"2026-01-31\"")
+end
+
+@testset "a file where a text belongs, a missing field, and two values" begin
+    kind = app_for(MultipartForm{One{Kind}})
+    @test ask(kind, multipart_body(part("v", "stock"; file = "; filename=\"a\"")))[1] == 400
+    @test ask(kind, multipart_body(part("w", "stock")))[1] == 400
+    @test ask(kind, multipart_body(part("v", "stock"), part("v", "prices")))[1] == 400
+    @test ask(app_for(MultipartForm{One{Union{Kind, Nothing}}}), multipart_body(part("w", "x"))) == (200, "nothing")
+end
+
+@testset "a refusal never holds the submitted text" begin
+    secret = "C-S3NT1NEL"
+    for T in (Kind, Date, Code, Union{Kind, Date})
+        app = app_for(MultipartForm{One{T}})
+        io = IOBuffer()
+        r = Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(io, Base.CoreLogging.Debug)) do
+            Base.invokelatest(internalrequest, app, multipart_body(part("v", secret)))
+        end
+        log = String(take!(io))
+        @test r.status == 400 && !isempty(log)
+        @test !occursin("S3NT1NEL", log) && !occursin("S3NT1NEL", Nitro.text(r))
+        # Nor what an application that catches the error can print, the errors behind it included.
+        parsed = Dict{String, Any}("v" => secret)
+        shown = try
+            Nitro.Core.Extractors.multipart_struct_builder(One{T}, parsed)
+        catch e
+            @test e isa Nitro.ValidationError && e.cause === nothing
+            sprint(showerror, e; context = :limit => false) * join(repr(x.exception) for x in current_exceptions())
+        end
+        @test !occursin("S3NT1NEL", shown)
+    end
+end
+
+@testset "an exhausted stack is not the client's mistake" begin
+    for T in (Broken, Union{Broken, Kind})
+        @test_throws StackOverflowError Nitro.Core.Extractors.multipart_struct_builder(One{T}, Dict{String, Any}("v" => "stock"))
+    end
+end
+
+@testset "a field no form can fill is refused at registration: $T" for T in (Nested, Dict{String, Int}, Vector{Int}, Vector{Kind},
+        Tuple{Int, Int}, Integer, Real, Rational{Int}, Union{Nested, Nothing}, Nothing)
+    refused = @test_throws ArgumentError app_for(MultipartForm{One{T}})
+    @test contains(refused.value.msg, "'x' of route /x") && contains(refused.value.msg, "field 'v' is a $T")
+end
+
+@testset "a default does not excuse it, one member of a union does, and an app's own extract is its own business" begin
+    @test_throws "field 'v'" app_for(MultipartForm{Defaulted})
+    @test by_multipart(app_for(MultipartForm{One{Union{Dict{String, Int}, String}}}), "{}") == (200, "\"{}\"")
+    app = App()
+    urlpatterns(app, "", path("/x", (req, h::MultipartForm{Handled}) -> Res.json(h.payload.x); method = "POST"))
+    @test ask(app, multipart_body()) == (200, "{\"own\":1}")
+end
+end
+
 @testitem "Extractors decode percent-encoding exactly once (#70)" tags=[:core] setup=[NitroCommon] begin
 
 using Test
