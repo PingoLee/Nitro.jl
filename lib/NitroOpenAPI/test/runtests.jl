@@ -313,6 +313,25 @@ end
     @test length(report_of(app)) == 2 && all(contains("may read a body"), report_of(app))
 end
 
+@testset "a route declared to read no body" begin
+    app = App()
+    urlpatterns(app, "",
+        path("/orders/<int:id>/cancel", (req, id::Int) -> "x"; method = "POST", name = "cancel"),
+        path("/orders/<int:id>/ship", (req, id::Int) -> "x"; method = "POST", name = "ship"),
+        path("/orders/<int:id>/hold", (::Request, id::Int) -> "x"; method = "POST"),
+        path("/orders", (req, order::Json{Order}) -> "x"; method = "POST", name = "create"))
+    # The note stays for a route that says nothing, and an unnamed request argument needs no word.
+    @test length(report_of(app)) == 2
+    @test occursin("/ship", only(report_of(app; no_body = ["cancel"])))
+    @test isempty(report_of(app; no_body = ["cancel", "ship"]))
+    @test doc_of(app; no_body = ["cancel", "ship"]) == doc_of(app)
+    @test_throws "no route has that name" report_of(app; no_body = ["nope"])
+    @test_throws "that route binds a body" report_of(app; no_body = ["create"])
+    both = App()
+    urlpatterns(both, "", path("/x", req -> "x"; methods = ["POST", "PUT", "PATCH"], name = "all"))
+    @test length(report_of(both)) == 3 && isempty(report_of(both; no_body = ["all"]))
+end
+
 @testset "the file: stable bytes, one warning, and stale when a route changes" begin
     dir = mktempdir()
     a, b = joinpath(dir, "a.json"), joinpath(dir, "b.json")
