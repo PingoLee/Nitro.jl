@@ -174,3 +174,100 @@ end
 end
 
 end
+
+@testitem "spafiles(…; except) leaves an API prefix to the router (#1169)" tags=[:core] setup=[NitroCommon] begin
+using Nitro, Test
+
+function shop(dir, mountdir = "/"; not_found = nothing, kwargs...)
+    app = not_found === nothing ? App() : App(; not_found)
+    base = strip(mountdir, '/') == "" ? "" : "/" * strip(mountdir, '/')
+    urlpatterns(app, base * "/api", path("/things", (req) -> "things"; method = "GET"), path("/make", (req) -> "made"; method = "POST"))
+    spafiles(app, dir, mountdir; kwargs...)
+    return app
+end
+answer(app, method, target; kwargs...) = internalrequest(app, Request(method, target); kwargs...)
+is_shell(resp) = resp.status == 200 && Nitro.text(resp) == "<h1>shell</h1>"
+
+mktempdir() do dir
+    write(joinpath(dir, "index.html"), "<h1>shell</h1>")
+    mkdir(joinpath(dir, "api"))
+    write(joinpath(dir, "api", "openapi.json"), "{}")
+    app = shop(dir; except = ["/api"])
+
+    @testset "a miss under the prefix is the router's: $method $target" for (method, target, status) in (
+            ("GET", "/api/nope", 404), ("HEAD", "/api/nope", 404), ("POST", "/api/nope", 404),
+            ("GET", "/api", 404), ("GET", "/api/", 404), ("GET", "/api/nope/", 404), ("GET", "/api/nope?x=/home", 404),
+            ("GET", "/api/make", 405), ("HEAD", "/api/make", 405),
+            # Another spelling of the prefix, and a segment no file can be named by.
+            ("GET", "/%61pi/nope", 404), ("GET", "/api/a%2Fb", 404),
+            # Refused before routing, with or without a mount.
+            ("GET", "/api/%2e%2e/home", 400), ("GET", "/api/../home", 400), ("GET", "//api//nope", 400))
+        resp = answer(app, method, target)
+        @test resp.status == status
+        @test !occursin("shell", Nitro.text(resp))
+        status == 405 && @test Nitro.header(resp, "Allow") == "POST"
+    end
+
+    @testset "everything else is as without `except`" begin
+        for target in ("/", "/home", "/apiary", "/apiary/x", "/api-docs", "/home/api", "/API/x")
+            @test is_shell(answer(app, "GET", target))
+        end
+        @test answer(app, "HEAD", "/home").status == 200
+        @test Nitro.text(answer(app, "GET", "/api/things")) == "things"
+        @test Nitro.text(answer(app, "POST", "/api/make")) == "made"
+        @test Nitro.text(answer(app, "GET", "/api/openapi.json")) == "{}"          # a mounted file
+        @test answer(app, "GET", "/api/%zz").status == 400
+        @test is_shell(answer(shop(dir), "GET", "/api/nope"))                      # the default
+    end
+
+    @testset "the app's own not_found, and route_missed" begin
+        custom = shop(dir; except = ["/api"], not_found = Res.json(Dict("error" => "no route"); status = 404))
+        @test Nitro.json(answer(custom, "GET", "/api/nope"))["error"] == "no route"
+        missed = Bool[]
+        spy = handle -> function (req)
+            resp = handle(req)
+            push!(missed, route_missed(req))
+            return resp
+        end
+        answer(app, "GET", "/api/nope"; middleware = [spy])
+        answer(app, "GET", "/home"; middleware = [spy])
+        @test missed == [true, false]
+    end
+
+    @testset "a mount below the root, and several prefixes" begin
+        nested = shop(dir, "/app"; except = ["/app/api/", "app/files/v1"])
+        @test answer(nested, "GET", "/app/api/nope").status == 404
+        @test answer(nested, "GET", "/app/files/v1/x").status == 404
+        @test is_shell(answer(nested, "GET", "/app/files/v2"))
+        @test is_shell(answer(nested, "GET", "/app"))
+    end
+
+    @testset "a path that cannot apply is refused" begin
+        for (mountdir, entry) in (("/", "/"), ("/", ""), ("/app", "/api"), ("/app", "/app"), ("/", "/api/*"), ("/", "/a b"), ("/", "/.."))
+            @test_throws ArgumentError spafiles(App(), dir, mountdir; except = [entry])
+        end
+        @test_throws "from the app's root" spafiles(App(), dir, "/app"; except = ["/api"])
+    end
+end
+end
+
+@testitem "spafiles(…; except) in an app served under a prefix (#1169)" tags=[:core, :network] setup=[NitroCommon] begin
+using Nitro, Test, HTTP
+
+mktempdir() do dir
+    write(joinpath(dir, "index.html"), "<h1>shell</h1>")
+    app = App()
+    urlpatterns(app, "/api", path("/things", (req) -> "things"; method = "GET"))
+    spafiles(app, dir, "/"; except = ["/api"])
+    server = serve(app; prefix = "/shop", host = "127.0.0.1", port = 0, async = true, show_banner = false, access_log = nothing)
+    try
+        ask(method, target) = HTTP.request(method, "http://127.0.0.1:$(server.port)$target"; status_exception = false)
+        @test ask("GET", "/shop/api/nope").status == 404
+        @test ask("HEAD", "/shop/api/nope").status == 404
+        @test ask("GET", "/shop/api/things").status == 200
+        @test String(ask("GET", "/shop/home").body) == "<h1>shell</h1>"
+    finally
+        terminate(app)
+    end
+end
+end

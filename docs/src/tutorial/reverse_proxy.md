@@ -35,8 +35,12 @@ Cache lifetime is yours to state, because only you know which assets are content
 const app = App(mod = @__MODULE__)
 
 staticfiles(app, "dist/assets", "assets"; cache_control = "public, immutable, max-age=31536000")
-spafiles(app, "dist", "";        cache_control = "no-cache")   # the shell must revalidate
+spafiles(app, "dist", "/"; except = ["/api"], cache_control = "no-cache")   # the shell must revalidate
 ```
+
+`except` names the paths with no client route. Without it a wrong API path is a `200` with the shell, and the client
+fails to parse HTML instead of reporting a `404`. With it, `GET /api/nope` is a `404` in development too, as it is
+behind the nginx configuration below, which keeps `/api/` out of the fallback.
 
 There is deliberately no default — a `max-age` guessed on your behalf is wrong more often than
 right, and guessing high pins clients to a stale asset with no way to recover.
@@ -467,7 +471,7 @@ Two shorter ways to write the same rule look equivalent and are not:
 
 A named location is reached only after `try_files` has missed, so it can do neither.
 
-`spafiles` still answers every miss with the shell, as a bare `try_files $uri /index.html` does. It
+`spafiles` still answers every miss outside `except` with the shell, as a bare `try_files $uri /index.html` does. It
 is the development server; in production the SPA fallback is the proxy's, as recorded in
 `docs/design/static-serving-boundary.md`.
 

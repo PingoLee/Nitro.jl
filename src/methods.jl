@@ -543,11 +543,22 @@ staticfiles(
 
 """
     spafiles(folder::String, mountdir::String="static"; headers::Vector=[], loadfile::Nullable{Function}=nothing,
-             include_hidden::Bool=false, allow_symlink_escape::Bool=false)
+             include_hidden::Bool=false, allow_symlink_escape::Bool=false, except=String[])
 
 Mount `folder` for a Single Page Application. In addition to registering its servable files, this
 registers a catch-all route under `mountdir` that serves `index.html` for any unmatched request,
 enabling SPA History Mode routing.
+
+`except` lists the paths that hold no client route, such as an API's. An unmatched request there, or anywhere below,
+gets what the router answers without the mount, a `404` or a `405`, and not the page:
+
+```julia
+spafiles(app, "dist", "/"; except = ["/api"])
+```
+
+Each path is written from the app's root, as in [`path`](@ref), and matches whole segments: `"/api"` covers `/api` and
+`/api/x`, not `/apiary`. A file of `folder` is still served there. A path that is not below `mountdir` is an
+`ArgumentError`.
 
 `mountdir` is normalized: surrounding whitespace and `/` are stripped, so `"static"`, `"/static"`,
 `"static/"` and `"/static/"` are the same mount, and `""`, `"/"` and whitespace all mount at the router
@@ -611,7 +622,7 @@ lists `GET, HEAD` plus any application route at that path. A path naming no moun
 what the router answers there, apart from the mount itself: a `405` with that path's `Allow` when
 an application route serves it under another method, otherwise a `404` (#284). History mode is the
 exception for `GET` and `HEAD`: a miss gets the app shell, even at a path an application route
-answers under another method.
+answers under another method, unless `except` covers it.
 
 """
 spafiles(
@@ -625,8 +636,9 @@ spafiles(
     cache_control::Union{Nothing,AbstractString}=nothing,
     cache::Symbol=:eager,
     stream_threshold::Integer=Nitro.Core.Constants.FILE_STREAM_THRESHOLD,
-    cache_max_bytes::Integer=Nitro.Core.MOUNT_CACHE_MAX_BYTES
-) = Nitro.Core.spafiles(CONTEXT[], CONTEXT[].service.router, folder, mountdir; headers, loadfile, include_hidden, allow_symlink_escape, etag, cache_control, cache, stream_threshold, cache_max_bytes)
+    cache_max_bytes::Integer=Nitro.Core.MOUNT_CACHE_MAX_BYTES,
+    except::AbstractVector{<:AbstractString}=String[]
+) = Nitro.Core.spafiles(CONTEXT[], CONTEXT[].service.router, folder, mountdir; headers, loadfile, include_hidden, allow_symlink_escape, etag, cache_control, cache, stream_threshold, cache_max_bytes, except)
 
 
 """
