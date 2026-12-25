@@ -169,6 +169,9 @@ end
 struct PlainOuter
     kw::Kw
 end
+struct Within{T}
+    v::T
+end
 @kwdef struct Upload
     title::String = "x"
     note::Union{String, Nothing} = "y"
@@ -209,9 +212,9 @@ function bind_status(::Type{T}, source, nested, sent) where {T}
         source === :query ? (Query{T}, Request("POST", "/x?" * form)) :
         source === :form ? (Form{T}, Request("POST", "/x", ["Content-Type" => "application/x-www-form-urlencoded"], form)) :
         source === :multipart ? (MultipartForm{T}, Request("POST", "/x", ["Content-Type" => "multipart/form-data; boundary=B"], multipart)) :
-        source === :json && nested ? (Json{Vector{T}}, Request("POST", "/x", js, JSON.json([body]))) :
+        source === :json && nested ? (Json{Within{T}}, Request("POST", "/x", js, JSON.json(Dict("v" => body)))) :
         source === :json ? (Json{T}, Request("POST", "/x", js, JSON.json(body))) :
-        nested ? (JsonFragment{@NamedTuple{v::Vector{T}}}, Request("POST", "/x", js, JSON.json(Dict("x" => Dict("v" => [body]))))) :
+        nested ? (JsonFragment{@NamedTuple{v::Vector{Within{T}}}}, Request("POST", "/x", js, JSON.json(Dict("x" => Dict("v" => [Dict("v" => body)]))))) :
         (JsonFragment{T}, Request("POST", "/x", js, JSON.json(Dict("x" => body))))
     return post_status(parameter, request)
 end
@@ -348,16 +351,17 @@ end
         @test isempty(Nitro.describe_fields(T, :json))
     end
     @test_throws ArgumentError Nitro.describe_fields(Kw, :cookie)
-    # The nested rule against the real binder: the default counts directly, and not in a list or a plain struct.
+    # The nested rule against the real binder: the default counts directly and in a list, and not in a plain struct.
     bind(T, body) = post_status(Json{T}, Request("POST", "/x", ["Content-Type" => "application/json"], body))
     @test bind(Outer, """{"kw": {"a": 1}}""") == 200
-    @test bind(Outer, """{"kw": {"a": 1}, "list": [{"a": 1}]}""") == 400
+    @test bind(Outer, """{"kw": {"a": 1}, "list": [{"a": 1}]}""") == 200
     @test bind(PlainOuter, """{"kw": {"a": 1}}""") == 400
-    # A fragment is walked by Nitro: a dictionary, a union and a plain struct keep the defaults, a list does not.
+    # A fragment is walked by Nitro, plain structs too, except in a list of them.
     fragment(T, value) = post_status(JsonFragment{T}, Request("POST", "/x", ["Content-Type" => "application/json"], """{"x": $value}"""))
     @test fragment(Dict{String, Kw}, """{"k": {"a": 1}}""") == 200
     @test fragment(@NamedTuple{kw::Union{Kw, Nothing}}, """{"kw": {"a": 1}}""") == 200
     @test fragment(PlainOuter, """{"kw": {"a": 1}}""") == 200
-    @test fragment(@NamedTuple{list::Vector{Kw}}, """{"list": [{"a": 1}]}""") == 400
+    @test fragment(@NamedTuple{list::Vector{Kw}}, """{"list": [{"a": 1}]}""") == 200
+    @test fragment(@NamedTuple{list::Vector{PlainOuter}}, """{"list": [{"kw": {"a": 1}}]}""") == 400
 end
 end

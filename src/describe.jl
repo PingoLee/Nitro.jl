@@ -335,11 +335,12 @@ A field can be left out when the struct declares a default for it or its type ad
 
 - **A JSON rename is honored in JSON only**: `StructUtils` field tags change the name in `:json`, and
   an ignored field is not listed. `Query{T}`, `Form{T}` and the others use the field's own name.
-- **A `@kwdef` default does not apply everywhere in a JSON body.** It does in the body's own struct and in a `@kwdef`
-  struct that is directly a field of one. Inside a `Vector`, a `Dict`, a `Union` or a plain struct the JSON parser builds
-  the struct, and a field with no value is refused. Pass `nested = true` for a struct reached that way: always
-  through a container or a `Union`, and otherwise when the field's own `nested` says so. A `:json_fragment` is walked
-  by Nitro, not by the parser: there, only a struct inside a `Vector` is nested.
+- **A `@kwdef` default does not apply everywhere in a JSON body.** It does in the body's own struct, and in a `@kwdef`
+  struct that is a field of one or is inside a `Vector`, a `Dict` or a `Union` with `Nothing` or `Missing`, at any depth.
+  The JSON parser builds a plain struct and everything in it, and there a field with no value is refused. Pass
+  `nested = true` for a struct reached that way: when the field's own `nested` says so, or through any other container
+  or `Union`. A `:json_fragment` is walked by Nitro, plain structs included, except one inside a `Vector` that holds no
+  `@kwdef` struct.
 
 A type with its own `StructUtils` construction (`make`, `lift`) binds as that code decides, and Nitro cannot see it
 here. Public, not exported.

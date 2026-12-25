@@ -11,8 +11,8 @@ using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Util: text, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _check_json_text, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
-using ..Util: TypeMemo, memoized, reset!
-using ..Reflection: struct_builder, kw_construct, kw_constructible, has_list_field, RepeatedFields
+using ..Reflection: struct_builder, kw_build, kw_constructible, has_list_field, RepeatedFields,
+    binds_by_keyword, reaches_keyword, non_null
 using ..Util: _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
     SpoolFault, is_unrecoverable
@@ -410,8 +410,12 @@ validator_fault(param::Param, ::Type{T}, identity::String) where {T} = Validator
 """
 A helper utility function to safely extract data from a function. If the function fails, a ValidationError is thrown
 which is caught and results with a 400 status code.
+
+`find_field()` names the field at fault, for the debug record of the refusal, or answers `nothing`. It is
+called after `f` failed, and only while debug logging is on. `F` is a type parameter so that a call that
+succeeds does not box it.
 """
-function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extractor{T}} 
+function safe_extract(f::Function, param::Param{U}, find_field::F = Returns(nothing)) :: T where {T, U <: Extractor{T}, F <: Function}
     try 
         return f()
     catch e
@@ -434,9 +438,10 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         # A further wrap site must copy this line too.
         is_unrecoverable(e) && rethrow()
         # A streamed body that broke off, or a spool directory that is full, has a status of its own (#1026).
-        if e isa ValidationError || e isa UnsupportedMediaTypeError || e isa BodyReadError || e isa SpoolFault
+        if e isa UnsupportedMediaTypeError || e isa BodyReadError || e isa SpoolFault
             throw(e)
         end
+        e isa ValidationError && throw(with_field(e, find_field))
         # If the function fails, we throw a ValidationError with the parameter name and type.
         #
         # `e` becomes `.cause`, and it is NOT value-free: for a body-bound extractor it is the
@@ -445,9 +450,33 @@ function safe_extract(f::Function, param::Param{U}) :: T where {T, U <: Extracto
         # a cause. Keeping it attached is safe because none of `showerror`, `show` or `JSON.lower`
         # renders a cause by default (#130); it is reachable only through an explicit `showerror(io,
         # err; cause=true)` or `Errors.cause_report`. Never log it.
-        throw(ValidationError("Failed to serialize data for | parameter: $(param.name) | extractor: $U | type: $T", e))
+        refusal = ValidationError("Failed to serialize data for | parameter: $(param.name) | extractor: $U | type: $T", e)
+        throw(with_field(refusal, find_field))
     end
 end
+
+# `refusal` with the field at fault, when the debug record will be written and one field explains it. The
+# walk reads the input again and is compiled for each type, so it runs behind both checks and a barrier.
+# A trimmed build writes no record (`Types._trimmed_note`), so it does not look.
+function with_field(refusal::ValidationError, @nospecialize(find_field::Function))::ValidationError
+    (Types._trimmed() || !debug_logging()) && return refusal
+    detail = try
+        Base.inferencebarrier(find_field)()
+    catch e
+        is_unrecoverable(e) && rethrow()
+        nothing
+    end
+    return detail isa String ? ValidationError(refusal, detail) : refusal
+end
+
+# Whether an `@debug` record may be written: by the logger's level, or by JULIA_DEBUG, which overrides it.
+debug_logging() = Base.CoreLogging.min_enabled_level(Base.CoreLogging.current_logger()) <= Base.CoreLogging.Debug ||
+                  !isempty(get(ENV, "JULIA_DEBUG", ""))
+
+# In src/rejectedfield.jl, which needs `describe_fields` and so loads after this file.
+function rejected_json end
+function rejected_fragment end
+function rejected_text end
 
 # A form body must say it is a form, or say nothing (#345). The untyped case is kept for
 # hand-built requests; a body declared as anything else is not read as a form by `getform` either,
@@ -474,7 +503,7 @@ Extracts a JSON object from a request and converts it into a custom struct
 """
 function extract(param::Param{Json{T}}, request::LazyRequest) :: Json{T} where {T}
     require_json_media_type(param, request)
-    instance = safe_extract(param) do
+    instance = safe_extract(param, () -> rejected_json(T, request)) do
         # Straight from the body's bytes: `textbody` would copy the whole body into a `String`
         # first, only for JSON.jl to read it back as bytes (#327). One dynamic call, on purpose (see
         # `json_binder`). The key cap is the request's own (#327, #1101).
@@ -498,9 +527,12 @@ A `@kwdef` struct is bound in one `JSON.parse` over the body, through the `Kwdef
 present field is parsed against its own declared type, with JSON.jl's own read style, so field
 values bind exactly as they do for a plain struct, and the parse rejects a malformed or
 trailing-garbage body. Do not parse it twice, once to learn which fields are present and then each
-field again: that makes a large `@kwdef` body slower to bind than an untyped `getjson` (#493). A
-`@kwdef` struct nested directly as a field is bound the same way; one inside a container or a
-`Union` follows JSON.jl's own rules.
+field again: that makes a large `@kwdef` body slower to bind than an untyped `getjson` (#493).
+
+The defaults apply at every depth Nitro walks (`reaches_keyword`): a `@kwdef` struct that is the
+target, a field of one, or inside a `Vector`, a `Dict` or a `Union` with `Nothing`/`Missing`, in any
+combination of these. A plain struct is built by JSON.jl, and so is everything inside it. A `Union` of
+two other types follows JSON.jl's rules too: Nitro never guesses which member a value is.
 
 A struct that already speaks StructUtils -- field tags or defaults, as `StructUtils.@kwarg`,
 `@tags` and `@defaults` declare -- is left to `JSON.parse` whole: JSON.jl honors those itself, and
@@ -532,7 +564,7 @@ function (::JsonBinder{P})(text, max_fields::Int64) where {P}
     return _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields)
 end
 
-json_binder(::Type{T}) where {T} = binds_by_keyword(T) ? JsonBinder{KwdefBind{T}}() : JsonBinder{T}()
+json_binder(::Type{T}) where {T} = reaches_keyword(T) ? JsonBinder{KwdefBind{T}}() : JsonBinder{T}()
 
 """
     stored_json_bind(T, text) :: T
@@ -561,27 +593,15 @@ struct StoredJsonBinder{P} end
     _parse_json_bounded(text, P; style = NITRO_READ_STYLE, max_fields = 0)
 
 stored_json_binder(::Type{T}) where {T} =
-    binds_by_keyword(T) ? StoredJsonBinder{KwdefBind{T}}() : StoredJsonBinder{T}()
+    reaches_keyword(T) ? StoredJsonBinder{KwdefBind{T}}() : StoredJsonBinder{T}()
 
-# Asked once per `Json{T}` request and once per field of a keyword-bound struct, so the answer is
-# memoized per type (#493): uncached, the `hasmethod` behind `kw_constructible` costs ~1 µs, three
-# times the parse of a small body. StructUtils is reached through JSON, whose typed-parse API is
-# built on it, so it is not a dependency of Nitro's own.
 const _SU = JSON.StructUtils
-const BINDS_BY_KEYWORD = TypeMemo()
-__init__() = reset!(BINDS_BY_KEYWORD)
-binds_by_keyword(::Type{T}) where {T} = memoized(_binds_by_keyword, BINDS_BY_KEYWORD, T)
-function _binds_by_keyword(::Type{T}) :: Bool where {T}
-    T isa DataType && isstructtype(T) || return false
-    style = _SU.DefaultStyle()
-    isempty(_SU.fieldtags(style, T)) && isempty(_SU.fielddefaults(style, T)) || return false
-    return kw_constructible(T)
-end
 
 """
     KwdefBind{T}
 
-Parse target standing in for a keyword-bound `T` (see `json_bind`). Overloading `StructUtils.make`
+Parse target standing in for a `T` that `reaches_keyword` (see `json_bind`): a keyword-bound struct,
+or a `Vector`, `Dict` or nullable `Union` of one. Overloading `StructUtils.make`
 for a type Nitro owns is JSON.jl's hook for custom construction, and JSON.jl hands the method its
 **own** read style: every field parsed with that style binds exactly as `JSON.parse(·, FT; style)`
 would, and returns the position after it, so the body is walked once. No JSON.jl internals are
@@ -590,18 +610,67 @@ named.
 struct KwdefBind{T} end
 (::KwdefBind{T})(style, source) where {T} = _SU.make(style, KwdefBind{T}, source)
 
-# The fields a `KwdefBind{T}` walk has seen, as keyword arguments for `kw_construct`.
+# The fields a `KwdefBind{T}` walk has seen, as keyword arguments for `kw_build`.
 struct KwdefFields{T, S}
     style::S
     kwargs::Vector{Pair{Symbol, Any}}
 end
 
 @noinline _throw_not_an_object() = throw(ArgumentError("expected a JSON object"))
+@noinline _throw_scalar_for_collection() = throw(ArgumentError("expected a JSON array or object"))
 
+# StructUtils walks whatever source it is handed, so a decoded claim that is a scalar would read as a
+# struct or a collection with nothing in it, and bind every default (#765). These are the scalars a
+# claim can be. A JSON body's value is JSON.jl's own lazy one, whose walk refuses a scalar itself.
+const DECODED_SCALAR = Union{AbstractString, Number, Nothing}
+
+# `T` is a static parameter, so only the branch it takes is compiled.
 function _SU.make(st::_SU.StructStyle, ::Type{KwdefBind{T}}, source) where {T}
+    T isa Union && return walk_nullable(st, T, source)
+    T <: Vector && return walk_vector(st, T, source)
+    T <: Dict && return walk_dict(st, T, source)
+    source isa DECODED_SCALAR && _throw_not_an_object()
     fields = KwdefFields{T, typeof(st)}(st, Pair{Symbol, Any}[])
     pos = _SU.applyeach(st, fields, source)
-    return kw_construct(T, fields.kwargs), pos
+    return kw_build(T, fields.kwargs), pos
+end
+
+# `null` binds what StructUtils binds for the same `Union`: `missing` when `T` admits it, else `nothing`.
+function walk_nullable(st, ::Type{T}, source) where {T}
+    _SU.nulllike(st, source) && return _SU.make(st, Missing <: T ? Missing : Nothing, source)
+    return _SU.make(st, KwdefBind{non_null(T)}, source)
+end
+
+# The two containers, filled as StructUtils fills them, except that an element is a `KwdefBind` too.
+# Its call is static: a container is walked only when its element is one Nitro binds.
+struct VectorFill{E, S}
+    style::S
+    out::Vector{E}
+end
+function (fill::VectorFill{E})(_, value) where {E}
+    element, pos = _SU.make(fill.style, KwdefBind{E}, value)
+    push!(fill.out, element)
+    return pos
+end
+function walk_vector(st, ::Type{Vector{E}}, source) where {E}
+    source isa DECODED_SCALAR && _throw_scalar_for_collection()
+    out = E[]
+    return out, _SU.applyeach(st, VectorFill{E, typeof(st)}(st, out), source)
+end
+
+struct DictFill{K, V, S}
+    style::S
+    out::Dict{K, V}
+end
+function (fill::DictFill{K, V})(key, value) where {K, V}
+    element, pos = _SU.make(fill.style, KwdefBind{V}, value)
+    fill.out[_SU.liftkey(fill.style, K, key)] = element
+    return pos
+end
+function walk_dict(st, ::Type{Dict{K, V}}, source) where {K, V}
+    source isa DECODED_SCALAR && _throw_scalar_for_collection()
+    out = Dict{K, V}()
+    return out, _SU.applyeach(st, DictFill{K, V, typeof(st)}(st, out), source)
 end
 
 # An array hands its elements over with integer keys, an object its field names. JSON.jl would bind
@@ -631,10 +700,10 @@ end
 # A field's type takes one of the same two parses as `json_bind`'s `T`, with the same problem:
 # compiled for every field type, an `Int` field's would hold a keyword walk it never takes, and a
 # `Vector` field's would recurse into `Vector`'s own fields (#508). Only that branch is behind a
-# barrier. It is the one a field rarely takes -- a `@kwdef` struct nested directly as a field --
-# so a plain field keeps its static call and only a nested `@kwdef` field pays the dynamic one.
+# barrier. It is the one a field rarely takes -- a `@kwdef` struct, or a container of them -- so a
+# plain field keeps its static call and only such a field pays the dynamic one.
 function bind_field!(fields::KwdefFields, name::Symbol, ::Type{FT}, value) where {FT}
-    bound, pos = binds_by_keyword(FT) ?
+    bound, pos = reaches_keyword(FT) ?
         bind_nested(FT, fields.style, value) :
         _SU.make(fields.style, FT, value)
     # A repeated key replaces the earlier value, so the last one binds. Every occurrence is parsed,
@@ -659,7 +728,7 @@ Extracts a part of a json object from the body of a request and converts it into
 """
 function extract(param::Param{JsonFragment{T}}, request::LazyRequest) :: JsonFragment{T} where {T}
     require_json_media_type(param, request)
-    instance = safe_extract(param) do
+    instance = safe_extract(param, () -> rejected_fragment(T, request, string(param.name))) do
         # The fragment lookup belongs INSIDE the guard: a body that is not a JSON object
         # (`MethodError` on `getindex(::Nothing, ::String)`) or one missing this fragment's
         # key (`KeyError`) is client input, so it is a 400 as in every sibling extractor, not a
@@ -698,7 +767,7 @@ function extract(param::Param{Form{T}}, request::LazyRequest) :: Form{T} where {
     # No pairs for an empty form: its body may have no `=`, which `getform` neither counts nor decodes.
     source = has_list_field(T) ?
         RepeatedFields(form, isempty(form) ? Pair{String,String}[] : Types.formpairs(request), "form field") : form
-    instance = safe_extract(param) do 
+    instance = safe_extract(param, () -> rejected_text(T, source, :form)) do
         struct_builder(T, source) 
     end
     valid_instance = try_validate(param, instance)
@@ -723,7 +792,7 @@ Extracts query parameters from a request and convert it into a custom struct
 function extract(param::Param{Query{T}}, request::LazyRequest) :: Query{T} where {T}
     params = Types.queryvars(request)
     source = has_list_field(T) ? RepeatedFields(params, Types.querypairs(request), "query parameter") : params
-    instance = safe_extract(param) do 
+    instance = safe_extract(param, () -> rejected_text(T, source, :query)) do
         struct_builder(T, source) 
     end
     valid_instance = try_validate(param, instance)
@@ -833,16 +902,11 @@ struct ClaimsBinder{P} end
 # would bind `aud::Vector{String}` as `String[]`, and a deny-list check on it admit everything --
 # where `Json{T}` refuses the same `{"aud":"api"}`. These are the scalars a decoded claim can be. A
 # JSON body never reaches this method: JSON.jl hands `make` its own lazy values, not Julia scalars.
-@noinline _throw_scalar_for_collection() = throw(ArgumentError("expected a JSON array or object"))
 _SU.make(::NitroReadStyle, ::Type{T}, ::Union{AbstractString, Number, Nothing}) where
     {T <: Union{AbstractArray, AbstractSet, AbstractDict}} = _throw_scalar_for_collection()
-# The same for a nested `@kwdef` field, which takes only an object: StructUtils walks a scalar as a
-# struct with no fields, so `"inner" => "x"` would bind every default where `Json{T}` refuses it
-# (#765).
-_SU.make(::NitroReadStyle, ::Type{KwdefBind{T}}, ::Union{AbstractString, Number, Nothing}) where {T} =
-    _throw_not_an_object()
+# `KwdefBind` makes the same check itself.
 
-claims_binder(::Type{T}) where {T} = binds_by_keyword(T) ? ClaimsBinder{KwdefBind{T}}() : ClaimsBinder{T}()
+claims_binder(::Type{T}) where {T} = reaches_keyword(T) ? ClaimsBinder{KwdefBind{T}}() : ClaimsBinder{T}()
 
 # Which claim made `claims_bind` fail, for the refusal: the first field whose claim does not bind
 # as the field's type, else the first required field with no claim. Runs on the refusal path only,
@@ -892,7 +956,7 @@ end
 # (#755).
 # The value is a decoded claim, not JSON text, so `make` reports no position: assert on the value.
 claims_field_bind(::Type{FT}, value) where {FT} =
-    binds_by_keyword(FT) ?
+    reaches_keyword(FT) ?
         first(Base.inferencebarrier(KwdefBind{FT}())(NITRO_READ_STYLE, value)) :: FT :
         first(_SU.make(NITRO_READ_STYLE, FT, value))
 

@@ -77,6 +77,8 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
         "the lifecycle hooks' foreign calls: test/juliac_internals_contract_tests.jl"),
     ("src/routeendpoint.jl", "_run_lifecycle") => (:exempt,
         "the lifecycle hooks' foreign calls: test/juliac_internals_contract_tests.jl"),
+    ("src/extractors.jl", "with_field") => (:exempt,
+        "the field named in a refusal's debug record, and a trimmed image writes no record"),
     ("src/methods.jl", "_rethrow_value_free") => (:exempt,
         "the value-free rethrow: test/juliac_internals_contract_tests.jl (trimmed gate)"),
 )

@@ -195,7 +195,9 @@ extractor constructor takes a validator (`Json(T, f)` and `Json{T}(f)` were remo
 stricter check for one route is a wrapper type with its own `validate`.
 
 `T` must be constructible from its fields in declaration order (a plain `struct`) or by keyword (a
-`@kwdef struct`, which also honors field defaults for absent keys). A failing `validate` raises
+`@kwdef struct`, which also honors field defaults for absent keys). In a JSON body the defaults of a
+nested `@kwdef` struct apply too, as a field or inside a `Vector`, a `Dict` or a nullable `Union`, but not
+inside a plain `struct`: declare the outer type with `@kwdef`. A failing `validate` raises
 `ValidationError` → HTTP 400.
 
 Scalar parameters, positional or keyword, bind from the path then the query by name. A default must

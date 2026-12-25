@@ -2746,3 +2746,268 @@ finally
     terminate(app)
 end
 end
+
+
+# A `@kwdef` default used to count in the body's own struct and in one directly a field of it, and a
+# missing field was a 400 inside a `Vector`, a `Dict` or a `Union`. The describe side of the same rule is
+# in test/describe_tests.jl, against the real binder.
+@testitem "@kwdef defaults apply inside containers in Json{T}, JsonFragment{T} and Claims{T}" tags=[:core, :auth] setup=[NitroCommon] begin
+using Test
+using JSON
+using Nitro, Nitro.Auth
+
+const E, R, SU = Nitro.Core.Extractors, Nitro.Core.Reflection, JSON.StructUtils
+
+@kwdef struct Item; name::String; count::Int = 1; end
+Base.:(==)(a::Item, b::Item) = a.name == b.name && a.count == b.count
+@kwdef struct Box{T}; x::T; after::Int = 7; end
+struct Plain{T}; x::T; end
+@kwdef struct Node; v::Int = 0; kids::Vector{Node} = Node[]; end
+@kwdef struct Pair2; t::Tuple{Int, Int} = (0, 0); end
+
+const MAYBE = Union{Nothing, Item}
+# Each container, a JSON value that leaves `count` out, and what it binds.
+const SHAPES = (
+    (Item, """{"name":"a"}""", Item("a", 1)),
+    (Vector{Item}, """[{"name":"a"},{"name":"b","count":2}]""", [Item("a", 1), Item("b", 2)]),
+    (Vector{Item}, "[]", Item[]),
+    (Dict{String, Item}, """{"k":{"name":"a"}}""", Dict("k" => Item("a", 1))),
+    (Dict{Int, Item}, """{"3":{"name":"a"}}""", Dict(3 => Item("a", 1))),
+    (MAYBE, """{"name":"a"}""", Item("a", 1)),
+    (MAYBE, "null", nothing),
+    (Union{Missing, Item}, "null", missing),
+    (Union{Missing, Nothing, Item}, "null", missing),        # as StructUtils decides it
+    (Vector{MAYBE}, """[null,{"name":"a"}]""", MAYBE[nothing, Item("a", 1)]),
+    (Union{Nothing, Vector{Item}}, """[{"name":"a"}]""", [Item("a", 1)]),
+    (Dict{String, Vector{Dict{String, MAYBE}}}, """{"k":[{"j":{"name":"a"},"n":null}]}""",
+        Dict("k" => [Dict{String, MAYBE}("j" => Item("a", 1), "n" => nothing)])),
+)
+
+@testset "Json: $T" for (T, text, value) in SHAPES
+    @test R.reaches_keyword(T)
+    bound = E.json_bind(T, text)
+    @test bound isa T && isequal(bound, value)
+    # As a field, and the walk resumes at the right byte: the member after it binds too.
+    boxed = E.json_bind(Box{T}, """{"x":$text,"after":9}""")
+    @test isequal(boxed.x, value) && boxed.after == 9
+    @test isequal(E.stored_json_bind(Box{T}, """{"x":$text}""").x, value)
+end
+
+@testset "Claims and JsonFragment: $T" for (T, text, value) in SHAPES
+    source = JSON.parse("""{"x":$text}"""; dicttype = Dict{String, Any})
+    # Neither lifts a decoded object's keys to a number, whatever the values are.
+    T <: Dict{Int} && continue
+    @test isequal(E.claims_bind(Box{T}, source).x, value)
+    # A fragment keeps a decoded `nothing` that the type admits.
+    @test isequal(R.struct_builder(Box{T}, source).x, value === missing && Nothing <: T ? nothing : value)
+end
+
+@testset "a struct that holds itself" begin
+    tree = E.json_bind(Node, """{"kids":[{"v":2,"kids":[{}]}]}""")
+    @test tree.v == 0 && tree.kids[1].v == 2 && tree.kids[1].kids[1].v == 0
+end
+
+@testset "over a route: 400 for a bad element, unknown keys ignored, the last repeated key" begin
+    app = App()
+    urlpatterns(app, "", path("/x", (req, b::Json{Box{Vector{Item}}}) -> Res.json(b.payload.x); method = "POST"))
+    post(body; kw...) = internalrequest(app, Request("POST", "/x", ["Content-Type" => "application/json"], body); kw...)
+    @test Nitro.json(post("""{"x":[{"name":"a","zzz":[1]}]}"""))[1]["count"] == 1
+    @test Nitro.json(post("""{"x":[{"name":"a","count":2,"count":3}]}"""))[1]["count"] == 3
+    @test Nitro.json(post("""{"x":[{"name":"no"}],"x":[{"name":"yes"}]}"""))[1]["name"] == "yes"
+    for x in ("""[{"count":2}]""", """[{"name":"a","count":"x"}]""", """[{"name":"a","count":null}]""", "[null]", "[3]",
+              """["a"]""", "[[1]]", "3", "null", "\"a\"", """[{"name":"a"}""")
+        @test post("""{"x":$x}""").status == 400
+    end
+    # The caps are checked on the text, before any walk.
+    deep = "["^600 * "]"^600
+    @test post("""{"x":[{"name":"a","zzz":$deep}]}""").status == 400
+    wide = "[" * join(("""{"name":"a"}""" for _ in 1:Nitro.Core.Constants.DEFAULT_MAX_JSON_FIELDS), ",") * "]"
+    @test post("""{"x":$wide}""").status == 400
+end
+
+@testset "a scalar claim is not an empty collection or an all-defaults struct" begin
+    for T in (Vector{Item}, Dict{String, Item}, MAYBE, Vector{MAYBE}), claim in ("a", 5, true)
+        @test_throws ArgumentError E.claims_bind(Box{T}, Dict{String, Any}("x" => claim))
+    end
+    @test_throws ArgumentError E.claims_bind(Box{Vector{Item}}, Dict{String, Any}("x" => nothing))
+    @test E.claims_mismatch(Box{Vector{Item}}, Dict{String, Any}("x" => Any[Dict{String, Any}()])) ==
+          "claim 'x' is not of type Vector{$Item}"
+end
+
+# What must stay JSON.jl's: a plain struct, a StructUtils type, a type with a construction of its own,
+# and a union of two types.
+JSON.@kwarg struct Speaks; name::String; count::Int = 5; end
+@kwdef struct Own; a::Int = 1; end
+SU.make(st::SU.StructStyle, ::Type{Own}, source) = (Own(99), last(SU.make(st, Any, source)))
+@kwdef struct Lifted; a::Int = 1; end
+SU.structlike(::SU.StructStyle, ::Type{Lifted}) = false
+SU.lift(::SU.StructStyle, ::Type{Lifted}, x::AbstractString) = (Lifted(parse(Int, x)), nothing)
+
+@testset "the types Nitro leaves to JSON.jl" begin
+    @test E.json_bind(Box{Vector{Speaks}}, """{"x":[{"name":"a"}]}""").x[1].count == 5
+    @test E.json_bind(Box{Vector{Own}}, """{"x":[{"a":5}]}""").x == [Own(99)]
+    @test E.json_bind(Box{Vector{Lifted}}, """{"x":["7"]}""").x == [Lifted(7)]
+    for T in (Vector{Speaks}, Vector{Own}, Vector{Lifted}, Plain{Item}, Vector{Plain{Item}}, Union{Item, Node},
+              Vector{Union{Item, Node}}, Union{Vector{Item}, String}, Set{Item}, Tuple{Item}, Vector{Tuple{Int, Int}},
+              Vector, Dict, Vector{Any}, Dict{String, Any}, Vector{Int}, Vector{Nothing}, Union{Nothing, Missing}, Union{}, Any)
+        @test !R.reaches_keyword(T)
+    end
+    @test_throws ArgumentError E.json_bind(Plain{Item}, """{"x":{"name":"a"}}""")
+    @test_throws ArgumentError E.json_bind(Vector{Plain{Item}}, """[{"x":{"name":"a"}}]""")
+end
+
+@testset "a tuple field of a @kwdef struct binds" begin
+    @test E.json_bind(Pair2, """{"t":[1,2]}""").t == (1, 2)
+    @test E.json_bind(Tuple{Int, Int}, "[1,2]") == (1, 2)
+end
+end
+
+@testitem "the debug record of a refused body names the field, and nothing the client sent" tags=[:core, :security] setup=[NitroCommon] begin
+using Nitro, Test
+import JSON
+const CL = Base.CoreLogging
+
+@kwdef struct Line
+    sku::String
+    count::Int = 1
+end
+@kwdef struct Sale
+    lines::Vector{Line} = Line[]
+    first::Line = Line(sku = "x")
+    gift::Union{Line, Nothing} = nothing
+    by::Dict{String, Line} = Dict()
+    pin::Int = 0
+end
+struct PlainSale
+    lines::Vector{Line}
+    note::Union{String, Nothing}
+end
+JSON.@tags struct Renamed
+    day::Int &(json = (name = "theDay",),)
+end
+@kwdef struct Holder
+    tagged::Vector{Renamed} = Renamed[]
+end
+struct Even
+    n::Int
+    Even(n) = iseven(n) ? new(n) : error("odd: $n")
+end
+@kwdef struct Evens
+    list::Vector{Even} = Even[]
+end
+@kwdef struct Search
+    q::String
+    ids::Vector{Int} = Int[]
+    page::Int = 1
+end
+
+const SEEN = Nitro.ErrorInfo[]
+app = App(mod = @__MODULE__, error_response = (req, info) -> (push!(SEEN, info); Res.json((; message = "no"); status = info.status)))
+urlpatterns(app, "",
+    path("/sale", (req, b::Json{Sale}) -> "ok"; method = "POST"),
+    path("/plain", (req, b::Json{PlainSale}) -> "ok"; method = "POST"),
+    path("/list", (req, b::Json{Vector{Line}}) -> "ok"; method = "POST"),
+    path("/tagged", (req, b::Json{Holder}) -> "ok"; method = "POST"),
+    path("/evens", (req, b::Json{Evens}) -> "ok"; method = "POST"),
+    path("/part", (req, sale::JsonFragment{Sale}) -> "ok"; method = "POST"),
+    path("/partplain", (req, sale::JsonFragment{PlainSale}) -> "ok"; method = "POST"),
+    path("/search", (req, b::Query{Search}) -> "ok"),
+    path("/form", (req, b::Form{Search}) -> "ok"; method = "POST"))
+
+function refused(method, target, body = ""; type = "application/json", level = CL.Debug)
+    logger = Test.TestLogger(min_level = level)
+    empty!(SEEN)
+    res = CL.with_logger(logger) do
+        internalrequest(app, Nitro.Request(method, target, ["Content-Type" => type], body))
+    end
+    records = filter(l -> occursin("Request rejected", string(l.message)), logger.logs)
+    return res, records
+end
+function detail(args...; kwargs...)
+    res, records = refused(args...; kwargs...)
+    @test res.status == 400
+    return get(only(records).kwargs, :detail, nothing)
+end
+
+@testset "Json: $body" for (target, body, expected) in (
+        ("/sale", """{"lines":[{"sku":"a"},{"count":2}]}""", "lines[2].sku is missing"),
+        ("/sale", """{"lines":[{"sku":"a","count":"x"}]}""", "lines[1].count does not convert to Int64"),
+        ("/sale", """{"lines":[null]}""", "lines[1] does not convert to $Line"),
+        ("/sale", """{"lines":7}""", "lines does not convert to $(Vector{Line})"),
+        ("/sale", """{"first":{}}""", "first.sku is missing"),
+        ("/sale", """{"gift":{"count":2}}""", "gift.sku is missing"),
+        ("/sale", """{"by":{"k":{}}}""", "by[*].sku is missing"),
+        ("/sale", """{"pin":null}""", "pin does not convert to Int64"),
+        ("/plain", """{"lines":[{"sku":"a"}]}""", "lines[1].count is missing"),
+        ("/plain", "{}", "lines is missing"),
+        ("/list", """[{"sku":"a"},{}]""", "[2].sku is missing"),
+        # Built by other rules than Nitro's: named as a whole, or as far as Nitro can see.
+        ("/tagged", """{"tagged":[{"day":1}]}""", "tagged[1] does not convert to $Renamed"),
+        ("/evens", """{"list":[{"n":2},{"n":3}]}""", "list[2] does not convert to $Even"),
+        # No one field explains these.
+        ("/sale", """{"pin":""", nothing), ("/sale", "[1]", nothing), ("/sale", """{"pin":"x","pin":1}""", nothing))
+    @test detail("POST", target, body) == expected
+end
+
+@testset "a fragment, a query string and a form" begin
+    @test detail("POST", "/part", """{"sale":{"lines":[{"sku":"a"},{}]}}""") == "sale.lines[2].sku is missing"
+    @test detail("POST", "/part", """{"sale":{"pin":"x"}}""") == "sale.pin does not convert to Int64"
+    @test detail("POST", "/part", """{"other":1}""") == "sale is missing"
+    @test detail("POST", "/partplain", """{"sale":{"note":"n"}}""") == "sale.lines is missing"
+    @test detail("GET", "/search?page=2") == "q is missing"
+    @test detail("GET", "/search?q=a&page=x") == "page does not convert to Int64"
+    @test detail("GET", "/search?q=a&ids=1&ids=x") == "ids[2] does not convert to Int64"
+    form = "application/x-www-form-urlencoded"
+    @test detail("POST", "/form", "q=a&page=x"; type = form) == "page does not convert to Int64"
+    @test detail("POST", "/form", "page=1"; type = form) == "q is missing"
+end
+
+@testset "neither a value nor a key of the client's is repeated" begin
+    secret, key = "hunter2-secret", "evil\nkey hunter2-key"
+    for (method, target, body, type) in (
+            ("POST", "/sale", JSON.json(Dict("pin" => secret, key => 1)), "application/json"),
+            ("POST", "/sale", JSON.json(Dict("by" => Dict(key => Dict("sku" => secret, "count" => secret)))), "application/json"),
+            ("POST", "/sale", JSON.json(Dict("lines" => [Dict(key => secret)])), "application/json"),
+            ("POST", "/part", JSON.json(Dict("sale" => Dict("by" => Dict(key => secret)))), "application/json"),
+            ("GET", "/search?q=a&page=$secret&hunter2-key=1", "", "application/json"),
+            ("POST", "/form", "q=a&ids=$secret&hunter2-key=1", "application/x-www-form-urlencoded"))
+        res, records = refused(method, target, body; type)
+        @test res.status == 400
+        @test haskey(only(records).kwargs, :detail)
+        @test !occursin("hunter2", sprint(show, (only(records).message, only(records).kwargs)))
+        @test !occursin("hunter2", string(Nitro.text(res)))
+    end
+end
+
+@testset "only the log changes" begin
+    body = """{"lines":[{"count":2}]}"""
+    loud, records = refused("POST", "/sale", body)
+    told = only(SEEN).message
+    quiet, none = refused("POST", "/sale", body; level = CL.Info)
+    @test isempty(none) && !isempty(records)
+    @test only(SEEN).message == told == only(records).kwargs[:message] == "Missing required field 'sku'"
+    @test loud.status == quiet.status && Nitro.text(loud) == Nitro.text(quiet)
+    err = Nitro.Errors.ValidationError(Nitro.Errors.ValidationError("refused"), "pin is missing")
+    @test JSON.json(err) == """{"msg":"refused"}"""
+    @test sprint(showerror, err) == "Validation Error: refused"
+end
+
+@testset "the search runs only for a refusal, with debug logging on" begin
+    E = Nitro.Core.Extractors
+    param = Nitro.Core.Types.Param{Json{Sale}}(name = :b)
+    asked = Ref(0)
+    find() = (asked[] += 1; "pin is missing")
+    CL.with_logger(Test.TestLogger(min_level = CL.Debug)) do
+        E.safe_extract(() -> Sale(), param, find)
+        @test asked[] == 0
+        @test_throws Nitro.Errors.ValidationError E.safe_extract(() -> error("no"), param, find)
+        @test asked[] == 1
+    end
+    withenv("JULIA_DEBUG" => nothing) do
+        CL.with_logger(Test.TestLogger(min_level = CL.Info)) do
+            @test_throws Nitro.Errors.ValidationError E.safe_extract(() -> error("no"), param, find)
+        end
+    end
+    @test asked[] == 1
+end
+end

@@ -36,7 +36,12 @@ end
 
 reset!(memo::TypeMemo) = (@atomic :release memo.snapshot = MemoSnapshot(zero(UInt), IdDict{Type, Bool}()))
 
-function memoized(f::F, memo::TypeMemo, ::Type{T}) :: Bool where {F, T}
+memoized(f::F, memo::TypeMemo, ::Type{T}) where {F, T} = _memoized(f, memo, T)
+
+# The same without a specialization for each `T`, for an answer computed without one either.
+memoized_type(f::F, memo::TypeMemo, @nospecialize(T)) where {F} = _memoized(f, memo, T)
+
+@inline function _memoized(f::F, memo::TypeMemo, @nospecialize(T)) :: Bool where {F}
     world = Base.get_world_counter()
     snapshot = @atomic :acquire memo.snapshot
     if snapshot.world == world

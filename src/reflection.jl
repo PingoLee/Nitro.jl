@@ -2,7 +2,7 @@ module Reflection
 using JSON
 using ..Types
 using ..Errors: ValidationError
-using ..Util: parseparam, TypeMemo, memoized, reset!
+using ..Util: parseparam, TypeMemo, memoized, memoized_type, reset!
 using ..Util.BodyParsers: NITRO_READ_STYLE, _throw_field_utf8
 
 export splitdef, struct_builder, extract_struct_info
@@ -498,7 +498,13 @@ function extract_struct_info(T::Type)
 end
 
 const KW_CONSTRUCTIBLE = TypeMemo()
-__init__() = reset!(KW_CONSTRUCTIBLE)
+const BINDS_BY_KEYWORD = TypeMemo()
+const REACHES_KEYWORD = TypeMemo()
+function __init__()
+    reset!(KW_CONSTRUCTIBLE)
+    reset!(BINDS_BY_KEYWORD)
+    reset!(REACHES_KEYWORD)
+end
 
 """
     kw_constructible(T) :: Bool
@@ -508,7 +514,68 @@ defines -- so a binder can build it by keyword and let absent fields take their 
 Memoized per type (`TypeMemo`).
 """
 kw_constructible(::Type{T}) where {T} = memoized(_kw_constructible, KW_CONSTRUCTIBLE, T)
-_kw_constructible(::Type{T}) where {T} = hasmethod(T, Tuple{}, fieldnames(T))
+_kw_constructible(@nospecialize(T)) = hasmethod(T, Tuple{}, fieldnames(T))
+
+# StructUtils is reached through JSON, whose typed-parse API is built on it, so it is not a dependency
+# of Nitro's own.
+const _SU = JSON.StructUtils
+
+"""
+    binds_by_keyword(T) :: Bool
+
+Whether a JSON object binds to `T` through its keyword constructor: a struct that has one and does not
+speak StructUtils (field tags or defaults), which JSON.jl honors itself. Asked for every `Json{T}`
+request and every field of a keyword-bound struct, so memoized per type (#493): uncached, the
+`hasmethod` behind `kw_constructible` costs ~1 µs, three times the parse of a small body.
+"""
+binds_by_keyword(::Type{T}) where {T} = memoized(_binds_by_keyword, BINDS_BY_KEYWORD, T)
+function _binds_by_keyword(@nospecialize(T)) :: Bool
+    # A `Tuple` is a struct type whose fields have no names, which `hasmethod` cannot be asked about.
+    T isa DataType && isstructtype(T) && !(T <: Tuple) || return false
+    style = _SU.DefaultStyle()
+    isempty(_SU.fieldtags(style, T)) && isempty(_SU.fielddefaults(style, T)) || return false
+    return _kw_constructible(T)
+end
+
+"""
+    reaches_keyword(T) :: Bool
+
+Whether Nitro walks a JSON value for `T` itself, so that the `@kwdef` defaults in it apply: `T` binds by
+keyword, or is a `Vector`, a `Dict` or a `Union` with `Nothing`/`Missing` of such a type, at any depth.
+The search does not enter a struct's fields. Any other `T` is JSON.jl's to build.
+
+Memoized per type, and compiled once for all of them: it is asked about every type a body binds, and a
+specialization for each one is time added to that type's first request.
+"""
+reaches_keyword(@nospecialize(T)) :: Bool = memoized_type(_reaches_keyword, REACHES_KEYWORD, T)
+_reaches_keyword(@nospecialize(T)) :: Bool = _binds_by_keyword(T) || _holds_keyword(T)
+
+function _holds_keyword(@nospecialize(T)) :: Bool
+    if T isa Union
+        inner = non_null(T)
+        inner isa Union && return false       # two other types: JSON.jl's rules
+    elseif T isa DataType && T <: Vector
+        inner = eltype(T)
+    elseif T isa DataType && T <: Dict
+        inner = valtype(T)
+    else
+        return false
+    end
+    return _holds_keyword(inner) || (_binds_by_keyword(inner) && _built_by_fields(inner))
+end
+
+non_null(@nospecialize(T)) = Base.typesplit(Base.typesplit(T, Nothing), Missing)
+
+# Whether StructUtils builds a `T` field by field, with no construction of the application's: a `make`
+# or `lift` for the type decides what a value inside a container binds, and must go on deciding it.
+struct _NoOwnMake end
+function _built_by_fields(@nospecialize(T)) :: Bool
+    style = NITRO_READ_STYLE
+    fieldcount(T) > 0 && _SU.structlike(style, T) && !_SU.noarg(style, T) && !_SU.dictlike(style, T) && !_SU.arraylike(style, T) ||
+        return false
+    makes(X) = Set{Method}(methods(_SU.make, Tuple{Any, Type{X}, Any}))
+    return makes(T) == makes(_NoOwnMake)
+end
 
 """
     struct_builder(::Type{T}, source::AbstractDict) :: T
@@ -701,6 +768,8 @@ Bind one client-supplied value to a field of type `FT`:
   `Nullable` field, anything for an `Any` field) is taken as is;
 - a JSON object for a struct field recurses into [`struct_builder`](@ref), so `@kwdef`
   defaults apply at every level;
+- a JSON array for a `Vector` that holds a `@kwdef` struct (`reaches_keyword`) binds each element by
+  these rules, so its defaults apply too;
 - anything else is converted by `StructUtils.make` under Nitro's read style.
 """
 function bind_value(::Type{FT}, value) where {FT}
@@ -710,7 +779,52 @@ function bind_value(::Type{FT}, value) where {FT}
         RT = Base.nonnothingtype(FT)
         RT isa DataType && isstructtype(RT) && return struct_builder(RT, value)
     end
+    if value isa AbstractVector && reaches_keyword(FT)
+        VT = non_null(FT)
+        VT <: Vector && return bind_elements(eltype(VT), value)
+    end
     return JSON.StructUtils.make(FT, value, NITRO_READ_STYLE)
+end
+
+function bind_elements(::Type{E}, values::AbstractVector) where {E}
+    out = E[]
+    for value in values
+        push!(out, bind_value(E, value))
+    end
+    return out
+end
+
+"""
+    kw_build(T, kwargs) :: T
+
+[`kw_construct`](@ref), with a shortcut for a body that sent every field: the static call
+`T(; a = v1, …)`, as `bind_by_keyword` makes it. A runtime keyword call costs about 1 µs, which a list
+pays for each of its elements. Behind a barrier, on an instance (see `json_bind`), so that it is
+compiled only for a type that receives such a body.
+"""
+function kw_build(::Type{T}, kwargs::Vector{Pair{Symbol, Any}}) :: T where {T}
+    length(kwargs) == fieldcount(T) && return Base.inferencebarrier(FullBuild{T}())(kwargs) :: T
+    return kw_construct(T, kwargs)
+end
+
+struct FullBuild{T} end
+@generated function (::FullBuild{T})(kwargs::Vector{Pair{Symbol, Any}}) :: T where {T}
+    names, types = fieldnames(T), fieldtypes(T)
+    v = [Symbol(:value_, i) for i in eachindex(names)]
+    reads = Any[:($(v[i]) = _keyword_value(kwargs, $(QuoteNode(names[i])), $i)) for i in eachindex(names)]
+    typed = foldr((a, b) -> :($a && $b), Any[:($(v[i]) isa $(types[i])) for i in eachindex(names)]; init = true)
+    kws = Any[Expr(:kw, names[i], :($(v[i])::$(types[i]))) for i in eachindex(names)]
+    return quote
+        $(reads...)
+        $typed && return T(; $(kws...))
+        return kw_construct(T, kwargs)
+    end
+end
+
+# The value of `name`, which is at `i` when the client sent the fields in the order they are declared.
+function _keyword_value(kwargs::Vector{Pair{Symbol, Any}}, name::Symbol, i::Int)
+    kwargs[i].first === name && return kwargs[i].second
+    return kwargs[findfirst(p -> p.first === name, kwargs)::Int].second
 end
 
 """

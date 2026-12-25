@@ -213,7 +213,16 @@ function _run_caught(getresponse::Function, catch_errors::Bool; show_errors::Boo
                 # `exception=(error, catch_backtrace())`, the per-request stack trace. `.msg`
                 # is also pinned value-free by tests directly, where the renderer's safety is
                 # only transitive; two independent guarantees cost nothing to keep separate.
-                show_errors && @debug "Request rejected (400 Bad Request)" message=error.msg
+                #
+                # `.detail`, the field at fault, is built under the same rule (src/rejectedfield.jl).
+                if show_errors
+                    detail = error.detail
+                    if detail === nothing
+                        @debug "Request rejected (400 Bad Request)" message=error.msg
+                    else
+                        @debug "Request rejected (400 Bad Request)" message=error.msg detail=detail
+                    end
+                end
             elseif error isa ApiError
                 # An answer the application chose (#1096): its status only, and no backtrace. The
                 # message and the payload are written for the client and can hold a user's data.

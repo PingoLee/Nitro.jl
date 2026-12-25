@@ -77,6 +77,15 @@ end
 struct Tree
     kids::Vector{Tree}
 end
+# A plain struct is the JSON parser's to build, and so is a `@kwdef` struct in it, unless a fragment walks it.
+struct PlainList
+    rest::Vector{Order}
+end
+@kwdef struct Lists
+    rest::Vector{Union{Order, Nothing}} = []
+    carts::Vector{PlainCart} = []
+    by::Dict{String, Vector{Order}} = Dict()
+end
 SU.@tags struct Renamed
     item_id::Int &(name = "itemId",)
     secret::Union{String, Nothing} &(json = (ignore = true,),)
@@ -102,6 +111,9 @@ const VALUES = Any[nothing, true, 0, 1, 7, -1, 300, 3_000_000_000, 1.5, "", "a",
     Dict("first" => Dict("item" => "x", "count" => 1), "rest" => [Dict("item" => "x", "count" => 1)]),
     Dict("first" => Dict("item" => "x"), "extra" => Dict("item" => "x")),
     Dict("first" => Dict("item" => "x", "count" => 1), "extra" => Dict("item" => "x", "count" => 1)),
+    Dict("rest" => [Dict("item" => "x"), nothing]), Dict("rest" => [Dict("item" => "x")]), Dict("rest" => [Dict("item" => "x", "count" => 1)]),
+    Dict("carts" => [Dict("first" => Dict("item" => "x"))]), Dict("carts" => [Dict("first" => Dict("item" => "x", "count" => 1))]),
+    Dict("by" => Dict("k" => [Dict("item" => "x")])), Dict("by" => Dict("k" => [Dict("count" => 1)])),
     Dict("kids" => [Dict("kids" => [])]), Dict("kids" => [Dict("kid" => [])]),
     Dict("itemId" => 1), Dict("item_id" => 1), Dict("rows" => [Dict("n" => 1)]), Dict("rows" => [Dict("m" => 1)]),
     Dict("n" => true), Dict("n" => "red"), Dict("n" => nothing), Dict("rows" => [1, "a"]), Dict("a" => "x"),
@@ -124,8 +136,8 @@ end
 # Every value the schema accepts must bind. The other direction holds for the values in `refused`:
 # the binders take more than a schema should promise, such as "5" for an `Int`.
 @testset "a JSON body: what the schema accepts, Json{$T} binds" for T in (SCALARS..., Any, Vector{Int}, Vector{Union{Int, Nothing}},
-        Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, Tree, Renamed, Page{Leaf}, Page{Union{Leaf, Nothing}},
-        Vector{Order}, Dict{String, Order}, @NamedTuple{n::Int}, @NamedTuple{first::Order}, UNIONS...,
+        Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, PlainList, Lists, Tree, Renamed, Page{Leaf}, Page{Union{Leaf, Nothing}},
+        Vector{Order}, Dict{String, Order}, Vector{PlainCart}, Union{Order, Nothing}, @NamedTuple{n::Int}, @NamedTuple{first::Order}, UNIONS...,
         Vector{Union{Int, String}}, Dict{String, Union{Bool, String}}, Mixed, KwMixed)
     app = one(@eval (req, x::Json{$T}) -> "ok")
     @test isempty(report_of(app))
@@ -161,7 +173,7 @@ end
     @test length(report_of(bare)) == 1
 end
 
-@testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, Renamed, Dict{String, Int}, Dict{String, Order},
+@testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, PlainList, Lists, Renamed, Dict{String, Int}, Dict{String, Order},
         Mixed, KwMixed, Dict{String, Union{Int, String}})
     app = one(@eval (req, x::JsonFragment{$T}) -> "ok")
     @test isempty(report_of(app))
@@ -269,11 +281,15 @@ end
         path("/1", (_, x::Json{Order}) -> "x"; method = "POST"), path("/2", (_, x::Json{Other.Order}) -> "x"; method = "POST"),
         path("/3", (_, x::Json{Vector{Order}}) -> "x"; method = "POST"), path("/4", (_, x::Json{Page{Leaf}}) -> "x"; method = "POST"),
         path("/5", (_, x::Json{Tree}) -> "x"; method = "POST"), path("/6", (_, x::Json{Odd}) -> "x"; method = "POST"),
-        path("/7", (_, x::Json{Union{Int, String}}) -> "x"; method = "POST"))
+        path("/7", (_, x::Json{Union{Int, String}}) -> "x"; method = "POST"), path("/8", (_, x::Json{PlainList}) -> "x"; method = "POST"))
     doc = doc_of(app)
     schemas = doc["components"]["schemas"]
-    # Two types of one name are told apart, and a `@kwdef` default does not count inside a list.
-    @test Set(keys(schemas)) == Set(["Order", "Order-nested", "Other.Order", "Page_Leaf", "Leaf", "Tree", "Odd"])
+    # Two types of one name are told apart. A `@kwdef` default counts inside a list, and not inside a plain struct.
+    @test Set(keys(schemas)) == Set(["Order", "Order-nested", "Other.Order", "Page_Leaf", "Leaf", "Tree", "Odd", "PlainList"])
+    body(i) = doc["paths"]["/$i"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    @test body(3)["items"] == body(1) && schemas["Order"]["required"] == ["item"]
+    @test schemas["PlainList"]["properties"]["rest"]["items"] == Dict("\$ref" => "#/components/schemas/Order-nested")
+    @test schemas["Order-nested"]["required"] == ["item", "count"]
     @test schemas["Tree"]["properties"]["kids"]["items"] == Dict("\$ref" => "#/components/schemas/Tree")
     @test schemas["Odd"]["properties"]["t"] == Dict() && occursin("no schema for the type", only(report_of(app)))
     @test length(doc["paths"]["/7"]["post"]["requestBody"]["content"]["application/json"]["schema"]["anyOf"]) == 2
