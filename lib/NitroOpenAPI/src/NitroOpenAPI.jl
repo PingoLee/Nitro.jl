@@ -81,6 +81,7 @@ How `operations` is merged:
 - **a dictionary into a dictionary**: key by key, at any depth. Above, the `404` keeps the schema that
   `returns` gave it;
 - **`parameters`**: each one into the derived parameter with the same `in` and `name`, or added at the end;
+- **`description`**: takes the place of the docstring's text. The access rules and the size limit stay after it;
 - **anything else replaces what was derived**, any other list included: `tags`, `security`, a schema's
   `required`. A `nothing` is written as `null`, and removes nothing.
 
@@ -167,7 +168,8 @@ function _build(app::App; title::AbstractString, version::AbstractString,
         template, renamed = _template!(templates, route.pattern)
         added = _given_for(operations, route.name)
         answered = haskey(added, "requestBody") || route.name in no_body      # what its handler reads is answered
-        operation = _operation(b, route, where_, renamed, cookie_name, schemes, answered)
+        text = get(added, "description", nothing) isa String ? pop!(added, "description") : nothing
+        operation = _operation(b, route, where_, renamed, cookie_name, schemes, answered, text)
         operation["responses"] = _responses(b, route, where_, _given_for(responses, route.name), error_body)
         if route.name !== nothing
             operation["operationId"] = names[route.name] == 1 ? route.name : "$(route.name)-$(lowercase(route.method))"
@@ -213,10 +215,13 @@ end
 
 # ── One operation ─────────────────────────────────────────────────────────────────────────────────
 
-function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data, body_answered::Bool)
+function _operation(b::Build, route, where_::String, renamed, cookie_name, schemes::Data, body_answered::Bool,
+                    text::Union{Nothing, String})
     operation = Data()
     summary, about = _texts(route.doc)
     summary === nothing || (operation["summary"] = summary)
+    # The app's text takes the docstring's place. What follows is not text: the guards decide it, so it stays.
+    text === nothing || (about = filter!(!isempty, [text]))
 
     # Every rule must hold, so they are one requirement.
     requirement, needs = Data(), String[]

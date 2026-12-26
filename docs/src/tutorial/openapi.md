@@ -155,6 +155,8 @@ Here the `409` keeps the schema that `returns` gave it, and the upload keeps its
 - **A dictionary is merged into a dictionary**, key by key, at any depth.
 - **`parameters` are matched by `in` and `name`.** A match is merged into the derived one, and any other is added. This
   is how to describe what a handler reads with `getquery(req)`.
+- **`description` takes the place of the docstring's text.** The access rules and the size limit still follow it, since
+  they come from the route and not from the text.
 - **Anything else replaces what was derived**, any other list included: `tags`, `security`, a schema's `required`.
   Nothing can be removed: a `nothing` is written as `null`.
 

@@ -60,6 +60,19 @@ end
     @test security(operations = Dict("s" => Dict("security" => [Dict("key" => [])]))) == [Dict("key" => [])]
 end
 
+@testset "`operations`: a description replaces the docstring's text, not the access rules or the size limit" begin
+    "Close an order.\n\nOnly an open one."
+    close_order(req) = "x"
+    app = App()
+    urlpatterns(app, "", path("/close", close_order; method = "POST", name = "close", max_body_bytes = 1000,
+                              middleware = [GuardMiddleware(login_required(), role_required("staff"))]))
+    text(; kw...) = doc_of(app; kw...)["paths"]["/close"]["post"]["description"]
+    facts = "Requires: logged-in user; role is staff.\n\nThe request body may be at most 1000 bytes."
+    @test endswith(text(), facts)
+    @test text(operations = Dict("close" => Dict("description" => "Mine."))) == "Mine.\n\n" * facts
+    @test text(operations = Dict("close" => Dict("description" => ""))) == facts
+end
+
 @testset "`operations` is last, and does not change how `responses` replaces a status" begin
     mine = Dict("find" => Dict("409" => Dict("description" => "Mine.")))
     @test operation("/orders/{id}", "get"; responses = mine)["responses"]["409"] == Dict("description" => "Mine.")
