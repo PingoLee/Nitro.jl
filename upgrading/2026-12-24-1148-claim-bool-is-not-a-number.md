@@ -14,11 +14,12 @@ for `true` admitted a claim of `1`, and the other way round. A `Bool` and a numb
 ### How to find the calls to migrate
 
 ```bash
-grep -rnE 'claim_required\([^,]+, *(true|false|[0-9])' --include=*.jl .
+grep -rn -A3 'claim_required(' --include=*.jl .
 ```
 
-Then check what the token, or the session, really holds: an issuer that reads a flag from a database
-often writes `1`.
+Look at the value each call asks for: it can be on a line of its own, or a constant. Only `true`, `false` and a
+number are affected, also with `kind = :contains`. For those, check what the token, or the session, really holds: an
+issuer that reads a flag from a database often writes `1`.
 
 ### Migrate your app
 

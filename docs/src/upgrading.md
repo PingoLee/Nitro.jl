@@ -96,6 +96,10 @@ Nitro = "0.9"
 - **The two move together.** `[compat]` names the same minor as the commit. Raising only one leaves
   a pin that does not resolve, or one that admits code nothing installs.
 - `from` is still the lower bound of `[compat]`.
+- **If several `Project.toml` files in your repository pin Nitro**, move all of them together. One left behind can keep
+  the old Nitro installed, with no error and with your tests passing.
+- **A commit of `main` that no release names** still carries the last release's version number. Keep `[compat]` as it is,
+  and leave `to` out of the `upgrade_guide` call: what changed since that release is marked `Unreleased`.
 
 ## Upgrading an app, step by step
 
@@ -105,7 +109,7 @@ Work in a branch of your app. Steps 1–5 change the working tree. Only step 6 c
 
 Registered: raise `[compat] Nitro` to the new minor, then run `pkg> up Nitro`. By URL: replace the
 `rev` and `[compat]`, then run `pkg> resolve` and `pkg> instantiate`. Check
-`pkgversion(Nitro)` prints the new version.
+`pkgversion(Nitro)` prints the new version. For an unreleased commit, check that `Manifest.toml` has the new SHA.
 
 If resolution fails, the Pkg error names the package that blocks it. That is usually a dependency
 the new Nitro moved (step 4).

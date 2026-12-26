@@ -29,7 +29,7 @@ not change.
 
 ```bash
 # Handlers with a list parameter. One named in the route's path does not change.
-grep -rnE '::(Nullable\{)?Vector\{' --include=*.jl .
+grep -rnE '::\s*(Nullable\{|Union\{(Nothing, *)?)?Vector\{' --include=*.jl .
 # The structs bound from a query string or a form: look for a `Vector` field in each.
 grep -rnE '(Query|Form)\{' --include=*.jl .
 # Clients that write JSON into a query string or a form.
