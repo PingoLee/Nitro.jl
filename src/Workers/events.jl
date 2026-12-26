@@ -153,7 +153,7 @@ function _start_in_place(start::F, runtime::WorkerRuntime, authority::TaskAuthor
 end
 
 """
-    task_events(req, app, task_id, authority::TaskAuthority; include_error = false,
+    task_events(app, req, task_id, authority::TaskAuthority; include_error = false,
                 key = :workers, runtime = nothing) -> Response
     task_events(req, task_id, authority::TaskAuthority; include_error = false,
                 runtime = default_runtime()) -> Response
@@ -163,7 +163,7 @@ The response that shows one task live, as Server-Sent Events, until it ends
 route, its guard and the [`Owner`](@ref) stay yours:
 
 ```julia
-events(req::Request, id::String) = Workers.task_events(req, app, id, Owner(getuser(req).id))
+events(req::Request, id::String) = Workers.task_events(app, req, id, Owner(getuser(req).id))
 ```
 
 What the browser receives:
@@ -228,7 +228,7 @@ function task_events(req::Request, task_id::AbstractString, authority::TaskAutho
     end
 end
 
-task_events(req::Request, ctx::App, task_id::AbstractString, authority::TaskAuthority;
+task_events(ctx::App, req::Request, task_id::AbstractString, authority::TaskAuthority;
             include_error::Bool = false, key::Symbol = DEFAULT_EXTENSION_KEY,
             runtime::Union{Nothing, WorkerRuntime} = nothing) =
     task_events(req, task_id, authority; include_error, runtime = _resolve_runtime(ctx; key, runtime))
