@@ -466,7 +466,6 @@ function splitdef(f::Function; start=1)
         args = args,
         kwargs = keyword_args,
         sig = sig,
-        sig_map = Dict{Symbol,Param}(param.name => param for param in sig),
         extractor_defaults = _extractor_defaults(forwarded),
         literal_defaults = _literal_defaults(forwarded),
         tainted_defaults = tainted_groups,

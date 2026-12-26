@@ -45,7 +45,7 @@ function merge_pathparam_type_hints(route::String, info::NamedTuple, route_param
 
     route_param_names = Set(route_params)
 
-    function resolve_param(param::Param)
+    function resolve_param(@nospecialize(param::Param))
         if !(param.name in route_param_names)
             return param
         end
@@ -69,17 +69,16 @@ function merge_pathparam_type_hints(route::String, info::NamedTuple, route_param
         )
     end
 
-    args = [resolve_param(param) for param in info.args]
-    kwargs = [resolve_param(param) for param in info.kwargs]
-    sig = [resolve_param(param) for param in info.sig]
-    sig_map = Dict{Symbol, Param}(param.name => param for param in sig)
+    # `Param[…]`, and `@nospecialize` on what takes one parameter: else each type a handler binds compiles this again.
+    args = Param[resolve_param(param) for param in info.args]
+    kwargs = Param[resolve_param(param) for param in info.kwargs]
+    sig = Param[resolve_param(param) for param in info.sig]
 
     return (
         name=info.name,
         args=args,
         kwargs=kwargs,
         sig=sig,
-        sig_map=sig_map,
     )
 end
 
@@ -99,7 +98,7 @@ Throw an `ArgumentError` at registration when binding `param` from the request c
 `Symbol` from a client string (#306). Julia never frees an interned `Symbol`, so such a parameter
 would let any client grow the process's memory for good, one request at a time.
 """
-function refuse_client_symbols(route::String, param::Param)
+function refuse_client_symbols(route::String, @nospecialize(param::Param))
     # `Context{T}` is not an `Extractor`; its `T` is the app's own config, never bound from input.
     param.type <: Context && return nothing
     T = if param.type <: Extractor
@@ -123,7 +122,7 @@ body as JSON whatever its `Content-Type`, which accepts a cross-site `text/plain
 readily as the app's own JSON client. `Json{T}` binds the same value and requires the request to
 declare JSON.
 """
-function refuse_json_body_type(route::String, param::Param)
+function refuse_json_body_type(route::String, @nospecialize(param::Param))
     param.type <: Body || return nothing
     T = extracttype(param.type)
     Util.BodyParsers.binds_from_text(T) && return nothing
@@ -258,7 +257,7 @@ literal's type. Extractor and `Context` parameters are always bound, so their de
 are not consulted.
 """
 function apply_literal_defaults(route::String, info)
-    function resolve(p::Param)
+    function resolve(@nospecialize(p::Param))
         (p.hasdefault && !(p.type <: Extractor) && !(p.type <: Context)) || return p
         group = get(info.tainted_defaults, p.name, nothing)
         group === nothing || throw(tainted_default_error(route, group))
@@ -283,8 +282,7 @@ function apply_literal_defaults(route::String, info)
     args = Param[resolve(p) for p in info.args]
     kwargs = Param[resolve(p) for p in info.kwargs]
     sig = vcat(args, kwargs)
-    return (name = info.name, args = args, kwargs = kwargs, sig = sig,
-            sig_map = Dict{Symbol,Param}(p.name => p for p in sig))
+    return (name = info.name, args = args, kwargs = kwargs, sig = sig)
 end
 
 # The field names an extractor's `T` binds, or none for a type that has no definite fields.
