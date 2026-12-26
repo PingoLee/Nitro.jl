@@ -87,7 +87,7 @@ function check_admin_routes(store)
         @testset "the queues" begin
             code, s = ask_json(app, "GET", "/admin/queues")
             @test code == 200 && s["active_runs"] == 1 && s["abandoned_runs"] == 0
-            @test [(q["name"], q["concurrency"]) for q in s["queues"]] == [("idle", 3), ("q", 1)]
+            @test [(q["queue"], q["concurrency"]) for q in s["queues"]] == [("idle", 3), ("q", 1)]
             code, q = ask_json(app, "GET", "/admin/queues/q")
             @test code == 200 && (q["running"], q["executing"], q["pending"], q["concurrency"]) == (true, 1, 1, 1)
             @test !occursin("::", text(ask(app, "GET", "/admin/queues/q")))

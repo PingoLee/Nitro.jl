@@ -36,7 +36,7 @@ urlpatterns(app, "", include_routes("/admin/workers", admin))
 | `GET /tasks/<str:id>` | one task, with its `error` |
 | `POST /tasks/<str:id>/cancel` | `id` and `status` |
 | `GET /queues` | [`runtime_status`](@ref): this process's queues and load |
-| `GET /queues/<str:name>` | one queue: whether it runs, how much is executing and pending, and `oldest_pending_at`: when the task waiting longest was submitted, or `null` |
+| `GET /queues/<str:name>` | one queue: whether it runs (`running`), how much is `executing` and `pending`, and `oldest_pending_at`: when the task waiting longest was submitted, or `null` |
 
 # The guard
 
@@ -57,6 +57,8 @@ urlpatterns(app, "", include_routes("/admin/workers", admin))
 - `include_ids = true` adds `pending_ids` and `executing_ids` to the route for one queue, at most
   $(_ADMIN_MAX_IDS) of each, and `ids_truncated` when there were more. By default it answers counts.
 - A job's arguments and a task's watchers are never shown.
+- `executing` is what runs in **this process**. For an [`External`](@ref) queue it is what the store records
+  as running, in any consumer, like `running` in [`queue_depth`](@ref).
 - `pending` is counted in the store, before `executing` is read, so a task that starts in between is
   in both counts for that answer. A record that no longer decodes is in the count and not in the ids.
 
@@ -172,7 +174,7 @@ function _admin_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
         # A declared queue has no queue object until its first submission. It exists, and another
         # process may have left work in the store for it.
         declared = runtime_status(System(); runtime).queues
-        i = findfirst(entry -> entry.name == name, declared)
+        i = findfirst(entry -> entry.queue == name, declared)
         i === nothing && throw(ApiError(404, "no such queue"))
         declared[i].concurrency
     else
@@ -182,7 +184,7 @@ function _admin_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
     depth = _queue_depth(runtime, name)
     waiting = include_ids ? _admin_ids(runtime, name, PENDING) : _ADMIN_NO_IDS
     doing = queue === nothing ? (ids = String[], running = false) : _executing_now(runtime, queue)
-    counts = (; name, external = false, doing.running, concurrency, executing = length(doing.ids),
+    counts = (; queue = name, external = false, doing.running, concurrency, executing = length(doing.ids),
                 depth.pending, depth.oldest_pending_at)
     include_ids || return counts
     executing = (ids = first(doing.ids, _ADMIN_MAX_IDS), truncated = length(doing.ids) > _ADMIN_MAX_IDS)
@@ -192,7 +194,7 @@ end
 # An external queue is run by other processes, so the store is all there is to read.
 function _admin_external_queue(runtime::WorkerRuntime, name::String, include_ids::Bool)
     depth = _queue_depth(runtime, name)
-    counts = (; name, external = true, running = depth.running > 0, concurrency = nothing,
+    counts = (; queue = name, external = true, running = depth.running > 0, concurrency = nothing,
                 executing = depth.running, depth.pending, depth.oldest_pending_at)
     include_ids || return counts
     waiting = _admin_ids(runtime, name, PENDING; external = true)

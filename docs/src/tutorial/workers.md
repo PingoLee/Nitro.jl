@@ -897,8 +897,10 @@ request another site made, and one of the routes is a `POST` that cancels a task
 no such problem.
 
 `GET /queues/<name>` says how much of a queue is waiting (`pending`), how much runs (`executing`), and
-`oldest_pending_at`, when the task that has waited longest was submitted. The store counts them, so a
-long backlog costs no more memory than a short one.
+`oldest_pending_at`, when the task that has waited longest was submitted. The store counts what waits, so a
+long backlog costs no more memory than a short one. What runs is counted in the process that answers, or in
+the store for an external queue. For the runs of all your processes, use
+[`queue_depth`](@ref Nitro.Workers.queue_depth).
 
 A task's result is left out, and its error is only on the route for that task. `include_result = true`
 and `include_ids = true` show more. Task ids and owners are always there. The access log

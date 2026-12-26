@@ -8796,7 +8796,7 @@ wait_for(f; timeout = 10.0) = timedwait(f, timeout; pollint = 0.01)
     rt.external_queues["far"] = External(on_lease_expiry = :fail)
     s = runtime_status(app, System())
     @test s isa RuntimeStatus && Base.isexported(Nitro.Workers, :RuntimeStatus)
-    @test s.queues == [(name = "a", concurrency = 1), (name = "b", concurrency = 3)]
+    @test s.queues == [(queue = "a", concurrency = 1), (queue = "b", concurrency = 3)]
     @test s.external_queues == ["far"]
     @test (s.max_concurrent_runs, s.counted_runs, s.active_runs, s.abandoned_runs) == (7, 0, 0, 0)
     @test !s.cleanup_scheduler_running
@@ -8849,7 +8849,7 @@ end
             end
         end
         @test wait_for(() -> runtime_status(System(); runtime = rt).active_runs == 1) == :ok
-        @test runtime_status(System(); runtime = rt).queues == [(name = "minted", concurrency = 1)]
+        @test runtime_status(System(); runtime = rt).queues == [(queue = "minted", concurrency = 1)]
         @test length(rt.reservations) == 2
     finally
         foreach(_ -> put!(gate, nothing), 1:2)
