@@ -55,7 +55,17 @@ path("/orders/<int:id>/cancel", cancel_order; method = "POST", name = "order-can
 ```
 
 Pass the same `no_body` to `write`. A route you do not name stays in the list, and a name whose route binds a body is an
-error.
+error. When the handler does read a body, describe it with [`operations`](@ref openapi-operations), which answers the line too.
+
+**A `GET` or `DELETE` whose handler receives the request is not in that list**, although it may read a parameter with
+`getquery(req)`, which the document then does not show. Most such handlers want the request for the user or the session.
+This finds them all:
+
+```julia
+[(r.method, r.pattern) for r in Nitro.describe(app) if r.body === :unknown]
+```
+
+Bind the parameter in the handler's signature, and it is described: `list_orders(req, page::Int = 1)`.
 
 ## Keep It Current
 
@@ -115,14 +125,43 @@ a failing test does not print private data. It is for tests: nothing calls it wh
 **Your errors.** `error_body = Problem` describes the `default` response of every operation with your
 app's error type. Without it, `default` says "Not described.": Nitro's own refusals do not all have the same body.
 
-**Anything else**, such as a file, a header or a description, goes in `responses`, by route name. It wins
-over `returns` for a status both have:
+**A whole answer of another kind**, such as a file, goes in `responses`, by route name. For a status both have, it
+replaces what `returns` gave. To keep that and add to it, use `operations`, below.
 
 ```julia
 NitroOpenAPI.write("openapi.json", app; title = "Orders", version = "1.2.0", error_body = Problem,
     responses = Dict("invoice" => Dict("200" => Dict(
         "description" => "The invoice", "content" => Dict("application/pdf" => Dict())))))
 ```
+
+## [Add to an Operation](@id openapi-operations)
+
+`operations` adds what Nitro cannot know to one operation, by route name, and keeps what was derived: a tag, a
+deprecated address, an example, what an error means. Each value has the form of an OpenAPI
+[Operation Object](https://spec.openapis.org/oas/v3.1.0#operation-object):
+
+```julia
+NitroOpenAPI.write("openapi.json", app; title = "Orders", version = "1.2.0", operations = Dict(
+    "order-create" => Dict(
+        "tags" => ["orders"],
+        "responses" => Dict("409" => Dict("description" => "The id is already taken."))),
+    "order-create-old" => Dict("deprecated" => true),
+    "order-upload" => Dict("requestBody" => Dict("content" => Dict("multipart/form-data" => Dict(
+        "encoding" => Dict("file" => Dict("contentType" => "text/csv"))))))))
+```
+
+Here the `409` keeps the schema that `returns` gave it, and the upload keeps its fields. The rules:
+
+- **A dictionary is merged into a dictionary**, key by key, at any depth.
+- **`parameters` are matched by `in` and `name`.** A match is merged into the derived one, and any other is added. This
+  is how to describe what a handler reads with `getquery(req)`.
+- **`description` takes the place of the docstring's text.** The access rules and the size limit still follow it, since
+  they come from the route and not from the text.
+- **Anything else replaces what was derived**, any other list included: `tags`, `security`, a schema's `required`.
+  Nothing can be removed: a `nothing` is written as `null`.
+
+It is applied last, after `responses`. Nitro does not check the content. A name that no route has is an error, and a name
+that several methods share applies to each.
 
 ## What to Add Yourself
 
@@ -141,6 +180,11 @@ struct Order
     count::Int
 end
 ```
+
+**The size and the type of an upload.** A route's own `max_body_bytes` is a sentence in its description. The limit given
+to `serve` is not in the document. There is no `413` response either, because what a client gets over the limit depends on
+the route: Nitro's plain text, or your `error_response` on a `stream_body` route. Which files you accept is yours to say,
+as in the example above.
 
 **The base URL.** `servers = ["https://api.example.com/v1"]`, with any prefix a proxy or `serve(prefix = …)`
 adds, which the routes do not have.

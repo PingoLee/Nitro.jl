@@ -366,6 +366,7 @@ end
 end
 
 include("responses.jl")
+include("operations.jl")
 include("mismatches.jl")
 include("fielddocs.jl")
 
