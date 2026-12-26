@@ -133,6 +133,28 @@ function refuse_json_body_type(route::String, @nospecialize(param::Param))
 end
 
 """
+    refuse_multipart_field(route, param)
+
+Throw an `ArgumentError` at registration when `param` is a `MultipartForm{T}` with a field that no form can
+fill (#1185): each request that sent it would be a `400`. A default does not excuse it, since the field is
+then one the client can never set.
+"""
+function refuse_multipart_field(route::String, param::Param)
+    param.type <: MultipartForm || return nothing
+    T = extracttype(param.type)
+    isconcretetype(T) && isstructtype(T) && Extractors.binds_own_multipart(param.type) || return nothing
+    for name in fieldnames(T)
+        FT = fieldtype(T, name)
+        Extractors.binds_multipart(FT) || throw(ArgumentError(
+            "Parameter '$(param.name)' of route $route is a MultipartForm{$T}, whose field '$name' is a $FT, and " *
+            "a multipart form cannot fill one (#1185). It fills a String, a concrete number type, a Bool, an " *
+            "@enum, a Date, a UUID, a type with Base.parse, Vector{String}, FormFile and Vector{FormFile}, or " *
+            "one of those with Nothing."))
+    end
+    return nothing
+end
+
+"""
     refuse_whole_body(route, param)
 
 Throw an `ArgumentError` at registration when `param` needs the whole body and the route is declared
@@ -345,6 +367,7 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
     for param in info.sig
         refuse_client_symbols(route, param)
         refuse_json_body_type(route, param)
+        refuse_multipart_field(route, param)
         if param.type <: Context
             continue
         elseif param.type <: Extractor

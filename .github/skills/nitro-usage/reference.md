@@ -180,7 +180,7 @@ Declared as a handler parameter. Unwrap with `.payload`.
 | `Cookie` | A cookie: the one named after the parameter, or the name `path(…; cookie_names = (param = "ui-theme",))` gives |
 | `Session` | The app context, which must be an `AbstractSessionStore{String}` (e.g. `MemoryStore`), keyed by the session id in the cookie `"session"` (or the one `cookie_names` gives); any other context binds no session |
 | `Files{FormFile}` / `Files{Vector{FormFile}}` | Multipart file parts |
-| `MultipartForm{T}` | Mixed multipart — text fields *and* files into one struct |
+| `MultipartForm{T}` | Mixed multipart — text fields *and* files into one struct. A text field is a `String`, a number, a `Bool`, an `@enum`, a `Date`/`DateTime`/`Time`, a `UUID`, a type with `Base.parse` or a `Vector{String}`; a field of another type is refused at registration |
 
 Declared by the parameter's type, and checked by the type:
 

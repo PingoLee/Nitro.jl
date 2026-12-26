@@ -201,10 +201,17 @@ Field binding rules:
 |-----------------------------|---------------------------------------------------|
 | `String`                    | single text field (matched by field name)         |
 | `Int`, `Float64`, `Bool`, … | single text field, parsed (a float must be finite) |
+| an `@enum`, `Date`, `DateTime`, `Time`, `UUID`, … | single text field, parsed as in `Form{T}` |
 | `Vector{String}`            | all text fields sent under that name              |
 | `FormFile`                  | single uploaded file                              |
 | `Vector{FormFile}`          | all uploaded files under that name                |
 | `Union{X, Nothing}`         | optional — binds to `nothing` when the field is absent |
+
+An `@enum` is the way to say "one of these": any other text is a `400`, and the list reaches the
+[OpenAPI document](openapi.md). A type of your own binds when it has a `Base.parse(::Type{T}, ::String)` method.
+
+A field of any other type, such as a struct, a `Dict` or a `Vector{Int}`, is an `ArgumentError` when the route is
+registered, even when it has a default: no form could fill it.
 
 `T` only needs to be constructible from its fields in declaration order, so a plain `struct`
 or a `@kwdef struct` both work. With a `@kwdef struct`, a field's default is used when that

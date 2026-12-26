@@ -11,7 +11,7 @@ using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Util: text, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _check_json_text, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
-using ..Reflection: struct_builder, kw_build, kw_constructible, has_list_field, RepeatedFields,
+using ..Reflection: struct_builder, kw_build, kw_constructible, takes_form_text, has_list_field, RepeatedFields,
     binds_by_keyword, reaches_keyword, non_null
 using ..Util: _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
@@ -1122,6 +1122,7 @@ its file parts into a single typed struct `T`.
 |-----------------------------|---------------------------------------------------|
 | `String`                    | single text field (by field name)                 |
 | `T <: Number`, `Bool`       | single text field, parsed; a float must be finite |
+| an `@enum`, `Date`, `DateTime`, `Time`, `UUID`, `Char`, a type with `Base.parse(T, ::String)` | single text field, by the parser `Form{T}` uses |
 | `Vector{String}`            | all text fields under that name                   |
 | `FormFile`                  | single uploaded file (by field name)              |
 | `Vector{FormFile}`          | all uploaded files under that name                |
@@ -1130,6 +1131,9 @@ its file parts into a single typed struct `T`.
 For a `@kwdef struct`, a field absent from the body falls back to its declared default;
 an absent `Union{X, Nothing}` field always binds to `nothing` (taking precedence over a
 default). A required field (no default, no `Nothing` in its type) that is absent is an error.
+
+**A field of any other type is an `ArgumentError` when the route is registered**, with or without a default: a
+struct, a `Dict`, a `Vector` of anything but `String` and `FormFile`, an abstract number type.
 
 A request whose `Content-Type` is not `multipart/form-data` is an `UnsupportedMediaTypeError`
 (→ 415). Throws a `ValidationError` (→ 400) when a required field is missing, a value cannot be
@@ -1187,6 +1191,8 @@ function multipart_struct_builder(::Type{T}, parsed::AbstractDict) :: T where {T
         return multipart_kw_build(T, parsed)
     end
     args = Any[multipart_bind(String(name), fieldtype(T, name), parsed) for name in fieldnames(T)]
+    # A `NamedTuple` is built from a tuple of its values, as for `Form{T}`.
+    T <: NamedTuple && return T(Tuple(args))
     return T(args...)
 end
 
@@ -1265,10 +1271,14 @@ function multipart_bind(field::String, union_type::Union, parsed::AbstractDict)
 
     last_error = nothing
     for current_type in member_types
-        current_type === Nothing && continue
+        (current_type === Nothing || current_type === Missing) && continue
+        # Beside a `String`, which the text already is, only a number or a file is tried (#1185).
+        String in member_types && current_type !== String && !(current_type <: Number) &&
+            takes_form_text(current_type) && continue
         try
             return multipart_bind(field, current_type, parsed)
         catch e
+            is_unrecoverable(e) && rethrow()
             last_error = e
         end
     end
@@ -1276,8 +1286,40 @@ function multipart_bind(field::String, union_type::Union, parsed::AbstractDict)
     throw(ValidationError("Could not bind multipart field '$field' to $union_type"))
 end
 
-multipart_bind(field::String, ::Type{T}, parsed::AbstractDict) where {T} =
-    throw(ValidationError("Unsupported multipart field type $T for field '$field'"))
+# Any other type: one text field, by the parser `Form{T}` uses (#1185).
+function multipart_bind(field::String, ::Type{T}, parsed::AbstractDict) where {T}
+    takes_form_text(T) || throw(ValidationError("Unsupported multipart field type $T for field '$field'"))
+    raw = multipart_text_value(field, parsed)
+    String <: T && return raw
+    value = try
+        Some(parseparam(T, raw))
+    catch e
+        is_unrecoverable(e) && rethrow()
+        nothing
+    end
+    # Outside the `catch`, and with no cause: the parser's own error quotes the submitted text.
+    value === nothing && throw(ValidationError("Field '$field' could not be parsed as $T"))
+    return something(value)
+end
+
+"""
+    binds_multipart(T) :: Bool
+
+Whether a multipart form can bind a field of type `T` at all: one of the `multipart_bind` methods above can
+answer something but an error. What registration asks (`refuse_multipart_field`, #1185). A union needs one
+member that can.
+"""
+function binds_multipart(@nospecialize(T)) :: Bool
+    T isa Union && return any(binds_multipart, Base.uniontypes(T))
+    (T === Nothing || T === Missing) && return false
+    (T === FormFile || T === Vector{FormFile} || T === Vector{String}) && return true
+    T isa Type && T <: Number && return isconcretetype(T) && hasmethod(tryparse, Tuple{Type{T}, String})
+    return takes_form_text(T)
+end
+
+# Whether Nitro's own `extract` binds `MultipartForm{T}`: an app can have a method for its `T`.
+binds_own_multipart(::Type{X}) where {X <: MultipartForm} =
+    parentmodule(which(extract, Tuple{Param{X}, LazyRequest})) === (@__MODULE__)
 
 function multipart_text_value(field::String, parsed::AbstractDict) :: String
     value = get(parsed, field, nothing)
