@@ -1766,7 +1766,7 @@ end
 
 What [`runtime_status`](@ref) answers: how loaded this process's worker runtime is.
 
-- `queues::Vector{@NamedTuple{name::String, concurrency::Int}}`: the queues that run in this
+- `queues::Vector{@NamedTuple{queue::String, concurrency::Int}}`: the queues that run in this
   process, declared or opened by a submission, sorted by name.
 - `external_queues::Vector{String}`: the names of the [`External`](@ref) queues, sorted. A consumer
   process runs them, and each one sets its own concurrency.
@@ -1785,7 +1785,7 @@ What [`runtime_status`](@ref) answers: how loaded this process's worker runtime 
 It holds no task id, owner or argument.
 """
 struct RuntimeStatus
-    queues::Vector{@NamedTuple{name::String, concurrency::Int}}
+    queues::Vector{@NamedTuple{queue::String, concurrency::Int}}
     external_queues::Vector{String}
     max_concurrent_runs::Union{Nothing, Int}
     counted_runs::Int
@@ -1834,7 +1834,7 @@ function runtime_status(::System; runtime::WorkerRuntime=default_runtime())
     active = lock(() -> length(runtime.active_tasks), runtime.active_lock)
     scheduler = runtime.cleanup_scheduler[]
     return RuntimeStatus(
-        [(; name, concurrency = queues[name]) for name in sort!(collect(String, keys(queues)))],
+        [(; queue = name, concurrency = queues[name]) for name in sort!(collect(String, keys(queues)))],
         sort!(external), runtime.max_concurrent_runs, counted, active, abandoned,
         scheduler !== nothing && !istaskdone(scheduler.task))
 end
@@ -1889,7 +1889,8 @@ One row of [`queue_depth`](@ref).
 - `queue::String`: the queue's name.
 - `external::Bool`: whether it is an [`External`](@ref) queue, which consumer processes run.
 - `pending::Int`: tasks waiting to start.
-- `running::Int`: tasks the store records as running, in any process.
+- `running::Int`: tasks the store records as running, in any process. [`admin_routes`](@ref) answers
+  `executing` for one queue, which for a queue of this process is only the runs in it.
 - `oldest_pending_at::Union{Nothing, DateTime}`: when the task waiting longest was submitted, in UTC, or
   `nothing` when none waits.
 """
@@ -1924,7 +1925,7 @@ Throws a `WorkerUnavailableError` (a `503`) when the app has no runtime installe
 """
 function queue_depth(::System; runtime::WorkerRuntime=default_runtime())
     known = runtime_status(System(); runtime)
-    names = sort!(vcat(String[q.name for q in known.queues], known.external_queues))
+    names = sort!(vcat(String[q.queue for q in known.queues], known.external_queues))
     return QueueDepth[_queue_depth(runtime, name) for name in names]
 end
 

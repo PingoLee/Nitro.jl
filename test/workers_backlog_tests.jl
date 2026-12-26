@@ -206,6 +206,8 @@ row(d) = (d.queue, d.external, d.pending, d.running, d.oldest_pending_at)
             code, q = ask_queue(app, d.queue)
             oldest = q["oldest_pending_at"]
             @test code == 200 && (q["external"], q["pending"]) == (d.external, d.pending)
+            # `q3` runs in another process: the store's count has it, and what this process executes does not.
+            @test q["executing"] == (d.queue == "q" ? 0 : d.running) && d.running == (d.queue == "q")
             @test (oldest === nothing ? nothing : DateTime(oldest[1:19])) == d.oldest_pending_at
         end
     finally
@@ -302,7 +304,7 @@ settle(f; timeout = 20.0) = timedwait(f, timeout; pollint = 0.01) === :ok
         code, q = ask_queue(plain, "q")
         @test code == 200 && (q["pending"], q["executing"], q["running"], q["concurrency"]) == (150, 1, true, 1)
         @test DateTime(q["oldest_pending_at"][1:19]) == T0 + Second(50)
-        @test Set(keys(q)) == Set(["name", "external", "running", "concurrency", "executing", "pending", "oldest_pending_at"])
+        @test Set(keys(q)) == Set(["queue", "external", "running", "concurrency", "executing", "pending", "oldest_pending_at"])
         @test isempty(store.listings)
 
         # The ids are one page, never the backlog.
