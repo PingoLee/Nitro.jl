@@ -921,6 +921,13 @@ end
     @test by_multipart(app_for(MultipartForm{One{Union{Date, String}}}), "2026-01-31") == (200, "\"2026-01-31\"")
 end
 
+@testset "a NamedTuple binds as a struct does" begin
+    app = app_for(MultipartForm{@NamedTuple{v::String, kind::Kind, note::Union{String, Nothing}, file::FormFile}})
+    file = part("file", "x"; file = "; filename=\"a\"")
+    @test ask(app, multipart_body(part("v", "a"), part("kind", "stock"), file)) == (200, "\"a\"")
+    @test ask(app, multipart_body(part("v", "a"), file))[1] == 400
+end
+
 @testset "a file where a text belongs, a missing field, and two values" begin
     kind = app_for(MultipartForm{One{Kind}})
     @test ask(kind, multipart_body(part("v", "stock"; file = "; filename=\"a\"")))[1] == 400

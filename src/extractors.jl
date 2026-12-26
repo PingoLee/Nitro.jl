@@ -1191,6 +1191,8 @@ function multipart_struct_builder(::Type{T}, parsed::AbstractDict) :: T where {T
         return multipart_kw_build(T, parsed)
     end
     args = Any[multipart_bind(String(name), fieldtype(T, name), parsed) for name in fieldnames(T)]
+    # A `NamedTuple` is built from a tuple of its values, as for `Form{T}`.
+    T <: NamedTuple && return T(Tuple(args))
     return T(args...)
 end
 
