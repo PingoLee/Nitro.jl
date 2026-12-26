@@ -235,6 +235,13 @@ end
         ("a", :header, Int, true, false), ("b", :header, Union{Int, Nothing}, false, false),
         ("c", :header, Union{Int, Missing}, false, false), ("ui-theme", :cookie, String, false, false)]
     @test rows((req, p::Path{@NamedTuple{id::Int}}) -> "x", "/x/<int:id>") == [("id", :path, Int, true, false)]
+    # Which struct and field a parameter came from (#1184): only for an extractor bound field by field.
+    from(args...; kw...) = [(p.name, p.struct_type, p.field) for p in info(args...; kw...).parameters]
+    @test from(h; cookie_names = (theme = "ui-theme",)) == [
+        ("a", Kw, :a), ("b", Kw, :b), ("c", Kw, :c), ("d", Kw, :d), ("a", Plain, :a), ("b", Plain, :b), ("c", Plain, :c),
+        ("ui-theme", nothing, nothing)]
+    @test from((req, id::Int, n = 5; q::Query{Dict{String, Int}}, b::Json{Kw}) -> "x", "/x/<int:id>") ==
+          [("id", nothing, nothing), ("n", nothing, nothing), ("q", nothing, nothing), ("b", nothing, nothing)]
     @test rows((req, q::Query{Dict{String, Int}}) -> "x") == [("q", :query, Dict{String, Int}, false, false)]
     @test rows((req, q::Dict{String, Int}) -> "x") == [("q", :query, Dict{String, Int}, true, false)]
     for (h, source, T, required) in (

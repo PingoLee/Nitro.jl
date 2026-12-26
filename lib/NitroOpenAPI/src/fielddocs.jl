@@ -1,4 +1,4 @@
-# A field's docstring as its property's description (#1141). Included into `NitroOpenAPI`.
+# A field's docstring as the description of its property (#1141) or its parameter (#1184). Included into `NitroOpenAPI`.
 #
 # Julia has no public reader for these: they are in the metadata `Base.Docs` keeps for the struct's
 # docstring. Anything that does not have the shape Julia 1.13 gives it means "no text", never an error;
