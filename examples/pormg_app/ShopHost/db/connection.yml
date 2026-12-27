@@ -1,0 +1,17 @@
+default_env: dev
+
+dev:
+  adapter: SQLite
+  database: shop.sqlite   # resolved inside this db/ folder
+  config:
+    change_db: true
+    change_data: true
+    time_zone: 'UTC'
+
+test:
+  adapter: SQLite
+  database: shop_test.sqlite
+  config:
+    change_db: true
+    change_data: true
+    time_zone: 'UTC'

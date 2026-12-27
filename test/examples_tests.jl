@@ -129,3 +129,46 @@ script = """
 
 @test run_child(joinpath(example, "ReportHost"), script)
 end
+
+@testitem "examples/pormg_app -- both projects resolve, pass their tests and serve on SQLite (#676)" tags=[:core, :slow, :network, :pormg] setup=[NitroCommon, ExampleHarness] begin
+using Test
+using Pkg: TOML
+
+# The example pins PormG as Nitro does, so a pin bump that misses it fails here.
+toml(parts...) = TOML.parsefile(joinpath(pkgdir(Nitro), parts..., "Project.toml"))
+nitro = toml()
+for name in ("ShopModels", "ShopHost")
+    project = toml("examples", "pormg_app", name)
+    @test project["sources"]["PormG"] == nitro["sources"]["PormG"]
+    @test project["compat"]["PormG"] == nitro["compat"]["PormG"]
+end
+
+# ShopModels has no Nitro source to repoint: it does not depend on Nitro.
+example = copy_example("pormg_app", ("ShopHost",))
+
+script = """
+    using Pkg
+    Pkg.instantiate()
+
+    using ShopHost, ShopModels, Nitro, Sockets, Test
+    include(joinpath(pkgdir(ShopModels), "test", "runtests.jl"))
+    include(joinpath(pkgdir(ShopHost), "test", "runtests.jl"))
+
+    # And `main()` boots on a real port, on the copy's own `db/`.
+    server = Sockets.listen(Sockets.localhost, 0)
+    port = Int(Sockets.getsockname(server)[2])
+    close(server)
+    ENV["PORT"] = string(port)
+    ShopHost.main(; host = "127.0.0.1", secure = false, async = true, show_banner = false, access_log = nothing)
+    try
+        sock = Sockets.connect("127.0.0.1", port)
+        write(sock, "GET /api/products HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n")
+        answer = read(sock, String); close(sock)
+        startswith(answer, "HTTP/1.1 200") && endswith(answer, "[]") || error("GET /api/products answered \$answer")
+    finally
+        terminate(ShopHost.app)
+    end
+    """
+
+@test run_child(joinpath(example, "ShopHost"), script)
+end

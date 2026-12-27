@@ -97,7 +97,8 @@ chose `/products`, and neither had to know the other's decision. Registration ha
     ships login, logout and the token middleware a host guards its own routes with, and
     [`examples/worker_package`](https://github.com/PingoLee/Nitro.jl/tree/main/examples/worker_package)
     ships a background job and the routes that queue and poll it, on a worker runtime the host
-    starts.
+    starts. [`examples/pormg_app`](https://github.com/PingoLee/Nitro.jl/tree/main/examples/pormg_app)
+    keeps its PormG models in a package, and the host stores sessions and tasks in the same database.
 
 ### Composing several packages
 
