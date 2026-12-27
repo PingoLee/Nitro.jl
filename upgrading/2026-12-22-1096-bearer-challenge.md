@@ -1,6 +1,6 @@
 ## `BearerAuth`'s own `401` carries a `WWW-Authenticate` header
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: #1096; `src/middleware/auth_middleware.jl` (`BearerAuth`)
 - **Recorded**: 2026-12-22
 - **Severity**: **behavior change**, for code that compares every header of a `401`, and for a client

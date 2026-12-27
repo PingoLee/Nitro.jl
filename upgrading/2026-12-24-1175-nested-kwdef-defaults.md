@@ -1,6 +1,6 @@
 ## The defaults of a `@kwdef` struct apply inside a `Vector`, a `Dict` or a `Union` (#1175)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1175](https://github.com/PingoLee/Nitro.jl/issues/1175) ; `src/extractors.jl`, `src/reflection.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: behavior change, also for authorization: a token `Claims{T}` refused with a `403` can now be admitted.

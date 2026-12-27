@@ -1,6 +1,6 @@
 ## `PasswordValidator` counts characters, not bytes (#1142)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1142](https://github.com/PingoLee/Nitro.jl/issues/1142), [#1161](https://github.com/PingoLee/Nitro.jl/pull/1161) ; `src/Auth/passwords.jl`
 - **Recorded**: 2026-12-26
 - **Severity**: behavior change, for passwords with accents or other characters outside ASCII

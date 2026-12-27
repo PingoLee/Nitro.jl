@@ -1,6 +1,6 @@
 ## `MultipartForm{T}` binds the text types `Form{T}` does, and refuses a field it can never fill (#1185)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1185](https://github.com/PingoLee/Nitro.jl/issues/1185) ; `src/extractors.jl`, `src/core/registration.jl`
 - **Recorded**: 2026-12-25
 - **Severity**: breaking at startup, for a struct with such a field

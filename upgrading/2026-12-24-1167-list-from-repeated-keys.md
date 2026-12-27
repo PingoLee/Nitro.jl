@@ -1,6 +1,6 @@
 ## A list in the query string or a form is a repeated key, not JSON text (#1167)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1167](https://github.com/PingoLee/Nitro.jl/issues/1167) ; `src/core/parambinding.jl`, `src/reflection.jl`, `src/extractors.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: breaking

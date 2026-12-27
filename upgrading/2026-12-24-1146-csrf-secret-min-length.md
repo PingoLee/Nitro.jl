@@ -1,6 +1,6 @@
 ## The CSRF secret must be at least 32 bytes (#1146)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1146](https://github.com/PingoLee/Nitro.jl/issues/1146) ; `src/middleware/csrf_middleware.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: breaking at startup, for an app whose CSRF secret is shorter
