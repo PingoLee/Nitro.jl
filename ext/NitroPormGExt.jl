@@ -2548,88 +2548,69 @@ end
 # The worker and session stores compile into this extension's image instead of at boot. Without
 # this, `pormg_nitro_worker` compiles the task model and the store at run time, and the startup
 # hooks (the zombie sweep, then the queue processors) compile the store's first queries, all
-# before `serve` opens its port (#799): about five seconds of store construction and most of the
-# hooks' six, measured without it (#1055).
+# before `serve` opens its port (#799). It costs about 37 s of precompile and 0.7 s on each `using`,
+# and saves 2.2 s (SQLite) to 2.5 s (Postgres.jl) of a process's boot and first store calls (#1088).
 #
 # What it compiles, with no database: both models (`_define_task_model`, `_define_session_model`),
 # both stores, and every statement in `_task_get`, `_running_rows`, `_claim_candidates`,
 # `_claim_update`, the retention sweep's (`_cleanup_page`, `_cleanup_delete`) and the session
 # store's (`_session_get`, `_session_upsert`, `_session_update`, `_session_delete`,
 # `_expired_sessions_delete`), rendered with `show_query = :sql`: the same functions the stores
-# run, so the code compiled here is the code a request runs. And the DDL `ensure_table!` renders
-# for each table at boot, through PormG's `Migrations._ensure_table_statements`: a render that reads
-# no database, and the larger part of `pormg_nitro_worker`'s boot (about 4 of its 5 s, measured in
-# the PR for #1055). That function is PormG's, not public; PormG offers no public render of it.
+# run, so the code compiled here is the code a request runs. The DDL `ensure_table!` renders is not
+# here: PormG's driver extensions compile it (PormG #1969).
 #
 # Stays run-time compiled, because it needs a live connection or a row: `ensure_table!`'s locked
-# existence check and DDL (`_ensure_table_locked`), the upgrade probes of an existing table, and
-# reading a row back (`_from_db_record`).
+# existence check, the upgrade probes of an existing table, running a statement, and reading a row
+# back (`_from_db_record`).
 #
-# The key is offline (PormG's `register_offline` semantics): its pool connects to nothing, and PormG
-# refuses to execute on it. The `Settings` is written out, as PormG's own `_offline_postgres_workload`
-# writes it (PormG#1732), because `register_offline` refuses to run while a non-incremental image
-# (a sysimage, a `juliac` build) is being written, which also runs extension workloads. The pool is
-# PostgreSQL's with the Postgres.jl driver, the one Nitro's performance work runs on.
+# `PormG.precompile_queries` makes the key offline for the call: PormG renders for it and refuses to
+# connect it. It also runs while a sysimage or a `juliac` image is written, which runs extension
+# workloads too. `adapter = :postgres` covers both PostgreSQL drivers; it saves SQLite as much.
 #
 # Nothing it registers is meant to be found at run time (CONTRIBUTING, "No runtime side effects in
-# module bodies"): the `finally` closes the pool and removes the key from `PormG.config`, so no
-# configuration and no connection reaches the image. `test/extensions/pormg_precompile_workload_tests.jl`
-# holds both.
+# module bodies"): `precompile_queries` puts the key back as it was, also when a render throws, so no
+# configuration reaches the image. `test/extensions/pormg_precompile_workload_tests.jl` holds it.
 const _WORKLOAD_KEY = "__nitro_precompile_pormg_store"
 
 function _offline_store_workload(key::String = _WORKLOAD_KEY)
-    C = PormG.Configuration
-    haskey(C.config, key) && return nothing      # never touch a key someone else registered
-    C.config[key] = C.Settings(
-        app_env = C.DEV, db_def_folder = key,
-        db_config_settings = C._offline_config_settings(:postgres, nothing),
-        change_data = true,
-        connections = PormG.ConnectionPool.PostgresConnectionPool(C._OFFLINE_CONNECTION;
-                                                                  pool_size = 1, driver = :postgres))
     try
-        now = Dates.now(Dates.UTC)
-        id = "workload::task"
+        PormG.precompile_queries(key; adapter = :postgres) do
+            now = Dates.now(Dates.UTC)
+            id = "workload::task"
 
-        workers = PormGWorkerStore(db_key = key)
-        sessions_store = PormGSessionStore(db_key = key)
-        # A fresh queryset per statement, as the stores take one: PormG's `filter` and `order_by`
-        # accumulate onto the object they are called on (see `_authority_rows`).
-        tasks() = _task_objects(workers)
-        sessions() = _session_objects(sessions_store)
-        rendered = (
-            _task_get(tasks(), id; show_query = :sql),
-            _keyset!(_running_rows(tasks()), nothing, 100).list(; show_query = :sql),
-            _keyset!(_running_rows(tasks()), id, 100).list(; show_query = :sql),
-            _claim_candidates(tasks(), "queue").first(; show_query = :sql),
-            _oldest_row(_backlog_rows(tasks(), "queue", PENDING, false)).first(; show_query = :sql),
-            _claim_update(tasks(), id, string(UUIDs.uuid4()), string(UUIDs.uuid4()), "consumer",
-                          now + Dates.Second(30), 1, now; show_query = :sql),
-            _cleanup_page(tasks(), _cleanup_eligible(now), nothing).list(; show_query = :sql),
-            _cleanup_delete(tasks(), String[id], _cleanup_eligible(now); show_query = :sql),
-            _session_get(sessions(), "workload-session"; show_query = :sql),
-            _session_upsert(sessions(), "workload-session", "{}", now + Dates.Second(60), now;
-                            show_query = :sql),
-            _session_update(sessions(), "workload-session", "{}", now, now + Dates.Second(60);
-                            show_query = :sql),
-            _session_delete(sessions(), "workload-session"; show_query = :sql),
-            _expired_sessions_delete(sessions(), now; show_query = :sql),
-            # The DDL `ensure_table!` renders for each table at boot (`_ensure_task_table!`,
-            # `_ensure_session_table!`): a render, which reads nothing from a database.
-            PormG.Migrations._ensure_table_statements(C.config[key].connections, workers.model; indexes = true),
-            PormG.Migrations._ensure_table_statements(C.config[key].connections, sessions_store.model; indexes = true),
-        )
-        # Checked, not just called: a render that returned nothing warmed nothing.
-        for r in rendered
-            r isa Union{String, Dict, Vector} || throw(AssertionError(
-                "NitroPormGExt precompile workload: a show_query = :sql render returned a $(typeof(r))"))
+            workers = PormGWorkerStore(db_key = key)
+            sessions_store = PormGSessionStore(db_key = key)
+            # A fresh queryset per statement, as the stores take one: PormG's `filter` and `order_by`
+            # accumulate onto the object they are called on (see `_authority_rows`).
+            tasks() = _task_objects(workers)
+            sessions() = _session_objects(sessions_store)
+            rendered = (
+                _task_get(tasks(), id; show_query = :sql),
+                _keyset!(_running_rows(tasks()), nothing, 100).list(; show_query = :sql),
+                _keyset!(_running_rows(tasks()), id, 100).list(; show_query = :sql),
+                _claim_candidates(tasks(), "queue").first(; show_query = :sql),
+                _oldest_row(_backlog_rows(tasks(), "queue", PENDING, false)).first(; show_query = :sql),
+                _claim_update(tasks(), id, string(UUIDs.uuid4()), string(UUIDs.uuid4()), "consumer",
+                              now + Dates.Second(30), 1, now; show_query = :sql),
+                _cleanup_page(tasks(), _cleanup_eligible(now), nothing).list(; show_query = :sql),
+                _cleanup_delete(tasks(), String[id], _cleanup_eligible(now); show_query = :sql),
+                _session_get(sessions(), "workload-session"; show_query = :sql),
+                _session_upsert(sessions(), "workload-session", "{}", now + Dates.Second(60), now;
+                                show_query = :sql),
+                _session_update(sessions(), "workload-session", "{}", now, now + Dates.Second(60);
+                                show_query = :sql),
+                _session_delete(sessions(), "workload-session"; show_query = :sql),
+                _expired_sessions_delete(sessions(), now; show_query = :sql),
+            )
+            # Checked, not just called: a render that returned nothing warmed nothing.
+            for r in rendered
+                r isa Union{String, Dict, Vector} || throw(AssertionError(
+                    "NitroPormGExt precompile workload: a show_query = :sql render returned a $(typeof(r))"))
+            end
         end
     catch e
         is_unrecoverable(e) && rethrow()
         rethrow()
-    finally
-        s = get(C.config, key, nothing)
-        delete!(C.config, key)
-        s === nothing || C.close_pool!(s.connections)
     end
     return nothing
 end
