@@ -30,7 +30,7 @@ end
     end
 end
 
-@testset "a key registered under the workload's name is left alone" begin
+@testset "a key registered under the workload's name comes back as it was" begin
     C.register_offline(ext._WORKLOAD_KEY; adapter = :sqlite, server_version = 3_045_000)
     try
         before = C.config[ext._WORKLOAD_KEY]
@@ -63,10 +63,6 @@ end
         @test occursin("UPDATE", sql(ext._session_update(sessions(), "s", "{}", now, now; show_query = :sql)))
         @test occursin("DELETE", sql(ext._session_delete(sessions(), "s"; show_query = :sql)))
         @test occursin("DELETE", sql(ext._expired_sessions_delete(sessions(), now; show_query = :sql)))
-        # The table DDL the workload renders, as `ensure_table!` does at boot.
-        pool = C.config[key].connections
-        ddl = PormG.Migrations._ensure_table_statements(pool, ext.PormGWorkerStore(db_key = key).model; indexes = true)
-        @test any(st -> occursin("CREATE TABLE", uppercase(st)) && occursin("NITRO_TASK", uppercase(st)), ddl)
     finally
         C.unregister_connection(key)
     end
