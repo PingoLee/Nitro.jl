@@ -61,7 +61,7 @@ Hook for PormG's `normalize_field_value` on `PasswordField` with `auto_hash=true
 - A password longer than `Nitro.Auth.MAX_PASSWORD_BYTES` (4096) bytes throws `ArgumentError`
   out of the save, as `make_password` does. Validate the length before assigning it.
 
-Contract for PormG's side of the seam, which does not exist yet (PormG, as of 0.12, has no
+Contract for PormG's side of the seam, which does not exist yet (PormG, as of 0.13, has no
 `register_field_hook`, so this hook is registered only when it appears): the hook must run on
 values the **application assigns**, never on a value read back from the database, or saving
 a loaded row would hash its hash.
@@ -416,7 +416,8 @@ function Base.get(store::PormGSessionStore, session_id::String, default)
     # The read is retried on a transient failure first (`_read_retrying`, #791), so a dropped
     # connection does not log the visitor out. The catch stays: the retry covers `OperationalError`
     # only, and any failure it does not recover (a permanent one, or the last transient one) must
-    # still read as no session rather than throw into the request.
+    # still read as no session rather than throw into the request. Inside an app's own PostgreSQL
+    # transaction the failed read has aborted the block, whose end then raises (PormG #2003).
     result = try
         _read_retrying(() -> _session_get(_session_objects(store), session_id))
     catch e
@@ -1280,8 +1281,10 @@ function _replace_task_row!(store::PormGWorkerStore, task_id::String, record, ta
                 # Only a row that now exists explains an integrity failure here. Anything else
                 # is a real constraint problem, and it propagates. Inside an app's own open
                 # PostgreSQL transaction the failed INSERT has already aborted that transaction,
-                # so the re-read below throws instead and the submit fails loudly -- the app's
-                # transaction was lost either way.
+                # so the re-read below throws (SQLSTATE 25P02) and the submit fails. An app that
+                # catches that error and carries on gets a `TransactionError` at the end of its
+                # block (PormG #2003): its writes were lost either way. A submit inside a
+                # nested `PormG.atomic` rolls back alone. `test/postgres/scenarios.jl` holds both.
                 is_unrecoverable(e) && rethrow()
                 e isa PormG.IntegrityError || rethrow()
                 isnothing(_task_objects(store).filter("id" => task_id).first()) && rethrow()
@@ -2194,7 +2197,7 @@ end
 # janitor's per-tick `e isa InterruptException && rethrow()` and its outer stop
 # (`src/middleware/janitor.jl`), the Workers retention scheduler's loop, and the request path's
 # `is_unrecoverable` sites. An older PormG wraps it in a `DatabaseError`, which this line does not
-# recognise, so the `^0.12` in `[compat]` is what makes the policy hold.
+# recognise, so the PormG bound in `[compat]` is what makes the policy hold.
 # `rethrow()`, not `throw`, so the original backtrace stays, as `is_unrecoverable`'s docstring asks.
 
 """
@@ -2336,7 +2339,7 @@ end
 
 function __init__()
     # Register the password field hook with PormG when it has the seam for one. PormG, as of
-    # 0.12, does not, so this does nothing (see `hash_password_field`).
+    # 0.13, does not, so this does nothing (see `hash_password_field`).
     if isdefined(PormG, :register_field_hook)
         PormG.register_field_hook(:PasswordField, :auto_hash, hash_password_field)
     end
@@ -2478,7 +2481,9 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
     yml = joinpath(root, "db", "connection.yml")
     isfile(yml) || return nothing
     names = String[]
-    for (adapter, postgres_driver) in _newapp_env_blocks(read(yml, String))
+    # `unique`: `setup` writes `dev`, `prod` and `test`, all three with one adapter and one driver, so
+    # a message below is logged once, not three times.
+    for (adapter, postgres_driver) in unique(_newapp_env_blocks(read(yml, String)))
         a = lowercase(adapter)
         driver = startswith(a, "sqlite") ? "SQLite" :
                  startswith(a, "postgres") ? _newapp_postgres_driver(postgres_driver) : nothing

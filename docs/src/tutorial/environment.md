@@ -85,7 +85,8 @@ PormG.Configuration.load_many(["db"]; root, env)
 That is a `PORMG_ENV` the deployment set, else `NITRO_ENV` (or `GENIE_ENV`), which
 [`sync_pormg_env!`](@ref) publishes as `PORMG_ENV` and returns, else `current_env()`'s `"dev"`.
 So `connection.yml` needs a block for every environment you run in, a `prod:` block for
-`NITRO_ENV=prod`, and its `default_env:` is not read. Without a `PORMG_ENV` of its own, PormG
+`NITRO_ENV=prod`, and its `default_env:` is not read. A file written by `PormG.setup` since PormG 0.13 has
+`dev:`, `prod:` and `test:`, and `test:` names a database of its own. Without a `PORMG_ENV` of its own, PormG
 then uses the environment the startup banner reports.
 
 With `PormG` loaded, Nitro also publishes the environment you set in `NITRO_ENV` (or

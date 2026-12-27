@@ -18,7 +18,8 @@ julia> Nitro.newapp("MyApp"; path = "myapp")
 With PormG loaded it runs PormG's interactive `PormG.setup` to write `db/connection.yml`, then adds
 the database driver for the adapter you chose. That is `SQLite` for SQLite. For PostgreSQL it is the
 driver you name at `setup`'s driver prompt: `Postgres` (Postgres.jl) or `LibPQ`. An empty answer
-means LibPQ, PormG's default, unless `PORMG_POSTGRES_DRIVER` names the other one. Postgres.jl gives
+means LibPQ, PormG's default, unless `PORMG_POSTGRES_DRIVER` names the other one. For MySQL no driver
+is added, and a warning says so: add MySQL.jl yourself. Postgres.jl gives
 more throughput under a server. LibPQ is needed for `passfile`, `service`, Unix-socket hosts, or the
 full `sslmode` set. Pass `pormg = false` for an app with an in-memory worker store and no database.
 `path` must not exist yet, or must be an empty directory.
@@ -431,7 +432,9 @@ Line by line:
   still wins. With none of the three set, it is [`current_env`](@ref)'s `"dev"`. It has to be
   named, because outside a REPL PormG refuses a `load` with no environment rather than guess one,
   and with it named, `default_env:` in `connection.yml` is not read. Set `NITRO_ENV=prod` in
-  production and give `connection.yml` a `prod:` block.
+  production. `PormG.setup` writes a `dev:`, a `prod:` and a `test:` block: check that `prod:` names
+  the production database, and on PostgreSQL create the `test:` one (`<name>_test`) before the first
+  test run that uses it.
 - `main(; root = pkgdir(@__MODULE__), …)`: `root` is the folder that holds `db/`. Called from the
   REPL, it defaults to the package's own directory, so `MyApp.main()` works from any working
   directory. `main.jl` passes another one, for the reason given under *The entry point `newapp`

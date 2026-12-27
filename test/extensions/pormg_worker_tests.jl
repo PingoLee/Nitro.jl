@@ -239,7 +239,7 @@ function _filtered_rows_locked(qs::MockTaskQuerySet)
         else
             k in MODELLED_FILTER_KEYS || _reject_filter_key(k)
         end
-        # PormG refuses a Tuple for `__@in` (a `FilterError` on 0.11 and 0.12; a `MethodError`
+        # PormG refuses a Tuple for `__@in` (a `FilterError` since 0.11; a `MethodError`
         # from `_get_pair_to_oper` when #379 was found). This mock used to accept one, which is how
         # `cleanup_tasks!` passed a Tuple for years, threw on every real sweep, and stayed green
         # here (#379).
