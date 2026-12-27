@@ -72,6 +72,8 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     @test occursin("PormG.Configuration.register_offline(\"db\")", workload)
     @test occursin("PormG.Configuration.unregister_connection(\"db\")", workload)
     @test occursin("server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
+    # PormG's queries are compiled here too, where the packages the app adds are loaded (#1088).
+    @test occursin("PormG.precompile_workload(; adapter = :sqlite)", workload)
     for call in ("load_many", "pormg_nitro_worker", "ENV", "serve(", "load_config")
         @test !occursin(call, workload)
     end
@@ -154,6 +156,7 @@ end
         yml = read(joinpath(pg, "db", "connection.yml"), String)
         @test count("postgres_driver: $package", yml) == 3          # dev, prod, test
         @test occursin("using Nitro, PormG, $package\n", read(joinpath(pg, "src", "PgDriver.jl"), String))
+        @test occursin("PormG.precompile_workload(; adapter = :postgres)\n", read(joinpath(pg, "src", "PgDriver.jl"), String))
         @test pg_drivers(pg) == [package]
         @test pg_project(pg)["deps"][package] == pormg_project["weakdeps"][package]
         @test pg_project(pg)["compat"][package] == pormg_project["compat"][package]

@@ -29,6 +29,7 @@ Base.@kwdef struct _NewappDB
     store::String                               # the worker-store expression
     middleware::Vector{String} = String[]       # global layers `serve` lists before the workers
     workload_note::Vector{String} = String[]    # the workload's comment on the database
+    workload_queries::Vector{String} = String[] # the workload's calls that compile the database's queries
     workload_guard::String = ""                 # a condition the workload runs under
     workload_setup::Vector{String} = String[]   # what `server_options` needs built first ...
     workload_teardown::Vector{String} = String[] # ... undone in a `finally`
@@ -405,6 +406,7 @@ function _newapp_module(name::String, db::_NewappDB)
         "Nitro.precompile_server(workload_app; options...)      # binds no port",
         "internalrequest(workload_app, Nitro.precompile_request(\"GET\", \"/health\"))",
     ]
+    append!(body, db.workload_queries)
     if !isempty(db.workload_setup)
         body = [db.workload_setup; "try"; "    " .* body; "finally"; "    " .* db.workload_teardown; "end"]
     end

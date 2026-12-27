@@ -810,6 +810,63 @@ as `BearerAuth`, takes it as an argument of `server_options`, with a placeholder
 workload ([Warming the first request](@ref) has the example). `revise = :lazy` or `:eager` changes the
 type too and is not worth warming: with it the call compiles nothing and returns `false`.
 
+### The first database query
+
+PormG ships its query code compiled, but Julia discards that code when a package loaded in the same process adds
+methods it depends on. Two of Nitro's own dependencies do. So Nitro compiles it again, in an extension that loads when
+your application loads PormG and a driver: SQLite.jl, Postgres.jl, LibPQ.jl or MySQL.jl. You configure nothing, and it
+is compiled once, when the packages are installed.
+
+First `first()` of an application's model in a fresh process, in seconds (medians of five, Julia 1.13.5, PormG 0.13.0):
+
+| Driver | without the extension | with it |
+|---|--:|--:|
+| SQLite.jl 1.11.0 | 15.2 | 0.01 |
+| Postgres.jl 2.8.1 | 12.3 | 0.02 |
+| LibPQ.jl 1.18.0 | 14.2 | 1.3 |
+| MySQL.jl 2.4.0 | 12.6 | 0.03 |
+
+The session store and the worker store run on the same code, so their first calls are fast too. The extension adds
+between 1.2 and 1.4 seconds to `using`.
+
+**A package your application adds can undo this**, in the same way. These were measured on SQLite, in seconds:
+
+| The application also loads | first `first()` | first `create()` |
+|---|--:|--:|
+| nothing else | 0.01 | 0.03 |
+| HTTP.jl | 0.01 | 3.3 |
+| DataFrames | 25.7 | 6.2 |
+| a second driver (Postgres.jl) | 27.8 | 6.8 |
+
+The remedy is one line in your own package's workload. `Nitro.newapp` writes it:
+
+```julia
+module MyApp
+
+using Nitro, PormG, SQLite
+using DataFrames, HTTP       # every package the application runs with, loaded by this module
+using PrecompileTools: @compile_workload
+
+@compile_workload begin
+    PormG.precompile_workload(; adapter = :sqlite)     # :postgres for Postgres.jl and LibPQ.jl, or :mysql
+end
+
+end
+```
+
+With it, all three rows above are under 0.25 seconds. It only works when the module that holds the workload loads those
+packages itself: one that is loaded later, or from the script that starts the application, can still undo it.
+
+**It runs again each time your package is compiled, so at every edit.** In a package that loads none of those it costs
+nothing measurable, because the extension already holds the code. With HTTP.jl it added 9 seconds to the package's
+compilation, with DataFrames 40 and with a second driver 45. If that is too slow while you develop, leave the line out
+there and pay at the first query instead.
+
+What still compiles at its first use, a fraction of a second each time, is what no other package can know: a read into
+a type of your own (`list(MyRow)`), a `bulk_insert` of one, and a query of an unusual shape, such as a subquery or a
+window function. Render those in the same block with `PormG.precompile_queries`, which takes your own queries.
+PormG's guide has [the example](https://pingolee.github.io/PormG.jl/dev/backends/).
+
 ### Warming your own routes
 
 `precompile_server` compiles the server, not your handlers. To cache a route's first request too,
