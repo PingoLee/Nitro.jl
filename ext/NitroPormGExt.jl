@@ -303,12 +303,10 @@ session_store_full(store::PormGSessionStore) =
 _session_objects(store::PormGSessionStore) = store.model.objects.db(store.db_key)
 
 # The session store's statements, one function each (#1055). The store runs each with the default,
-# `show_query = :execute`, which calls the terminal with no keyword; the
-# extension's precompile workload (`_offline_store_workload`) passes `:sql` on an offline key, so the
-# statement a request runs is compiled into this extension's image, with no database. Both branches
-# are compiled with the method. Keep the stores going through these: a statement written inline is
-# one the workload does not compile. Each is reached only from inside its store method's policy
-# catch (#917).
+# `show_query = :execute`, which calls the terminal with no keyword;
+# `:sql` renders the statement a request runs, with no database
+# (`test/extensions/pormg_store_statements_tests.jl`). Each is reached only from inside its store
+# method's policy catch (#917).
 function _session_get(objects, session_id::String; show_query::Symbol = :execute)
     q = objects.filter("session_key" => session_id)
     return show_query === :execute ? q.first() : q.first(; show_query)
@@ -878,7 +876,7 @@ _task_objects(store::PormGWorkerStore) = store.model.objects.db(store.db_key)
 
 # The worker store's statements on its boot path and its hot path, one function each (#1055), as
 # the session store's are (`_session_get` and the rest): `:execute` calls the terminal with no
-# keyword, the precompile workload passes `:sql`. Each is reached only from inside its store
+# keyword, `:sql` renders. Each is reached only from inside its store
 # method's policy catch (#917).
 function _task_get(objects, task_id::String; show_query::Symbol = :execute)
     q = objects.filter("id" => task_id)
@@ -2541,86 +2539,9 @@ function _newapp_postgres_driver(postgres_driver::Union{Nothing, String})::Union
     return String(PormG._PG_DRIVER_PACKAGES[driver])
 end
 
-# ============================================================================
-# SECTION: Precompile workload (#1055)
-# ============================================================================
-#
-# The worker and session stores compile into this extension's image instead of at boot. Without
-# this, `pormg_nitro_worker` compiles the task model and the store at run time, and the startup
-# hooks (the zombie sweep, then the queue processors) compile the store's first queries, all
-# before `serve` opens its port (#799). It costs about 37 s of precompile and 0.7 s on each `using`,
-# and saves 2.2 s (SQLite) to 2.5 s (Postgres.jl) of a process's boot and first store calls (#1088).
-#
-# What it compiles, with no database: both models (`_define_task_model`, `_define_session_model`),
-# both stores, and every statement in `_task_get`, `_running_rows`, `_claim_candidates`,
-# `_claim_update`, the retention sweep's (`_cleanup_page`, `_cleanup_delete`) and the session
-# store's (`_session_get`, `_session_upsert`, `_session_update`, `_session_delete`,
-# `_expired_sessions_delete`), rendered with `show_query = :sql`: the same functions the stores
-# run, so the code compiled here is the code a request runs. The DDL `ensure_table!` renders is not
-# here: PormG's driver extensions compile it (PormG #1969).
-#
-# Stays run-time compiled, because it needs a live connection or a row: `ensure_table!`'s locked
-# existence check, the upgrade probes of an existing table, running a statement, and reading a row
-# back (`_from_db_record`).
-#
-# `PormG.precompile_queries` makes the key offline for the call: PormG renders for it and refuses to
-# connect it. It also runs while a sysimage or a `juliac` image is written, which runs extension
-# workloads too. `adapter = :postgres` covers both PostgreSQL drivers; it saves SQLite as much.
-#
-# Nothing it registers is meant to be found at run time (CONTRIBUTING, "No runtime side effects in
-# module bodies"): `precompile_queries` puts the key back as it was, also when a render throws, so no
-# configuration reaches the image. `test/extensions/pormg_precompile_workload_tests.jl` holds it.
-const _WORKLOAD_KEY = "__nitro_precompile_pormg_store"
-
-function _offline_store_workload(key::String = _WORKLOAD_KEY)
-    try
-        PormG.precompile_queries(key; adapter = :postgres) do
-            now = Dates.now(Dates.UTC)
-            id = "workload::task"
-
-            workers = PormGWorkerStore(db_key = key)
-            sessions_store = PormGSessionStore(db_key = key)
-            # A fresh queryset per statement, as the stores take one: PormG's `filter` and `order_by`
-            # accumulate onto the object they are called on (see `_authority_rows`).
-            tasks() = _task_objects(workers)
-            sessions() = _session_objects(sessions_store)
-            rendered = (
-                _task_get(tasks(), id; show_query = :sql),
-                _keyset!(_running_rows(tasks()), nothing, 100).list(; show_query = :sql),
-                _keyset!(_running_rows(tasks()), id, 100).list(; show_query = :sql),
-                _claim_candidates(tasks(), "queue").first(; show_query = :sql),
-                _oldest_row(_backlog_rows(tasks(), "queue", PENDING, false)).first(; show_query = :sql),
-                _claim_update(tasks(), id, string(UUIDs.uuid4()), string(UUIDs.uuid4()), "consumer",
-                              now + Dates.Second(30), 1, now; show_query = :sql),
-                _cleanup_page(tasks(), _cleanup_eligible(now), nothing).list(; show_query = :sql),
-                _cleanup_delete(tasks(), String[id], _cleanup_eligible(now); show_query = :sql),
-                _session_get(sessions(), "workload-session"; show_query = :sql),
-                _session_upsert(sessions(), "workload-session", "{}", now + Dates.Second(60), now;
-                                show_query = :sql),
-                _session_update(sessions(), "workload-session", "{}", now, now + Dates.Second(60);
-                                show_query = :sql),
-                _session_delete(sessions(), "workload-session"; show_query = :sql),
-                _expired_sessions_delete(sessions(), now; show_query = :sql),
-            )
-            # Checked, not just called: a render that returned nothing warmed nothing.
-            for r in rendered
-                r isa Union{String, Dict, Vector} || throw(AssertionError(
-                    "NitroPormGExt precompile workload: a show_query = :sql render returned a $(typeof(r))"))
-            end
-        end
-    catch e
-        is_unrecoverable(e) && rethrow()
-        rethrow()
-    end
-    return nothing
-end
-
-using PrecompileTools: PrecompileTools, @setup_workload, @compile_workload
-
-@setup_workload begin
-    @compile_workload begin
-        _offline_store_workload()
-    end
-end
+# No precompile workload here, on purpose (#1088): one that compiled the stores' statements cost every application that
+# loads PormG 32 MiB of image and 0.8 s on each `using`, and saved 0.2 s of the stores' first calls. What a store's
+# first query compiles is PormG's query code, whatever the model, and the extensions a database driver also triggers
+# (`NitroPormGSQLiteExt` and its siblings) hold that.
 
 end # module NitroPormGExt

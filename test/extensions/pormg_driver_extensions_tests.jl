@@ -18,18 +18,22 @@ if timedwait(() -> process_exited(proc), 300.0; pollint = 0.1) === :timed_out
     wait(proc)
 end
 out = read(log, String)
-m = match(r"probe ok: held (\d+) first (\d+) control (\d+)", out)
+m = match(r"probe ok: held (\d+) first (\d+) control (\d+) stores (\d+)", out)
 @test success(proc) && m !== nothing
 if m === nothing
     println(out)
 else
-    held, first_query, control = parse.(Int, m.captures)
-    println("first queries: ", first_query, " new versions of PormG's methods, of ", held, " held; the control: ", control)
+    held, first_query, control, stores = parse.(Int, m.captures)
+    println("first queries: ", first_query, " new versions of PormG's methods, of ", held, " held; the control: ", control,
+            "; the stores: ", stores)
     # 9 when this was written, and 2229 without the extension.
     @test first_query < 100
     # A read into a new row type does compile some, so the count sees PormG's code.
     @test control > 100
     @test held > 1000
+    # The stores' first calls, after the queries above: the session store's read and write and one whole task: 39 when
+    # this was written.
+    @test stores < 200
 end
 end
 

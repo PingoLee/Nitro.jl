@@ -134,7 +134,7 @@ const ONLY_INSIDE_A_CATCH = Dict(
     :_store_transaction => "`claim_next!`",
     :_upgrade_session_table! => "`_ensure_session_table!`",
     :_upgrade_task_table! => "`_ensure_task_table!`",
-    # The stores' statements, one function each so the precompile workload renders the same ones (#1055).
+    # The stores' statements, one function each, so a test can render the ones they run (#1055).
     :_session_get => "`Base.get(::PormGSessionStore, …)`",
     :_session_upsert => "`set_session!`",
     :_session_update => "`update_session!`",
