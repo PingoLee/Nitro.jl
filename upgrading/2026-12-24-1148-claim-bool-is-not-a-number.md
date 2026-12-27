@@ -1,6 +1,6 @@
 ## `claim_required` no longer matches `true` with `1` (#1148)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1148](https://github.com/PingoLee/Nitro.jl/issues/1148) ; `src/middleware/guards.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: behavior change (authorization). Fails closed: a request that passed can now get a `403`.

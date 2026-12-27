@@ -1,6 +1,6 @@
 ## `Header{T}` binds every line of a repeated header, and refuses invalid UTF-8 (#1144, #1145)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1144](https://github.com/PingoLee/Nitro.jl/issues/1144), [#1145](https://github.com/PingoLee/Nitro.jl/issues/1145) ; `src/types.jl`, `src/extractors.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: behavior change

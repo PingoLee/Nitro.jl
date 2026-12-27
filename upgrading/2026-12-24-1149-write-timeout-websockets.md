@@ -1,6 +1,6 @@
 ## `serve(write_timeout = …)` also bounds what a WebSocket sends (#1149)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1149](https://github.com/PingoLee/Nitro.jl/issues/1149) ; `src/websockets.jl`, `src/core/h1conn.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: behavior change, only for an app that sets `write_timeout` and has WebSocket routes

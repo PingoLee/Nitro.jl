@@ -1,6 +1,6 @@
 ## `Cors` refuses an origin no browser sends, and compares the rest in one form (#1143)
 
-- **Version**: Unreleased
+- **Version**: 0.10.0
 - **Nitro ref**: [#1143](https://github.com/PingoLee/Nitro.jl/issues/1143) ; `src/middleware/cors_middleware.jl`
 - **Recorded**: 2026-12-24
 - **Severity**: breaking at startup, for a list with such an entry

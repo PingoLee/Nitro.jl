@@ -40,7 +40,7 @@ That tracks Nitro's default branch, `main`, which carries changes not yet releas
 application, pin a release instead: append the **commit** a release tag points at, never the tag
 name, because a tag can be moved. Find the newest release on the
 [tags page](https://github.com/PingoLee/Nitro.jl/tags), then its commit with
-`git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.9.0^{}'`:
+`git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.10.0^{}'`:
 
 ```
 pkg> add https://github.com/PingoLee/Nitro.jl#<40-character commit SHA>
