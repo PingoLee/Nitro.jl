@@ -345,6 +345,10 @@ than ending at once.
     opened on a **different** connection raises PormG's `TransactionError`, which names the
     connection the call needs a transaction on.
 
+    A session read the database refuses still answers "no session". On PostgreSQL that failure has
+    also aborted your transaction, so the end of the block raises `TransactionError`, and none of its
+    writes is kept.
+
 !!! warning "LibPQ logs a failed statement itself"
     The store's warnings never quote a session key or payload. On PostgreSQL, though, LibPQ
     logs a failed statement through its own Memento logger before Nitro sees the error, and

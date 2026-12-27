@@ -28,7 +28,10 @@ root = generate("MyApp", joinpath(mktempdir(), "myapp"))
 @testset "PormG.setup wrote db/, and only db/" begin
     @test isfile(joinpath(root, "db", "connection.yml"))
     @test isfile(joinpath(root, "db", "models.jl"))
-    @test occursin("adapter: SQLite", read(joinpath(root, "db", "connection.yml"), String))
+    yml = read(joinpath(root, "db", "connection.yml"), String)
+    @test count("adapter: SQLite", yml) == 3            # dev, prod, test
+    # One file per environment (PormG #2013): a test run never opens `dev`'s.
+    @test all(f -> occursin(f, yml), ("database.sqlite", "database_prod.sqlite", "database_test.sqlite"))
     @test !ispath(joinpath(root, ".github"))     # the AI-skill question was answered "n"
     @test readlines(joinpath(root, ".gitignore")) == ["db/connection.yml"]
 end
@@ -114,7 +117,8 @@ end
 end
 
 # A PostgreSQL app through the real `setup`: PostgreSQL, then name, host, user, password, port,
-# the driver (#785; empty is no `postgres_driver:` key), time zone, models file, AI skills.
+# the driver (#785; empty is no `postgres_driver:` key), time zone, models file, AI skills. The last
+# question, the production database's name, meets the end of the input: its default is `dev`'s.
 function generate_pg(name, driver_answer)
     pg = joinpath(mktempdir(), lowercase(name))
     answers = joinpath(mktempdir(), "answers.txt")
@@ -133,7 +137,9 @@ pg_drivers(pg) = sort!(filter(in(("LibPQ", "Postgres")), collect(keys(pg_project
 
 @testset "PostgreSQL brings LibPQ when no driver is named, as PormG defaults to it" begin
     pg = withenv(() -> generate_pg("PgApp", ""), "PORMG_POSTGRES_DRIVER" => nothing)
-    @test !occursin("postgres_driver", read(joinpath(pg, "db", "connection.yml"), String))
+    yml = read(joinpath(pg, "db", "connection.yml"), String)
+    @test !occursin("postgres_driver", yml)
+    @test occursin(r"database: ['\"]?shop_test\b", yml)    # `test` has a database of its own (PormG #2013)
     @test occursin("using Nitro, PormG, LibPQ\n", read(joinpath(pg, "src", "PgApp.jl"), String))
     pormg_project = TOML.parsefile(joinpath(pkgdir(PormG), "Project.toml"))
     @test pg_drivers(pg) == ["LibPQ"]
@@ -160,6 +166,24 @@ end
     pg = withenv(() -> generate_pg("PgEnv", ""), "PORMG_POSTGRES_DRIVER" => "Postgres")
     @test !occursin("postgres_driver", read(joinpath(pg, "db", "connection.yml"), String))
     @test pg_drivers(pg) == ["Postgres"]
+end
+
+# `setup` offers MySQL since PormG 0.13 (PormG #2012). The scaffold adds no driver for it, and says so
+# once, although the file has three blocks.
+@testset "MySQL: the app is written with no driver, and one warning" begin
+    my = joinpath(mktempdir(), "myapp")
+    answers = joinpath(mktempdir(), "answers.txt")
+    write(answers, "3\nshop\n\nshop\nplaceholder\n\n\n\nn\n")
+    logger = Test.TestLogger()
+    open(answers) do io
+        redirect_stdin(io) do
+            redirect_stdout(devnull) do
+                Base.CoreLogging.with_logger(() -> Nitro.newapp("MyApp"; path = my), logger)
+            end
+        end
+    end
+    @test sort!(collect(keys(pg_project(my)["deps"]))) == ["Nitro", "PormG", "PrecompileTools"]
+    @test count(r -> occursin("no database driver added", string(r.message)), logger.logs) == 1
 end
 
 @testset "the blocks of connection.yml, read without logging a line" begin
@@ -213,7 +237,7 @@ using HTTP, Sockets
 # package -- which precompiles it in a worker that is never a REPL. That is where PormG 0.9
 # refuses `@import_models` against a folder no `load` has loaded (PormG #1226), and where a `load`
 # with no environment is refused (PormG #1228). `NITRO_ENV` and `PORMG_ENV` are unset in the
-# child, so the environment is `current_env()`'s "dev", the one block a SQLite `PormG.setup` writes.
+# child, so the environment is `current_env()`'s "dev".
 root = joinpath(mktempdir(), "shop")
 answers = joinpath(mktempdir(), "answers.txt")
 write(answers, "2\n\n\n\nn\n")

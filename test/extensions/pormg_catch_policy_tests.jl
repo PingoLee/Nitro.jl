@@ -8,8 +8,8 @@ using Test
 #     is_unrecoverable(e) && rethrow()
 #
 # PormG used to hand a Ctrl-C back wrapped in a `DatabaseError`, and the ext unwrapped it through
-# its own `_unrecoverable`/`_bare`. Since PormG 0.12 (PormG #1723) it arrives bare, and Nitro pins
-# `^0.12`, so the core predicate is the policy and the unwrap is gone.
+# its own `_unrecoverable`/`_bare`. Since PormG 0.12 (PormG #1723) it arrives bare, and Nitro's
+# `[compat]` admits nothing older, so the core predicate is the policy and the unwrap is gone.
 #
 # This reads the source, so the NEXT catch someone adds is held to it too: a catch either opens
 # with that line or says, with the marker, that it guards no PormG statement.

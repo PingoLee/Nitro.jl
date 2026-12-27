@@ -487,6 +487,67 @@ end
 end
 
 # ---------------------------------------------------------------------------------------------
+# A submit inside an application's own transaction that loses the insert race: the store reads "no
+# row", another session inserts it, and the store's INSERT waits on that session and then fails. On
+# PostgreSQL that failure aborts the application's transaction (PormG #2003).
+@testset "a submit that fails inside an app's transaction" begin
+    dup_row = """INSERT INTO nitro_task (id, run_id, status, progress, result, error, created_at,
+                                         watchers, queue_name, external, attempt)
+                 VALUES ('dup', 'other', 'PENDING', 0, '', '', now(), '[]', 'default', false, 0)"""
+    rows(id) = scalar(admin, "SELECT count(*) FROM nitro_task WHERE id = \$1", [id])
+    submit_dup() = replace_task!(store, "dup", TaskInfo("dup"))
+    # Run `body(submit)` in the app's transaction, after a write of its own; `submit` loses the race.
+    function in_app_block(body, label)
+        reset_rows!()
+        pending = Ref{Any}(nothing)
+        out = try
+            PormG.run_in_transaction(PG_DB_KEY) do
+                replace_task!(store, "mine", TaskInfo("mine"))
+                pending[] = hold!(label, dup_row)
+                body(submit_dup)
+                :returned
+            end
+        catch e
+            e
+        end
+        pending[] === nothing || fetch(pending[])
+        @test waited(label) >= 1                # the INSERT really waited for the other session's
+        @test rows("dup") == 1
+        return out
+    end
+
+    @testset "the error leaves the block: the submit's own error, nothing kept" begin
+        out = in_app_block(submit -> submit(), "tx-rethrow")
+        @test out isa PormG.DatabaseError
+        @test rows("mine") == 0
+    end
+
+    @testset "the block swallows it: TransactionError, nothing kept" begin
+        caught = Ref{Any}(nothing)
+        out = in_app_block("tx-swallow") do submit
+            try submit() catch e; caught[] = e end
+        end
+        @test caught[] isa PormG.DatabaseError
+        @test out isa PormG.TransactionError
+        @test rows("mine") == 0
+    end
+
+    @testset "the submit in a nested atomic: the block's own write is kept" begin
+        caught = Ref{Any}(nothing)
+        out = in_app_block("tx-nested") do submit
+            try
+                PormG.atomic(submit, PG_DB_KEY)
+            catch e
+                caught[] = e
+            end
+        end
+        @test caught[] isa PormG.DatabaseError
+        @test out === :returned
+        @test rows("mine") == 1
+    end
+end
+
+# ---------------------------------------------------------------------------------------------
 @testset "concurrent drain: $DRAIN_CONSUMERS consumer processes, every row claimed once" begin
     reset_rows!()
     outdir = mktempdir()

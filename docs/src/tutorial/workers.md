@@ -1387,6 +1387,10 @@ A task's return value is stored as JSON, and may nest at most **512** levels, th
     `submit_queued_task` into a queue that is not yet running — each spawns a task that
     lives for the rest of the process.
 
+    On PostgreSQL, a submit that fails inside your block has aborted your transaction as well. If you
+    catch its error and carry on, the end of the block raises `TransactionError` and keeps none of
+    the block's writes.
+
     A task call inside a transaction opened on a **different** connection still raises PormG's
     `TransactionError`: the *submitting* call runs on your task, so it is governed by your
     transaction even though the run it spawns is not.
