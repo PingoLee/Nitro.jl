@@ -880,7 +880,7 @@ struct Handled; x::Dict{String, Int}; end
 Nitro.Core.Extractors.extract(p::Nitro.Param{MultipartForm{Handled}}, ::Nitro.LazyRequest) =
     MultipartForm(Handled(Dict("own" => 1)))
 @kwdef struct Defaulted
-    v::Vector{Int} = Int[]
+    v::Vector{Nested} = Nested[]
     file::Union{FormFile, Nothing}
 end
 struct One{T}; v::T; end
@@ -921,6 +921,38 @@ end
     @test by_multipart(app_for(MultipartForm{One{Union{Date, String}}}), "2026-01-31") == (200, "\"2026-01-31\"")
 end
 
+# A repeated field fills a list of any text type: each text binds, or is refused, as it would be alone in a
+# single field.
+bound(T, sent) = Base.invokelatest(Nitro.Core.Extractors.multipart_struct_builder, One{T}, Dict{String, Any}("v" => sent)).v
+@testset "a list of $E from a repeated field" for E in (Int, UInt8, Float64, Bool, Kind, Date, DateTime, Time, UUID, Char, Code,
+                                                        AbstractString, Any, Union{Int, Kind}, Union{Date, String}, Union{Int, Float64})
+    single, list = app_for(MultipartForm{One{E}}), app_for(MultipartForm{One{Vector{E}}})
+    texts = [TEXTS; "1.5"; "true"; "yes"; " 5 "; "nan"; "1e999"; "300"]
+    good = filter(t -> by_multipart(single, t)[1] == 200, texts)
+    @test !isempty(good)
+    @test [by_multipart(list, t)[1] for t in texts] == [by_multipart(single, t)[1] for t in texts]
+    @test [only(bound(Vector{E}, t)) for t in good] == [bound(E, t) for t in good]
+    # `Form` reads numbers, `Bool` and some unions another way, in a single field as in a list (below).
+    if E in (Kind, Date, DateTime, Time, UUID, Char, Code)
+        form = app_for(Form{One{Vector{E}}})
+        @test [by_multipart(list, t) for t in texts] == [by_form(form, t) for t in texts]
+    end
+    # All of them at once, in the order sent, and one bad text among good ones refuses the request.
+    all_good = bound(Vector{E}, good)
+    @test all_good isa Vector{E} && length(all_good) == length(good)
+    @test ask(list, multipart_body((part("v", t) for t in good)...)) == (200, repr(all_good))
+    bad = setdiff(texts, good)
+    isempty(bad) || @test ask(list, multipart_body(part("v", good[1]), part("v", bad[1])))[1] == 400
+end
+
+@testset "a list that is absent, optional, or sent as a file" begin
+    list, optional = app_for(MultipartForm{One{Vector{Int}}}), app_for(MultipartForm{One{Union{Vector{Int}, Nothing}}})
+    @test ask(list, multipart_body(part("w", "1")))[1] == 400
+    @test ask(list, multipart_body(part("v", "1"; file = "; filename=\"a\"")))[1] == 400
+    @test ask(optional, multipart_body(part("w", "1"))) == (200, "nothing")
+    @test ask(optional, multipart_body(part("v", "1"), part("v", "2"))) == (200, "[1, 2]")
+end
+
 @testset "a NamedTuple binds as a struct does" begin
     app = app_for(MultipartForm{@NamedTuple{v::String, kind::Kind, note::Union{String, Nothing}, file::FormFile}})
     file = part("file", "x"; file = "; filename=\"a\"")
@@ -938,7 +970,8 @@ end
 
 @testset "a refusal never holds the submitted text" begin
     secret = "C-S3NT1NEL"
-    for T in (Kind, Date, Code, Union{Kind, Date})
+    for T in (Kind, Date, Code, Union{Kind, Date}, Vector{Int}, Vector{Bool}, Vector{Code}, Vector{Union{Kind, Date}},
+              Union{Vector{Kind}, Nothing})
         app = app_for(MultipartForm{One{T}})
         io = IOBuffer()
         r = Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(io, Base.CoreLogging.Debug)) do
@@ -952,7 +985,7 @@ end
         shown = try
             Nitro.Core.Extractors.multipart_struct_builder(One{T}, parsed)
         catch e
-            @test e isa Nitro.ValidationError && e.cause === nothing
+            @test e isa Nitro.ValidationError && e.cause === nothing && occursin("'v'", e.msg)
             sprint(showerror, e; context = :limit => false) * join(repr(x.exception) for x in current_exceptions())
         end
         @test !occursin("S3NT1NEL", shown)
@@ -960,13 +993,13 @@ end
 end
 
 @testset "an exhausted stack is not the client's mistake" begin
-    for T in (Broken, Union{Broken, Kind})
+    for T in (Broken, Union{Broken, Kind}, Vector{Broken}, Vector{Union{Broken, Kind}})
         @test_throws StackOverflowError Nitro.Core.Extractors.multipart_struct_builder(One{T}, Dict{String, Any}("v" => "stock"))
     end
 end
 
-@testset "a field no form can fill is refused at registration: $T" for T in (Nested, Dict{String, Int}, Vector{Int}, Vector{Kind},
-        Tuple{Int, Int}, Integer, Real, Rational{Int}, Union{Nested, Nothing}, Nothing)
+@testset "a field no form can fill is refused at registration: $T" for T in (Nested, Dict{String, Int}, Vector{Nested},
+        Vector{Vector{Int}}, Vector{Dict{String, Int}}, Vector{Integer}, Vector{Rational{Int}}, Vector{Nothing}, Vector, Tuple{Int, Int}, Integer, Real, Rational{Int}, Union{Nested, Nothing}, Nothing)
     refused = @test_throws ArgumentError app_for(MultipartForm{One{T}})
     @test contains(refused.value.msg, "'x' of route /x") && contains(refused.value.msg, "field 'v' is a $T")
 end

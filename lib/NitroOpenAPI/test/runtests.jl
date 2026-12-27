@@ -272,6 +272,15 @@ end
         n += ok
     end
     @test n > 0
+    # A list of them is an array of the same schema, and what its items accept, the list binds.
+    lists = @NamedTuple{x::Vector{T}}
+    app = one(@eval (_, x::MultipartForm{$lists}) -> "ok")
+    list = doc_of(app)["paths"]["/x"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"]["properties"]["x"]
+    @test isempty(report_of(app)) && list == Dict("type" => "array", "items" => schema)
+    for text in (as_text(v) for v in VALUES)
+        valid(schema, as_sent(schema, text), doc) || continue
+        @test length(Nitro.Core.Extractors.multipart_bind("x", Vector{T}, Dict{String, Any}("x" => [text, text]))) == 2
+    end
 end
 
 @testset "paths, methods and parameters" begin

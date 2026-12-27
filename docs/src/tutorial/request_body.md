@@ -250,8 +250,17 @@ end
 A body Nitro cannot bind is **client input**, not a server fault: it becomes a `400 Bad Request`
 with a fixed body, never a `500` and never a logged backtrace. A body of the wrong media type — JSON
 for a `Json{T}` parameter sent without a JSON `Content-Type`, a non-form type sent to a `Form{T}`,
-or a non-multipart request to a `MultipartForm{T}` — is a `415 Unsupported Media Type` instead, raised as an
-`UnsupportedMediaTypeError` and treated the same way.
+a non-multipart request to a `MultipartForm{T}`, or a `ProtoBuffer{T}` sent without a protobuf type — is a
+`415 Unsupported Media Type` instead, raised as an `UnsupportedMediaTypeError` and treated the same way.
+
+A `ProtoBuffer{T}` parameter accepts these types, in any letter case and with any parameters after them:
+
+- `application/protobuf`, `application/x-protobuf` and `application/vnd.google.protobuf`
+- `application/octet-stream`, which `protobuf(content, url)` sends
+- any `application/*+proto` or `application/*+protobuf`
+
+A request with no `Content-Type` is a `415` too. `protobuf(req, T)`, called in a handler, reads the body whatever
+its type.
 
 To answer these in your application's own shape, do not catch them in every handler: pass
 `App(error_response = f)` once ([Your own error bodies](@ref)). For a refusal of your own, found after

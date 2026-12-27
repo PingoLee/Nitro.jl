@@ -1123,7 +1123,7 @@ its file parts into a single typed struct `T`.
 | `String`                    | single text field (by field name)                 |
 | `T <: Number`, `Bool`       | single text field, parsed; a float must be finite |
 | an `@enum`, `Date`, `DateTime`, `Time`, `UUID`, `Char`, a type with `Base.parse(T, ::String)` | single text field, by the parser `Form{T}` uses |
-| `Vector{String}`            | all text fields under that name                   |
+| a `Vector` of any type above | all text fields under that name, in the order sent, each parsed as a single one is |
 | `FormFile`                  | single uploaded file (by field name)              |
 | `Vector{FormFile}`          | all uploaded files under that name                |
 | `Union{X, Nothing}`         | optional — `nothing` when the field is absent     |
@@ -1133,7 +1133,7 @@ an absent `Union{X, Nothing}` field always binds to `nothing` (taking precedence
 default). A required field (no default, no `Nothing` in its type) that is absent is an error.
 
 **A field of any other type is an `ArgumentError` when the route is registered**, with or without a default: a
-struct, a `Dict`, a `Vector` of anything but `String` and `FormFile`, an abstract number type.
+struct, a `Dict`, a `Vector` of one of those or of another `Vector`, an abstract number type.
 
 A request whose `Content-Type` is not `multipart/form-data` is an `UnsupportedMediaTypeError`
 (→ 415). Throws a `ValidationError` (→ 400) when a required field is missing, a value cannot be
@@ -1224,7 +1224,18 @@ function multipart_bind(field::String, ::Type{N}, parsed::AbstractDict) where {N
     # A union of number types is `<: Number` too, and wins dispatch over the `Union` method below;
     # `tryparse` on a union recurses until the stack overflows. Try the members one by one instead.
     N isa Union && return invoke(multipart_bind, Tuple{String, Union, AbstractDict}, field, N, parsed)
-    raw = strip(multipart_text_value(field, parsed))
+    return multipart_parse(field, N, multipart_text_value(field, parsed))
+end
+
+multipart_bind(field::String, ::Type{Bool}, parsed::AbstractDict) =
+    multipart_parse(field, Bool, multipart_text_value(field, parsed))
+
+# One text of a form as a value of the field's type: a single field's, or one element of a list's. No
+# message holds the text.
+function multipart_parse(field::String, ::Type{N}, text::String) where {N <: Number}
+    # The `Union` method below, for the reason `multipart_bind` gives.
+    N isa Union && return invoke(multipart_parse, Tuple{String, Union, String}, field, N, text)
+    raw = strip(text)
     result = tryparse(N, raw)
     isnothing(result) && throw(ValidationError("Field '$field' could not be parsed as $N"))
     # `tryparse(Float64, "nan")` and `"1e999"` (→ Inf) succeed (#327).
@@ -1233,15 +1244,58 @@ function multipart_bind(field::String, ::Type{N}, parsed::AbstractDict) where {N
     return result
 end
 
-function multipart_bind(field::String, ::Type{Bool}, parsed::AbstractDict)
-    raw = strip(multipart_text_value(field, parsed))
+function multipart_parse(field::String, ::Type{Bool}, text::String)
+    raw = strip(text)
     raw in ("true", "1", "yes") && return true
     raw in ("false", "0", "no") && return false
     throw(ValidationError("Field '$field' is not a valid Bool value"))
 end
 
+# Each member in turn, as for a single field of a union type.
+function multipart_parse(field::String, union_type::Union, text::String)
+    for current_type in Base.uniontypes(union_type)
+        _tries_text(current_type, union_type) || continue
+        try
+            return multipart_parse(field, current_type, text)
+        catch e
+            is_unrecoverable(e) && rethrow()
+        end
+    end
+    throw(ValidationError("Could not bind multipart field '$field' to $union_type"))
+end
+
+# Any other type: by the parser `Form{T}` uses (#1185).
+function multipart_parse(field::String, ::Type{T}, text::String) where {T}
+    String <: T && return text
+    value = try
+        Some(parseparam(T, text))
+    catch e
+        is_unrecoverable(e) && rethrow()
+        nothing
+    end
+    # Outside the `catch`, and with no cause: the parser's own error quotes the submitted text.
+    value === nothing && throw(ValidationError("Field '$field' could not be parsed as $T"))
+    return something(value)
+end
+
+# Whether a member of a union is tried on a text. Beside a `String`, which the text already is, only a
+# number or a file is (#1185).
+function _tries_text(@nospecialize(member), union_type::Union)
+    (member === Nothing || member === Missing) && return false
+    String in Base.uniontypes(union_type) && member !== String && !(member <: Number) &&
+        takes_form_text(member) && return false
+    return true
+end
+
 multipart_bind(field::String, ::Type{Vector{String}}, parsed::AbstractDict) =
     multipart_text_values(field, parsed)
+
+# A list: every text sent under the name, each parsed as a single field of the element's type is.
+function multipart_bind(field::String, ::Type{Vector{E}}, parsed::AbstractDict) where {E}
+    binds_multipart_text(E) ||
+        throw(ValidationError("Unsupported multipart field type Vector{$E} for field '$field'"))
+    return E[multipart_parse(field, E, text) for text in multipart_text_values(field, parsed)]
+end
 
 function multipart_bind(field::String, ::Type{FormFile}, parsed::AbstractDict)
     value = get(parsed, field, nothing)
@@ -1271,10 +1325,7 @@ function multipart_bind(field::String, union_type::Union, parsed::AbstractDict)
 
     last_error = nothing
     for current_type in member_types
-        (current_type === Nothing || current_type === Missing) && continue
-        # Beside a `String`, which the text already is, only a number or a file is tried (#1185).
-        String in member_types && current_type !== String && !(current_type <: Number) &&
-            takes_form_text(current_type) && continue
+        _tries_text(current_type, union_type) || continue
         try
             return multipart_bind(field, current_type, parsed)
         catch e
@@ -1286,20 +1337,10 @@ function multipart_bind(field::String, union_type::Union, parsed::AbstractDict)
     throw(ValidationError("Could not bind multipart field '$field' to $union_type"))
 end
 
-# Any other type: one text field, by the parser `Form{T}` uses (#1185).
+# Any other type: one text field.
 function multipart_bind(field::String, ::Type{T}, parsed::AbstractDict) where {T}
     takes_form_text(T) || throw(ValidationError("Unsupported multipart field type $T for field '$field'"))
-    raw = multipart_text_value(field, parsed)
-    String <: T && return raw
-    value = try
-        Some(parseparam(T, raw))
-    catch e
-        is_unrecoverable(e) && rethrow()
-        nothing
-    end
-    # Outside the `catch`, and with no cause: the parser's own error quotes the submitted text.
-    value === nothing && throw(ValidationError("Field '$field' could not be parsed as $T"))
-    return something(value)
+    return multipart_parse(field, T, multipart_text_value(field, parsed))
 end
 
 """
@@ -1312,8 +1353,15 @@ member that can.
 function binds_multipart(@nospecialize(T)) :: Bool
     T isa Union && return any(binds_multipart, Base.uniontypes(T))
     (T === Nothing || T === Missing) && return false
-    (T === FormFile || T === Vector{FormFile} || T === Vector{String}) && return true
-    T isa Type && T <: Number && return isconcretetype(T) && hasmethod(tryparse, Tuple{Type{T}, String})
+    (T === FormFile || T === Vector{FormFile}) && return true
+    T isa DataType && T <: Vector && return binds_multipart_text(eltype(T))
+    return binds_multipart_text(T)
+end
+
+# Whether one text of a form binds a `T`: a single field, or the element of a list. Never a file.
+function binds_multipart_text(@nospecialize(T)) :: Bool
+    T isa Type && T <: Number && !(T isa Union) &&
+        return isconcretetype(T) && hasmethod(tryparse, Tuple{Type{T}, String})
     return takes_form_text(T)
 end
 
