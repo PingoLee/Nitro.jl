@@ -12,7 +12,6 @@ using JSON
 using Base
 using Dates
 using Reexport
-using DataStructures: CircularDeque
 import Base.Threads: lock, nthreads
 using Base.ScopedValues: ScopedValue, @with
 import ..has_revise_hooks, ..revise_hooks, ..ReviseWaitCancelled

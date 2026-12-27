@@ -43,7 +43,7 @@ Nitro fails it on exactly one name. Every other entry in `Project.toml` was chec
 
 | Section | Names | In General |
 |---|---|---|
-| `[deps]`, non-stdlib | Bcrypt, DataStructures, JSON, MIMEs, OpenSSL_jll, PrecompileTools, Reexport, Reseau, URIs | **all** — including Reseau at 1.7.1, which satisfies the `~1.7` pin; OpenSSL_jll is registered under General's `jll/` tree and is also a stdlib on Julia 1.13 |
+| `[deps]`, non-stdlib | Bcrypt, JSON, MIMEs, OpenSSL_jll, PrecompileTools, Reexport, Reseau, URIs | **all** — including Reseau at 1.7.1, which satisfies the `~1.7` pin; OpenSSL_jll is registered under General's `jll/` tree and is also a stdlib on Julia 1.13 |
 | `[deps]`, stdlib | Base64, Dates, Printf, Random, SHA, Sockets, TOML, UUIDs | exempt (stdlib table) |
 | `[weakdeps]` | Mustache, OteraEngine, ProtoBuf, Revise, TimeZones | **all** |
 | `[weakdeps]` | **PormG** (`7d8d7541-4d3d-4580-80a2-17064efb0993`) | **no** |
@@ -54,7 +54,8 @@ left with [#855](https://github.com/PingoLee/Nitro.jl/issues/855) and OpenSSL wi
 places. The verdict is unchanged — PormG is still the one name that fails. #1049 changed the list
 twice since, without changing the verdict: URIs.jl joined `[deps]` in step 1 (registered in
 General), and HTTP.jl left it for `[extras]` in step 6, a test dependency the registry check does
-not read, so the package has one dependency fewer.
+not read, so the package has one dependency fewer. DataStructures left too: two files imported a name from
+it that nothing used.
 
 Verified against RegistryTools at the state of its default branch on 2026-09-21. That loop is the
 kind of line that could be narrowed upstream — if a later RegistryTools stops treating weakdeps as
