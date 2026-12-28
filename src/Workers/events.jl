@@ -25,6 +25,7 @@ _finished_status(status::TaskStatus) = status == COMPLETED || status == FAILED |
 # A finished live object is not used: its fields are written one after another, and a re-submit can
 # already have replaced its record. The store has the final state whole.
 function _view_task(runtime::WorkerRuntime, authority::TaskAuthority, task_id::String)
+    _no_such_id(task_id) && return nothing
     live = get_active_task_info(runtime, task_id)
     if live !== nothing && _is_authorized(authority, live) && !_finished_status(live.status)
         return _TaskView(_task_state(live), true)

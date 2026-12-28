@@ -115,8 +115,19 @@ function _validate_owner_id(uid::String)
             "user_id '$uid' must not contain '$TASK_KEY_DELIMITER' or end in ':': that would " *
             "make the owner half of a :user-scoped task id ambiguous"))
     end
+    _refuse_nul(uid, "an owner id")
     return uid
 end
+
+# No owner, task id or queue name holds a NUL (#1204). A database text column cannot store one, so a
+# store that keeps records in memory would otherwise take names that the PormG store refuses. Checked
+# where a name is made, which is what lets every lookup answer "not found" for one without a query
+# (`_no_such_id`). The message never repeats the name: it can be client input.
+_refuse_nul(name::AbstractString, what::String) =
+    '\0' in name ? throw(ArgumentError("$what must not contain a NUL character")) : name
+
+# Whether `id` is one that no record can have, so a lookup needs no store call.
+_no_such_id(id::AbstractString) = '\0' in id
 
 """
     Owner(user_id) <: TaskAuthority
@@ -125,9 +136,9 @@ A validated task identity. It acts wherever an identity appears — submitting, 
 reading, cancelling — so an identity that can be *granted* access is always one that can
 later be constructed to *use* that access.
 
-Rejects the three shapes that would break the id invariant proved by
-[`scoped_task_key`](@ref): an empty id, one containing `$(TASK_KEY_DELIMITER)`, and one
-ending in `:`. Rejecting the empty id is what lets [`owner_of`](@ref) be trusted —
+Rejects a NUL character, which no database text column stores, and the three shapes that would break the
+id invariant proved by [`scoped_task_key`](@ref): an empty id, one containing `$(TASK_KEY_DELIMITER)`, and
+one ending in `:`. Rejecting the empty id is what lets [`owner_of`](@ref) be trusted —
 `owner_of(id) == u` is equivalent to `startswith(id, u * "$(TASK_KEY_DELIMITER)")` only
 because `Owner("")` cannot exist.
 """

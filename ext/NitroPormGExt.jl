@@ -406,7 +406,12 @@ _read_retrying(f) = PormG.with_read_retry(f; attempts = _READ_RETRY_ATTEMPTS,
 const _READ_RETRY_ATTEMPTS = 2
 const _READ_RETRY_BACKOFF = 0.05
 
+# An id with a NUL names no session: no key that holds one can be stored, and PormG refuses it as a
+# parameter, which would read in the log as a database failure (#1204).
+_no_such_session(session_id::String) = '\0' in session_id
+
 function Base.get(store::PormGSessionStore, session_id::String, default)
+    _no_such_session(session_id) && return default
     # Both catches below follow #254: an interrupt, a stack overflow or an out-of-memory is not
     # "no session" -- reported as one, it would log the visitor out and carry on in a process
     # that may be corrupted (#904). They propagate; everything else reads as `default`.
@@ -593,6 +598,7 @@ function rotate_session!(store::PormGSessionStore, old_id::String, new_id::Strin
 end
 
 function delete_session!(store::PormGSessionStore, session_id::String)
+    _no_such_session(session_id) && return nothing
     try
         # PormG's `delete()` returns `(total, per-table breakdown)`.
         deleted = first(_session_delete(_session_objects(store), session_id))

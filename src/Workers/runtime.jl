@@ -206,6 +206,7 @@ function _queue_spec(spec::Pair)
     name, k = spec
     name isa AbstractString || throw(ArgumentError(
         "a queue declaration is a name or `name => concurrency`; got a $(typeof(name)) name in $(repr(spec))"))
+    _refuse_nul(name, "a queue name")
     k isa External && throw(ArgumentError(
         "queue \"$name\" is `External(…)`: declare it with `declare_queues!(app, [...])`, in the " *
         "setup function both the web process and the consumer call, not here"))
@@ -247,6 +248,7 @@ function _placement_specs(queues::AbstractVector)
             name = first(entry)
             name isa AbstractString && !isempty(name) || throw(ArgumentError(
                 "an External(…) queue needs a non-empty name; got $(repr(name))"))
+            _refuse_nul(name, "a queue name")
             placement = last(entry)
             i = findfirst(p -> first(p) == name, external)
             if i === nothing
