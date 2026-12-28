@@ -813,54 +813,63 @@ type too and is not worth warming: with it the call compiles nothing and returns
 ### The first database query
 
 PormG ships its query code compiled, but Julia discards that code when a package loaded in the same process adds
-methods it depends on. Two of Nitro's own dependencies do. So Nitro compiles it again, in an extension that loads when
-your application loads PormG and a driver: SQLite.jl, Postgres.jl, LibPQ.jl or MySQL.jl. You configure nothing, and it
-is compiled once, when the packages are installed.
+methods it depends on. Two of Nitro's own dependencies do, and so do DataFrames and a second database driver. The
+first query of each new process then compiles for 12 to 28 seconds.
 
-First `first()` of an application's model in a fresh process, in seconds (medians of five, Julia 1.13.5, PormG 0.13.0):
+The remedy is a small package beside the application that loads what the application loads and compiles PormG's
+queries there. `Nitro.newapp` writes it, and PrecompileTools documents the pattern as a local
+["Startup" package](https://julialang.github.io/PrecompileTools.jl/stable/#Tutorial:-local-%22Startup%22-packages).
+First queries of a fresh process, in seconds (medians of five, Julia 1.13.5, PormG 0.13.0):
 
-| Driver | without the extension | with it |
-|---|--:|--:|
-| SQLite.jl 1.11.0 | 15.2 | 0.01 |
-| Postgres.jl 2.8.1 | 12.3 | 0.02 |
-| LibPQ.jl 1.18.0 | 14.2 | 1.3 |
-| MySQL.jl 2.4.0 | 12.6 | 0.03 |
+| The application also loads | SQLite: `first()`, `create()` | the same, no package | Postgres.jl: `first()`, `create()` | the same, no package |
+|---|--:|--:|--:|--:|
+| nothing else | 0.01, 0.03 | 14.7, 2.6 | 0.07, 0.03 | 12.5, 0.2 |
+| DataFrames | 0.16, 0.23 | 25.9, 6.1 | 0.07, 0.03 | 19.9, 6.2 |
 
-The session store and the worker store run on the same code, so their first calls are fast too. The extension adds
-between 1.1 and 1.5 seconds to `using`.
+The session store and the worker store run on the same code, so their first calls are fast too.
 
-**A package your application adds can undo this**, in the same way. These were measured on SQLite, in seconds:
+Nitro also has an extension for each driver, SQLite.jl, Postgres.jl, LibPQ.jl and MySQL.jl, that compiles the same
+queries when Nitro is installed. It is enough for an application that loads nothing else, and does nothing for one
+that loads DataFrames or a second driver.
 
-| The application also loads | first `first()` | first `create()` |
-|---|--:|--:|
-| nothing else | 0.01 | 0.03 |
-| HTTP.jl | 0.01 | 3.3 |
-| DataFrames | 25.7 | 6.2 |
-| a second driver (Postgres.jl) | 27.8 | 6.8 |
+**To add it to an application you already have**, called `MyApp` here:
 
-The remedy is one line in your own package's workload. `Nitro.newapp` writes it:
+1. Write `MyAppPrecompile/src/MyAppPrecompile.jl` in the application's folder:
 
-```julia
-module MyApp
+   ```julia
+   module MyAppPrecompile
 
-using Nitro, PormG, SQLite
-using DataFrames, HTTP       # every package the application runs with, loaded by this module
-using PrecompileTools: @compile_workload
+   using Nitro, PormG, SQLite
+   using DataFrames, HTTP       # every other package the application loads
+   using PrecompileTools: @compile_workload
 
-@compile_workload begin
-    PormG.precompile_workload(; adapter = :sqlite)     # :postgres for Postgres.jl and LibPQ.jl, or :mysql
-end
+   if Base.JLOptions().incremental != 0    # not while a JuliaC executable is built
+       @compile_workload begin
+           PormG.precompile_workload(; adapter = :sqlite)     # :postgres for Postgres.jl and LibPQ.jl, or :mysql
+       end
+   end
 
-end
-```
+   end
+   ```
 
-With it, all three rows above are under 0.25 seconds. It only works when the module that holds the workload loads those
-packages itself: one that is loaded later, or from the script that starts the application, can still undo it.
+2. Write `MyAppPrecompile/Project.toml` with a `name`, a new `uuid` (`using UUIDs; uuid4()`) and a `version`, and
+   copy the application's `[deps]`, `[sources]` and `[compat]` for the packages above.
+3. In the application's `Project.toml`, add `MyAppPrecompile` with that `uuid` to `[deps]`, and
+   `MyAppPrecompile = {path = "MyAppPrecompile"}` to `[sources]`.
+4. Say `using MyAppPrecompile` in the application's module, and remove any `PormG.precompile_workload` call from the
+   application's own workload.
 
-**It runs again each time your package is compiled, so at every edit.** In a package that loads none of those it costs
-nothing measurable, because the extension already holds the code. With HTTP.jl it added 9 seconds to the package's
-compilation, with DataFrames 40 and with a second driver 45. If that is too slow while you develop, leave the line out
-there and pay at the first query instead.
+**Add each new dependency there too**, to its `Project.toml` and its `using` line. A package that only the application
+loads can undo all of it, silently. With DataFrames loaded by the application alone, the first query took 25 seconds
+again on SQLite, and with a second driver 29.
+
+**What it costs.** The package is compiled when it is installed and again when a dependency changes: about 25 to 29
+seconds, or 43 with DataFrames. Editing the application does not compile it again. With DataFrames an edit
+took 9 to 10 seconds, against 7 with no such package; with the same line in the application's own workload it took
+47. Loading it adds 1.1 to 2.8 seconds to `using`.
+
+**If you copy `Project.toml` alone into a container image to install the dependencies first**, copy the
+`MyAppPrecompile` folder with it: the project does not resolve without it.
 
 What still compiles at its first use, a fraction of a second each time, is what no other package can know: a read into
 a type of your own (`list(MyRow)`), a `bulk_insert` of one, and a query of an unusual shape, such as a subquery or a
