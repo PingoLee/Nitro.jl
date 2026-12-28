@@ -193,7 +193,7 @@ adds, which the routes do not have.
 
 In a request, a value that matches a schema binds to your type. Nitro accepts more than the schema says: the text `"5"`
 also binds an `Int` field in a JSON body. In a response, every value `Res.json` writes for the declared type
-matches, for dates in the years 0 to 9999. Four rules may surprise you:
+matches, for dates in the years 0 to 9999. Five rules may surprise you:
 
 - A `@kwdef` default makes a field optional, except where the struct is inside a plain `struct`. There
   [every field is required](@ref "Defaults of nested structs"), and the struct has a second schema, named with
@@ -202,6 +202,7 @@ matches, for dates in the years 0 to 9999. Four rules may surprise you:
   sends no key, so a required one has `minItems: 1`.
 - A `DateTime` is a string with a pattern, not the `date-time` format. That format requires an offset, which `DateTime`
   refuses.
+- A `Set` is an array without `uniqueItems`: a body that repeats a value binds, and the set keeps it once.
 - A `validate` method of yours is not in the schema.
 
 A union in a JSON body is `anyOf` its members when Nitro binds a value of each one: `Union{Int, String}`, or

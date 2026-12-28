@@ -102,9 +102,16 @@ struct Odd
     t::Tuple{Int, Int}
 end
 
+# `Order` has `@kwdef` defaults, which count in a list Nitro walks and not in a set.
+struct Sets
+    ids::Set{Int}
+    orders::Set{Order}
+end
+const SETS = (Sets, Set{Int}, Set{Union{Int, Nothing}}, Set{Leaf}, Set{Order}, Set{Vector{Int}}, BitSet, Vector{Set{Int}}, Dict{String, Set{Int}}, Union{Set{Int}, Nothing})
 const VALUES = Any[nothing, true, 0, 1, 7, -1, 300, 3_000_000_000, 1.5, "", "a", "red", "blue", "5", "ab",
     "2026-01-31", "2026-01-31T10:20:30", "2026-01-31T10:20:30.5", "2026-01-31T10:20:30Z", "10:20:30",
-    "0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f", [], [1, 2], ["a"], [nothing], Dict(), Dict("n" => 1), Dict("n" => "x"), Dict("a" => 1),
+    "0a1b2c3d-0a1b-4c2d-8e3f-0a1b2c3d4e5f", [], [1, 2], [2, 2], [[1, 2], [3]], ["a"], [nothing], [Dict("item" => "x")], [Dict("item" => "x", "count" => 1)], Dict("k" => [1]),
+    Dict("ids" => [1, 1], "orders" => [Dict("item" => "x")]), Dict("ids" => [], "orders" => [Dict("item" => "x", "count" => 1)]), Dict(), Dict("n" => 1), Dict("n" => "x"), Dict("a" => 1),
     Dict("item" => "x"), Dict("item" => "x", "count" => 2, "note" => nothing), Dict("item" => "x", "count" => nothing),
     Dict("item" => "x", "count" => 1, "unknown" => 3), Dict("first" => Dict("item" => "x")),
     Dict("first" => Dict("item" => "x", "count" => 1), "rest" => [Dict("item" => "x")]),
@@ -138,7 +145,7 @@ end
 @testset "a JSON body: what the schema accepts, Json{$T} binds" for T in (SCALARS..., Any, Vector{Int}, Vector{Union{Int, Nothing}},
         Dict{String, Int}, Dict{String, Any}, Union{Int, Nothing}, Union{Color, Nothing}, Leaf, Order, Cart, PlainCart, PlainList, Lists, Tree, Renamed, Page{Leaf}, Page{Union{Leaf, Nothing}},
         Vector{Order}, Dict{String, Order}, Vector{PlainCart}, Union{Order, Nothing}, @NamedTuple{n::Int}, @NamedTuple{first::Order}, UNIONS...,
-        Vector{Union{Int, String}}, Dict{String, Union{Bool, String}}, Mixed, KwMixed)
+        Vector{Union{Int, String}}, Dict{String, Union{Bool, String}}, Mixed, KwMixed, SETS...)
     app = one(@eval (req, x::Json{$T}) -> "ok")
     @test isempty(report_of(app))
     doc = doc_of(app)
@@ -153,6 +160,31 @@ end
     end
     @test accepted > 0
     T in (Any, Dict{String, Any}) || @test refused > 0
+end
+
+# `Res.json` writes a set as an array and `Json{T}` reads one; its schema was the fields Julia keeps in a `Set` (#1200).
+@testset "a set is an array of its elements, in a request as in a response" begin
+    schema(T) = (app = one(@eval (_, x::Json{$T}) -> "ok");
+        (doc_of(app)["paths"]["/x"]["post"]["requestBody"]["content"]["application/json"]["schema"], report_of(app)))
+    integer = Dict("type" => "integer", "format" => "int64")
+    for T in (Set{Int}, BitSet, Vector{Int})
+        @test schema(T) == (Dict("type" => "array", "items" => integer), String[])
+    end
+    @test schema(@NamedTuple{ids::Set{Int}})[1]["properties"]["ids"] == Dict("type" => "array", "items" => integer)
+    # No `uniqueItems`, which would refuse a body that binds.
+    repeated = one((_, x::Json{Set{Int}}) -> string(length(x.payload)))
+    r = internalrequest(repeated, Request("POST", "/x", ["Content-Type" => "application/json"], "[1,2,2]"))
+    @test r.status == 200 && String(copy(Vector{UInt8}(r.body))) == "2"
+    # A whole fragment that is a list or a set is refused, so nothing is promised.
+    for T in (Set{Int}, Vector{Int})
+        @test occursin("no schema for the type", only(report_of(one(@eval (_, x::JsonFragment{$T}) -> "ok"))))
+    end
+    # A collection no body binds is any value, with a line in the report, and not a promise.
+    for T in (AbstractSet{Int}, AbstractVector{Int}, AbstractDict{String, Int}, UnitRange{Int}, Vector{Pair{String, Int}},
+              Matrix{Int}, Dict{Int, Int})
+        described, notes = schema(T)
+        @test described == Dict() && occursin("no schema for the type", only(notes))
+    end
 end
 
 @testset "a union: `anyOf` its members, and only when each one is bound" begin
@@ -174,7 +206,7 @@ end
 end
 
 @testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, PlainList, Lists, Renamed, Dict{String, Int}, Dict{String, Order},
-        Mixed, KwMixed, Dict{String, Union{Int, String}})
+        Mixed, KwMixed, Dict{String, Union{Int, String}}, Dict{String, Set{Int}}, Sets)
     app = one(@eval (req, x::JsonFragment{$T}) -> "ok")
     @test isempty(report_of(app))
     doc = doc_of(app)

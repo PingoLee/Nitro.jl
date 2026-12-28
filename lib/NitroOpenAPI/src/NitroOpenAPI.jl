@@ -330,8 +330,9 @@ function _request_body(b::Build, route, where_::String)
             media, schema = "application/json", _json_schema(b, p.type, :json, false, what)
         elseif p.source === :json_fragment
             media = "application/json"
-            # A fragment is bound field by field, which takes no union of its own, only one in a field.
-            value = _nonnull(p.type) isa Union ? _open(b, p.type, what) : _json_schema(b, p.type, :json_fragment, false, what)
+            # A fragment is bound field by field, which takes no union, list or set of its own, only one in a field.
+            U = _nonnull(p.type)
+            value = U isa Union || U <: Union{AbstractVector, AbstractSet} ? _open(b, p.type, what) : _json_schema(b, p.type, :json_fragment, false, what)
             schema = Data("type" => "object", "required" => Any[p.name], "properties" => Data(p.name => value))
         elseif p.source === :form
             media = "application/x-www-form-urlencoded"
@@ -437,7 +438,13 @@ function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, 
     end
     scalar = _scalar(T)
     scalar === nothing || return scalar
-    if T isa DataType && T <: AbstractVector
+    if T isa DataType && T <: Union{AbstractVector, AbstractSet, AbstractDict} && !_binds_collection(T)
+        return _open(b, T, what)
+    elseif T isa DataType && T <: AbstractSet
+        # Bound from a JSON array, as `Res.json` writes it (#1200). No `uniqueItems`: `[1, 2, 2]` binds. JSON.jl
+        # builds every set, so what is inside one is always `nested`.
+        return Data("type" => "array", "items" => _json_schema(b, eltype(T), source, true, "$what, in a set"))
+    elseif T isa DataType && T <: AbstractVector
         # Nitro walks a `Vector` for the `@kwdef` structs in it; JSON.jl builds any other list, and a plain struct
         # in one, even in a fragment, whose other plain structs Nitro walks.
         inside = nested || !(T <: Vector) || (source === :json_fragment && !_walked(eltype(T)))
@@ -450,6 +457,11 @@ function _json_schema(b::Build, @nospecialize(T), source::Symbol, nested::Bool, 
     end
     return _struct_schema(b, T, source, nested, what)
 end
+
+# Whether a body binds the collection `T` at all: JSON.jl builds no abstract type and no range, and reads the
+# elements of a list of `Pair`s as the entries of an object.
+_binds_collection(@nospecialize(T)) =
+    isconcretetype(T) && !(T <: AbstractRange) && (T <: AbstractDict || !(_nonnull(eltype(T)) <: Pair))
 
 # Whether Nitro walks a list of `E` itself: `E` is a `@kwdef` struct, or a container or a nullable of one.
 # The fields of a struct Nitro binds by keyword are never `nested`, and those of any other always are.
