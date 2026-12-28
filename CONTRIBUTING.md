@@ -77,7 +77,7 @@ under *Area rule files* and are canonical **there**.
   - **Before** raising either, run `PormG.upgrade_guide(from = v"<current pin>")` from PormG's own env
     (it is a weakdep of Nitro) and apply every entry it lists. Pass the **lower bound** of the
     `[compat]` range: `"^0.6"` is `v"0.6.0"`.
-  - Nitro's PormG surface is confined to `ext/NitroPormGExt.jl`, so most entries do not apply; confirm
+  - Nitro's PormG surface is confined to its PormG extensions in `ext/`, so most entries do not apply; confirm
     that per entry with its grep, and re-run the `test/extensions/pormg_*` tests. An entry can be a
     **data** migration (PormG's UTC canonicalization of `DateTimeField` re-normalizes existing
     **SQLite** rows, which reaches the timestamps the session and worker stores write).
@@ -125,7 +125,7 @@ section before writing code in the area.
 | Never feed unescaped user input into `Res.html()`, `Res.send(...; content_type=...)`, or a template rendered by `mustache()`/`otera()` — those are the markup sinks | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
 | Never mutate a `Response` returned by an inner middleware layer — build a new one | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
 | Never consume or close a buffered response body | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
-| `PormG` may be imported only inside `ext/NitroPormGExt.jl` — never in `src/` | [nitro-core §6](.github/instructions/nitro-core.instructions.md) |
+| `PormG` may be imported only inside Nitro's PormG extensions in `ext/`, and store and query code stays in `ext/NitroPormGExt.jl` — never in `src/` | [nitro-core §6](.github/instructions/nitro-core.instructions.md) |
 | No `Any` in the request hot path | [nitro-core §7](.github/instructions/nitro-core.instructions.md) |
 | No `Nitro.config` global — applications own their typed config structs | [nitro-config §1](.github/instructions/nitro-config.instructions.md) |
 | Bootstrap order: load config → resolve secrets → run initializers → `serve(context=...)` | [nitro-config §2](.github/instructions/nitro-config.instructions.md) |
@@ -216,6 +216,7 @@ through `using Nitro`. Add it here.
 | `src/newapp.jl`, `src/aiskills.jl`, `src/upgrading.jl` | Developer tools: `Nitro.newapp` (the project scaffold), `Nitro.install_ai_skills` (never through a symbolic link, never deleting) and `upgrade_guide` |
 | `src/precompile.jl` | `PrecompileTools` workload: keep in sync when the hot path changes |
 | `lib/NitroOpenAPI/` | A separate package that builds an OpenAPI 3.1 document from `Nitro.describe`. It uses only Nitro's public names: a rule it lacks belongs in `src/describe.jl`. What `Res.json` writes for a type is its own `written.jl`, whose schemas `mismatches.jl` compares a test's response with |
+| `ext/NitroPormGSQLiteExt.jl` and its siblings for Postgres, LibPQ and MySQL | Triggered by PormG and that driver. Each only runs `PormG.precompile_workload` for its adapter, so that a process's first query does not compile PormG's query code, which packages Nitro loads invalidate. No runtime behavior belongs in them |
 | `ext/` | Weak extensions (PormG, Revise, Mustache, OteraEngine, ProtoBuf, TimeZones). The **only** place a weak dependency may be imported |
 | `test/` | `@testitem` suite, run by Nitro's own runner (`test/runner/`). A new test file is added to `TEST_FILES` in `test/harness_manifest.jl`. A task under `errormonitor` still running after the last item fails the run |
 | `docs/src/`, `docs/design/` | User documentation (Documenter), and design records: accepted rationale and open proposals |
