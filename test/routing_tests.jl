@@ -628,6 +628,13 @@ end
     @test occursin("(name too long)", longerr.msg)
     @test !occursin(longkey, longerr.msg)
 
+    # A key that is not valid UTF-8 is refused whatever its value (#1203), and described: neither the bytes nor
+    # their escaped form reach the message.
+    for q in ("%80=1", "%80", "a=1&k%FFz=2", "%80=%80")
+        err = try Nitro.Types.queryvars(Request("GET", "/mq?$q")); nothing catch e; e end
+        @test err isa Nitro.ValidationError && err.msg == "Invalid UTF-8 in the name of a query parameter"
+    end
+
     # A well-formed key on a rejected value is still named, so the fix costs no diagnostics.
     namederr = try Nitro.Types.queryvars(Request("GET", "/mq?token=%80")); nothing catch e; e end
     @test namederr isa Nitro.ValidationError

@@ -1737,7 +1737,7 @@ function _queryvars_uncached(req::AbstractRequest)
     end
     # Same UTF-8 rule as `pathparams` — the two accessors must not disagree about what counts
     # as a well-formed value, which is the whole point of #70.
-    Util.BodyParsers._check_fields_utf8(vars, "query parameter"; check_keys = false)
+    Util.BodyParsers._check_fields_utf8(vars, "query parameter")
     return vars
 end
 

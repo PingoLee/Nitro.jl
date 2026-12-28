@@ -312,3 +312,53 @@ for s in ("", "é", "日本", "a😀b", "\xff", "日\xe6")
     @test valid(codeunits(s)) == valid(codeunits(SubString("x" * s, 2))) == isvalid(s)
 end
 end
+
+@testitem "a query key or a cookie name that is not valid UTF-8 (#1203)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using Nitro
+using Nitro: Cookies
+
+@kwdef struct Page1203
+    page::Int = 1
+end
+ran = Ref(false)
+# `lowercase` of a text that is not valid UTF-8 throws, which was the 500.
+folded(d) = (ran[] = true; Res.json(sort!([lowercase(string(k)) for k in keys(d)])))
+app = App()
+urlpatterns(app, "",
+    path("/dict",     (req, q::Query{Dict{String, String}}) -> folded(q.payload)),
+    path("/getquery", req -> folded(getquery(req))),
+    path("/payload",  req -> folded(payload(req))),
+    path("/struct",   (req, q::Query{Page1203}) -> folded(Dict("page" => q.payload.page))),
+    path("/scalar",   (req; page::Int = 1) -> folded(Dict("page" => page))),
+    path("/unread",   req -> folded(Dict{String, String}())),
+    path("/cookies",  req -> folded(Cookies.parse_cookies(req))))
+ask(target, headers = Pair{String, String}[]) =
+    (ran[] = false; r = internalrequest(app, Request("GET", target, headers)); (r.status, ran[]))
+cookies(line) = String(copy(Vector{UInt8}(internalrequest(app, Request("GET", "/cookies", ["Cookie" => line])).body)))
+
+@testset "a query key is a 400, wherever the query is read" begin
+    for route in ("/dict", "/getquery", "/payload", "/struct", "/scalar"), q in ("%80=1", "%80", "page=2&%FF=1")
+        @test ask("$route?$q") == (400, false)
+    end
+    # Valid UTF-8 keys bind as before, and a route that does not read the query does not check it.
+    @test ask("/dict?n%C3%A9=1") == (200, true)
+    @test ask("/unread?%80=1") == (200, true)
+end
+
+@testset "a cookie name is dropped, and the other cookies are kept" begin
+    for bad in ("\x80=1", "\x80", "a\xff=1", "\x80=\"q\"")
+        @test ask("/cookies", ["Cookie" => bad]) == (200, true)
+        @test cookies("ok=1; $bad; n\u00e9=2") == "[\"n\u00e9\",\"ok\"]"
+        @test isempty(Cookies.parse_cookies(Dict("cookie" => bad)))
+    end
+    @test Cookies.get_cookie(Request("GET", "/", ["Cookie" => "\x80=1; ok=2"]), "ok") == "2"
+end
+
+@testset "the refusal repeats no byte of the key" begin
+    logger = Test.TestLogger(min_level = Base.CoreLogging.Debug)
+    r = Base.CoreLogging.with_logger(() -> internalrequest(app, Request("GET", "/dict?S3CR3T%80=1")), logger)
+    @test r.status == 400 && !occursin("S3CR3T", String(copy(Vector{UInt8}(r.body))))
+    @test !isempty(logger.logs) && !any(l -> occursin(r"S3CR3T|x80", string(l.message, l.kwargs)), logger.logs)
+end
+end
