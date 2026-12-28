@@ -2545,7 +2545,7 @@ end
 
 # No precompile workload here, on purpose (#1088): one that compiled the stores' statements cost every application that
 # loads PormG 32 MiB of image and 0.8 s on each `using`, and saved 0.2 s of the stores' first calls. What a store's
-# first query compiles is PormG's query code, whatever the model, and the extensions a database driver also triggers
-# (`NitroPormGSQLiteExt` and its siblings) hold that.
+# first query compiles is PormG's query code, whatever the model, and only a package that loads everything the
+# application loads can hold that: the one `Nitro.newapp` writes beside the application (#1211).
 
 end # module NitroPormGExt

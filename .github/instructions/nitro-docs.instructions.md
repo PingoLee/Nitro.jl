@@ -101,7 +101,7 @@ end
 - The `db/` directory lives **outside** `src/` alongside the project root.
 - `include` creates a plain Julia module; the `const appM = ...` alias is what handlers use.
 - Handlers include `import ..appM` and query with `appM.Product |> object`.
-- Never import `PormG` in `src/` of the Nitro **core** itself — only in application code and Nitro's PormG extensions in `ext/`.
+- Never import `PormG` in `src/` of the Nitro **core** itself — only in application code and `ext/NitroPormGExt.jl`.
 
 ## 5. PormG Query Idiom
 
