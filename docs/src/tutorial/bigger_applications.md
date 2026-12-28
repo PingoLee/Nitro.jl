@@ -355,8 +355,10 @@ server_options(app, store) = (;
 # secret, since what a module body does at precompile time is gone at run time. A middleware or a
 # route that needs a secret takes it as an argument, as `store` is: `main` passes the real one, and
 # this block a placeholder of the same type.
-# `"db"` is registered offline, a key PormG never connects; the queries your handlers run are
-# not compiled here. PormG registers no key while a JuliaC executable is built, hence the `if`.
+# `"db"` is registered offline, a key PormG never connects. PormG registers no key while a JuliaC
+# executable is built, hence the `if`.
+# `PormG.precompile_workload` compiles PormG's common queries. Load every package of the app in this
+# module, above: one loaded elsewhere (DataFrames, say) can undo it, and the first query compiles again.
 if Base.JLOptions().incremental != 0
     @compile_workload begin
         PormG.Configuration.register_offline("db")
@@ -367,6 +369,7 @@ if Base.JLOptions().incremental != 0
             options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())
             Nitro.precompile_server(workload_app; options...)      # binds no port
             internalrequest(workload_app, Nitro.precompile_request("GET", "/health"))
+            PormG.precompile_workload(; adapter = :sqlite)
         finally
             PormG.Configuration.unregister_connection("db")
         end
@@ -597,9 +600,9 @@ What to keep in mind as the app grows:
 - **Pass a secret in as an argument**, as `store` is. `BearerAuth(jwt_validator(ENV["JWT_SECRET"]))` in
   either function fails the precompilation of the package wherever `JWT_SECRET` is not set, such as
   the machine that builds the release. See the example below.
-- **The queries your handlers run are not warmed.** `precompile_routes` compiles a handler that reads
-  the database without calling it, but the code PormG builds for a query is compiled the first time
-  the query runs.
+- **PormG's common queries are warmed, whatever the model.** `PormG.precompile_workload` compiles them. A
+  query of an unusual shape, or one that reads rows into a type of yours, still compiles a little the
+  first time it runs: [The first database query](@ref) says what to add for it.
 - **Other `serve` options go in `server_options` too**, such as `access_log = false` or
   `security_headers`: some of them change what is compiled.
 - **Add a request of your own** to warm a route that needs neither the database nor a worker, such as
