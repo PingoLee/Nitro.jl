@@ -1128,17 +1128,23 @@ end
 # Ctrl-C often lands on it: it hands the press to the server, as the timeout sweeper does
 # (`_h1_sweep_interrupted!`). Started before the run is handed to `terminate`, so that both ways out, a
 # start that is unwound and a run that is stopped, find the hook to call.
+#
+# It also ends by itself once its server has closed with no connection left: `serve(async = true)` returns
+# a handle, and a `close` of that handle never reaches `terminate`. Not before: a drain still logs.
 function _start_log_flush!(ctx::App, server)::Nothing
     (Types._trimmed() || !Errors._logs_to_file()) && return nothing    # a trimmed image prints no records
-    start, stop = Middleware.JanitorMiddleware._janitor(Errors.flush_logs, Second(1), "serve", "log flush", "interval";
+    own_stop = Ref{Function}(() -> nothing)
+    tick = () -> (_h1_ended(server) && own_stop[](); Errors.flush_logs())
+    start, stop = Middleware.JanitorMiddleware._janitor(tick, Second(1), "serve", "log flush", "interval";
                                                         on_interrupt = () -> _h1_sweep_interrupted!(server))
-    ctx.service.log_flush_stop[] = stop
+    ctx.service.log_flush_stop[] = own_stop[] = stop
     start()
     return nothing
 end
 
 # After the last hook has run, so what the teardown logged is written too.
 function _stop_log_flush!(service::AppContext.Service)::Nothing
+    Types._trimmed() && return nothing      # never started there
     stop = service.log_flush_stop[]
     stop === nothing && return nothing
     service.log_flush_stop[] = nothing

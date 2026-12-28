@@ -120,6 +120,13 @@ end
     @test during isa Function
     terminate(app)
     @test app.service.log_flush_stop[] === nothing
+    # A server closed through its handle never reaches `terminate`: the flush ends by itself.
+    redirect_stdout(run_once, file)
+    stop = app.service.log_flush_stop[]
+    @test stop.active[] !== nothing
+    close(app.service.server[].server)
+    @test timedwait(() -> stop.active[] === nothing, 20.0; pollint = 0.05) === :ok
+    terminate(app)
     pipe = Pipe()
     during = redirect_stdio(run_once; stdout = pipe, stderr = pipe)
     @test during === nothing                            # a pipe is written at once

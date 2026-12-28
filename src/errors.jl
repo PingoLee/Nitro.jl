@@ -573,14 +573,16 @@ Write out what `stdout` and `stderr` hold, when they are files. A failure (a ful
 nowhere to report it, and a log that cannot be written must not take a request or the server down. Internal.
 """
 function flush_logs()::Nothing
-    _flush_file(stdout)
-    _flush_file(stderr)
+    @inline _flush_file(stdout)
+    @inline _flush_file(stderr)
     return nothing
 end
-_flush_file(io) = nothing
-function _flush_file(io::Union{IOStream, IOContext{IOStream}})
+# Two `isa` branches, not a method per type: the globals are untyped, and `juliac --trim` refuses a call it cannot
+# resolve. A stream that is no file is left alone.
+function _flush_file(io::IO)
     try
-        flush(io)
+        io isa IOStream && flush(io)
+        io isa IOContext{IOStream} && flush(io)
     catch e
         is_unrecoverable(e) && rethrow()
     end
