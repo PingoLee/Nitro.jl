@@ -70,7 +70,8 @@ under *Area rule files* and are canonical **there**.
   `upgrade_guide(from = v"<pin>")` in [`src/upgrading.jl`](src/upgrading.jl). There is deliberately
   **no `CHANGELOG.md`**.
 
-- **Bumping the PormG pin: run its upgrade guide first.** Nitro pins PormG twice, both in
+- **Bumping the PormG pin: run its upgrade guide first.** Nitro pins PormG twice (and
+  `examples/pormg_app` repeats both pins, which a test holds equal), both in
   `Project.toml`: `[sources]` names the immutable commit
   (`PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "<40-hex sha>"}`) and `[compat]`
   the range Pkg may resolve.
