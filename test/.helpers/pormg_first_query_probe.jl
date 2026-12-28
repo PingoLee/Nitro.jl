@@ -67,5 +67,21 @@ after = pormg_code()
 typed = Product.objects.filter("name" => "lamp").values("name", "price").list(Row)
 control = pormg_code()
 
+# The stores Nitro keeps in the database (#1088), whose models are Nitro's own: booting them creates their tables,
+# which compiles code of its own, so the count starts after that.
+sessions, tasks = Nitro.pormg_nitro_session(db_key = KEY), Nitro.pormg_nitro_worker(db_key = KEY)
+runtime = Nitro.Workers.WorkerRuntime(tasks)
+booted = pormg_code()
+Nitro.Types.get_session(sessions, "nobody") === nothing || error("probe: an unknown session was found")
+Nitro.Types.set_session!(sessions, "visitor", Dict{String, Any}("v" => 1); ttl = 60)
+job = Nitro.Workers.submit_task("job", () -> nothing, Nitro.Workers.Owner("visitor"); runtime)
+# To its end, not only to `shutdown!`, which waits for the runs that have started: a job still compiling on another
+# thread while this process exits can hang the exit.
+timedwait(() -> Nitro.Workers.get_task_info(tasks, job).status == Nitro.Workers.COMPLETED, 60.0; pollint = 0.05) === :ok ||
+    error("probe: the job did not complete")
+stores = pormg_code()
+Nitro.Workers.shutdown!(runtime)
+
 (row.price, n, typed) == (3, 1, [Row("lamp", 3)]) || error("probe: wrong rows: $(row.price), $n, $typed")
-println("probe ok: held ", length(before), " first ", length(setdiff(after, before)), " control ", length(setdiff(control, after)))
+println("probe ok: held ", length(before), " first ", length(setdiff(after, before)), " control ", length(setdiff(control, after)),
+        " stores ", length(setdiff(stores, booted)))
