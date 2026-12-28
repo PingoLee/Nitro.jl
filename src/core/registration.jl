@@ -148,8 +148,8 @@ function refuse_multipart_field(route::String, param::Param)
         Extractors.binds_multipart(FT) || throw(ArgumentError(
             "Parameter '$(param.name)' of route $route is a MultipartForm{$T}, whose field '$name' is a $FT, and " *
             "a multipart form cannot fill one (#1185). It fills a String, a concrete number type, a Bool, an " *
-            "@enum, a Date, a UUID, a type with Base.parse, Vector{String}, FormFile and Vector{FormFile}, or " *
-            "one of those with Nothing."))
+            "@enum, a Date, a UUID, a type with Base.parse, a FormFile, a Vector of any of those, or one of " *
+            "them with Nothing."))
     end
     return nothing
 end

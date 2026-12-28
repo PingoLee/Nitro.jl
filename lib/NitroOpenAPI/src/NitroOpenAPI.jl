@@ -515,13 +515,13 @@ function _object(b::Build, key::SchemaKey)
     return out
 end
 
-# A multipart form binds a file or one text value, never JSON. Nitro refuses any other field when the route is
-# registered, so what is open here is a type of the app's own.
+# A multipart form binds a file, a text value or a list of either, never JSON. Nitro refuses any other
+# field when the route is registered, so what is open here is a type of the app's own.
 function _multipart_schema(b::Build, @nospecialize(T), what::String)
     U = _nonnull(T)
     U === FormFile && return _file_schema()
-    U === Vector{FormFile} && return Data("type" => "array", "items" => _file_schema())
-    U === Vector{String} && return Data("type" => "array", "items" => Data("type" => "string"))
+    U isa DataType && U <: Vector &&
+        return Data("type" => "array", "items" => _multipart_schema(b, eltype(U), "$what, in a list"))
     scalar = U isa Union ? nothing : String <: U ? Data("type" => "string") : _scalar(U)
     return scalar === nothing ? _open(b, T, what) : scalar
 end
