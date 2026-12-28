@@ -827,7 +827,7 @@ First `first()` of an application's model in a fresh process, in seconds (median
 | MySQL.jl 2.4.0 | 12.6 | 0.03 |
 
 The session store and the worker store run on the same code, so their first calls are fast too. The extension adds
-between 1.2 and 1.4 seconds to `using`.
+between 1.1 and 1.5 seconds to `using`.
 
 **A package your application adds can undo this**, in the same way. These were measured on SQLite, in seconds:
 
