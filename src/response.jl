@@ -45,7 +45,7 @@ using SHA: sha256
 import JSON
 # The SSE producer is application code, so its failure is logged as `loggable(err)`, never the
 # live exception (#648, the #613 rule).
-using ..Errors: loggable, process_exiting
+using ..Errors: loggable, process_exiting, @error
 using ..Constants: FILE_STREAM_THRESHOLD
 using ..Constants: request_scope, NEVER_SHUTTING_DOWN, ShutdownSignal, shutdown_started, _add_waiter!,
     _drop_waiter!

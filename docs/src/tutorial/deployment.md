@@ -723,10 +723,30 @@ Keep the hint below `MemoryMax=`, with room for everything outside the Julia hea
     What the hint removes is the *other* cause of that kill: a heap that grew because nothing asked
     the GC to collect, not because the live data needed the room.
 
+### [Logs that go to a file](@id log-files)
+
+Send the output to a pipe or to the journal, not straight into a file. Under systemd that is the default
+(`StandardOutput=journal`). From a script, use a pipe:
+
+```bash
+julia --project=/srv/myapp main.jl 2>&1 | cat >> /var/log/myapp.log
+```
+
+Julia writes to a pipe or a terminal at once, but it keeps output to a **file** in a buffer (`> app.log`,
+`nohup`, `StandardError=append:…`). Nitro writes that buffer out after each error record of its own, and
+about once a second while the server runs. A hard kill (`SIGKILL`, the kernel's out-of-memory killer, a
+crash) can still lose:
+
+- up to the last second of access lines, `@info` and `@warn` records, and anything your handlers print;
+- your own `@error` records in that second. Call `flush(stderr)` after one that must survive.
+
+A clean stop loses nothing.
+
 ### After an unexplained kill
 
 The process vanished, the application log just stops, and there is no stack trace. Confirm it was
-memory first. The kernel recorded it:
+memory first. (If the output goes to a file, its last second can be missing: [above](@ref log-files).) The
+kernel recorded it:
 
 ```bash
 systemctl status myapp          # "Failed with result 'oom-kill'" when the cgroup limit fired

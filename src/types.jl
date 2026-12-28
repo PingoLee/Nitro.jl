@@ -15,7 +15,7 @@ using ..Util
 # For `StreamedFileBody` (src/routeendpoint.jl), `Res.SeekableFileBody`.
 import ..Res
 using ..Util: BoundedLRU, _count_one, _locked, _trimmed_request_failure
-using ..Errors: ValidationError, StoreInterfaceError, ValidatorFault, SessionStoreFault,
+using ..Errors: @error, ValidationError, StoreInterfaceError, ValidatorFault, SessionStoreFault,
     implements_contract_method, store_contract_error, is_unrecoverable, loggable, LoggedException, ErrorInfo
 using ..Crypto: SecretString, CookieKey, _cookie_secret
 # The state types `requeststate.jl` holds name a Reseau socket and the shutdown signal.

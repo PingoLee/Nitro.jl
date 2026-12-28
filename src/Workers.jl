@@ -20,7 +20,7 @@ using ..Core.Errors: is_unrecoverable
 # Every log record in this module that carries an exception carries `loggable(e)`, never `e`
 # (#651). A store rethrows its own database error, and on PostgreSQL that object's `.cause` holds
 # the server's DETAIL, which can quote a task row; a sink that `show`s the record would print it.
-using ..Core.Errors: loggable
+using ..Core.Errors: loggable, @error
 # A callback woken by the process's exit is not a failed run (#807); see `_run_attempts!`.
 using ..Core.Errors: process_exiting
 # Named jobs (#514): arguments are written through the store's JSON path and bound back with the

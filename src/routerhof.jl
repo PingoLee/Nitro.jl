@@ -1,5 +1,6 @@
 ﻿module RouterHOF
 using ..Messages: Response
+using ..Errors: @error
 using ..Types: Request
 
 import ..Res

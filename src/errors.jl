@@ -554,6 +554,44 @@ struct LoggedException <: Exception
     text::String
 end
 
+# ── Logs that go to a file (#1199) ──────────────────────────────────────────────────────────────────
+#
+# Julia buffers `stdout` and `stderr` when they are files, and `ConsoleLogger` never flushes. A server does
+# not exit, so its last lines stayed in memory, and a kill lost the record that would explain it. Nitro
+# flushes after each error record it writes (`@error`, below) and once a second while a server runs
+# (`_start_log_flush!`, src/core/lifecycle.jl).
+
+# A file is the only output Julia holds back: a pipe, a terminal and a socket are written at once.
+_logs_to_file() = stdout isa IOStream || stderr isa IOStream
+
+"""
+    flush_logs() -> nothing
+
+Write out what `stdout` and `stderr` hold, when they are files. A failure (a full disk) is dropped: there is
+nowhere to report it, and a log that cannot be written must not take a request or the server down. Internal.
+"""
+function flush_logs()::Nothing
+    _flush_file(stdout)
+    _flush_file(stderr)
+    return nothing
+end
+_flush_file(io) = nothing
+function _flush_file(io::IOStream)
+    try
+        flush(io)
+    catch e
+        is_unrecoverable(e) && rethrow()
+    end
+    return nothing
+end
+
+# `@error`, then a flush. Every module of `src/` that logs errors imports this one over Base's, so a site needs
+# nothing more and a new one cannot forget it. Expanded with the caller's line and module, as Base's is.
+macro error(args...)
+    record = esc(Expr(:macrocall, GlobalRef(Base.CoreLogging, Symbol("@error")), __source__, args...))
+    return :($record; flush_logs(); nothing)
+end
+
 Base.showerror(io::IO, e::LoggedException) = print(io, e.text)
 Base.show(io::IO, e::LoggedException) = print(io, e.text)
 

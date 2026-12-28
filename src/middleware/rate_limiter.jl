@@ -5,7 +5,7 @@ import ...Messages
 using Dates
 using Sockets
 using ...Core: getip, header_name_isequal, own_response_headers
-using ...Errors: is_unrecoverable, loggable
+using ...Errors: is_unrecoverable, loggable, @error
 using ...Util: _refused, _add_error_headers
 
 # Import top level types module

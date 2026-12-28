@@ -23,6 +23,7 @@ import ..has_revise_hooks, ..revise_hooks, ..ReviseWaitCancelled
 include("messages.jl");     @reexport using .Messages
 using .Messages: AbstractBody, EmptyBody, RangeBody, SeekableFileBody, ResponseBody
 include("errors.jl");       @reexport using .Errors
+using .Errors: @error       # over Base's: it flushes a log that goes to a file (#1199)
 # Nitro's WebSocket: before `Constants`, whose method map names its type.
 include("websockets.jl");   @reexport using .WebSockets
 # `Constants` depends on nothing but `Messages` and `WebSockets`, and loads this early so the body

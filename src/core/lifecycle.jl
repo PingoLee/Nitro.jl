@@ -1082,7 +1082,11 @@ function _stop_serving!(context::App, gen::UInt64, timeout::Nullable{Real})
         # After the last `on_stopped` hook, and in a `finally`: whatever escapes above, an App left
         # in `PHASE_STOPPING` could never serve again. It also wakes every `terminate` that found
         # this one running (#834).
-        AppContext._settle_idle!(context.service, gen)
+        try
+            _stop_log_flush!(context.service)
+        finally
+            AppContext._settle_idle!(context.service, gen)
+        end
     end
     # Re-raised only now: everything a later `serve()` depends on has already been done.
     isnothing(interrupt) || throw(interrupt)
@@ -1110,12 +1114,36 @@ function _unwind_start!(ctx::App, claim::StartClaim, route_lf, serve_lf,
         # Before the settle, for the reason `_abandon_start!` gives (#427, #834), and nested so
         # that a close that throws still settles: `owns` is already clear, so nothing else would.
         try
+            _stop_log_flush!(ctx.service)
             AppContext._close_eager_revise(ctx.service)
         finally
             AppContext._settle_idle!(ctx.service, claim.gen)
         end
     end
     return interrupt
+end
+
+# Write the logs out about once a second while the server runs, when they go to a file (#1199). Nothing is
+# started otherwise, and no request does any work for it. The janitor parks once a second, so with one thread a
+# Ctrl-C often lands on it: it hands the press to the server, as the timeout sweeper does
+# (`_h1_sweep_interrupted!`). Started before the run is handed to `terminate`, so that both ways out, a
+# start that is unwound and a run that is stopped, find the hook to call.
+function _start_log_flush!(ctx::App, server)::Nothing
+    (Types._trimmed() || !Errors._logs_to_file()) && return nothing    # a trimmed image prints no records
+    start, stop = Middleware.JanitorMiddleware._janitor(Errors.flush_logs, Second(1), "serve", "log flush", "interval";
+                                                        on_interrupt = () -> _h1_sweep_interrupted!(server))
+    ctx.service.log_flush_stop[] = stop
+    start()
+    return nothing
+end
+
+# After the last hook has run, so what the teardown logged is written too.
+function _stop_log_flush!(service::AppContext.Service)::Nothing
+    stop = service.log_flush_stop[]
+    stop === nothing && return nothing
+    service.log_flush_stop[] = nothing
+    stop()
+    return Errors.flush_logs()
 end
 
 # Close a listener `startserver` opened but never handed over (#834): the start was cancelled, or
@@ -1213,6 +1241,7 @@ function startserver(ctx::App; host, port, show_banner=false, async=false, kwarg
     # succeeds this call still owns the start, so whatever happens in the block, it closes the
     # listener and unwinds the hooks itself.
     serving = try
+        _start_log_flush!(ctx, server)
         ctx.service.server[] = AppContext.ServerHandle(server)
         AppContext._claim_phase!(ctx.service, AppContext._word(claim.gen, AppContext.PHASE_STARTING),
                                  AppContext._word(claim.gen, AppContext.PHASE_SERVING))
