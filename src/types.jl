@@ -11,7 +11,6 @@ using Sockets
 using JSON
 using Dates
 using Base: @kwdef
-using DataStructures: CircularDeque
 using ..Util
 # For `StreamedFileBody` (src/routeendpoint.jl), `Res.SeekableFileBody`.
 import ..Res
