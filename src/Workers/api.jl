@@ -920,7 +920,7 @@ function _mint_run!(runtime::WorkerRuntime, task_key::String, uid::String, grant
     # because a consumer process runs it. It is admitted against counts the store keeps instead.
     task_info = TaskInfo(task_key; queue_name, external = external !== nothing, job_name, job_args)
     if external === nothing
-        _reserve_capacity!(runtime, queue, task_info.run_id, uid)
+        _reserve_capacity!(runtime, queue, task_info, uid)
     else
         _admit_external!(runtime, external, something(queue_name), uid)
     end
@@ -1827,7 +1827,7 @@ function runtime_status(::System; runtime::WorkerRuntime=default_runtime())
         return found, collect(String, keys(runtime.external_queues))
     end
     counted, abandoned = lock(runtime.reservation_lock) do
-        n = count(entry -> entry[2] === :abandoned || entry[2] === :async_abandoned,
+        n = count(entry -> entry.kind === :abandoned || entry.kind === :async_abandoned,
                   values(runtime.reservations))
         return runtime.async_runs[], n
     end

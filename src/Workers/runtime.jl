@@ -6,6 +6,16 @@ mutable struct _TaskStreams
 end
 _TaskStreams() = _TaskStreams(ReentrantLock(), 0, Dict{String, Int}())
 
+# One live run in `WorkerRuntime.reservations`. The task's key and job name are what a teardown needs to
+# record a run that has not started (#1210): such a run is in no other table.
+struct _Reservation
+    owner::String
+    kind::Symbol
+    task_id::String
+    job_name::Union{Nothing, String}
+end
+_Reservation(r::_Reservation, kind::Symbol) = _Reservation(r.owner, kind, r.task_id, r.job_name)
+
 """
     WorkerRuntime(store::AbstractWorkerStore; max_concurrent_runs=64, max_runs_per_owner=nothing,
                   allow_undeclared_queues=false, log_runs=false, max_task_streams=1000,
@@ -132,11 +142,11 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
     external_queues::Dict{String, External}          # name => placement in a consumer process (#514)
     warned_queues::Set{String}                       # undeclared names already warned about
 
-    # run_id => (owner, kind). `kind` is `:async` (a `submit_task` run), `:queued` (a queued
+    # By `run_id`. `kind` is `:async` (a `submit_task` run), `:queued` (a queued
     # item, queued or executing), or `:abandoned` (a queued callback its deadline gave up on,
     # still holding a thread). `:async_abandoned` is the same for a `submit_task` run: it changes no
     # count, since that run is in `async_runs` already, and only `runtime_status` reads it (#1100).
-    reservations::Dict{UUID, Tuple{String, Symbol}}
+    reservations::Dict{UUID, _Reservation}
     owner_runs::Dict{String, Int}
     async_runs::Base.RefValue{Int}       # :async + :abandoned -- what `max_concurrent_runs` admits against
     abandoned_runs::Base.RefValue{Int}   # :abandoned alone -- what holds the queues
@@ -180,7 +190,7 @@ struct WorkerRuntime{S <: AbstractWorkerStore}
             Dict{String, Int}(initial),
             Dict{String, External}(),
             Set{String}(),
-            Dict{UUID, Tuple{String, Symbol}}(),
+            Dict{UUID, _Reservation}(),
             Dict{String, Int}(),
             Ref(0),
             Ref(0),
@@ -392,7 +402,7 @@ end
 
 # Count run `run_id` against the runtime's limits, or throw `WorkerCapacityError` having counted
 # nothing. `reservation_lock` is a LEAF: no store call, no app hook, no log inside it.
-function _reserve_run!(runtime::WorkerRuntime, run_id::UUID, owner::String, async::Bool)
+function _reserve_run!(runtime::WorkerRuntime, task_info::TaskInfo, owner::String, async::Bool)
     lock(runtime.reservation_lock) do
         cap = runtime.max_concurrent_runs
         if async && cap !== nothing && runtime.async_runs[] >= cap
@@ -404,7 +414,8 @@ function _reserve_run!(runtime::WorkerRuntime, run_id::UUID, owner::String, asyn
         if quota !== nothing && held >= quota
             throw(WorkerCapacityError(:owner, "this identity already has its maximum of $quota live tasks"))
         end
-        runtime.reservations[run_id] = (owner, async ? :async : :queued)
+        runtime.reservations[task_info.run_id] =
+            _Reservation(owner, async ? :async : :queued, task_info.id, task_info.job_name)
         runtime.owner_runs[owner] = held + 1
         async && (runtime.async_runs[] += 1)
     end
@@ -418,7 +429,7 @@ function _release_run!(runtime::WorkerRuntime, run_id::UUID)
     lock(runtime.reservation_lock) do
         entry = pop!(runtime.reservations, run_id, nothing)
         entry === nothing && return false
-        owner, kind = entry
+        owner, kind = entry.owner, entry.kind
         left = runtime.owner_runs[owner] - 1
         left <= 0 ? delete!(runtime.owner_runs, owner) : (runtime.owner_runs[owner] = left)
         kind === :queued || (runtime.async_runs[] -= 1)
@@ -434,12 +445,12 @@ end
 # the queue slot (atomics only) first, then the owner and runtime counts, and the queue slot is
 # handed back if those refuse. `queue === nothing` is the async path.
 function _reserve_capacity!(runtime::WorkerRuntime, queue::Union{Nothing, WorkerQueue},
-                            run_id::UUID, owner::String)
+                            task_info::TaskInfo, owner::String)
     if queue !== nothing && !_reserve_queue_slot!(queue)
         throw(WorkerCapacityError(:queue, "the queue is full; retry once it drains"))
     end
     try
-        _reserve_run!(runtime, run_id, owner, queue === nothing)
+        _reserve_run!(runtime, task_info, owner, queue === nothing)
     catch
         queue === nothing || _release_queue_slot!(queue)
         rethrow()
@@ -454,8 +465,8 @@ end
 function _count_abandoned!(runtime::WorkerRuntime, run_id::UUID)
     lock(runtime.reservation_lock) do
         entry = Base.get(runtime.reservations, run_id, nothing)
-        (entry === nothing || entry[2] !== :queued) && return nothing
-        runtime.reservations[run_id] = (entry[1], :abandoned)
+        (entry === nothing || entry.kind !== :queued) && return nothing
+        runtime.reservations[run_id] = _Reservation(entry, :abandoned)
         runtime.async_runs[] += 1
         runtime.abandoned_runs[] += 1
         return nothing
@@ -469,8 +480,8 @@ end
 function _mark_async_abandoned!(runtime::WorkerRuntime, run_id::UUID)
     lock(runtime.reservation_lock) do
         entry = Base.get(runtime.reservations, run_id, nothing)
-        (entry === nothing || entry[2] !== :async) && return nothing
-        runtime.reservations[run_id] = (entry[1], :async_abandoned)
+        (entry === nothing || entry.kind !== :async) && return nothing
+        runtime.reservations[run_id] = _Reservation(entry, :async_abandoned)
         return nothing
     end
     return nothing
@@ -901,11 +912,43 @@ function _release_settled_handles!(runtime::WorkerRuntime, snapshot::Vector{Drai
     return nothing
 end
 
+# Record every `submit_task` run that has not started as CANCELLED, before the drain looks for the runs
+# to wait for (#1210). A submit reserves the run and spawns its task, and the task registers its handle
+# as its first step; until the scheduler gets to it, only the reservation says the run exists. Without
+# this the drain does not see it, answers "all settled", and the job runs into a finished teardown.
+#
+# The same write as an abandoned queue item, `_abandon_unstarted!`, so the same two answers when it is
+# late: a run that has started is no longer PENDING and is left to the drain, which finds its handle,
+# because `_claim_run!` publishes that under this same stripe. A run this cancels never starts:
+# `_claim_run!` declines a record that is not PENDING. A submit still inside its own stripe has not
+# written its record yet, and taking the stripe waits for it.
+#
+# `false` when a record could not be written: that run may still start.
+function _abandon_unstarted_runs!(runtime::WorkerRuntime)::Bool
+    started = lock(() -> Set{UUID}(info.run_id for info in values(runtime.active_task_infos)), runtime.active_lock)
+    unstarted = lock(runtime.reservation_lock) do
+        [run_id => r for (run_id, r) in runtime.reservations if r.kind === :async && run_id ∉ started]
+    end
+    recorded = true
+    for (run_id, r) in unstarted
+        try
+            lock_tasks(() -> _abandon_unstarted!(runtime, r.task_id, run_id), runtime, r.task_id) || continue
+            _release_run!(runtime, run_id)
+            _record_run!(runtime, _FinishedRun(nothing, r.job_name, run_id, CANCELLED, nothing, nothing, :shutdown, :none))
+        catch error
+            # One record that cannot be written must not keep the rest from theirs, nor the drain below.
+            recorded = false
+            @error "Nitro.Workers: a run that had not started could not be recorded as cancelled during teardown" exception=(loggable(error), catch_backtrace()) task_id=r.task_id
+        end
+    end
+    return recorded
+end
+
 """
     shutdown!(runtime::WorkerRuntime; drain_timeout = WORKER_DRAIN_TIMEOUT_SECONDS) -> Bool
 
 Release everything this process is running: stop the cleanup scheduler, close and discard the
-declared queues — recording their unstarted backlog as `CANCELLED` rather than executing it —
+declared queues — recording work that has not started as `CANCELLED` rather than executing it —
 then **drain** the runs still executing here, asking them to stop, waiting up to `drain_timeout`
 seconds, and releasing the handles of the ones that finished.
 
@@ -913,7 +956,8 @@ Returns `true` when every run that was in flight settled, `false` when the wait 
 something was still going. (An expired wait can still return `true`: a run that settles between the
 deadline and the check counts, and then nothing is warned about either.) Abandoned backlog items
 never affect that value — they are terminal by the time this returns, so they are settled by
-definition; the return is about *runs*.
+definition; the return is about *runs*. A `submit_task` run that has not started is settled the same
+way, and makes the value `false` only when the store would not record it, since it may then still start.
 
 **A concrete method on a concrete type.** There is no abstract dispatch here and no fallback, so
 there is nothing a backend author can forget (#29). A store contributes nothing to teardown
@@ -979,6 +1023,11 @@ fenced on `run_id`, so a key re-run since it was queued keeps its successor's re
 `PENDING` and `recover_zombie_tasks!` only sweeps `RUNNING`, so nothing would ever reap it.
 `CANCELLED` rather than `FAILED`, because nothing failed and `FAILED` is what the zombie sweep
 writes — reusing it would put two causes under one status again.
+
+**A `submit_task` run that has not started gets the same record** (#1210). A submit reserves its run and
+spawns a task, and until that task is scheduled the run has no handle to drain. It is cancelled by the
+same write, so it never starts. If it starts first, it is drained like any other. A submit that arrives
+during or after this call is a new run on a runtime that can be reused, and it runs.
 
 **This happens at `drain_timeout = 0` too.** That keyword means *do not wait*; abandoning the
 backlog costs no wait, so declining the wait is not a request to execute the backlog on the way
@@ -1112,6 +1161,11 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
         _release_run!(runtime, item.run_id)
     end
 
+    # A `submit_task` run whose task has not been scheduled yet, for the same reasons and at every
+    # `drain_timeout` (#1210). BEFORE the snapshot below: a run that wins the race and starts has its
+    # handle registered by then, so one of the two always sees it.
+    recorded = _abandon_unstarted_runs!(runtime)
+
     if iszero(drain_timeout)
         # No tokens, no wait, every handle dropped. Setting tokens without waiting would be pure
         # harm -- it asks live callbacks to abandon work on the way out of a teardown that was
@@ -1126,11 +1180,11 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
         lock(runtime.active_lock) do
             empty!(runtime.active_tasks)
         end
-        return settled
+        return settled && recorded
     end
 
     snapshot = _snapshot_runs(runtime)
-    isempty(snapshot) && return true
+    isempty(snapshot) && return recorded
 
     # Ask first, THEN wait. The token is the only thing that can make a callback stop, so setting
     # it after the wait -- the shape `timeout_call` uses, where by then there is nothing left to
@@ -1170,7 +1224,7 @@ function shutdown!(runtime::WorkerRuntime; drain_timeout::Real = WORKER_DRAIN_TI
     end
 
     _release_settled_handles!(runtime, snapshot)
-    return settled
+    return settled && recorded
 end
 
 """

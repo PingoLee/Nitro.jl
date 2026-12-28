@@ -603,7 +603,7 @@ the wait.
     run, the drain escalates straight to a force-close, and `terminate()` rethrows the interrupt
     once the listener is actually closed.
 
-Two things worth knowing:
+Three things worth knowing:
 
 - A run abandoned past the deadline **keeps its handle registered**, so `recover_zombie_tasks!`
   will not declare it dead — but that only helps a runtime that is *reused*. `worker_startup(app)`
@@ -618,13 +618,16 @@ Two things worth knowing:
 
   This happens even at `drain_timeout=0`: that setting means "do not wait", and abandoning a
   backlog costs no wait.
+- **A `submit_task` run that has not started yet is cancelled the same way**, with the same text. On a
+  busy server a submitted job can wait for a free thread. Requests still in flight can submit jobs after
+  the worker drain has finished, because `terminate()` drains the workers first. Those jobs do run.
 
 The drain claims no terminal state for a **running** task — that write would race the run's own —
 so a drained run records whatever it reaches on its own:
 
 | The run was… | It records |
 |---|---|
-| queued, never started | `CANCELLED`, error `"Cancelled by worker shutdown"` |
+| submitted or queued, never started | `CANCELLED`, error `"Cancelled by worker shutdown"` |
 | running its callback, which returns on the token | `COMPLETED`, carrying whatever it returned |
 | running its callback, which throws | `FAILED` with that message (or a retry, if one is left) |
 | parked **between retries**, in the cancellation-aware backoff | `CANCELLED`, error `"Cancelled by worker shutdown"` |
