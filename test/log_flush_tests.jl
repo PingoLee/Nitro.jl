@@ -3,22 +3,25 @@
 @testsetup module LogFileChild
 
 using Sockets
-export start_child, wait_log, stop_child, get_status
+export start_child, wait_log, stop_child, get_status, get_reply
 
 const SERVER = raw"""
 using Nitro
 get(ENV, "KEEP_SIGINT", "") == "1" && Base.exit_on_sigint(false)
 const STAND_IN = Timer(3600)       # what a terminal is to a REPL: an active handle, so a press is delivered
+# What a failing test needs to know: the child's streams, and what a flush of each one says.
+flushed(io) = string(typeof(io), ": ", try flush(io); "flushed" catch e; sprint(showerror, e) end)
 app = App()
-urlpatterns(app, "", path("/ok", req -> Res.json("ok")), path("/boom", req -> error("boom-1199")))
+urlpatterns(app, "", path("/ok", req -> Res.json("ok")), path("/boom", req -> error("boom-1199")),
+    path("/streams", req -> Res.json([flushed(stdout), flushed(stderr), string(typeof(Base.CoreLogging.global_logger()))])))
 serve(app; host = "127.0.0.1", port = parse(Int, ENV["PORT"]), show_banner = false)
 println("SERVE RETURNED")
 """
 
 # The output is one file, opened by the child as a shell's `> app.log 2>&1` does.
-function start_child(port::Integer; threads = "1", env...)
+function start_child(port::Integer; threads = "1", color = "no", env...)
     log = tempname()
-    cmd = `$(Base.julia_cmd()) --code-coverage=none --threads=$threads --startup-file=no --project=$(Base.active_project()) -e $SERVER`
+    cmd = `$(Base.julia_cmd()) --code-coverage=none --color=$color --threads=$threads --startup-file=no --project=$(Base.active_project()) -e $SERVER`
     cmd = addenv(cmd, "PORT" => string(port), (string(k) => v for (k, v) in env)...)
     proc = run(pipeline(ignorestatus(cmd); stdout = log, stderr = log); wait = false)
     up = timedwait(180.0; pollint = 0.1) do
@@ -28,11 +31,12 @@ function start_child(port::Integer; threads = "1", env...)
     return proc, log
 end
 
-function get_status(port::Integer, target::String)
+get_status(port::Integer, target::String) = parse(Int, split(get_reply(port, target), ' ')[2])
+function get_reply(port::Integer, target::String)
     sock = connect("127.0.0.1", port)
     write(sock, "GET $target HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     reply = String(read(sock)); close(sock)
-    return parse(Int, split(reply, ' ')[2])
+    return reply
 end
 
 wait_log(log, text; seconds = 20.0) = timedwait(() -> occursin(text, read(log, String)), seconds; pollint = 0.05) === :ok
@@ -50,20 +54,30 @@ end # module LogFileChild
 @testitem "Logs in a file are written while the server runs, and a kill loses none of them (#1199)" tags=[:core, :network, :slow] setup=[NitroCommon, LogFileChild] begin
 using Test
 
-port = get_free_port()
-proc, log = start_child(port)
-try
-    @test get_status(port, "/boom") == 500
-    @test wait_log(log, "boom-1199")                    # the error record
-    @test get_status(port, "/ok") == 200
-    @test wait_log(log, "GET /ok")                      # an access line, from the once-a-second flush
-    @test process_running(proc)
-finally
-    stop_child(proc)
+# With `--color=yes`, which CI passes and a child inherits, Julia wraps `stdout` and `stderr` in an `IOContext`.
+@testset "--color=$color" for color in ("no", "yes")
+    port = get_free_port()
+    proc, log = start_child(port; color)
+    try
+        @test get_status(port, "/boom") == 500
+        boom = wait_log(log, "boom-1199")                   # the error record
+        @test boom
+        @test get_status(port, "/ok") == 200
+        ok = wait_log(log, "GET /ok")                       # an access line, from the once-a-second flush
+        @test ok
+        @test process_running(proc)
+        if !(boom && ok)
+            println("the log holds ", repr(read(log, String)), "\nthe child: ", get_reply(port, "/streams"))
+            sleep(1)
+            println("after a flush by hand, the log holds ", repr(read(log, String)))
+        end
+    finally
+        stop_child(proc)
+    end
+    text = read(log, String)
+    @test occursin("boom-1199", text) && occursin("GET /ok", text)
+    @test !occursin("SERVE RETURNED", text)                 # it was killed, not stopped
 end
-text = read(log, String)
-@test occursin("boom-1199", text) && occursin("GET /ok", text)
-@test !occursin("SERVE RETURNED", text)                 # it was killed, not stopped
 end
 
 # With one thread and `exit_on_sigint(false)`, Julia throws a Ctrl-C into the task that parked last, which is often

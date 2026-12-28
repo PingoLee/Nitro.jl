@@ -561,8 +561,10 @@ end
 # flushes after each error record it writes (`@error`, below) and once a second while a server runs
 # (`_start_log_flush!`, src/core/lifecycle.jl).
 
-# A file is the only output Julia holds back: a pipe, a terminal and a socket are written at once.
-_logs_to_file() = stdout isa IOStream || stderr isa IOStream
+# A file is the only output Julia holds back: a pipe, a terminal and a socket are written at once. With
+# `--color=yes` Julia wraps each stream in an `IOContext`, a file too.
+_is_file(io) = io isa IOStream || io isa IOContext{IOStream}
+_logs_to_file() = _is_file(stdout) || _is_file(stderr)
 
 """
     flush_logs() -> nothing
@@ -576,7 +578,7 @@ function flush_logs()::Nothing
     return nothing
 end
 _flush_file(io) = nothing
-function _flush_file(io::IOStream)
+function _flush_file(io::Union{IOStream, IOContext{IOStream}})
     try
         flush(io)
     catch e
