@@ -164,12 +164,41 @@ function _query_list(::Type{E}, lr::LazyRequest, name::String) where {E}
     return out
 end
 
+# A default a handler could change (`ids::Vector{Int} = NO_IDS`, #1201). It is read once, when the route
+# is registered, so binding it as it is would give every request the same array. Each request that leaves
+# the parameter out gets a copy. Chosen at registration (`_changeable`), so a route whose defaults
+# cannot be changed keeps the two strategies above and pays nothing. `sent` binds a parameter that was sent.
+struct CopiedDefaultStrategy{T, S}
+    sent::S
+    name::String
+    default::T
+end
+function (s::CopiedDefaultStrategy{T})(lr::LazyRequest) where {T}
+    haskey(Types.queryvars(lr), s.name) || return _own_copy(s.default)::T
+    return s.sent(lr)::T
+end
+
+# A `const` can hold anything its parameter's type does, a list of lists or an application's mutable
+# struct included, and a shallow copy would still share what is inside. So the copy is deep, except
+# for the common list, whose elements cannot change: there `copy` gives the same result for less.
+_own_copy(v::Vector{E}) where {E} = isbitstype(E) || E === String ? copy(v) : deepcopy(v)
+_own_copy(v) = deepcopy(v)
+
+# Whether any part of `v` can be changed in place. `String`, `Symbol`, `BigInt` and `BigFloat` are mutable to
+# Julia's runtime and values to everyone else. The walk ends at the first mutable part, so it cannot loop.
+function _changeable(@nospecialize(v))::Bool
+    (isbits(v) || v isa Union{String, Symbol, BigInt, BigFloat, Type, Module}) && return false
+    ismutable(v) && return true
+    return any(i -> isdefined(v, i) && _changeable(getfield(v, i)), 1:nfields(v))
+end
+
 function _query_strategy(param::Param{T}, name::String) where {T}
     E = Reflection.list_eltype(T)
-    if E !== nothing
-        return param.hasdefault ? QueryListStrategy{T, E}(name, param.default) : RequiredQueryListStrategy{T, E}(name)
+    if param.hasdefault && !_changeable(param.default)
+        return E === nothing ? QueryParamStrategy{T}(name, param.default) : QueryListStrategy{T, E}(name, param.default)
     end
-    return param.hasdefault ? QueryParamStrategy{T}(name, param.default) : RequiredQueryParamStrategy(param, name)
+    sent = E === nothing ? RequiredQueryParamStrategy(param, name) : RequiredQueryListStrategy{T, E}(name)
+    return param.hasdefault ? CopiedDefaultStrategy{T, typeof(sent)}(sent, name, param.default) : sent
 end
 
 # The function barrier that makes the whole thing pay off. `strats` is assembled
@@ -209,6 +238,7 @@ _bound_type(::QueryParamStrategy{T}) where {T} = T
 _bound_type(::RequiredQueryParamStrategy{T}) where {T} = T
 _bound_type(::QueryListStrategy{T}) where {T} = T
 _bound_type(::RequiredQueryListStrategy{T}) where {T} = T
+_bound_type(::CopiedDefaultStrategy{T}) where {T} = T
 _bound_type(::PathParamStrategy{T}) where {T} = T
 _bound_type(::ExtractorStrategy{T}) where {T} = T
 _bound_type(::CookieStrategy{T}) where {T} = T
