@@ -68,6 +68,9 @@ Base.show(io::IO, ::MIME"text/plain", s::H1Server) = show(io, s)
 # False from the moment a shutdown begins.
 Base.isopen(s::H1Server)::Bool = !(@atomic s.closing)
 
+# Closed, and its last connection gone.
+_h1_ended(s::H1Server)::Bool = !isopen(s) && @lock(s.lock, isempty(s.conns))
+
 # Until the accept loop ends, rethrowing its failure (a `TaskFailedException`, which
 # `_shutdown_server` treats as expected).
 Base.wait(s::H1Server)::Nothing = (wait(s.accept_task[]); nothing)

@@ -5,7 +5,7 @@ using ...Types: require_fixed_period
 # A tick runs work the caller supplied -- a session store's prune, `AccessLog`'s retention
 # `prune` -- and a database error keeps the row in a field `showerror` leaves out. So a failed
 # tick logs `loggable(e)`, never `e` (#658).
-using ...Errors: loggable
+using ...Errors: loggable, @error
 
 # ── The one background-janitor discipline (#190) ───────────────────────────────────────────
 #
@@ -87,7 +87,8 @@ using ...Errors: loggable
 # later press too. Stopping frees the next press for the server, and `_janitor`'s `finally`
 # still retires the activation, so a later `on_startup()` respawns it.
 function _janitor_loop(work::Function, token::Ref{Bool}, interval::Period,
-                       label::String, what::String; wake::Base.Event = Base.Event(true))
+                       label::String, what::String; wake::Base.Event = Base.Event(true),
+                       on_interrupt::Union{Nothing, Function} = nothing)
     seconds = Dates.toms(interval) / 1000
     try
         while token[]
@@ -111,6 +112,10 @@ function _janitor_loop(work::Function, token::Ref{Bool}, interval::Period,
         end
     catch e
         e isa InterruptException || rethrow()
+        if on_interrupt !== nothing
+            on_interrupt()
+            return nothing
+        end
         @warn "Nitro.$label: an interrupt (Ctrl-C) reached the $what task instead of the server. " *
               "It has stopped until the server is started again. Press Ctrl-C again to stop the server. " *
               "Outside a REPL, that press can end the process without running its shutdown hooks."
@@ -144,7 +149,7 @@ end
 
 Build the `LifecycleMiddleware` hook pair for a periodic background janitor that calls `work()`
 every `interval`. Internal; the constructors that wrap it are `SessionMiddleware`, `SessionPruner`,
-`FixedRateLimiter`, and `AccessLog` when given a retention `prune` (#159). Note
+`FixedRateLimiter`, `AccessLog` when given a retention `prune` (#159), and `serve`'s log flush (#1199). Note
 `FixedRateLimiter`, not `RateLimiter`: the `:sliding_window` strategy owns no background task and
 returns a `LifecycleMiddleware` with both hooks `nothing` (#172).
 
@@ -158,6 +163,9 @@ returns a `LifecycleMiddleware` with both hooks `nothing` (#172).
 - `kwname`   — the caller's OWN keyword name for `interval`, e.g. `"prune_interval"`. `SessionPruner`
                spells it `interval` and `SessionMiddleware` spells it `prune_interval`; an error
                naming a keyword the caller's function does not have sends them hunting.
+- `on_interrupt` — for a janitor so frequent that it is usually the task parked last, and so the one a Ctrl-C
+               lands on: called in place of the warning, to hand the press to the server. Only the log
+               flush (#1199) passes it.
 
 `on_startup` returns the `Task` it spawned, or `nothing` if one was already running. `on_shutdown`
 returns the `Task` it signalled, or `nothing`. `startup`/`shutdown` (src/types.jl) discard both, but
@@ -203,7 +211,8 @@ these run once per activation, never on the request path — and it closes a sec
 for free: a task that dies immediately blocks in the retirement until `on_startup` has finished
 assigning `janitor_task[]`, so that assignment cannot clobber the retirement.
 """
-function _janitor(work::Function, interval::Period, label::String, what::String, kwname::String)
+function _janitor(work::Function, interval::Period, label::String, what::String, kwname::String;
+                  on_interrupt::Union{Nothing, Function} = nothing)
     require_fixed_period("$label: $kwname", interval)
 
     # One lock over all three activation transitions -- see the docstring. Not on the request path.
@@ -228,7 +237,7 @@ function _janitor(work::Function, interval::Period, label::String, what::String,
             mine = _Activation(Ref(true), Base.Event(true))
             active[] = mine
             janitor_task[] = errormonitor(Threads.@spawn try
-                _janitor_loop(work, mine.token, interval, label, what; wake = mine.wake)
+                _janitor_loop(work, mine.token, interval, label, what; wake = mine.wake, on_interrupt)
             finally
                 retire!(mine)
             end)

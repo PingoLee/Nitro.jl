@@ -13,7 +13,7 @@ using ..Types: CopyOnWriteDict, RouteMiddleware, RouteChainRecord, NamedRoute, N
 using ..Constants: SHUTDOWN_TIMEOUT_SECONDS, DEFAULT_MAX_FIELDS, AbstractApp, ShutdownSignal
 # The serve task, a shutdown and a Revise hook log what they caught as `loggable(e)`, never `e`:
 # each logs whatever reached it, and the rule holds everywhere in `src/` (#658).
-using ..Errors: loggable, ErrorInfo
+using ..Errors: loggable, ErrorInfo, @error
 import ..Util
 using ..Messages: AbstractRequest
 using ..Util: _locked, _check_denial_factory, _check_error_renderer, _claims_function, _claims_unauthorized, _claims_forbidden
@@ -212,6 +212,8 @@ end
     external_url        :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     prefix              :: Base.RefValue{Nullable{String}} = Ref{Nullable{String}}(nothing)
     eager_revise        :: Base.RefValue{Nullable{EagerReviseService}} = Ref{Nullable{EagerReviseService}}(nothing)
+    # Stops the running server's log flush, `nothing` when its output is no file (#1199).
+    log_flush_stop      :: Base.RefValue{Nullable{Function}} = Ref{Nullable{Function}}(nothing)
     named_routes_lock     :: ReentrantLock          = ReentrantLock()
     # Route shape -> `:auto`, `:explicit` or `:retired`: who owns the `HEAD` leaf there (#277).
     # Explicit `HEAD` wins whatever the registration order; see `_register_head!`

@@ -4,7 +4,7 @@ using Reexport
 using ..Res
 import ..Messages
 using ..Messages: Headers, Response, AbstractRequest, _contains_token
-using ..Errors: is_unrecoverable
+using ..Errors: is_unrecoverable, @error
 
 # Bring all our utilities under one module
 

@@ -554,6 +554,48 @@ struct LoggedException <: Exception
     text::String
 end
 
+# ── Logs that go to a file (#1199) ──────────────────────────────────────────────────────────────────
+#
+# Julia buffers `stdout` and `stderr` when they are files, and `ConsoleLogger` never flushes. A server does
+# not exit, so its last lines stayed in memory, and a kill lost the record that would explain it. Nitro
+# flushes after each error record it writes (`@error`, below) and once a second while a server runs
+# (`_start_log_flush!`, src/core/lifecycle.jl).
+
+# A file is the only output Julia holds back: a pipe, a terminal and a socket are written at once. With
+# `--color=yes` Julia wraps each stream in an `IOContext`, a file too.
+_is_file(io) = io isa IOStream || io isa IOContext{IOStream}
+_logs_to_file() = _is_file(stdout) || _is_file(stderr)
+
+"""
+    flush_logs() -> nothing
+
+Write out what `stdout` and `stderr` hold, when they are files. A failure (a full disk) is dropped: there is
+nowhere to report it, and a log that cannot be written must not take a request or the server down. Internal.
+"""
+function flush_logs()::Nothing
+    @inline _flush_file(stdout)
+    @inline _flush_file(stderr)
+    return nothing
+end
+# Two `isa` branches, not a method per type: the globals are untyped, and `juliac --trim` refuses a call it cannot
+# resolve. A stream that is no file is left alone.
+function _flush_file(io::IO)
+    try
+        io isa IOStream && flush(io)
+        io isa IOContext{IOStream} && flush(io)
+    catch e
+        is_unrecoverable(e) && rethrow()
+    end
+    return nothing
+end
+
+# `@error`, then a flush. Every module of `src/` that logs errors imports this one over Base's, so a site needs
+# nothing more and a new one cannot forget it. Expanded with the caller's line and module, as Base's is.
+macro error(args...)
+    record = esc(Expr(:macrocall, GlobalRef(Base.CoreLogging, Symbol("@error")), __source__, args...))
+    return :($record; flush_logs(); nothing)
+end
+
 Base.showerror(io::IO, e::LoggedException) = print(io, e.text)
 Base.show(io::IO, e::LoggedException) = print(io, e.text)
 

@@ -84,6 +84,7 @@ const TEST_FILES = [
     "boundedlru_tests.jl",
     "locked_tests.jl",
     "ctrl_c_child_tests.jl",
+    "log_flush_tests.jl",
     "workers_tests.jl",
     "workers_admin_tests.jl",
     "workers_backlog_tests.jl",

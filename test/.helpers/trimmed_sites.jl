@@ -64,6 +64,9 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
         "Revise refused in a trimmed image: REVISE=refused in test/juliac_internals_contract_tests.jl"),
     ("src/core/lifecycle.jl", "_serve_pipeline") => (:exempt,
         "the eager Revise watcher, which the refusal in serve folds away"),
+    ("src/core/lifecycle.jl", "_start_log_flush!") => (:exempt,
+        "the flush of a log that goes to a file, and a trimmed image writes no record"),
+    ("src/core/lifecycle.jl", "_stop_log_flush!") => (:exempt, "the stop of that flush, which never started"),
     ("src/routeendpoint.jl", "RouteEndpoint") => (:exempt,
         "the route endpoint's ccall to an exported thunk, which only a --trim build has: " *
         "test/juliac_internals_contract_tests.jl"),
