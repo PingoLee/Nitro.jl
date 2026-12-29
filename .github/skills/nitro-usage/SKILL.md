@@ -698,10 +698,17 @@ the first and under 4 ms on the rest. Build `serve`'s keywords in one function a
 ones to the workload, since a different middleware tuple is a different server type and the
 first request compiles it again. `Nitro.newapp` writes this (#1099): add global middleware to its
 `server_options`, never to `main` alone. With PormG it registers the key with
-`PormG.Configuration.register_offline("db")` for the workload, which connects nothing, and compiles PormG's
-common queries with `PormG.precompile_workload(; adapter = :sqlite)` (`:postgres` for Postgres.jl and LibPQ).
-Keep that line, and load every package of the app in the module that holds it: DataFrames or a second driver
-loaded beside PormG otherwise makes the first query compile for 25 s or more. By hand:
+`PormG.Configuration.register_offline("db")` for the workload, which connects nothing.
+
+**PormG's queries are compiled in a package beside the app**, `MyAppPrecompile/`, a `path` dependency the app loads
+with `using MyAppPrecompile`. It calls `PormG.precompile_workload(; adapter = :sqlite)` (`:postgres` for Postgres.jl
+and LibPQ), so an edit of the app does not compile them again. Its `using` line stands inside PrecompileTools'
+`@recompile_invalidations begin … end`, which compiles again what those packages lose by being loaded together.
+**When you add a dependency to the app, add it there too**, to its `Project.toml` and that `using` line, with the same
+`[sources]` and `[compat]`: DataFrames or a second driver that only the app loads makes the first query compile for
+many seconds. The recipe for an existing app: *Deployment → The first database query*.
+
+The app's own workload, by hand:
 
 ```julia
 using PrecompileTools: @compile_workload

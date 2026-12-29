@@ -29,7 +29,9 @@ Base.@kwdef struct _NewappDB
     store::String                               # the worker-store expression
     middleware::Vector{String} = String[]       # global layers `serve` lists before the workers
     workload_note::Vector{String} = String[]    # the workload's comment on the database
-    workload_queries::Vector{String} = String[] # the workload's calls that compile the database's queries
+    # The calls that compile the database's queries, in a package of their own beside the app (#1211).
+    # `nothing` for no such package; empty for one that only loads what the app loads.
+    precompile_calls::Union{Nothing, Vector{String}} = nothing
     workload_guard::String = ""                 # a condition the workload runs under
     workload_setup::Vector{String} = String[]   # what `server_options` needs built first ...
     workload_teardown::Vector{String} = String[] # ... undone in a `finally`
@@ -46,6 +48,9 @@ const _NEWAPP_MEMORY =
 # depend on HTTP.jl: its handlers take Nitro's own `Request`.
 const _NEWAPP_JULIA_COMPAT = "^1.13"
 const _NEWAPP_NITRO_URL = "https://github.com/PingoLee/Nitro.jl.git"
+# The app `MyApp` keeps its precompile package in `MyAppPrecompile/`. No name `newapp` refuses ends this way, and
+# the package's own name cannot be the app's.
+_newapp_precompile_name(name::String) = name * "Precompile"
 const _TEST_UUID = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 # The precompile workload's one dependency (#1099). Kept equal to Nitro's own by `test/newapp_tests.jl`.
 const _PRECOMPILETOOLS_UUID = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
@@ -79,6 +84,7 @@ path/
 ├── dev.jl                       # the same app with hot reload: `julia --project dev.jl`
 ├── openapi.json                 # what the routes take and answer, for your clients' tools
 ├── db/                          # pormg = true only — written by PormG.setup
+├── MyAppPrecompile/             # pormg = true only: compiles PormG's queries, apart from the app
 ├── src/
 │   ├── MyApp.jl                 # the module, its main() boot and its precompile workload
 │   ├── Config.jl                # AppConfig, read from the environment by load_config()
@@ -101,7 +107,11 @@ of a new process does not. It runs [`precompile_routes`](@ref Nitro.precompile_r
 [`precompile_server`](@ref Nitro.precompile_server) on an `App` of its own, with the middleware
 `main` serves with: both call the generated `server_options`, which is where you add global
 middleware. It opens no socket and no connection, starts no task, and reads neither the environment
-nor `db/connection.yml`. With `pormg = true` the queries your handlers run are not compiled by it.
+nor `db/connection.yml`.
+
+With `pormg = true` a small package beside the app, `MyAppPrecompile/`, compiles PormG's common queries, and
+again the code that its packages lose by being loaded together ([The first database query](@ref)). The app depends on it by `path`. It is compiled again when a dependency
+changes, and not when you edit the app. Add each package the app loads to it as well.
 
 With `pormg = true` (the default) `using PormG` must come first. The boot then loads `db/` with
 `PormG.Configuration.load_many` in the environment a set `PORMG_ENV` names, else Nitro's
@@ -152,7 +162,8 @@ the generating Nitro was installed:
 - with neither, the release tag `v\$(pkgversion(Nitro))`, with a warning.
 
 Replace a warned-about `rev` with a commit. To work on Nitro itself from the app, delete the
-`Nitro` line from `[sources]` before `Pkg.develop`: Pkg refuses a `path` on top of a `url`. Next
+`Nitro` line from `[sources]` before `Pkg.develop`, in `MyAppPrecompile/Project.toml` too: Pkg refuses a
+`path` on top of a `url`. Next
 steps:
 
 ```julia
@@ -216,8 +227,10 @@ end
 # Every file of the generated app as `relative path => content`. Pure, so tests compare strings;
 # `nitro_rev` is the `[sources]` rev for Nitro.
 function _newapp_files(name::String, db::_NewappDB, nitro_rev::String)::Vector{Pair{String,String}}
+    beside = db.precompile_calls === nothing ? nothing : _newapp_precompile_name(name)
+    beside_uuid = string(UUIDs.uuid4())
     files = [
-        "Project.toml" => _newapp_project(name, db, nitro_rev),
+        "Project.toml" => _newapp_project(name, db, nitro_rev, beside, beside_uuid),
         "main.jl" => _newapp_entry(name, db),
         "dev.jl" => _newapp_dev(name, db),
         "openapi.json" => _newapp_openapi(name),
@@ -227,35 +240,50 @@ function _newapp_files(name::String, db::_NewappDB, nitro_rev::String)::Vector{P
         "src/Handlers/HealthHandlers.jl" => _NEWAPP_HEALTH,
         "test/runtests.jl" => _newapp_test(name),
     ]
+    if beside !== nothing
+        push!(files, "$beside/Project.toml" => _newapp_precompile_project(beside, beside_uuid, db, nitro_rev),
+                     "$beside/src/$beside.jl" => _newapp_precompile_module(beside, name, db))
+    end
     isempty(db.gitignore) || push!(files, ".gitignore" => join(db.gitignore, "\n") * "\n")
     return files
 end
 
-function _newapp_project(name::String, db::_NewappDB, nitro_rev::String)
-    nitro = string(pkgversion(@__MODULE__))
-    deps = sort!(vcat(["Nitro" => string(Base.PkgId(@__MODULE__).uuid),
-                       "PrecompileTools" => _PRECOMPILETOOLS_UUID], db.deps); by = first)
-    sources = vcat(["Nitro" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\"}",
-                    "NitroOpenAPI" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\", " *
-                                      "subdir = \"lib/NitroOpenAPI\"}"], db.sources)
-    compat = sort!(vcat(["Nitro" => nitro, "PrecompileTools" => _NEWAPP_PRECOMPILETOOLS_COMPAT],
-                        db.compat); by = first)
+# What the app and its precompile package both run with, and the pins of it: one list, so the two agree.
+function _newapp_shared(db::_NewappDB, nitro_rev::String)
+    deps = vcat(["Nitro" => string(Base.PkgId(@__MODULE__).uuid), "PrecompileTools" => _PRECOMPILETOOLS_UUID], db.deps)
+    sources = vcat(["Nitro" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\"}"], db.sources)
+    compat = sort!(vcat(["Nitro" => string(pkgversion(@__MODULE__)),
+                         "PrecompileTools" => _NEWAPP_PRECOMPILETOOLS_COMPAT], db.compat); by = first)
     push!(compat, "julia" => _NEWAPP_JULIA_COMPAT)
-    entries(ps) = join(("$k = $v" for (k, v) in ps), "\n")
-    quoted(ps) = entries(k => "\"$v\"" for (k, v) in ps)
+    return (; deps, sources, compat)
+end
+_toml_entries(ps) = join(("$k = $v" for (k, v) in ps), "\n")
+_toml_quoted(ps) = _toml_entries(k => "\"$v\"" for (k, v) in ps)
+
+function _newapp_project(name::String, db::_NewappDB, nitro_rev::String, beside::Union{Nothing, String}, beside_uuid::String)
+    shared = _newapp_shared(db, nitro_rev)
+    deps, compat = copy(shared.deps), shared.compat
+    sources = copy(shared.sources)
+    insert!(sources, 2, "NitroOpenAPI" => "{url = \"$_NEWAPP_NITRO_URL\", rev = \"$nitro_rev\", " *
+                                          "subdir = \"lib/NitroOpenAPI\"}")
+    if beside !== nothing
+        push!(deps, beside => beside_uuid)
+        push!(sources, beside => "{path = \"$beside\"}")
+    end
+    sort!(deps; by = first)
     return """
         name = "$name"
         uuid = "$(UUIDs.uuid4())"
         version = "0.1.0"
 
         [deps]
-        $(quoted(deps))
+        $(_toml_quoted(deps))
 
         [sources]
-        $(entries(sources))
+        $(_toml_entries(sources))
 
         [compat]
-        $(quoted(compat))
+        $(_toml_quoted(compat))
 
         [extras]
         NitroOpenAPI = "$_NITRO_OPENAPI_UUID"
@@ -264,6 +292,59 @@ function _newapp_project(name::String, db::_NewappDB, nitro_rev::String)
         [targets]
         test = ["NitroOpenAPI", "Test"]
         """
+end
+
+function _newapp_precompile_project(beside::String, uuid::String, db::_NewappDB, nitro_rev::String)
+    shared = _newapp_shared(db, nitro_rev)
+    return """
+        name = "$beside"
+        uuid = "$uuid"
+        version = "0.1.0"
+
+        [deps]
+        $(_toml_quoted(sort(shared.deps; by = first)))
+
+        [sources]
+        $(_toml_entries(shared.sources))
+
+        [compat]
+        $(_toml_quoted(shared.compat))
+        """
+end
+
+# The module beside the app, PrecompileTools' "Startup" package kept in the project. The `if` is the app's own
+# workload's: PormG registers no key while an executable is built.
+function _newapp_precompile_module(beside::String, name::String, db::_NewappDB)
+    calls = something(db.precompile_calls)
+    lines = [
+        "# Compiles once what a new process would otherwise compile at its first use: PormG's common queries, and the code",
+        "# that loading these packages together makes Julia discard.",
+        "#",
+        "# Load here every package that $name loads, and add each new one to both projects. A package loaded only",
+        "# by $name (DataFrames, a second driver) can undo this, and the first query then compiles for seconds.",
+        "# Editing $name does not compile this package again. Changing a dependency does.",
+        "module $beside",
+        "",
+        "using PrecompileTools: @compile_workload, @recompile_invalidations",
+        "",
+        "# Loading a package makes Julia discard compiled code of the ones before it. This compiles that code again.",
+        "@recompile_invalidations begin",
+        "    $(db.usings)",
+        "end",
+        "",
+    ]
+    if isempty(calls)
+        push!(lines, "# Once the app has a database driver, load it above and compile its queries:",
+                     "#   @compile_workload begin",
+                     "#       PormG.precompile_workload(; adapter = :mysql)    # or :sqlite, or :postgres",
+                     "#   end")
+    else
+        push!(lines, "if Base.JLOptions().incremental != 0    # not while a JuliaC executable is built",
+                     "    @compile_workload begin")
+        append!(lines, "        " .* calls)
+        push!(lines, "    end", "end")
+    end
+    return join(lines, "\n") * "\n\nend # module\n"
 end
 
 _is_commit(rev::AbstractString) = occursin(r"^[0-9a-f]{40}$", rev)
@@ -337,6 +418,8 @@ function _newapp_module(name::String, db::_NewappDB)
         "module $name",
         "",
         db.usings,
+        (db.precompile_calls === nothing ? String[] :
+         ["using $(_newapp_precompile_name(name))    # PormG's queries, compiled: a package added above goes there too"])...,
         "using PrecompileTools: @compile_workload",
         "",
         "const app = App(mod = @__MODULE__)",
@@ -406,7 +489,6 @@ function _newapp_module(name::String, db::_NewappDB)
         "Nitro.precompile_server(workload_app; options...)      # binds no port",
         "internalrequest(workload_app, Nitro.precompile_request(\"GET\", \"/health\"))",
     ]
-    append!(body, db.workload_queries)
     if !isempty(db.workload_setup)
         body = [db.workload_setup; "try"; "    " .* body; "finally"; "    " .* db.workload_teardown; "end"]
     end

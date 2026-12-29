@@ -69,6 +69,7 @@ myapp/
 ├── db/
 │   ├── connection.yml      # written by PormG.setup
 │   └── models.jl           # your PormG models
+├── MyAppPrecompile/        # a package of its own that compiles PormG's queries: add each new dependency here too
 ├── src/
 │   ├── MyApp.jl            # the module and its main() boot
 │   ├── Config.jl           # AppConfig, read from the environment by load_config()
@@ -300,6 +301,7 @@ generates the app and compares the file with this page, so the two cannot drift 
 module MyApp
 
 using Nitro, PormG, SQLite
+using MyAppPrecompile    # PormG's queries, compiled: a package added above goes there too
 using PrecompileTools: @compile_workload
 
 const app = App(mod = @__MODULE__)
@@ -357,8 +359,6 @@ server_options(app, store) = (;
 # this block a placeholder of the same type.
 # `"db"` is registered offline, a key PormG never connects. PormG registers no key while a JuliaC
 # executable is built, hence the `if`.
-# `PormG.precompile_workload` compiles PormG's common queries. Load every package of the app in this
-# module, above: one loaded elsewhere (DataFrames, say) can undo it, and the first query compiles again.
 if Base.JLOptions().incremental != 0
     @compile_workload begin
         PormG.Configuration.register_offline("db")
@@ -369,7 +369,6 @@ if Base.JLOptions().incremental != 0
             options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())
             Nitro.precompile_server(workload_app; options...)      # binds no port
             internalrequest(workload_app, Nitro.precompile_request("GET", "/health"))
-            PormG.precompile_workload(; adapter = :sqlite)
         finally
             PormG.Configuration.unregister_connection("db")
         end
@@ -590,6 +589,36 @@ First `GET /health` of a fresh process, for the app `newapp` writes (medians of 
 | the routes only, no `precompile_server` | not measured | 203 ms |
 | the generated one | 1.2 ms | 1.5 ms |
 
+PormG's queries are compiled in a package of their own, which the app loads. This is
+`MyAppPrecompile/src/MyAppPrecompile.jl` as `newapp` writes it:
+
+<!-- newapp:MyAppPrecompile/src/MyAppPrecompile.jl -->
+```julia
+# Compiles once what a new process would otherwise compile at its first use: PormG's common queries, and the code
+# that loading these packages together makes Julia discard.
+#
+# Load here every package that MyApp loads, and add each new one to both projects. A package loaded only
+# by MyApp (DataFrames, a second driver) can undo this, and the first query then compiles for seconds.
+# Editing MyApp does not compile this package again. Changing a dependency does.
+module MyAppPrecompile
+
+using PrecompileTools: @compile_workload, @recompile_invalidations
+
+# Loading a package makes Julia discard compiled code of the ones before it. This compiles that code again.
+@recompile_invalidations begin
+    using Nitro, PormG, SQLite
+end
+
+if Base.JLOptions().incremental != 0    # not while a JuliaC executable is built
+    @compile_workload begin
+        PormG.precompile_workload(; adapter = :sqlite)
+    end
+end
+
+end # module
+```
+<!-- /newapp -->
+
 What to keep in mind as the app grows:
 
 - **Add global middleware in `server_options`**, never in `main` alone. A server's code is compiled
@@ -600,7 +629,9 @@ What to keep in mind as the app grows:
 - **Pass a secret in as an argument**, as `store` is. `BearerAuth(jwt_validator(ENV["JWT_SECRET"]))` in
   either function fails the precompilation of the package wherever `JWT_SECRET` is not set, such as
   the machine that builds the release. See the example below.
-- **PormG's common queries are warmed, whatever the model.** `PormG.precompile_workload` compiles them. A
+- **PormG's common queries are warmed in a package of their own**, `MyAppPrecompile/`, so that editing the app does
+  not compile them again. **Add every package the app loads to it as well**: one that only the app loads, such as
+  DataFrames or a second driver, can bring back a first query of many seconds. A
   query of an unusual shape, or one that reads rows into a type of yours, still compiles a little the
   first time it runs: [The first database query](@ref) says what to add for it.
 - **Other `serve` options go in `server_options` too**, such as `access_log = false` or

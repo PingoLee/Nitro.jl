@@ -2467,13 +2467,10 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
         workload_note = [
             "# `\"db\"` is registered offline, a key PormG never connects. PormG registers no key while a JuliaC",
             "# executable is built, hence the `if`.",
-            (isempty(names) ? String[] :
-             ["# `PormG.precompile_workload` compiles PormG's common queries. Load every package of the app in this",
-              "# module, above: one loaded elsewhere (DataFrames, say) can undo it, and the first query compiles again."])...,
         ],
-        # Nitro's driver extensions compile the same queries, and a package the application adds can
-        # invalidate theirs; here that package is already loaded (#1088). `:postgres` serves both drivers.
-        workload_queries = ["PormG.precompile_workload(; adapter = :$a)" for a in
+        # In a package beside the app (#1211), which loads what the app loads. In the app's own workload they
+        # would be compiled again at every edit. `:postgres` serves both drivers.
+        precompile_calls = ["PormG.precompile_workload(; adapter = :$a)" for a in
                             unique(n == "SQLite" ? "sqlite" : "postgres" for n in names)],
         workload_guard = "Base.JLOptions().incremental != 0",
         workload_setup = ["PormG.Configuration.register_offline(\"db\")"],

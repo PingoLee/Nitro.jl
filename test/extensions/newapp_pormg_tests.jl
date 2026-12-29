@@ -72,8 +72,9 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     @test occursin("PormG.Configuration.register_offline(\"db\")", workload)
     @test occursin("PormG.Configuration.unregister_connection(\"db\")", workload)
     @test occursin("server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
-    # PormG's queries are compiled here too, where the packages the app adds are loaded (#1088).
-    @test occursin("PormG.precompile_workload(; adapter = :sqlite)", workload)
+    # PormG's queries are compiled in the package beside the app, so that an edit does not compile them again (#1211).
+    @test !occursin("PormG.precompile_workload", src)
+    @test occursin(r"^using MyAppPrecompile\b"m, body)
     for call in ("load_many", "pormg_nitro_worker", "ENV", "serve(", "load_config")
         @test !occursin(call, workload)
     end
@@ -103,7 +104,7 @@ end
     nitro_project = TOML.parsefile(joinpath(pkgdir(Nitro), "Project.toml"))
     pormg_project = TOML.parsefile(joinpath(pkgdir(PormG), "Project.toml"))
     # No HTTP.jl: not a dependency of Nitro's runtime since #1049 step 6, nor of the generated app.
-    @test sort!(collect(keys(project["deps"]))) == ["Nitro", "PormG", "PrecompileTools", "SQLite"]
+    @test sort!(collect(keys(project["deps"]))) == ["MyAppPrecompile", "Nitro", "PormG", "PrecompileTools", "SQLite"]
     @test project["deps"]["PormG"] == nitro_project["weakdeps"]["PormG"]
     # Nitro's own pins, both of them, so the generated app and Nitro cannot drift apart.
     @test project["sources"]["PormG"] == nitro_project["sources"]["PormG"]
@@ -116,6 +117,38 @@ end
     @test pormg_project["compat"]["LibPQ"] == "1"
     @test haskey(pormg_project["weakdeps"], "Postgres")
     @test pormg_project["compat"]["Postgres"] == "2.6"
+end
+
+# What `newapp` writes beside the app: the package that compiles PormG's queries (#1211). It works only while it loads
+# what the app loads, at the versions the app runs.
+loaded(file) = Set(strip(first(split(name, ':'))) for m in eachmatch(r"^ *using ([^#\n]+)"m, read(file, String))
+                   for name in split(first(split(m[1], ": ")), ','))
+function check_beside(root, name, adapter)
+    beside = name * "Precompile"
+    app, package = (TOML.parsefile(joinpath(root, d, "Project.toml")) for d in (".", beside))
+    @test package["name"] == beside && app["deps"][beside] == package["uuid"] != app["uuid"]
+    @test app["sources"][beside] == Dict("path" => beside)
+    # Every dependency of the app and no other, each with the app's own pins.
+    @test package["deps"] == filter(p -> first(p) != beside, app["deps"])
+    @test package["compat"] == app["compat"]
+    @test package["sources"] == filter(p -> first(p) in keys(package["deps"]), app["sources"])
+    # Loaded, not only declared: the app's `using` lines, its own modules and the package itself apart.
+    module_file = joinpath(root, beside, "src", "$beside.jl")
+    of_app = filter(n -> !startswith(n, "."), loaded(joinpath(root, "src", "$name.jl")))
+    @test loaded(module_file) == setdiff(of_app, [beside]) == Set(keys(package["deps"]))
+    text = read(module_file, String)
+    # Loaded inside the macro, or it has nothing to compile again.
+    @test occursin(r"^@recompile_invalidations begin\n    using Nitro, PormG[^\n]*\nend$"m, text)
+    @test Meta.parseall(text) isa Expr
+    @test count("PormG.precompile_workload(; adapter = :$adapter)\n", text) == (adapter === nothing ? 0 : 1)
+    return text
+end
+
+@testset "the precompile package loads what the app loads, at the app's versions (#1211)" begin
+    check_beside(root, "MyApp", :sqlite)
+    # No name `newapp` refuses can be the package's.
+    refused = [collect(Nitro._NEWAPP_TAKEN_NAMES); collect(Nitro._NEWAPP_TEMPLATE_NAMES); string.(names(Nitro))]
+    @test !any(endswith("Precompile"), refused)
 end
 
 # A PostgreSQL app through the real `setup`: PostgreSQL, then name, host, user, password, port,
@@ -156,7 +189,7 @@ end
         yml = read(joinpath(pg, "db", "connection.yml"), String)
         @test count("postgres_driver: $package", yml) == 3          # dev, prod, test
         @test occursin("using Nitro, PormG, $package\n", read(joinpath(pg, "src", "PgDriver.jl"), String))
-        @test occursin("PormG.precompile_workload(; adapter = :postgres)\n", read(joinpath(pg, "src", "PgDriver.jl"), String))
+        check_beside(pg, "PgDriver", :postgres)
         @test pg_drivers(pg) == [package]
         @test pg_project(pg)["deps"][package] == pormg_project["weakdeps"][package]
         @test pg_project(pg)["compat"][package] == pormg_project["compat"][package]
@@ -185,7 +218,8 @@ end
             end
         end
     end
-    @test sort!(collect(keys(pg_project(my)["deps"]))) == ["Nitro", "PormG", "PrecompileTools"]
+    @test sort!(collect(keys(pg_project(my)["deps"]))) == ["MyAppPrecompile", "Nitro", "PormG", "PrecompileTools"]
+    check_beside(my, "MyApp", nothing)
     @test count(r -> occursin("no database driver added", string(r.message)), logger.logs) == 1
 end
 
@@ -208,7 +242,7 @@ end
     # A Windows checkout may give the page CRLF line endings; the generated file has LF.
     md = replace(read(joinpath(pkgdir(Nitro), "docs", "src", "tutorial", "bigger_applications.md"),
                       String), "\r\n" => "\n")
-    for file in ("src/MyApp.jl", "src/Config.jl", "main.jl", "dev.jl")
+    for file in ("src/MyApp.jl", "src/Config.jl", "main.jl", "dev.jl", "MyAppPrecompile/src/MyAppPrecompile.jl")
         content = read(joinpath(root, file), String)
         # `String * Regex` quotes the string, so the file name's `.` is literal.
         m = match("<!-- newapp:$file -->\n```julia\n" * r"(.*?)```\n<!-- /newapp -->"s, md)
@@ -338,13 +372,16 @@ function run_child(script; timeout = 280)
     return ok
 end
 
-# As in `test/newapp_tests.jl`: Pkg refuses to `develop` over a `url` source, so drop Nitro's.
+# As in `test/newapp_tests.jl`: Pkg refuses to `develop` over a `url` source, so drop Nitro's, in the
+# precompile package's project as well.
 # PormG stays on the `[sources]` commit the template copied from Nitro's own Project.toml.
 @test run_child("""
     using Pkg
-    p = Pkg.TOML.parsefile("Project.toml")
-    delete!(p["sources"], "Nitro")
-    open(io -> Pkg.TOML.print(io, p), "Project.toml", "w")
+    for file in ("Project.toml", joinpath("ShopAppPrecompile", "Project.toml"))
+        p = Pkg.TOML.parsefile(file)
+        delete!(p["sources"], "Nitro")
+        open(io -> Pkg.TOML.print(io, p), file, "w")
+    end
     Pkg.develop(path = $(repr(checkout)))
     Pkg.instantiate()
     """)
