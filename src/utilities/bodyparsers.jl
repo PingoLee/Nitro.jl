@@ -404,6 +404,45 @@ function _SU.lift(st::NitroReadStyle, ::Type{T}, x::Real) where {T <: Union{Base
     return value, state
 end
 
+# An array of two or more dimensions has one shape, and nested JSON arrays need not: every row must have the
+# length of the first, at each depth, and a row must be an array. StructUtils takes the shape from the first row
+# alone, so `[[1,2],[3]]` is refused here, before the array is made. The size of what is made then follows from
+# the elements the client sent. A list of lists (`Vector{Vector{T}}`) takes rows of any length.
+#
+# JSON.jl wraps a caller's style in its own and forwards `lift` to it, not this function, so the wrapped form is named
+# too: `Json{T}` arrives as that, and verified claims (`claims_bind`) as `NitroReadStyle` itself. Neither name is
+# public in JSON.jl or StructUtils; `test/json_rows_tests.jl` fails if one of them stops being the way in.
+const _ClientReadStyle = Union{NitroReadStyle, JSON.JSONReadStyle{<:Any, <:Any, NitroReadStyle}}
+
+function _SU.makearray(st::_ClientReadStyle, ::Type{T}, source) where {T <: AbstractArray}
+    _SU.fixedsizearray(st, T) && ndims(T) > 1 && _check_rows(st, T, source)
+    return @invoke _SU.makearray(st::Any, T::Type, source::Any)
+end
+
+function _check_rows(st, ::Type{T}, source)::Nothing where {T}
+    _SU.arraylike(st, source) || _throw_uneven_rows()
+    dims = _SU.discover_dims(st, T, source)
+    length(dims) == ndims(T) || _throw_uneven_rows()
+    _walk_rows(st, source, dims)
+    return nothing
+end
+
+# `dims` is in Julia's order, the innermost length first. Returns what `applyeach` does, the position after the
+# array in a JSON body, which the walk of the array around it goes on from.
+function _walk_rows(st, source, dims::NTuple{N, Int}) where {N}
+    seen = Ref(0)
+    after = _SU.applyeach(st, source) do _, row
+        seen[] += 1
+        N == 1 && return nothing
+        _SU.arraylike(st, row) || _throw_uneven_rows()
+        return _walk_rows(st, row, Base.front(dims))
+    end
+    seen[] == last(dims) || _throw_uneven_rows()
+    return after
+end
+
+@noinline _throw_uneven_rows() = throw(ArgumentError("expected nested arrays whose rows all have the same length"))
+
 """
     interns_client_strings(T) :: Bool
 

@@ -317,6 +317,12 @@ always.
 `text(req)` and `binary(req)` still give the body as it was sent, an uploaded file's bytes are never
 checked, and [`Nitro.MultipartReader`](@ref) hands over raw bytes: decode or check them yourself.
 
+### Rows of a matrix
+
+A `Matrix{T}`, or an array of more dimensions, binds from nested JSON arrays, and every row must have the same
+length: `[[1,2],[3]]` is a `400`. Each inner JSON array becomes a **column** in Julia, so `[[1,2],[3,4]]` binds
+`[1 3; 2 4]`. For rows of different lengths, declare a list of lists, `Vector{Vector{T}}`.
+
 ### Nesting depth
 
 JSON nested deeper than **512** arrays or objects is treated as malformed JSON, and rejected
