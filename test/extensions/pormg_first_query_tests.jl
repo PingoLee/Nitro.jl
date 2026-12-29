@@ -53,13 +53,13 @@ else
     held, first_query, control, stores = parse.(Int, m.captures)
     println("first queries: ", first_query, " new versions of PormG's methods, of ", held, " held; the control: ", control,
             "; the stores: ", stores)
-    # 9 when this was written, and 2135 without the package's line.
+    # 6 when this was written, and 2135 without the application's `using QueryAppPrecompile`.
     @test first_query < 100
     # A read into a new row type does compile some, so the count sees PormG's code.
     @test control > 100
     @test held > 1000
     # The stores' first calls, after the queries above: the session store's read and write and one whole task: 39
-    # when this was written, and 186 without the package's line.
+    # when this was written, and 186 without that line.
     @test stores < 100
 end
 end
