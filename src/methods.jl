@@ -316,8 +316,9 @@ runnable. With no interactive thread (`--threads=N,0`) handlers and background t
 
 Outside a REPL:
 
-- A script run as `julia app.jl` is ended by the first press. Julia runs `atexit` hooks, but not
-  Nitro's `on_shutdown` or `on_stopped`.
+- A script run as `julia app.jl` is ended by the first press, and by the `SIGTERM` a supervisor sends
+  (systemd, Docker). Julia runs `atexit` hooks, but not Nitro's `on_shutdown` or `on_stopped`, so the
+  workers are not drained (#1224).
 - Under `julia -e`, the press can reach no task at all.
 - Code that calls `Base.exit_on_sigint(false)` can see `fatal: error thrown and no exception
   handler available` once a request has been served. A finished connection task is the last to
