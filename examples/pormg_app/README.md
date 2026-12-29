@@ -9,6 +9,7 @@ explains the queue.
 |---------|------|
 | [`ShopModels/`](ShopModels/) | The models package: a `Product` model and the functions that query it. It depends on PormG only |
 | [`ShopHost/`](ShopHost/) | The application: `db/`, the migration, both stores, the routes |
+| [`ShopHost/ShopHostPrecompile/`](ShopHost/ShopHostPrecompile/) | Compiles PormG's queries, apart from the application |
 
 ## Who owns what
 
@@ -29,6 +30,17 @@ explains the queue.
 5. `serve` runs with the stores as middleware, and `pormg_nitro_pools` closes the connections at the end.
 
 A report belongs to a visitor: a random id kept in the session, never the session's own key.
+
+## The first query of a new process
+
+A new process compiles PormG's query code at its first use. `ShopHostPrecompile` compiles it once, when the project
+is installed: editing the host or the models does not compile it again. Here it takes the first `create` from about
+2.6 seconds to 0.01. An application that loads more packages, such as DataFrames, loses more without it: the deployment
+guide has the numbers, in
+[*The first database query*](https://pingolee.github.io/Nitro.jl/dev/tutorial/deployment/#The-first-database-query).
+A package you add to the host goes there too.
+
+It does not cover `migrate`, which `main()` calls at boot and which compiles for about 7 seconds more.
 
 ## Run it
 
@@ -69,4 +81,5 @@ PormG.Migrations.makemigrations("db"; models_file = models_file(), interactive =
 
 `ShopHost/Project.toml` points Nitro at this checkout, so the example always runs against the code next to
 it, and Nitro's test suite tests both projects. PormG is pinned to the commit Nitro itself is tested
-against. In a project of your own, `Nitro.newapp("MyApp"; pormg = true)` writes these pins for you.
+against. In a project of your own, `Nitro.newapp("MyApp"; pormg = true)` writes these pins and the precompile
+package for you.

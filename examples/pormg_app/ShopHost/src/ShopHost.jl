@@ -10,6 +10,7 @@ module ShopHost
 using Nitro, PormG, SQLite
 using Nitro.Workers: Job, Owner, get_task_status, register_job!, scoped_task_key, submit_queued_task
 using Random: RandomDevice
+using ShopHostPrecompile    # PormG's queries, compiled: a package added above goes there too
 using ShopModels
 
 # The module body only defines. It runs while the package precompiles, so it opens no connection and
