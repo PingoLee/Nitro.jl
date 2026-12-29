@@ -55,6 +55,8 @@ GET /products?q=chair            ->  400   (limit is required)
 GET /products?q=chair&limit=abc  ->  400   (limit is not an Int)
 ```
 
+A query string with broken percent-encoding, or with a key or a value that is not valid UTF-8, is a `400` too.
+
 Rejections are logged at `@debug` level with no stack trace — they are client input, not server
 faults. If you want the parameter to be genuinely optional, give it a default; declaring it
 `Nullable{Int}` alone does not make an unparseable value acceptable (see

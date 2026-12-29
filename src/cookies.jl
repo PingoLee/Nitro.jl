@@ -226,7 +226,8 @@ Strips surrounding quotes from values according to RFC 6265.
 
 Reads the request `Cookie` header(s) only -- every one of them, since HTTP/2 may split the
 cookie list across several. A name sent twice keeps its **first** value, as `get_cookie` does
-(#329), so the two helpers agree on the same request. A value that is not valid UTF-8 is left out.
+(#329), so the two helpers agree on the same request. A cookie whose name or value is not valid UTF-8 is
+left out.
 """
 function parse_cookies(headers::Union{Dict, Vector{Pair{String, String}}, Headers})
     cookies = Dict{SubString{String}, SubString{String}}()
@@ -245,7 +246,8 @@ end
 
 # After the whole list is read, not entry by entry: the first occurrence of a name is the client's
 # cookie even when it is unusable, and `get_cookie` does not go on to a second one either.
-_drop_invalid_utf8!(cookies::Dict{SubString{String}, SubString{String}}) = filter!(p -> isvalid(p.second), cookies)
+_drop_invalid_utf8!(cookies::Dict{SubString{String}, SubString{String}}) =
+    filter!(p -> isvalid(p.first) && isvalid(p.second), cookies)
 
 function _parse_cookie_header!(cookies::Dict{SubString{String}, SubString{String}}, cookie_header::AbstractString)
     for pair in eachsplit(String(cookie_header), ';')

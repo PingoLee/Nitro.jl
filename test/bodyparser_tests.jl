@@ -1329,7 +1329,8 @@ end
     newline = refusal(() -> formdata(form("a%0AFAKE=%80")))
     @test occursin("a\\nFAKE", newline.msg) && !occursin("\n", newline.msg)
     badkey = refusal(() -> formdata(form("a%FF=1")))
-    @test badkey isa ValidationError && isvalid(badkey.msg)
+    # Described, never quoted: not the bytes, nor `repr`'s escape of them (#1203).
+    @test badkey isa ValidationError && badkey.msg == "Invalid UTF-8 in the name of a form field"
     long = repeat("k", 65)
     @test occursin("(name too long)", refusal(() -> formdata(form("$long=%80"))).msg)
     @test !occursin(long, refusal(() -> formdata(form("$long%80=1"))).msg)

@@ -1044,14 +1044,15 @@ end
 const MAX_FIELD_NAME_REPORT = 64
 
 """
-    _check_fields_utf8(fields, source; check_keys) -> nothing
+    _check_fields_utf8(fields, source) -> nothing
 
 Throw a `ValidationError` naming `source` (`"query parameter"`, `"form field"`) and the field when a
-percent-decoded value, or with `check_keys` a key, is not valid UTF-8. The value is never in the message.
+percent-decoded key or value is not valid UTF-8. The value is never in the message, and neither is a key that
+is not valid UTF-8 (#1203).
 """
-function _check_fields_utf8(fields::Dict{String,String}, source::String; check_keys::Bool)
+function _check_fields_utf8(fields::Dict{String,String}, source::String)
     for (k, v) in fields
-        isvalid(v) && (!check_keys || isvalid(k)) && continue
+        isvalid(v) && isvalid(k) && continue
         _throw_field_utf8(source, k)
     end
     return nothing
@@ -1062,13 +1063,17 @@ end
 # message=error.msg`). Interpolating it raw would let `?a%0AFAKE=%80` put a literal newline into a
 # log field.
 #
-# `repr` rather than `isvalid(k)`: a control character IS valid UTF-8, so a UTF-8 check alone leaves
-# the newline. `repr` escapes control characters and invalid bytes alike, which makes the escaping a
+# A key that is itself not valid UTF-8 is described and never quoted, not even escaped: its bytes are
+# client input that names no field of the app.
+#
+# `repr` for the others: a control character IS valid UTF-8, so the check above leaves the newline.
+# `repr` escapes control characters, which makes the escaping a
 # property of this boundary rather than of whichever logger the app happened to install --
 # `ConsoleLogger` escapes through `show` today, a structured JSON logger interpolating the value need
 # not. The cap bounds how much one request can write into one log line; a key that long is not a
 # useful diagnostic anyway.
 @noinline function _throw_field_utf8(source::String, key::String)
+    isvalid(key) || throw(ValidationError("Invalid UTF-8 in the name of a $source"))
     name = ncodeunits(key) > MAX_FIELD_NAME_REPORT ? "(name too long)" : repr(key)
     throw(ValidationError("Invalid UTF-8 in $source $name"))
 end
@@ -1284,7 +1289,7 @@ function formdata(req::AbstractRequest) :: Dict{String,String}
         is_unrecoverable(e) && rethrow()
         throw(ValidationError("Malformed percent-encoding in form body", e))
     end
-    _check_fields_utf8(form, "form field"; check_keys = true)
+    _check_fields_utf8(form, "form field")
     return form
 end
 
