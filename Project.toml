@@ -34,8 +34,9 @@ Revise = "295af30f-e4ad-537b-8983-00126c2a3abe"
 SQLite = "0aa819cd-b072-5ff4-a722-6bc24af294d9"
 TimeZones = "f269a46b-ccf7-5d73-abea-4c690281aa53"
 
-[sources]
-PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"}
+[sources.PormG]
+rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"
+url = "https://github.com/PingoLee/PormG.jl.git"
 
 [extensions]
 MustacheExt = "Mustache"
@@ -54,7 +55,7 @@ Aqua = "^0.8"
 Base64 = "^1"
 Bcrypt = "^0.1"
 Dates = "^1"
-HTTP = "~2.16"
+HTTP = "~2.16, 2"
 JSON = "1.13.4"
 LibPQ = "1"
 MIMEs = "^1"
