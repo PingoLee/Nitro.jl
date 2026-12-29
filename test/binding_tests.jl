@@ -1009,3 +1009,85 @@ end
                                                  Union{Int, Vector{Int}}, Union{Vector{Int}, Vector{String}}))
 end
 end
+
+# A default is read once, at registration, so a mutable one was the same object in every request (#1201).
+@testitem "a handler that changes a default changes nothing for the next request (#1201)" tags=[:core, :security] setup=[NitroCommon] begin
+using Test
+using Nitro
+
+mutable struct Box1201
+    n::Int
+end
+struct Holder1201            # cannot be reassigned, and holds something that can change
+    items::Vector{Int}
+end
+const NO_IDS = Int[]
+const TAGS = ["a"]
+const GRID = [[1], [2]]
+const LOOKUP = Dict("a" => [1])
+const BOX = Box1201(1)
+const HOLDER = Holder1201([1])
+const MAYBE = [1]
+@kwdef struct Fresh1201
+    ids::Vector{Int} = Int[]
+end
+struct Optional1201
+    ids::Nullable{Vector{Int}}
+end
+
+app = App()
+urlpatterns(app, "",
+    path("/ids",    (req, ids::Vector{Int} = NO_IDS) -> (push!(ids, 0); Res.json(ids))),
+    path("/kw",     (req; ids::Vector{Int} = NO_IDS) -> (push!(ids, 0); Res.json(ids))),
+    path("/tags",   (req, tags::Vector{String} = TAGS) -> (push!(tags, "x"); Res.json(tags))),
+    path("/maybe",  (req, ids::Nullable{Vector{Int}} = MAYBE) -> (push!(ids, 0); Res.json(ids))),
+    path("/grid",   (req, grid::Vector{Vector{Int}} = GRID) -> (push!(grid[1], 0); Res.json(grid))),
+    path("/dict",   (req, d::Dict{String, Vector{Int}} = LOOKUP) -> (push!(d["a"], 0); Res.json(d))),
+    path("/box",    (req, b::Box1201 = BOX) -> Res.json(b.n += 1)),
+    path("/holder", (req, h::Holder1201 = HOLDER) -> (push!(h.items, 0); Res.json(h.items))),
+    path("/query",  (req, q::Query{Fresh1201}) -> (push!(q.payload.ids, 0); Res.json(q.payload.ids))),
+    path("/header", (req, h::Header{Fresh1201}) -> (push!(h.payload.ids, 0); Res.json(h.payload.ids))),
+    path("/form",   (req, f::Form{Fresh1201}) -> (push!(f.payload.ids, 0); Res.json(f.payload.ids)); method = "POST"),
+    path("/json",   (req, j::Json{Fresh1201}) -> (push!(j.payload.ids, 0); Res.json(j.payload.ids)); method = "POST"),
+    path("/part",   (req, f::JsonFragment{Fresh1201}) -> (push!(f.payload.ids, 0); Res.json(f.payload.ids)); method = "POST"),
+    path("/multi",  (req, m::MultipartForm{Fresh1201}) -> (push!(m.payload.ids, 0); Res.json(m.payload.ids)); method = "POST"))
+body(res) = (res.status == 200 || error("status $(res.status)"); String(copy(Vector{UInt8}(res.body))))
+get(target) = body(internalrequest(app, Request("GET", target)))
+post(target, type, text) = body(internalrequest(app, Request("POST", target, ["Content-Type" => type], text)))
+
+@testset "a parameter's default" begin
+    for (target, answer) in ("/ids" => "[0]", "/kw" => "[0]", "/tags" => "[\"a\",\"x\"]", "/maybe" => "[1,0]",
+                             "/grid" => "[[1,0],[2]]", "/dict" => "{\"a\":[1,0]}", "/box" => "2", "/holder" => "[1,0]")
+        @test [get(target) for _ in 1:3] == fill(answer, 3)
+    end
+    @test isempty(NO_IDS) && TAGS == ["a"] && GRID == [[1], [2]] && LOOKUP == Dict("a" => [1]) &&
+          BOX.n == 1 && HOLDER.items == [1] && MAYBE == [1]
+    @test get("/ids?ids=3&ids=4") == "[3,4,0]" && get("/grid?grid=[7]") == "[[7,0]]"
+    @test internalrequest(app, Request("GET", "/ids?ids=x")).status == 400
+end
+
+@testset "a struct's field default is evaluated for each request" begin
+    boundary = "--b\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nx\r\n--b--\r\n"
+    for send in (() -> get("/query"), () -> get("/header"), () -> post("/form", "application/x-www-form-urlencoded", "x=1"),
+                 () -> post("/json", "application/json", "{}"), () -> post("/part", "application/json", "{\"f\":{}}"),
+                 () -> post("/multi", "multipart/form-data; boundary=b", boundary))
+        @test [send() for _ in 1:3] == fill("[0]", 3)
+    end
+end
+
+@testset "a default that cannot change is bound as it is" begin
+    C = Nitro.Core
+    strategy(T, v) = C._query_strategy(Nitro.Types.Param(name = :x, type = T, default = v, hasdefault = true), "x")
+    lr = Nitro.Types.LazyRequest(Request("GET", "/"))
+    for (T, v) in ((Int, 1), (String, "asc"), (Symbol, :asc), (Nullable{Vector{Int}}, nothing), (BigInt, big(1)),
+                   (Tuple{Int, String}, (1, "a")))
+        s = strategy(T, v)
+        @test !(s isa C.CopiedDefaultStrategy) && s(lr) === v
+    end
+    s = strategy(String, "asc")
+    s(lr)
+    @test (@allocated s(lr)) == 0
+    @test strategy(Vector{Int}, NO_IDS) isa C.CopiedDefaultStrategy
+    @test @inferred(strategy(Vector{Int}, NO_IDS)(lr)) == Int[]
+end
+end

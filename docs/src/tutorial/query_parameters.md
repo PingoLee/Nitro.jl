@@ -109,7 +109,8 @@ for (const id of ids) query.append("ids", id);
 ```
 
 An empty list sends no key, so give the parameter a default if a client may send none: a `const`
-(`const NO_IDS = Int[]`), or a field of a `Query{T}` struct with `= Int[]`. A `Nullable{Vector{Int}}`
+(`const NO_IDS = Int[]`), or a field of a `Query{T}` struct with `= Int[]`. Either way the handler gets a
+list of its own, so `push!` or `filter!` on it changes nothing for other requests. A `Nullable{Vector{Int}}`
 field binds `nothing`. Each repeated key counts toward `max_fields`.
 
 For a parameter that is not a `Vector`, and in `getquery(req)`, a repeated key still gives its last value.
@@ -129,6 +130,11 @@ Anything computed — a call, a closure, an `if` — is refused at registration,
 the route and the parameter. Julia keeps no default values as data, so reading a computed one meant
 running it when the route was registered. Write the value, name a `const`, or bind a `Query{T}`
 struct whose `@kwdef` field carries the default.
+
+A default that can be changed, such as an array or a `Dict`, is copied for each request that leaves the
+parameter out, with everything inside it. A `const` named by a `@kwdef` field is not: `ids::Vector{Int} = NO_IDS`
+in a struct gives every request the one array, as it would in any Julia code. Write `= Int[]` or
+`= copy(NO_IDS)` there.
 
 ---
 
