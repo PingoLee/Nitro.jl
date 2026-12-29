@@ -456,7 +456,8 @@ a runtime, so the switch is a restart with the new setup function:
 
 The recommended app-level entrypoint is the exported `worker_startup(app; ...)` middleware.
 
-Add it to the `serve(app; middleware=[...])` list so Nitro starts the worker runtime on server startup and shuts it down when the server stops.
+Add it to the `serve(app; middleware=[...])` list so Nitro starts the worker runtime on server startup and shuts it down when `terminate(app)` stops the server. A signal does not:
+see [When a signal stops the server](@ref).
 
 ```julia
 using Nitro
@@ -578,7 +579,7 @@ set_queue_authorizer!(worker_store(app), my_queue_authorizer)
 
 ### Teardown drains, within a bound
 
-`shutdown!` — which `uninstall!` and the `worker_startup` middleware both call on server stop —
+`shutdown!` — which `uninstall!` calls, and the `worker_startup` middleware when `terminate(app)` stops the server —
 asks every run still executing to stop, then waits up to `drain_timeout` seconds for them. It
 returns `true` if they all finished and `false` if the wait expired.
 
@@ -643,7 +644,8 @@ write happens while the process tears down. Its record stays `RUNNING`, as it wo
 Two things reclaim it: the next start's zombie sweep (`recover_zombies = true`) for an in-process
 queue, and lease expiry, under the queue's policy, for an `External` one. With
 `recover_zombies = false`, nothing does: run `recover_zombie_tasks!` yourself at startup. A queued
-task the process never got to stays `PENDING`; its queue was in memory, so resubmit it.
+task the process never got to stays `PENDING`, and nothing reclaims it: see
+[When a signal stops the server](@ref).
 
 The error text names the shutdown, so alerting that treats `CANCELLED` as "a person did this" can
 filter on it. That is the same string on both submit paths, and `"Cancelled by user"` now means a
@@ -661,6 +663,36 @@ submit_task(app, "import", task_info -> begin
     return "done"
 end, Owner("user-1"))
 ```
+
+### When a signal stops the server
+
+**A `SIGTERM`, or Ctrl-C outside a REPL, ends the process without the drain above.** `SIGTERM` is how systemd,
+Docker and Kubernetes stop a service, so an ordinary restart skips it
+([#1224](https://github.com/PingoLee/Nitro.jl/issues/1224)). No job is told to stop, and with a persistent store the
+records stay as they were:
+
+| The task was… | Its record | After the next start |
+|---|---|---|
+| running | `RUNNING` | `FAILED`, by the zombie sweep |
+| waiting in an in-process queue | `PENDING` | still `PENDING`: the queue was in memory, and nothing will run it |
+
+An `atexit` hook that calls `terminate(app)` is not a way around this today. The hook runs on top of the main task, and
+in our runs the teardown waited out the whole `shutdown_timeout` and then failed.
+
+- **Work that must survive a restart belongs in an [external queue](@ref "External Queues").** Its tasks wait in the
+  store, and its consumer does drain on `SIGTERM`.
+- **Close the tasks an in-process queue left behind** at start-up, after `worker_startup(app; …)` is called and before
+  `serve`. Without this, a client that polls one sees `PENDING` for good, and submitting the same key again joins the
+  old record and runs nothing:
+
+  ```julia
+  for task in get_all_tasks(app, System(), PENDING)
+      task[:queue_name] == "reports" && cancel_task(app, task[:id], System())
+  end
+  ```
+
+  The tasks end as `CANCELLED`, and the same key can be submitted again. **Do this only when one process uses the
+  store**: it would also cancel what another live process has in its queue.
 
 ## Polling Task Status
 

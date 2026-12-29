@@ -712,6 +712,9 @@ Restart=on-failure
 
 Keep the hint below `MemoryMax=`, with room for everything outside the Julia heap.
 
+`systemctl stop` and `restart` send `SIGTERM`, which ends the process without running `terminate`. An application with
+background tasks needs to plan for that: [When a signal stops the server](@ref).
+
 !!! warning "The hint is a target, not a limit"
     Neither the hint nor the cgroup makes Julia throw an `OutOfMemoryError` when the heap outgrows
     it. The GC collects harder and then keeps allocating: the source calls the target "a
@@ -836,6 +839,13 @@ PormG ships its query code compiled, but Julia discards that code when a package
 methods it depends on. Two of Nitro's own dependencies do, and so do DataFrames and a second database driver. The
 first query of each new process then compiles for 12 to 28 seconds.
 
+**Load one database driver per process**, the one your application uses. Loading a second one makes Julia discard
+compiled code, and the first query can then take up to 30 seconds. An application that runs on SQLite in development and
+on PostgreSQL in production can choose the driver by configuration and load only that one; using the same database in
+both is simpler still. If a process really needs two, such as a copy from one database to another, load both in the
+package described below. PormG's guide has
+[the measurements](https://pingolee.github.io/PormG.jl/dev/backends/#Loading-more-than-one-driver).
+
 The remedy is a small package beside the application that loads what the application loads and compiles that code
 there. `Nitro.newapp` writes it, and PrecompileTools documents the pattern as a local
 ["Startup" package](https://julialang.github.io/PrecompileTools.jl/stable/#Tutorial:-local-%22Startup%22-packages).
@@ -886,7 +896,13 @@ The session store and the worker store run on the same code, so their first call
 4. Say `using MyAppPrecompile` in the application's module, and remove any `PormG.precompile_workload` call from the
    application's own workload.
 
-**Add each new dependency there too**, to its `Project.toml` and its `using` line. A package that only the application
+If the application **already has a workload of its own**, the rest of it stays where it is, and still runs at every edit.
+In an application that asks each of its routes there, an edit went from 82 to 53 seconds on SQLite and from 83 to 34 on
+Postgres.jl, not to the 6 to 8 below. If it **chooses its driver with a preference**, set the same preference for
+`MyAppPrecompile`: a package reads only its own.
+
+**Add each new dependency there too**, to its `Project.toml` and its `using` line. Nitro's commit is now pinned in both
+projects, so move both when you upgrade. A package that only the application
 loads can undo all of it, silently, the macro's part included. With DataFrames loaded by the application alone, the
 first query took 25 seconds again on SQLite and 19 on Postgres.jl.
 

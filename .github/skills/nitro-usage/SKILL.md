@@ -706,7 +706,7 @@ and LibPQ), so an edit of the app does not compile them again. Its `using` line 
 `@recompile_invalidations begin … end`, which compiles again what those packages lose by being loaded together.
 **When you add a dependency to the app, add it there too**, to its `Project.toml` and that `using` line, with the same
 `[sources]` and `[compat]`: DataFrames or a second driver that only the app loads makes the first query compile for
-many seconds. The recipe for an existing app: *Deployment → The first database query*.
+many seconds. **Load one database driver per process**, the one the app uses. The recipe for an existing app: *Deployment → The first database query*.
 
 The app's own workload, by hand:
 
@@ -769,6 +769,7 @@ query parameter with no default is **required**: omitting it is a 400, not `noth
 | `submit_task(key, cb)` without an authority | `submit_task(key, cb, Owner(user_id))` |
 | A handler that computes for more than a few milliseconds | `submit_queued_task` to a bounded queue and answer `202`, or `yield()` every 1–2 ms — Julia cannot preempt it |
 | A long handler that runs to the end after its client left, or past a deploy's drain | Poll `cancel_requested(req)` and stop; branch on `cancel_reason(req)` (`:client_disconnected`, `:shutdown`) |
+| Counting on the worker drain when systemd or Docker stops the process | A signal skips it (#1224): put work that must survive a restart on an `External` queue, and at start-up cancel the `PENDING` tasks an in-process queue left (one process per store) |
 | Polling `get_task_status(key, …)` with the key you submitted | Poll with the id `submit_task` returned, or `scoped_task_key(key, Owner(user_id))` |
 | Mutating a `Response` returned by inner middleware | `add_response_headers(resp, extra)` |
 | A global mutable config object | A typed struct passed via `serve(context=…)` |
