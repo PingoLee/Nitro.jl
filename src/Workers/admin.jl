@@ -72,7 +72,7 @@ id when it is read; it is left out of the list, and its own route is a `500` wit
 
 | Status | When |
 |---|---|
-| `400` | `status` is not one of `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; `limit` is not a number from 1 to $(_ADMIN_MAX_LIMIT) (default $(_ADMIN_DEFAULT_LIMIT)) |
+| `400` | `status` is not one of `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; `limit` is not a number from 1 to $(_ADMIN_MAX_LIMIT) (default $(_ADMIN_DEFAULT_LIMIT)); `after` holds a NUL character |
 | `404` | no such task, or no such queue |
 | `409` | the task to cancel already finished, or changed while it was being cancelled |
 | `503` | the app has no worker runtime installed |
@@ -138,6 +138,7 @@ _admin_task_fields(t::Dict{Symbol, Any}) =
 function _admin_task_page(runtime::WorkerRuntime, status, after, limit::Int)
     1 <= limit <= _ADMIN_MAX_LIMIT ||
         throw(ApiError(400, "limit must be from 1 to $(_ADMIN_MAX_LIMIT)"))
+    after !== nothing && _no_such_id(after) && throw(ApiError(400, "after is not a task id"))
     tasks = get_all_tasks(System(), _admin_status(status); runtime, after, limit)
     next = length(tasks) == limit ? last(tasks)[:id] : nothing
     return (; tasks = map(_admin_task_fields, tasks), next)

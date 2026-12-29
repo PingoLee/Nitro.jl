@@ -335,6 +335,7 @@ _running_ref(task::TaskInfo) = RunningTaskRef((task.id, task.run_id, task.starte
 # Validates, and answers "is this a paged call?".
 function _check_page(after::Union{Nothing, AbstractString}, limit::Union{Nothing, Integer})
     limit === nothing || limit >= 1 || throw(ArgumentError("`limit` must be at least 1, got $limit"))
+    after === nothing || _refuse_nul(after, "`after`")
     return after !== nothing || limit !== nothing
 end
 

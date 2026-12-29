@@ -691,7 +691,8 @@ whom:
 `get_task_status` and `cancel_task` along with the [`TaskAuthority`](@ref) the call acts
 under. Use this function when the return value was not kept.
 
-Throws `ArgumentError` for an unknown `scope`, or when a `:global` `task_key` contains
+Throws `ArgumentError` for an unknown `scope`, for a `task_key` with a NUL character, or when a
+`:global` `task_key` contains
 `$(TASK_KEY_DELIMITER)` — that would let a caller submit `"victim$(TASK_KEY_DELIMITER)report"`
 globally and squat the id `victim`'s own `:user`-scoped `"report"` resolves to. Together
 with the two rules [`Owner`](@ref) enforces on construction, that keeps the invariant that
@@ -706,6 +707,7 @@ since `(":report", "alice")` and `("report", "alice:")` would both resolve to
 (`"google:12345"`) stays legal. [`owner_of`](@ref) is the inverse those rules make total.
 """
 function scoped_task_key(task_key::AbstractString, owner::Owner; scope::Symbol=:user)
+    _refuse_nul(task_key, "a task_key")
     if scope === :global
         if occursin(TASK_KEY_DELIMITER, task_key)
             throw(ArgumentError(
@@ -773,6 +775,7 @@ _not_found() = Dict{Symbol, Any}(:error => "Task not found", :status => "NOT_FOU
 # the full read: a grantee, and every reader of a `:global` task, whose id names no owner. The
 # owner, whom the id alone authorizes, pays only the full read.
 function _visible_record(runtime::WorkerRuntime, authority::TaskAuthority, task_id::String)
+    _no_such_id(task_id) && return nothing
     live = get_active_task_info(runtime, task_id)
     live !== nothing && _is_authorized(authority, live) && return live
 
@@ -1287,6 +1290,9 @@ function _submit_queued_task(runtime::WorkerRuntime, queue_name::AbstractString,
             "`start!(app; queues = [...])` / `worker_startup(app; queues = [...])`"))
     end
 
+    # A declared name was checked when it was declared; this is for `allow_undeclared_queues`.
+    _refuse_nul(queue_id, "a queue name")
+
     # An external queue (#514): the run is recorded here and executed by a consumer process, so
     # there is no queue to mint, no processor, and no item to hand over. After the declared check,
     # so a caller the authorizer refuses learns nothing about the queue.
@@ -1572,6 +1578,7 @@ still be served that run meanwhile. Its terminal write finds no record and store
 """
 function release_task!(task_id::AbstractString, ::System; runtime::WorkerRuntime=default_runtime())
     id = String(task_id)
+    _no_such_id(id) && return _not_found()
     return lock_tasks(runtime, id) do
         # The DURABLE read: this decides whether to destroy a record, which is a claiming call
         # (workers §2), and the live object may be a predecessor of what the row now holds.
