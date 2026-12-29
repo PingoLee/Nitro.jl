@@ -53,7 +53,7 @@ Whenever you write code, write tests, or propose architecture for this repositor
 - **Session Management**: Ensure `SessionMiddleware` is configured properly in the global pipeline for stateful apps. Read session data with `getsession(req)` — the `req.session` shorthand was removed in #151, see §4.
 
 ## 6. Persistence: PormG.jl Extension (Weak Dependency)
-- **Extension Isolation**: Any code importing or directly depending on `PormG` MUST live inside Nitro's PormG extensions in `ext/`. Store and query code stays in `ext/NitroPormGExt.jl`; the extensions with a database driver as a second trigger only precompile.
+- **Extension Isolation**: Any code importing or directly depending on `PormG` MUST live inside `ext/NitroPormGExt.jl`.
 - **Core Purity**: Never import `PormG` in `src/`. The core web server must remain database-agnostic.
 - **Connection Management**: Do not manage raw database connections in route handlers. Use the middleware/context provided by the `NitroPormGExt` extension.
 

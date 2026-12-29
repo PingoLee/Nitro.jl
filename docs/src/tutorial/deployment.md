@@ -856,10 +856,6 @@ A first `groupby`, `combine` and `show` with DataFrames took 0.04 seconds, again
 
 The session store and the worker store run on the same code, so their first calls are fast too.
 
-Nitro also has an extension for each driver, SQLite.jl, Postgres.jl, LibPQ.jl and MySQL.jl, that compiles the same
-queries when Nitro is installed. It is enough for an application that loads nothing else, and does nothing for one
-that loads DataFrames or a second driver.
-
 **To add it to an application you already have**, called `MyApp` here:
 
 1. Write `MyAppPrecompile/src/MyAppPrecompile.jl` in the application's folder:
@@ -959,13 +955,12 @@ when a signature no longer applies, so a workload can check it:
 
 ### The PormG stores
 
-The PormG worker and session stores (`pormg_nitro_worker`, `pormg_nitro_session`) are warmed by
-Nitro itself: the PormG extension's own workload builds both stores on an offline PormG key and
-renders the statements they run, without a database, and PormG's driver extensions compile the
-rendering of the table definitions. What a boot still compiles there is what needs the connection:
-`ensure_table!`'s locked check that the table exists (and its `CREATE TABLE` the first time), the
-upgrade probes of a table an older Nitro created, and reading a row back. Nothing to add to your
-workload for them; your own models' queries are yours to warm, as above.
+The PormG worker and session stores (`pormg_nitro_worker`, `pormg_nitro_session`) run PormG's common queries, so the
+package in [The first database query](@ref) warms them too. With it, the first session read of a process took 0.25 to
+0.4 seconds and the first `submit_task` 0.7 to 1.0; without it, 12.5 to 15 seconds and 1.0 to 3.2. What is left is
+what needs the connection: `ensure_table!`'s locked check that the table exists (and its `CREATE TABLE` the first
+time), the upgrade probes of a table an older Nitro created, and reading a row back. Nothing to add to your workload
+for them.
 
 ### Warming at deploy time
 

@@ -45,7 +45,7 @@ Nitro fails it on exactly one name. Every other entry in `Project.toml` was chec
 |---|---|---|
 | `[deps]`, non-stdlib | Bcrypt, JSON, MIMEs, OpenSSL_jll, PrecompileTools, Reexport, Reseau, URIs | **all** — including Reseau at 1.7.1, which satisfies the `~1.7` pin; OpenSSL_jll is registered under General's `jll/` tree and is also a stdlib on Julia 1.13 |
 | `[deps]`, stdlib | Base64, Dates, Printf, Random, SHA, Sockets, TOML, UUIDs | exempt (stdlib table) |
-| `[weakdeps]` | LibPQ, Mustache, MySQL, OteraEngine, Postgres, ProtoBuf, Revise, SQLite, TimeZones | **all** |
+| `[weakdeps]` | Mustache, OteraEngine, ProtoBuf, Revise, TimeZones | **all** |
 | `[weakdeps]` | **PormG** (`7d8d7541-4d3d-4580-80a2-17064efb0993`) | **no** |
 
 The dependency list was re-checked against `Project.toml` and General on 2026-12-01: LRUCache
@@ -176,7 +176,7 @@ and **Nitro becomes registrable without any decision about PormG at all.** Hones
   ([#128](https://github.com/PingoLee/Nitro.jl/issues/128)) loses the dependency it was built
   around.
 - Two hard stops need a new home: nitro-core §6 (`PormG` may be imported only inside
-  Nitro's PormG extensions in `ext/`) and workers §6 (worker DB logic lives only there).
+  `ext/NitroPormGExt.jl`) and workers §6 (worker DB logic lives only there).
 - It inverts the dependency direction: today Nitro optionally knows about PormG; afterwards a third
   package knows about both. That is the standard Julia answer, and a new release surface.
 
@@ -190,8 +190,8 @@ already true**, which is exactly why the issue looks done. The test that is not:
 
 > Every UUID in `[deps]` **and** `[weakdeps]` exists in the target registry.
 
-Cheap to check by hand before opening any registration PR: list the ten `[weakdeps]` UUIDs and look
-each one up. Nine are in General; `PormG = "7d8d7541-4d3d-4580-80a2-17064efb0993"` is not. That is
+Cheap to check by hand before opening any registration PR: list the six `[weakdeps]` UUIDs and look
+each one up. Five are in General; `PormG = "7d8d7541-4d3d-4580-80a2-17064efb0993"` is not. That is
 the whole gate.
 
 **Not a gate, but owed the day registration lands: restore TagBot.** The

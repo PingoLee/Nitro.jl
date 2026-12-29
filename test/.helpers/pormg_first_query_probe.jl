@@ -1,4 +1,4 @@
-# Probe for `test/extensions/pormg_driver_extensions_tests.jl` (#1088): one fresh process that loads Nitro, PormG and
+# Probe for `test/extensions/pormg_first_query_tests.jl` (#1088, #1211): one fresh process that loads Nitro, PormG and
 # SQLite.jl the way an application does, runs an application model's first queries on a real SQLite file, and prints
 # how much of PormG's own code they compiled.
 #
@@ -7,17 +7,16 @@
 #
 # Usage: julia --project=<env> pormg_first_query_probe.jl
 
-const EXTENSIONS = (:NitroPormGExt, :NitroPormGSQLiteExt, :NitroPormGPostgresExt, :NitroPormGLibPQExt, :NitroPormGMySQLExt)
-loaded() = filter(e -> Base.get_extension(Nitro, e) !== nothing, collect(EXTENSIONS))
+loaded() = Base.get_extension(Nitro, :NitroPormGExt) !== nothing
 expect(what, got, want) = got == want || error("probe: $what: got $got, expected $want")
 
 using Nitro
-expect("Nitro alone", loaded(), Symbol[])
+expect("Nitro alone", loaded(), false)
 expect("Nitro alone loads PormG", any(id -> id.name == "PormG", keys(Base.loaded_modules)), false)
 using PormG
-expect("Nitro and PormG", loaded(), [:NitroPormGExt])
+expect("Nitro and PormG", loaded(), true)
 using SQLite
-expect("Nitro, PormG and SQLite", loaded(), [:NitroPormGExt, :NitroPormGSQLiteExt])
+using QueryApp      # the generated application, which loads the package that compiles the queries
 expect("connections left by a workload", collect(keys(PormG.config)), String[])
 
 const KEY = "probe"

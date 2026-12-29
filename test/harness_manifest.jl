@@ -52,7 +52,7 @@ const TEST_FILES = [
     "extensions/newapp_pormg_tests.jl",
     "extensions/pormg_catch_policy_tests.jl",
     "extensions/pormg_store_statements_tests.jl",
-    "extensions/pormg_driver_extensions_tests.jl",
+    "extensions/pormg_first_query_tests.jl",
 
     # ── Special Handler Tests ─────────────────────────────────────────────────
     "sse_tests.jl",
