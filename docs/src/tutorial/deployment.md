@@ -816,15 +816,23 @@ PormG ships its query code compiled, but Julia discards that code when a package
 methods it depends on. Two of Nitro's own dependencies do, and so do DataFrames and a second database driver. The
 first query of each new process then compiles for 12 to 28 seconds.
 
-The remedy is a small package beside the application that loads what the application loads and compiles PormG's
-queries there. `Nitro.newapp` writes it, and PrecompileTools documents the pattern as a local
+The remedy is a small package beside the application that loads what the application loads and compiles that code
+there. `Nitro.newapp` writes it, and PrecompileTools documents the pattern as a local
 ["Startup" package](https://julialang.github.io/PrecompileTools.jl/stable/#Tutorial:-local-%22Startup%22-packages).
+It does two things:
+
+- `PormG.precompile_workload` compiles PormG's common queries.
+- `@recompile_invalidations`, around the `using` line, compiles again what those packages lose by being loaded
+  together, whichever package it belongs to. That is what makes the first use of DataFrames fast.
+
 First queries of a fresh process, in seconds (medians of five, Julia 1.13.5, PormG 0.13.0):
 
 | The application also loads | SQLite: `first()`, `create()` | the same, no package | Postgres.jl: `first()`, `create()` | the same, no package |
 |---|--:|--:|--:|--:|
-| nothing else | 0.01, 0.03 | 14.7, 2.6 | 0.07, 0.03 | 12.5, 0.2 |
-| DataFrames | 0.16, 0.23 | 25.9, 6.1 | 0.07, 0.03 | 19.9, 6.2 |
+| nothing else | 0.01, 0.03 | 14.6, 2.5 | 0.07, 0.03 | 12.3, 0.2 |
+| DataFrames | 0.01, 0.03 | 25.5, 6.0 | 0.07, 0.03 | 19.6, 6.1 |
+
+A first `groupby`, `combine` and `show` with DataFrames took 0.04 seconds, against 2.3 to 2.6 with no package.
 
 The session store and the worker store run on the same code, so their first calls are fast too.
 
@@ -839,9 +847,12 @@ that loads DataFrames or a second driver.
    ```julia
    module MyAppPrecompile
 
-   using Nitro, PormG, SQLite
-   using DataFrames, HTTP       # every other package the application loads
-   using PrecompileTools: @compile_workload
+   using PrecompileTools: @compile_workload, @recompile_invalidations
+
+   @recompile_invalidations begin
+       using Nitro, PormG, SQLite
+       using DataFrames, HTTP       # every other package the application loads
+   end
 
    if Base.JLOptions().incremental != 0    # not while a JuliaC executable is built
        @compile_workload begin
@@ -860,13 +871,14 @@ that loads DataFrames or a second driver.
    application's own workload.
 
 **Add each new dependency there too**, to its `Project.toml` and its `using` line. A package that only the application
-loads can undo all of it, silently. With DataFrames loaded by the application alone, the first query took 25 seconds
-again on SQLite, and with a second driver 29.
+loads can undo all of it, silently, the macro's part included. With DataFrames loaded by the application alone, the
+first query took 25 seconds again on SQLite and 19 on Postgres.jl.
 
-**What it costs.** The package is compiled when it is installed and again when a dependency changes: about 25 to 29
-seconds, or 43 with DataFrames. Editing the application does not compile it again. With DataFrames an edit
-took 9 to 10 seconds, against 7 with no such package; with the same line in the application's own workload it took
-47. Loading it adds 1.1 to 2.8 seconds to `using`.
+**What it costs.** The package is compiled when it is installed and again when a dependency changes: about 40 seconds,
+or 70 with DataFrames. `@recompile_invalidations` is 14 to 25 of those, and nearly doubles the size of the compiled
+package (57 MiB with DataFrames). Editing the application does not compile it again: with DataFrames an edit took 6
+to 8 seconds, as it did with no such package. With PormG's line in the application's own workload it took 47. Loading
+the package adds 0.3 to 2.0 seconds to `using`.
 
 **If you copy `Project.toml` alone into a container image to install the dependencies first**, copy the
 `MyAppPrecompile` folder with it: the project does not resolve without it.

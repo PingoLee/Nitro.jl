@@ -121,7 +121,7 @@ end
 
 # What `newapp` writes beside the app: the package that compiles PormG's queries (#1211). It works only while it loads
 # what the app loads, at the versions the app runs.
-loaded(file) = Set(strip(first(split(name, ':'))) for m in eachmatch(r"^using ([^#\n]+)"m, read(file, String))
+loaded(file) = Set(strip(first(split(name, ':'))) for m in eachmatch(r"^ *using ([^#\n]+)"m, read(file, String))
                    for name in split(first(split(m[1], ": ")), ','))
 function check_beside(root, name, adapter)
     beside = name * "Precompile"
@@ -137,6 +137,8 @@ function check_beside(root, name, adapter)
     of_app = filter(n -> !startswith(n, "."), loaded(joinpath(root, "src", "$name.jl")))
     @test loaded(module_file) == setdiff(of_app, [beside]) == Set(keys(package["deps"]))
     text = read(module_file, String)
+    # Loaded inside the macro, or it has nothing to compile again.
+    @test occursin(r"^@recompile_invalidations begin\n    using Nitro, PormG[^\n]*\nend$"m, text)
     @test Meta.parseall(text) isa Expr
     @test count("PormG.precompile_workload(; adapter = :$adapter)\n", text) == (adapter === nothing ? 0 : 1)
     return text
