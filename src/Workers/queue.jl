@@ -263,11 +263,13 @@ function _abandon_queued_item!(runtime::WorkerRuntime, item::QueueItem)
     # First, before a store write that can throw: the item will never run, so it lets go of its
     # request now (#906, `QueueItem.parent`).
     @atomic item.parent = nothing
-    return try_transition!(runtime.store, item.task_key, (PENDING,), CANCELLED;
-                           run_id=item.run_id,
-                           error=_cancel_message(:shutdown),
-                           completed_at=current_time_utc())
+    return _abandon_unstarted!(runtime, item.task_key, item.run_id)
 end
+
+# The write itself, shared with a `submit_task` run that has not started (`_abandon_unstarted_runs!`).
+_abandon_unstarted!(runtime::WorkerRuntime, task_id::String, run_id::UUID) =
+    try_transition!(runtime.store, task_id, (PENDING,), CANCELLED;
+                    run_id, error=_cancel_message(:shutdown), completed_at=current_time_utc())
 
 # Count an item `_abandon_queued_item!` recorded. Its callers do it, once they are out of the stripe.
 _record_abandoned!(runtime::WorkerRuntime, item::QueueItem) =
