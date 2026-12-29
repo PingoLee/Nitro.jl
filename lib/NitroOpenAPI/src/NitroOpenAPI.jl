@@ -330,9 +330,9 @@ function _request_body(b::Build, route, where_::String)
             media, schema = "application/json", _json_schema(b, p.type, :json, false, what)
         elseif p.source === :json_fragment
             media = "application/json"
-            # A fragment is bound field by field, which takes no union, list or set of its own, only one in a field.
-            U = _nonnull(p.type)
-            value = U isa Union || U <: Union{AbstractVector, AbstractSet} ? _open(b, p.type, what) : _json_schema(b, p.type, :json_fragment, false, what)
+            # A fragment takes no union and no scalar of its own, only one in a field.
+            value = p.type isa Union || _scalar(p.type) !== nothing ? _open(b, p.type, what) :
+                _json_schema(b, p.type, :json_fragment, false, what)
             schema = Data("type" => "object", "required" => Any[p.name], "properties" => Data(p.name => value))
         elseif p.source === :form
             media = "application/x-www-form-urlencoded"

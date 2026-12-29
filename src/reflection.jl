@@ -797,6 +797,17 @@ function bind_value(::Type{FT}, value) where {FT}
     return JSON.StructUtils.make(FT, value, NITRO_READ_STYLE)
 end
 
+"""
+    bind_fragment(::Type{T}, value) :: T
+
+Bind the value of a `JsonFragment{T}`: a JSON array for a `T` that is itself a list, a set or a tuple binds as a
+field of that type does (`bind_value`), and any other `T` takes a JSON object.
+"""
+function bind_fragment(::Type{T}, value) where {T}
+    T <: Union{AbstractArray, AbstractSet, Tuple} && value isa AbstractVector && return bind_value(T, value)
+    return struct_builder(T, value)
+end
+
 function bind_elements(::Type{E}, values::AbstractVector) where {E}
     out = E[]
     for value in values

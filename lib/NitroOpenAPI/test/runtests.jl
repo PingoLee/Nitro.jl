@@ -175,8 +175,8 @@ end
     repeated = one((_, x::Json{Set{Int}}) -> string(length(x.payload)))
     r = internalrequest(repeated, Request("POST", "/x", ["Content-Type" => "application/json"], "[1,2,2]"))
     @test r.status == 200 && String(copy(Vector{UInt8}(r.body))) == "2"
-    # A whole fragment that is a list or a set is refused, so nothing is promised.
-    for T in (Set{Int}, Vector{Int})
+    # A whole fragment that is a union, a number or a text is refused, so nothing is promised.
+    for T in (Union{Nothing, Leaf}, Union{Nothing, Vector{Int}}, Int, String)
         @test occursin("no schema for the type", only(report_of(one(@eval (_, x::JsonFragment{$T}) -> "ok"))))
     end
     # A collection no body binds is any value, with a line in the report, and not a promise.
@@ -206,7 +206,8 @@ end
 end
 
 @testset "a fragment: what the schema accepts, JsonFragment{$T} binds" for T in (Order, Cart, PlainCart, PlainList, Lists, Renamed, Dict{String, Int}, Dict{String, Order},
-        Mixed, KwMixed, Dict{String, Union{Int, String}}, Dict{String, Set{Int}}, Sets)
+        Mixed, KwMixed, Dict{String, Union{Int, String}}, Dict{String, Set{Int}}, Sets,
+        Vector{Int}, Set{Int}, Vector{Vector{Int}}, Vector{Order}, Vector{PlainCart}, Vector{Union{Order, Nothing}})
     app = one(@eval (req, x::JsonFragment{$T}) -> "ok")
     @test isempty(report_of(app))
     doc = doc_of(app)
