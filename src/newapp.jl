@@ -109,8 +109,8 @@ of a new process does not. It runs [`precompile_routes`](@ref Nitro.precompile_r
 middleware. It opens no socket and no connection, starts no task, and reads neither the environment
 nor `db/connection.yml`.
 
-With `pormg = true` a small package beside the app, `MyAppPrecompile/`, compiles PormG's common queries
-([The first database query](@ref)). The app depends on it by `path`. It is compiled again when a dependency
+With `pormg = true` a small package beside the app, `MyAppPrecompile/`, compiles PormG's common queries, and
+again the code that its packages lose by being loaded together ([The first database query](@ref)). The app depends on it by `path`. It is compiled again when a dependency
 changes, and not when you edit the app. Add each package the app loads to it as well.
 
 With `pormg = true` (the default) `using PormG` must come first. The boot then loads `db/` with
@@ -317,15 +317,20 @@ end
 function _newapp_precompile_module(beside::String, name::String, db::_NewappDB)
     calls = something(db.precompile_calls)
     lines = [
-        "# Compiles PormG's common queries once, so that a new process does not compile them at its first query.",
+        "# Compiles once what a new process would otherwise compile at its first use: PormG's common queries, and the code",
+        "# that loading these packages together makes Julia discard.",
         "#",
         "# Load here every package that $name loads, and add each new one to both projects. A package loaded only",
         "# by $name (DataFrames, a second driver) can undo this, and the first query then compiles for seconds.",
         "# Editing $name does not compile this package again. Changing a dependency does.",
         "module $beside",
         "",
-        db.usings,
-        "using PrecompileTools: @compile_workload",
+        "using PrecompileTools: @compile_workload, @recompile_invalidations",
+        "",
+        "# Loading a package makes Julia discard compiled code of the ones before it. This compiles that code again.",
+        "@recompile_invalidations begin",
+        "    $(db.usings)",
+        "end",
         "",
     ]
     if isempty(calls)

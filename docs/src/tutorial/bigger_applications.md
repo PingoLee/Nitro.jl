@@ -594,15 +594,20 @@ PormG's queries are compiled in a package of their own, which the app loads. Thi
 
 <!-- newapp:MyAppPrecompile/src/MyAppPrecompile.jl -->
 ```julia
-# Compiles PormG's common queries once, so that a new process does not compile them at its first query.
+# Compiles once what a new process would otherwise compile at its first use: PormG's common queries, and the code
+# that loading these packages together makes Julia discard.
 #
 # Load here every package that MyApp loads, and add each new one to both projects. A package loaded only
 # by MyApp (DataFrames, a second driver) can undo this, and the first query then compiles for seconds.
 # Editing MyApp does not compile this package again. Changing a dependency does.
 module MyAppPrecompile
 
-using Nitro, PormG, SQLite
-using PrecompileTools: @compile_workload
+using PrecompileTools: @compile_workload, @recompile_invalidations
+
+# Loading a package makes Julia discard compiled code of the ones before it. This compiles that code again.
+@recompile_invalidations begin
+    using Nitro, PormG, SQLite
+end
 
 if Base.JLOptions().incremental != 0    # not while a JuliaC executable is built
     @compile_workload begin
