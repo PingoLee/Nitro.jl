@@ -1094,7 +1094,7 @@ end
 
 # A fragment used to take a JSON object only, so one whose type is a list refused every request; and a `Tuple`, whose
 # fields are numbered, stopped its route from being declared with a `MethodError`.
-@testitem "Json{T} and JsonFragment{T} of a list, a set and a tuple" tags=[:core, :routing] setup=[NitroCommon] begin
+@testitem "Json{T} and JsonFragment{T} of a list, a set and a tuple" tags=[:core] setup=[NitroCommon] begin
 using Test
 using Nitro: Json, JsonFragment, Query, Form, Header, MultipartForm
 
