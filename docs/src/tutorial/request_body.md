@@ -243,6 +243,10 @@ function route_trip(req, origin::JsonFragment{Coords}, destination::JsonFragment
 end
 ```
 
+A key that holds a JSON array binds a list, a set or a tuple: `stops::JsonFragment{Vector{Coords}}` reads
+`{"stops": [{"lat": 1.0, "lon": 2.0}]}`. Any other type, such as a number or a `Union`, is always a `400` here. Make it
+a field of a struct and bind the body with `Json{T}`.
+
 ---
 
 ## When Binding Fails

@@ -137,14 +137,19 @@ using Pkg: TOML
 # The example pins PormG as Nitro does, so a pin bump that misses it fails here.
 toml(parts...) = TOML.parsefile(joinpath(pkgdir(Nitro), parts..., "Project.toml"))
 nitro = toml()
-for name in ("ShopModels", "ShopHost")
-    project = toml("examples", "pormg_app", name)
+for path in (("ShopModels",), ("ShopHost",), ("ShopHost", "ShopHostPrecompile"))
+    project = toml("examples", "pormg_app", path...)
     @test project["sources"]["PormG"] == nitro["sources"]["PormG"]
     @test project["compat"]["PormG"] == nitro["compat"]["PormG"]
 end
+# What the precompile package loads, the host loads too, at the same versions (#1217).
+host, beside = toml("examples", "pormg_app", "ShopHost"), toml("examples", "pormg_app", "ShopHost", "ShopHostPrecompile")
+@test host["deps"]["ShopHostPrecompile"] == beside["uuid"]
+@test all(((name, uuid),) -> name == "PrecompileTools" || host["deps"][name] == uuid, beside["deps"])
+@test host["compat"]["SQLite"] == beside["compat"]["SQLite"]
 
 # ShopModels has no Nitro source to repoint: it does not depend on Nitro.
-example = copy_example("pormg_app", ("ShopHost",))
+example = copy_example("pormg_app", ("ShopHost", joinpath("ShopHost", "ShopHostPrecompile")))
 
 script = """
     using Pkg

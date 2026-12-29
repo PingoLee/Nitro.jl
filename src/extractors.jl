@@ -11,7 +11,7 @@ using ..Constants: DEFAULT_MAX_JSON_FIELDS
 using ..Util: text, parseparam, parsebody, FormFile
 using ..Util.BodyParsers: NITRO_READ_STYLE, NitroReadStyle, _parse_json_bounded, _check_json_text, _body_view, is_json_media_type,
     is_multipart_form_media_type, is_form_media_type
-using ..Reflection: struct_builder, kw_build, kw_constructible, takes_form_text, has_list_field, RepeatedFields,
+using ..Reflection: struct_builder, bind_fragment, kw_build, kw_constructible, takes_form_text, has_list_field, RepeatedFields,
     binds_by_keyword, reaches_keyword, non_null
 using ..Util: _deny, _refused, CLAIMS_UNAUTHORIZED, _claims_unauthorized, _claims_forbidden
 using ..Errors: ValidationError, UnsupportedMediaTypeError, AuthDenial, ValidatorFault, BodyReadError,
@@ -239,12 +239,13 @@ Extractor that binds **one top-level key** of a JSON object body, named after th
 into a struct `T`. Several `JsonFragment` parameters can split one body between them:
 
 ```julia
-path("/orders", function(req, customer::JsonFragment{Customer}, shipping::JsonFragment{Address})
-    # body: {"customer": {...}, "shipping": {...}}
+path("/orders", function(req, customer::JsonFragment{Customer}, items::JsonFragment{Vector{Item}})
+    # body: {"customer": {...}, "items": [{...}, {...}]}
 end; method = "POST")
 ```
 
-The key's value must itself be a JSON object. A body that is not a JSON object, or that lacks
+`T` is a struct or a dictionary, bound from a JSON object, or a list, a set or a tuple, bound from a JSON array.
+For any other type, such as a number or a `Union`, make it a field of a struct and use [`Json`](@ref). A body that is not a JSON object, or that lacks
 the key, is a 400. Like [`Json`](@ref), it needs a JSON `Content-Type`, or it is a 415.
 """
 JsonFragment
@@ -735,7 +736,7 @@ function extract(param::Param{JsonFragment{T}}, request::LazyRequest) :: JsonFra
         # 500 with a backtrace.
         #
         # Through the cached `getjson`, so several fragments of one body parse it once.
-        struct_builder(T, getjson(request.request)[string(param.name)])
+        bind_fragment(T, getjson(request.request)[string(param.name)])
     end
     valid_instance = try_validate(param, instance)
     return JsonFragment{T}(valid_instance)

@@ -8,11 +8,13 @@ Nitro = "e5efdb2c-68ee-4494-894d-55bb80f0a340"
 PormG = "7d8d7541-4d3d-4580-80a2-17064efb0993"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 SQLite = "0aa819cd-b072-5ff4-a722-6bc24af294d9"
+ShopHostPrecompile = "6bda82b8-573d-4c38-bfa1-b9a64485b916"
 ShopModels = "5d0f3a52-7f0e-4b0b-9f43-1f4c5c0e8a61"
 
 [sources]
 Nitro = {path = "../../.."}
 PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"}
+ShopHostPrecompile = {path = "ShopHostPrecompile"}
 ShopModels = {path = "../ShopModels"}
 
 [compat]

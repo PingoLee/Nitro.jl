@@ -155,6 +155,20 @@ function refuse_multipart_field(route::String, param::Param)
 end
 
 """
+    refuse_tuple_of_fields(route, param)
+
+Throw an `ArgumentError` at registration when `param` binds its `T` field by field and `T` is a `Tuple`, whose
+fields have no names to look up: no request could bind it. `Json{T}` and `JsonFragment{T}` read a JSON array.
+"""
+function refuse_tuple_of_fields(route::String, param::Param)
+    param.type <: Union{Path, Query, Header, Form, MultipartForm} || return nothing
+    extracttype(param.type) <: Tuple || return nothing
+    throw(ArgumentError(
+        "Parameter '$(param.name)' of route $route is a $(param.type), which binds a struct field by field, and a " *
+        "Tuple has no field names. Declare a struct or a NamedTuple."))
+end
+
+"""
     refuse_whole_body(route, param)
 
 Throw an `ArgumentError` at registration when `param` needs the whole body and the route is declared
@@ -308,8 +322,9 @@ function apply_literal_defaults(route::String, info)
 end
 
 # The field names an extractor's `T` binds, or none for a type that has no definite fields.
-# `fieldnames(Any)` throws, so without this `Body{Any}`/`Json{Any}` could not be registered (#327).
-bound_fieldnames(T) = isconcretetype(T) ? fieldnames(T) : ()
+# `fieldnames(Any)` throws, so without this `Body{Any}`/`Json{Any}` could not be registered (#327). A `Tuple`
+# is concrete, and its field names are numbers.
+bound_fieldnames(T) = isconcretetype(T) && !(T <: Tuple) ? fieldnames(T) : ()
 
 """
     refuse_unmatched_cookie_names(route, info, cookie_names)
@@ -367,6 +382,7 @@ function parse_func_params(route::String, func::Function; type_hints::Dict{Symbo
     for param in info.sig
         refuse_client_symbols(route, param)
         refuse_json_body_type(route, param)
+        refuse_tuple_of_fields(route, param)
         refuse_multipart_field(route, param)
         if param.type <: Context
             continue

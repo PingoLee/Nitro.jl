@@ -1091,3 +1091,94 @@ end
     @test @inferred(strategy(Vector{Int}, NO_IDS)(lr)) == Int[]
 end
 end
+
+# A fragment used to take a JSON object only, so one whose type is a list refused every request; and a `Tuple`, whose
+# fields are numbered, stopped its route from being declared with a `MethodError`.
+@testitem "Json{T} and JsonFragment{T} of a list, a set and a tuple" tags=[:core] setup=[NitroCommon] begin
+using Test
+using Nitro: Json, JsonFragment, Query, Form, Header, MultipartForm
+
+@kwdef struct Line
+    name::String
+    count::Int = 1
+end
+Base.:(==)(a::Line, b::Line) = a.name == b.name && a.count == b.count
+struct PlainLine
+    name::String
+end
+Nitro.validate(x::Vector{Line}) = length(x) < 3
+
+const SEEN = Ref{Any}(nothing)
+const JS = ["Content-Type" => "application/json"]
+# `invokelatest`: the handler was defined by `@eval` a moment ago.
+status(app, body) = (SEEN[] = nothing; Base.invokelatest(internalrequest, app, Request("POST", "/x", JS, body)).status)
+function whole(T)
+    app = App()
+    urlpatterns(app, "", path("/x", @eval((req, x::Json{$T}) -> (SEEN[] = x.payload; "ok")); method = "POST"))
+    return app
+end
+function part(T)
+    app = App()
+    urlpatterns(app, "", path("/x", @eval((req, x::JsonFragment{$T}) -> (SEEN[] = x.payload; "ok")); method = "POST"))
+    return app
+end
+
+@testset "$T binds $text, whole and as a fragment" for (T, text, value, refused) in (
+        (Vector{Int}, "[1,2]", [1, 2], ("[\"a\"]", "null", "3")),
+        (Vector{Int}, "[]", Int[], ("[null]",)),
+        (Vector{Line}, """[{"name":"a"},{"name":"b","count":2}]""", [Line("a", 1), Line("b", 2)], ("""[{"count":2}]""", "[1]")),
+        (Vector{PlainLine}, """[{"name":"a"}]""", [PlainLine("a")], ("[{}]",)),
+        (Vector{Union{Nothing, Line}}, """[null,{"name":"a"}]""", Union{Nothing, Line}[nothing, Line("a", 1)], ("[{}]",)),
+        (Set{Int}, "[1,2,2]", Set([1, 2]), ("[\"a\"]", "3")),
+        (Matrix{Int}, "[[1,2],[3,4]]", [1 3; 2 4], ("[[1,2],[3]]",)),
+        (Tuple{Int, Int}, "[1,2]", (1, 2), ("[1]", "[1,\"a\"]", "null")),
+        (NTuple{3, Float64}, "[1.5,2,3]", (1.5, 2.0, 3.0), ("[]",)),
+        (Tuple{Int, String}, "[1,\"a\"]", (1, "a"), ("[\"a\",1]",)),
+        (Tuple{Line, Int}, """[{"name":"a","count":4},2]""", (Line("a", 4), 2), ("""[{"count":4},2]""",)))
+    w, p = whole(T), part(T)
+    @test status(w, text) == 200 && SEEN[] isa T && SEEN[] == value
+    @test status(p, """{"x":$text,"other":1}""") == 200 && SEEN[] isa T && SEEN[] == value
+    for bad in refused
+        @test status(w, bad) == 400
+        @test status(p, """{"x":$bad}""") == 400
+    end
+    @test status(p, "{}") == 400
+    @test status(p, text) == 400                              # the array itself, with no key
+end
+
+@testset "a fragment takes the array and nothing else" begin
+    # Nor the text of one, nor an object, whose order nothing promises.
+    for T in (Vector{Int}, Set{Int}, Tuple{Int, Int}), bad in ("\"[1,2]\"", """{"a":1,"b":2}""")
+        @test status(part(T), """{"x":$bad}""") == 400
+    end
+    # And a struct still takes an object only.
+    for bad in ("[\"a\"]", """"{\\"name\\":\\"a\\"}\"""", "null")
+        @test status(part(Line), """{"x":$bad}""") == 400
+    end
+    @test status(part(Line), """{"x":{"name":"a"}}""") == 200
+end
+
+@testset "`Nitro.validate` runs on the list" begin
+    lines(n) = "[" * join(("""{"name":"a"}""" for _ in 1:n), ",") * "]"
+    @test status(part(Vector{Line}), """{"x":$(lines(2))}""") == 200
+    @test status(part(Vector{Line}), """{"x":$(lines(3))}""") == 400
+end
+
+@testset "two fragments of one body" begin
+    app = App()
+    urlpatterns(app, "", path("/x", (req, customer::JsonFragment{Line}, items::JsonFragment{Vector{Line}}) ->
+        string(customer.payload.name, length(items.payload)); method = "POST"))
+    res = internalrequest(app, Request("POST", "/x", JS, """{"customer":{"name":"c"},"items":[{"name":"a"},{"name":"b"}]}"""))
+    @test res.status == 200 && String(copy(Vector{UInt8}(res.body))) == "c2"
+end
+
+@testset "$X{Tuple} is refused by name when the route is declared" for X in (Query, Header, Form, MultipartForm)
+    err = try
+        urlpatterns(App(), "", path("/x", @eval((req, pair::$X{Tuple{Int, Int}}) -> "ok"); method = "POST"))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError && occursin("'pair' of route /x", err.msg) && occursin("no field names", err.msg)
+end
+end
