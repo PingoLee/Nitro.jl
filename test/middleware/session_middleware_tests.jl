@@ -1099,6 +1099,48 @@ using Nitro.Core.Cookies: storesession!, prunesessions!
         @test who(mw, fresh) == "42"
     end
 
+    # A login that clears the session signs the same user in again: the identity is unchanged and the stamp went with
+    # the rest, so the session was saved signed in and unstamped, and the next request ended it.
+    @testset "clearing the session keeps the stamp of an unchanged identity: $label (#1221)" for (label, clear!) in (
+            ("empty!", (req, store) -> empty!(getsession(req))),
+            ("empty! and regenerate_session!", (req, store) -> (empty!(getsession(req)); Nitro.regenerate_session!(req, store; ttl=3600))),
+            ("setsession!", (req, store) -> Nitro.setsession!(req, Dict{String,Any}())),
+            ("another value under the key", (req, store) -> (getsession(req)["_nitro_auth_hash"] = "v2")))
+        login(store, uid, during = () -> nothing) = function (req::Request)
+            clear!(req, store)
+            getsession(req)["user_id"] = uid
+            during()
+            return Response(200, "in")
+        end
+        store, versions, calls, mw = auth_hash_fixture()
+        sid = cookie_of(send_as(mw, login(store, 42), nothing), "sid")
+        for _ in 1:2
+            before = calls[]
+            sid = something(cookie_of(send_as(mw, login(store, 42), sid), "sid"), sid)
+            @test calls[] == before + 1                     # the check at load, and no second question
+            @test stamp_of(store, sid) == "v1"
+            @test who(mw, sid) == "42"
+        end
+
+        # A "sign out everywhere" that lands during such a login still ends the session.
+        raced = something(cookie_of(send_as(mw, login(store, 42, () -> versions[42] += 1), sid), "sid"), sid)
+        @test stamp_of(store, raced) == "v1"
+        @test who(mw, raced) == "anon"
+
+        # Another user gets a stamp of their own, never the one the session was loaded with.
+        sid = cookie_of(send_as(mw, login(store, 42), nothing), "sid")
+        other = something(cookie_of(send_as(mw, login(store, 43), sid), "sid"), sid)
+        @test stamp_of(store, other) == "v7"
+        @test who(mw, other) == "43"
+    end
+
+    @testset "clearing the session and the identity leaves no stamp (#1221)" begin
+        store, versions, calls, mw = auth_hash_fixture()
+        sid = cookie_of(send_as(mw, sign_in(42), nothing), "sid")
+        anon = cookie_of(send_as(mw, req -> (empty!(getsession(req)); getsession(req)["cart"] = [1]; Response(200, "out")), sid), "sid")
+        @test Base.get(store, anon, nothing).data == Dict{String,Any}("cart" => [1])
+    end
+
     @testset "an identity found by `validator` is stamped and checked too (#391)" begin
         # Identity under a key other than `auth_key`, resolved by a validator that reads the
         # session data it is handed -- the shape the docstring requires under the hook.

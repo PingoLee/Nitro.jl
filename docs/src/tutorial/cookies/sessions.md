@@ -477,6 +477,10 @@ first.
   end
   ```
 
+- **A login that clears the session.** A login handler may call `empty!(getsession(req))` before it sets
+  the identity. When the same user signs in again, the session keeps the value it had. If your login also
+  changes what the hook returns, such as storing the password under a stronger hash, call
+  `rehash_session!` there.
 - **Turning the hook on signs everyone out once.** Sessions that signed in before it have no saved
   value, and nothing vouches for them.
 - **Cost.** Anonymous sessions never call the hook. An authenticated request calls it once, so back

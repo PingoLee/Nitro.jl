@@ -294,7 +294,8 @@ session too, whatever its id. Rotation keeps the value the session was stamped w
 rotation cannot pick up the new one.
 
 - The value is kept under the reserved session key `"_nitro_auth_hash"`. It is removed when the
-  identity is cleared.
+  identity is cleared. A request that ends with the identity it began with keeps the value too, even
+  when the handler emptied or replaced the session in between.
 - Anonymous sessions never call the hook. An authenticated one calls it once per request, so keep it
   cheap, for example a cached column read.
 - Requests run concurrently, so the hook must be thread-safe. An exception it throws, or a result
@@ -434,6 +435,8 @@ function SessionMiddleware(;
             original_session = is_new ? nothing :
                                baseline !== nothing ? baseline : _copy_session(session_data)
             original_auth_marker = _auth_marker(session_data, session_id, auth_key, validator)
+            # Read before the handler, which may clear the session (#1221).
+            loaded_stamp = session_auth_hash === nothing ? nothing : _loaded_stamp(session_data)
 
             # New visitors start with a fresh random session identifier.
             if is_new
@@ -483,7 +486,7 @@ function SessionMiddleware(;
             if session_auth_hash !== nothing
                 _stamp_auth_hash!(current_session, final_session_id, original_auth_marker, auth_key,
                                   validator, session_auth_hash,
-                                  st.session_auth_rehash)
+                                  st.session_auth_rehash, loaded_stamp)
             end
 
             # Retire the previous ID when an existing session crosses an auth boundary. If a
@@ -766,11 +769,16 @@ end
 # would read the user's post-logout value into the rotated session and let it outlive the logout
 # it raced. A session keeps the value it was signed in with until something re-authenticates it.
 #
+# So a request that leaves the identity as it was leaves the stamp the session was LOADED with, whatever
+# the handler did to the key (#1221). A login that clears the session first and signs the same user in
+# again takes the stamp away with the rest. The hook is not asked for a new one: that would be the
+# re-stamp above, and `loaded_stamp` passed the check when this request loaded it.
+#
 # A hook answering `nothing` for a new identity leaves no stamp, so the next load refuses the
 # session; the stale stamp of a previous identity is removed rather than inherited.
 function _stamp_auth_hash!(session::Dict{String,Any}, session_id::String, original_marker,
                            auth_key::String, validator::Union{Function, Nothing}, hook::Function,
-                           rehash::Bool)
+                           rehash::Bool, loaded_stamp::Nullable{String})
     marker = _auth_marker(session, session_id, auth_key, validator)
     if marker === nothing
         delete!(session, SESSION_AUTH_HASH_KEY)
@@ -780,8 +788,15 @@ function _stamp_auth_hash!(session::Dict{String,Any}, session_id::String, origin
         stamp = _session_auth_hash_of(hook, marker)
         stamp === nothing ? delete!(session, SESSION_AUTH_HASH_KEY) :
                             (session[SESSION_AUTH_HASH_KEY] = stamp)
+    elseif loaded_stamp !== nothing
+        session[SESSION_AUTH_HASH_KEY] = loaded_stamp
     end
     return nothing
+end
+
+function _loaded_stamp(session::Dict{String,Any})::Nullable{String}
+    stamp = get(session, SESSION_AUTH_HASH_KEY, nothing)
+    return stamp isa AbstractString ? String(stamp) : nothing
 end
 
 """
