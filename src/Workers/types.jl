@@ -364,7 +364,9 @@ What [`requeue_expired!`](@ref) does with a run on an external queue whose lease
 - `:requeue` puts the run back to `PENDING` under a fresh `run_id`, while its `attempt` count is
   below `max_attempts`, and records it `FAILED` once it reaches the bound. That makes delivery
   **at-least-once**: the job must be idempotent.
-- `:fail` records it `FAILED` on the first expiry; `max_attempts` does not apply.
+- `:fail` records it `FAILED` on the first expiry; `max_attempts` does not apply. It is not
+  at-most-once: a consumer that is *stopped* hands its runs back to the queue under either policy,
+  and they run again ([`consume!`](@ref), *Stopping*).
 
 There is no default `on_expiry`. Whether a lost run may run again depends on whether the job is
 idempotent, which only the application knows, and a default of `:requeue` would let an email or a
@@ -740,7 +742,8 @@ shared store, under a lease, and runs it.
   mid-run, so that its lease expired: `:requeue` runs it again (at-least-once delivery, so **the
   job must be idempotent**), and `:fail` records it `FAILED`. Omitting it is an `ArgumentError`,
   because only the application knows whether its job may run twice, and a default of `:requeue`
-  would let an email or a charge repeat silently. See [`LeasePolicy`](@ref).
+  would let an email or a charge repeat silently. Neither makes a job run at most once: a consumer
+  stopped by a deploy hands its runs back whatever the policy. See [`LeasePolicy`](@ref).
 
   A run whose job returned but whose result the store refused is recorded `FAILED` once by its
   consumer, and is not run again. The case left is a store that refuses that write too. The run
