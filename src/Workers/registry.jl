@@ -82,7 +82,7 @@ processor tasks, the cleanup scheduler, and the process-local run handles belong
 cannot leak them by forgetting a teardown method
 ([#29](https://github.com/PingoLee/Nitro.jl/issues/29)). There is no `shutdown!` to implement.
 
-Four optional methods exist, and none is in the table above because each has a working default:
+Five optional methods exist, and none is in the table above because each has a working default:
 
 - `clear_records!(store)`, which [`reset_runtime!`](@ref) calls. The default is a no-op. Only a
   volatile backend should implement it — for a durable one the registry is rows that outlive the
@@ -91,6 +91,9 @@ Four optional methods exist, and none is in the table above because each has a w
   `get_all_tasks`, which is correct but deserializes every `RUNNING` record in full; a serializing
   backend should implement it as a projection
   ([#236](https://github.com/PingoLee/Nitro.jl/issues/236)).
+- [`list_left_pending_refs`](@ref)`(store)`, the scan behind `worker_startup(app; cancel_left_pending = true)`.
+  Its default reads the `PENDING` listing; a serializing backend should implement it as a projection too
+  ([#1224](https://github.com/PingoLee/Nitro.jl/issues/1224)).
 - [`queue_backlog`](@ref)`(store, queue_name)`, how much of a queue is waiting and since when. The
   default counts what `get_all_tasks` returns; a serializing backend should implement it as counts
   ([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)).
@@ -324,6 +327,19 @@ const RunningTaskRef = @NamedTuple{id::String, run_id::UUID, started_at::Union{N
 
 _running_ref(task::TaskInfo) = RunningTaskRef((task.id, task.run_id, task.started_at, task.claimed_by))
 
+"""
+    PendingTaskRef
+
+One `PENDING` record of an in-process submission, as [`list_left_pending_refs`](@ref) returns it: its `id`, the
+`run_id` a fenced [`try_transition!`](@ref) is addressed to, its `created_at` (`nothing` when it cannot be read),
+and its `queue_name` (`nothing` for `submit_task`) and `job_name`, which [`queue_metrics`](@ref) counts it under.
+"""
+const PendingTaskRef = @NamedTuple{id::String, run_id::UUID, created_at::Union{Nothing, DateTime},
+                                   queue_name::Union{Nothing, String}, job_name::Union{Nothing, String}}
+
+_pending_ref(task::TaskInfo) =
+    PendingTaskRef((task.id, task.run_id, task.created_at, task.queue_name, task.job_name))
+
 # -- Keyset paging (#237) --
 #
 # `after` is a cursor on the task id and `limit` a page size, and a page means
@@ -387,6 +403,25 @@ function list_running_task_refs(store::AbstractWorkerStore; after::Union{Nothing
     # page. Unsorted, that cursor is arbitrary, so the next page `id > cursor` hands back rows the
     # caller has ALREADY adjudicated and that are still `RUNNING` (spared as live, too recent, or
     # lost the race), which the sweep would then count twice.
+    return paged ? _keyset_page(refs, after, nothing) : refs
+end
+
+"""
+    list_left_pending_refs(store; after=nothing, limit=nothing) -> Vector{PendingTaskRef}
+
+The `PENDING` records that were submitted in-process, as [`PendingTaskRef`](@ref)s: the scan behind
+`worker_startup(app; cancel_left_pending = true)` ([#1224](https://github.com/PingoLee/Nitro.jl/issues/1224)).
+**Never an `external` record**: that one waits in the store for a consumer.
+
+**Optional**, with the paging contract of [`list_running_task_refs`](@ref). The default reads the `PENDING`
+listing, so a backend that does not implement this still works; one that serializes should project these columns.
+Like that scan, it takes no `TaskAuthority` and is not for a user-facing surface.
+"""
+function list_left_pending_refs(store::AbstractWorkerStore; after::Union{Nothing, String}=nothing,
+                                limit::Union{Nothing, Int}=nothing)
+    paged = _check_page(after, limit)
+    refs = PendingTaskRef[_pending_ref(t) for t in get_all_tasks(store, System(); status=PENDING) if !t.external]
+    # Sorted on every paged call, for the reason `list_running_task_refs` gives.
     return paged ? _keyset_page(refs, after, nothing) : refs
 end
 
@@ -1282,6 +1317,15 @@ function list_running_task_refs(store::InMemoryWorkerStore; after::Union{Nothing
     paged = _check_page(after, limit)
     refs = lock(store.registry_lock) do
         RunningTaskRef[_running_ref(t) for t in values(store.task_registry) if t.status == RUNNING]
+    end
+    return paged ? _keyset_page(refs, after, limit) : refs
+end
+
+function list_left_pending_refs(store::InMemoryWorkerStore; after::Union{Nothing, String}=nothing,
+                                limit::Union{Nothing, Int}=nothing)
+    paged = _check_page(after, limit)
+    refs = lock(store.registry_lock) do
+        PendingTaskRef[_pending_ref(t) for t in values(store.task_registry) if t.status == PENDING && !t.external]
     end
     return paged ? _keyset_page(refs, after, limit) : refs
 end

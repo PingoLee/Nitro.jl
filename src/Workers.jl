@@ -78,7 +78,8 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
 #
 # * The store's data-access contract -- `get_task_info`, `set_task!`, `replace_task!`,
 #   `add_watcher!`, `try_transition!`, `delete_task!`, `try_delete_task!`, `cleanup_tasks!`,
-#   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`, `queue_backlog`, `QueueBacklog`,
+#   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`,
+#   `list_left_pending_refs`, `PendingTaskRef`, `queue_backlog`, `QueueBacklog`,
 #   `get_task_state`, `TaskState`,
 #   `task_locks`, `TaskLocks`, and the optional claim capability `claim_next!`, `renew_leases!`,
 #   `release_claim!`, `requeue_expired!`, `count_external_runs`, `LeaseRenewal`, `LeasePolicy`
@@ -93,5 +94,10 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
 # * `register_active_task!` / `register_active_task_info!` and their deregistrars. They have no
 #   production callers, and writing one dict without the other is exactly the state
 #   `register_run!` exists to make unbuildable (#167). Reach them qualified, from tests.
+
+# When this process loaded Nitro, for `_cancel_left_pending!`: a record created since then is not an earlier
+# process's. Set here and not in the module body, which runs only when the package is precompiled.
+const _LOADED_AT = Ref(DateTime(0))
+__init__() = (_LOADED_AT[] = current_time_utc(); nothing)
 
 end

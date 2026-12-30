@@ -280,6 +280,59 @@ function recover_zombie_tasks!(ctx::App; key::Symbol=DEFAULT_EXTENSION_KEY, runt
     return recover_zombie_tasks!(; runtime=_resolve_runtime(ctx; key, runtime), zombie_min_age, batch_size)
 end
 
+# Record as CANCELLED the tasks an earlier process left `PENDING` (#1224): the queue that held them was in its
+# memory, so nothing will run them, and a submit of the same key would join the dead record. Opt-in, because
+# nothing in the record says whether another LIVE process still holds it: no claimant, no lease, and
+# `zombie_min_age` bounds how long a run takes, not how long a task waits.
+#
+# Two guards keep this process's own tasks out of it:
+#   * the runtime's reservations. `_mint_run!` reserves a run before it writes the record, and the reservation
+#     ends with the run, so under the key's stripe a record of this runtime always finds it. That covers a submit
+#     racing the sweep and a runtime served twice, whatever the clock does.
+#   * `_LOADED_AT`, for another runtime of this process over the same store. A record whose time cannot be read
+#     is spared too. A clock ahead on the machine that wrote it delays the clean-up to a later start.
+#
+# The status and text are a teardown's (`_abandon_unstarted!`), so the cause reads back as `:shutdown`, and its CAS
+# from `PENDING`, fenced on the run, is what makes a stale page harmless.
+#
+# A failed read costs the sweep and not the start; a failed write is logged and rethrown, as in the zombie sweep.
+function _cancel_left_pending!(runtime::WorkerRuntime; batch_size::Int=ZOMBIE_SWEEP_BATCH)::Int
+    candidates = cancelled = 0
+    cursor = nothing
+    while true
+        page = try
+            list_left_pending_refs(runtime.store; after=cursor, limit=batch_size)
+        catch e
+            e isa InterruptException && rethrow()
+            @error "Nitro.Workers: could not read the tasks an earlier process left PENDING; stopping early" candidates cancelled exception=(loggable(e), catch_backtrace())
+            return cancelled
+        end
+        for ref in page
+            candidates += 1
+            (ref.created_at === nothing || ref.created_at >= _LOADED_AT[]) && continue
+            won = try
+                lock_tasks(runtime, ref.id) do
+                    lock(() -> haskey(runtime.reservations, ref.run_id), runtime.reservation_lock) && return false
+                    return _abandon_unstarted!(runtime, ref.id, ref.run_id)
+                end
+            catch e
+                e isa InterruptException && rethrow()
+                @error "Nitro.Workers: could not cancel a task an earlier process left PENDING" candidates cancelled exception=(loggable(e), catch_backtrace())
+                rethrow()
+            end
+            won || continue
+            cancelled += 1
+            _record_run!(runtime, _FinishedRun(ref.queue_name, ref.job_name, ref.run_id, CANCELLED, nothing, nothing,
+                                               :shutdown, :none))
+        end
+        if length(page) < batch_size
+            @info "Nitro.Workers: cancelled the tasks an earlier process left PENDING" candidates cancelled
+            return cancelled
+        end
+        cursor = last(page).id
+    end
+end
+
 # `store` selects a BACKEND and builds a runtime over it; `runtime` adopts one that already
 # exists. Passing both is a contradiction rather than a precedence puzzle, so it is refused.
 #
@@ -555,6 +608,13 @@ so no re-sweep (#266). A later `start!` that reuses the runtime also reuses its 
 scheduler, so it cannot change that scheduler's `zombie_min_age`, `cleanup_interval_hours` or
 `cleanup_retain_days`, and a `recover_zombies = false` there does not stop an already-running
 re-sweep. Call `stop_cleanup_scheduler!` first.
+
+`cancel_left_pending = true` records as `CANCELLED` the tasks an earlier process left `PENDING`, by
+[`submit_task`](@ref) or in an in-process queue ([#1224](https://github.com/PingoLee/Nitro.jl/issues/1224)). That
+queue was in memory, so nothing will ever run them, and submitting the same key again would join the old record.
+Tasks of an `External(…)` queue and tasks submitted by this process are left alone. **Set it only when no other
+process uses the store**, a new version started before the old one has stopped included: it would cancel what that
+process still has in its queues. It is off by default for that reason.
 """
 function start!(ctx::App;
     queues::AbstractVector=String[],
@@ -563,6 +623,7 @@ function start!(ctx::App;
     cleanup_retain_days::Int=7,
     recover_zombies::Bool=true,
     zombie_min_age::Union{Nothing, Dates.Period}=nothing,
+    cancel_left_pending::Bool=false,
     key::Symbol=DEFAULT_EXTENSION_KEY,
     store::Union{Nothing, AbstractWorkerStore}=nothing,
     runtime::Union{Nothing, WorkerRuntime}=nothing,
@@ -576,6 +637,7 @@ function start!(ctx::App;
     if recover_zombies
         recover_zombie_tasks!(; runtime=resolved, zombie_min_age)
     end
+    cancel_left_pending && _cancel_left_pending!(resolved)
 
     # Declared before its processors start: these are the names a submit may use (#324), and the
     # concurrency each one runs at (#513). An external queue gets no processor here: a consumer
@@ -605,6 +667,7 @@ function startup(ctx::App;
     cleanup_retain_days::Int=7,
     recover_zombies::Bool=true,
     zombie_min_age::Union{Nothing, Dates.Period}=nothing,
+    cancel_left_pending::Bool=false,
     key::Symbol=DEFAULT_EXTENSION_KEY,
     store::Union{Nothing, AbstractWorkerStore}=nothing,
     runtime::Union{Nothing, WorkerRuntime}=nothing,
@@ -655,6 +718,7 @@ function startup(ctx::App;
             cleanup_retain_days=cleanup_retain_days,
             recover_zombies=recover_zombies,
             zombie_min_age=zombie_min_age,
+            cancel_left_pending=cancel_left_pending,
             key=key,
             runtime=installed,
             drain_timeout=drain_timeout,

@@ -23,7 +23,7 @@ import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     _check_page,
     get_task_info, set_task!, replace_task!, add_watcher!, try_transition!,
     delete_task!, try_delete_task!, cleanup_tasks!, get_all_tasks,
-    list_running_task_refs, RunningTaskRef, queue_backlog, QueueBacklog, get_task_state, TaskState,
+    list_running_task_refs, RunningTaskRef, list_left_pending_refs, PendingTaskRef, queue_backlog, QueueBacklog, get_task_state, TaskState,
     # The optional claim capability (#514) and the helpers both backends share.
     claim_next!, renew_leases!, release_claim!, requeue_expired!, count_external_runs,
     LeaseRenewal, LeasePolicy,
@@ -894,6 +894,11 @@ end
 _running_rows(objects) =
     objects.filter("status" => string(RUNNING)).values("id", "run_id", "started_at", "claimed_by")
 
+# The start-up sweep's read of what an earlier process left waiting (`list_left_pending_refs`, #1224).
+_left_pending_rows(objects) =
+    objects.filter("status" => string(PENDING), "external" => false).values(
+        "id", "run_id", "created_at", "queue_name", "job_name")
+
 # A queue's backlog (`queue_backlog`, #1100): the rows one count covers, and the first of them by
 # `created_at`. `nitro_task_claim_idx` serves both when `external` is given, since its columns are
 # `queue_name, status, external, created_at`: the count reads the index alone, and the oldest row is
@@ -1734,6 +1739,37 @@ function list_running_task_refs(store::PormGWorkerStore; after::Union{Nothing, S
     end
 end
 
+# One projected row -> a ref, or `nothing` for a row whose run id does not parse, which no write can be fenced on
+# (`_running_ref_from_row`).
+function _pending_ref_from_row(row)
+    id = _row_task_id(row)
+    run_id = tryparse(UUIDs.UUID, string(_row_or(row, :run_id, "run_id", "")))
+    if run_id === nothing
+        @warn "PormGWorkerStore: skipping a PENDING task whose run_id does not parse; it cannot be cancelled at start-up" task_id=id
+        return nothing
+    end
+    return PendingTaskRef((id, run_id, _backlog_created_at(row),
+                           _db_optional_string(_row_or(row, :queue_name, "queue_name", nothing)),
+                           _db_optional_string(_row_or(row, :job_name, "job_name", nothing))))
+end
+
+# A projection, paged and rethrowing like the scan above (#1224).
+function list_left_pending_refs(store::PormGWorkerStore; after::Union{Nothing, String}=nothing,
+                                limit::Union{Nothing, Int}=nothing)
+    _check_page(after, limit)
+    query = () -> _left_pending_rows(_task_objects(store))
+    try
+        return _keyset_collect!(PendingTaskRef[], query, after, limit) do refs, row
+            ref = _pending_ref_from_row(row)
+            ref === nothing || push!(refs, ref)
+        end
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGWorkerStore: failed to list the pending tasks" _db_fault(e)...
+        rethrow()
+    end
+end
+
 # Three values, and no row decoded: counts, and the `created_at` of the oldest waiting row.
 #
 # Logs and RETHROWS, like the listing: a zero reads as "nothing is waiting". `PENDING` is read before
@@ -1769,7 +1805,7 @@ function _backlog_created_at(row)::Union{Nothing, DateTime}
     catch e
         # not a PormG statement (#904): parsing a value already fetched
         e isa InterruptException && rethrow()
-        @warn "PormGWorkerStore: a PENDING task's created_at does not parse; the backlog has no oldest time for it" task_id=_row_task_id(row)
+        @warn "PormGWorkerStore: a PENDING task's created_at does not parse; reading it as unknown" task_id=_row_task_id(row)
         return nothing
     end
 end
