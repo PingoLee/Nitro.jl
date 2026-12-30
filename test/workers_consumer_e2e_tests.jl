@@ -314,6 +314,8 @@ try
     # #1231: progress and a cancel follow `heartbeat`, and the lease still decides what a pause costs.
     # A third of this lease is longer than any wait below, so the default heartbeat fails it.
     @testset "a short heartbeat under a long lease moves progress and a cancel, and a pause costs nothing" begin
+        # Where the SIGTERM scenario does not run, consumer B is still there, and would take the run.
+        process_running(pB) && (kill(pB, Base.SIGKILL); wait(pB))
         s6 = submit("requeue", "s6")
         focus!(s6 => "s6")
         pE, ioE = start_consumer("E"; lease = 300.0, heartbeat = 0.5)
