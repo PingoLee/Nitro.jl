@@ -198,6 +198,35 @@ end
 serve(app; middleware = [RequireApiKey(key = SecretString(ENV["API_KEY"]))])
 ```
 
+### A periodic task that lives with the server
+
+Work that repeats while the app serves, such as removing old files, goes in the hooks of a
+`Nitro.LifecycleMiddleware` whose request function passes everything through:
+
+```julia
+function Every(work; seconds)
+    timer = Ref{Union{Nothing, Timer}}(nothing)
+    stop() = (timer[] === nothing || close(timer[]); timer[] = nothing)
+    tick(_) = try
+        work()
+    catch e
+        # A throw would end the timer.
+        @error "the periodic task failed" exception = (e, catch_backtrace())
+    end
+    start() = (stop(); timer[] = Timer(tick, seconds; interval = seconds))
+    return Nitro.LifecycleMiddleware(; middleware = identity, on_startup = start, on_shutdown = stop)
+end
+
+serve(app; middleware = [Every(() -> remove_old_files("exports"); seconds = 60)])
+```
+
+- **Each start makes a new timer**, because a server may be stopped and started again with the same
+  middleware. A closed `Timer` never fires again.
+- **`on_shutdown` does not wait for a run in progress.** If the work must not be cut, or must run once for
+  several server processes, submit it as a [worker task](@ref Workers) instead.
+- **A signal that ends the process skips the hooks**, as it does for every lifecycle middleware. What the task
+  leaves behind must be fine for the next start.
+
 Write one of these for a credential Nitro has no middleware for. If what you want is the
 built-in `BearerAuth` with a different refusal — a JSON body, another `WWW-Authenticate` challenge —
 pass it `unauthorized = (req, reason) -> …` instead; see
