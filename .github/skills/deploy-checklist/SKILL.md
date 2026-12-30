@@ -97,6 +97,11 @@ Report missing env vars by name; do not invent secret values.
       ceiling at all. The hint must sit above peak live data **plus 250 MiB** (an undersized hint
       thrashes rather than crashing) and below any `MemoryMax=`. Neither turns an OOM kill into a
       Julia backtrace. See `docs/src/tutorial/deployment.md`.
+- [ ] **The stop has a deadline.** A Julia process can, rarely, hang on `SIGTERM`, so the unit sets a short
+      stop timeout that ends in `SIGKILL`: `TimeoutStopSec=15` (systemd waits 90 s by default),
+      `stop_grace_period`, `--stop-timeout` or `terminationGracePeriodSeconds`. For a consumer it is
+      above its `drain_timeout` by 15 s. The recipe is in the deployment guide, under *A deadline for the
+      stop*.
 - [ ] **The memory limit clears the process floor.** A Nitro `serve()` sits at 450–500 MiB RSS
       before it holds any request data, and PormG adds roughly 175 MiB more (Julia 1.12; the
       measured table, and `bench/socket/rss.sh` to reproduce it, are in

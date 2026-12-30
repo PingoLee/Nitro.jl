@@ -140,8 +140,7 @@ the `on_startup` hooks on the default pool and thread 1 only waits for them. The
 a hook, which goes on running while the process ends and may log an error from a pool the exit has
 closed. At `--threads=N,0`
 and `--threads=1` every thread is a default one, and the hooks still run on thread 1. Give the
-supervisor a stop timeout that ends in `SIGKILL`; systemd's `TimeoutStopSec=` does, after 90 s by
-default. One thing this does not change: the server's connection tasks still run on the interactive
+supervisor a short stop timeout that ends in `SIGKILL`: [A deadline for the stop](@ref stop-deadline). One thing this does not change: the server's connection tasks still run on the interactive
 thread, where an unwarmed server shape compiles their loop on its first request (#827). (The listener now opens only after the
 hooks have returned, so an answered request does mean start-up has finished, #799.)
 
@@ -707,6 +706,7 @@ Environment=NITRO_ENV=prod
 Environment=JULIA_HEAP_SIZE_HINT=3G
 ExecStart=/usr/local/bin/julia --threads=auto --project=/srv/myapp -e 'using MyApp; MyApp.start_server()'
 MemoryMax=4G
+TimeoutStopSec=15
 Restart=on-failure
 ```
 
@@ -725,6 +725,38 @@ background tasks needs to plan for that: [When a signal stops the server](@ref).
 
     What the hint removes is the *other* cause of that kill: a heap that grew because nothing asked
     the GC to collect, not because the live data needed the room.
+
+### [A deadline for the stop](@id stop-deadline)
+
+In rare cases a Julia process that gets a `SIGTERM` never exits. The signal's exit runs on top of whatever thread 1
+was doing, and it can wait for a lock that the interrupted code holds
+([JuliaLang/julia#63988](https://github.com/JuliaLang/julia/issues/63988)). In one set of runs at
+`--threads=2`, about half of them under load, 2 stops in 47 hung ([#1224](https://github.com/PingoLee/Nitro.jl/issues/1224)). Only a
+`SIGKILL` ends such a process, so the supervisor has to send one, and soon: systemd waits 90 seconds by default, and a
+restart is down for all of them.
+
+**Set the timeout yourself, a little above what a healthy stop takes.** What that is depends on how the process stops:
+
+| The process | A healthy stop takes up to | Start from |
+|---|---|---|
+| `serve`, stopped by a signal | its `atexit` hooks: yours, and PormG closing its pools. No drain runs | 15 s |
+| `serve`, stopped by your own code calling `terminate(app)` | the Workers `drain_timeout` plus `shutdown_timeout`: 5 s + 10 s by default | 30 s |
+| a [consumer](@ref Running-A-Consumer), stopped by a signal | its `drain_timeout`, plus up to 10 s to end its own tasks | `drain_timeout` + 15 s |
+
+Then measure yours: time `systemctl stop myapp` a few times while the application is busy, and leave a margin. Too short
+is worse for a consumer than for a server. A consumer killed in its drain hands nothing back, and its runs wait for
+their leases to expire.
+
+| Supervisor | Setting | Default |
+|---|---|---|
+| systemd | `TimeoutStopSec=15` in `[Service]` | 90 s |
+| Docker | `docker run --stop-timeout 15`, or `docker stop -t 15` | 10 s |
+| Compose | `stop_grace_period: 15s` on the service | 10 s |
+| Kubernetes | `terminationGracePeriodSeconds: 15` in the pod's `spec` | 30 s |
+
+Each sends `SIGTERM`, waits that long, then sends `SIGKILL`. In a container, check the opposite too: Docker's 10 seconds
+are too few for a consumer with a longer drain, or for a `terminate` with both default timeouts. In Kubernetes the time
+of a `preStop` hook counts against the same period.
 
 ### [Logs that go to a file](@id log-files)
 
