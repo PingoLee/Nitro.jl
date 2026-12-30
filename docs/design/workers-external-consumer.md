@@ -822,6 +822,10 @@ Spin mode, `-t 4,1`, Julia 1.12.7, lease 3 s (a tick every 1 s), 60 s per run:
   Postgres.jl was not measured; its code path is the same `:default` spawn. The real fix is on the
   PormG side, a driver that runs the statement on the caller's pool, tracked on
   [PormG#1280](https://github.com/PingoLee/PormG.jl/issues/1280).
+- **Since then, Postgres.jl has the guarantee too.** PormG runs its statement in the caller's threadpool
+  ([PormG#1577](https://github.com/PingoLee/PormG.jl/issues/1577)), and Nitro pins a PormG that has it. SQLite
+  still sends every statement to its one `:default` worker, so the docs keep the free-thread rule for
+  SQLite alone.
 
 **Checked against real drivers.** The two-process test (`test/workers_consumer_e2e_tests.jl`)
 covers each of these:

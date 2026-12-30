@@ -567,6 +567,33 @@ call or a file is not computing; it already gives the thread back. For real comp
   end
   ```
 
+- **Work that must survive a restart, or must not share the web process's CPU, memory or crashes, goes on
+  an `External` queue**, which a second process runs. Both processes call one setup function; the job is
+  named and takes a typed argument, never a closure; the store is a database
+  (`pormg_nitro_worker`), since the in-memory one is refused:
+
+  ```julia
+  @kwdef struct FitArgs; dataset_id::Int; end
+
+  function setup_workers!(app)
+      declare_queues!(app, ["heavy" => External(on_lease_expiry = :requeue)])
+      register_job!(app, "fit_model", FitArgs) do task_info, args
+          fit(args.dataset_id; on_batch = () -> checkpoint!(task_info))
+      end
+  end
+
+  # web process: setup_workers!(app), then worker_startup(app; store) with no `queues`; in a handler:
+  submit_queued_task(app, "heavy", "fit-42", Job("fit_model", FitArgs(dataset_id = 42)), Owner(user_id))
+
+  # consumer.jl, `julia -t 5,2 --project consumer.jl`: two interactive threads or it refuses to start
+  setup_workers!(app)
+  consume!(app; store = pormg_nitro_worker(db_key = "db"), queues = ["heavy" => 4], log_runs = true)
+  ```
+
+  A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat. If it is
+  not, use `on_lease_expiry = :fail`. Keep `checkpoint!` in its loops: that is how a cancel and a
+  deploy reach it.
+
 - **Or call `yield()` every 1–2 ms** inside a loop that has to stay in the handler. It does not
   reduce the CPU the work takes, but it bounds how long a cheap request waits behind it. **Julia
   1.13.0 through 1.13.3 have one caveat, fixed in 1.13.4:** a task parked in `sleep` can stay

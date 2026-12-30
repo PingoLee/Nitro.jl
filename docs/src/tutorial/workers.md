@@ -236,7 +236,15 @@ rows: they bound runaway callers, they are not exact quotas. A full queue or own
 - `External()` without `on_lease_expiry` is an `ArgumentError` when it is built.
 - An external queue on `InMemoryWorkerStore` (the default) is refused by `start!` and
   `worker_startup`: no other process can see that store, so no consumer could ever claim the run.
-  Use a persistent store such as `pormg_nitro_worker()`.
+  Use a persistent store such as `pormg_nitro_worker()`. Tests and a precompile workload that have no
+  database declare the same queues in-process instead, with a keyword on the setup function:
+
+  ```julia
+  function setup_workers!(app; external = true)
+      declare_queues!(app, ["heavy" => (external ? External(on_lease_expiry = :requeue) : 1)])
+      # … the same register_job! calls
+  end
+  ```
 - An `External(…)` passed to `worker_startup(app; queues)` is refused, with a pointer to
   `declare_queues!`, so the two processes read their placements from one place.
 
@@ -264,7 +272,7 @@ to start with fewer:
   until `consume!` returns.
 
 ```julia
-# consumer.jl, started with `julia -t 4,2 --project consumer.jl`
+# consumer.jl, started with `julia -t 5,2 --project consumer.jl`
 using MyApp, Nitro, Nitro.Workers
 app = MyApp.build_app()
 MyApp.setup_workers!(app)
@@ -278,18 +286,24 @@ consume!(app; store = pormg_nitro_worker(), queues = ["heavy" => 4])
   renewal. The heartbeat renews every third of it. **It must exceed the longest pause your jobs
   can cause**: a stop-the-world garbage collection stops the heartbeat too, and a run whose lease
   runs out is taken back and re-run (or failed, under `:fail`) even though it was healthy.
-- **Use PormG's LibPQ driver for a consumer.** The interactive thread keeps the *heartbeat* on
-  time, but the renewal is a database statement, and only LibPQ runs it on the calling thread. With
-  SQLite or Postgres.jl, PormG runs the statement on a `:default` task, so jobs that compute
-  without yielding on every `:default` thread hold the renewal back until they stop. Leases then
-  expire under healthy runs, which run twice. On those drivers, run fewer jobs than
-  `Threads.nthreads(:default)`, or have the jobs `yield()` (see [CPU-Bound Jobs](@ref)).
+- **On SQLite, start the consumer with more `:default` threads than the jobs it runs at once**: `-t 5,2`
+  for the four of `"heavy" => 4`, counting all its queues together. The interactive thread keeps the
+  *heartbeat* on time, but the renewal is a database statement, and PormG runs every SQLite statement on
+  one `:default` task. Jobs that compute without yielding on every `:default` thread hold the renewal
+  back, their leases expire while they are healthy, and they run twice. Jobs that call `checkpoint!` or
+  `yield()` often are safe too (see [CPU-Bound Jobs](@ref)). On PostgreSQL the renewal runs on the
+  interactive thread, with either of PormG's drivers.
+- **On SQLite, keep a job's transaction shorter than its lease.** A SQLite database has one writer at a
+  time, so while a job's transaction is open the renewal waits, and so does every write of the web
+  process. Commit a long import in batches, or run it on PostgreSQL. If it must be one transaction, make the
+  lease longer than it.
 - **Cancellation reaches a job at its next `checkpoint!`**, after the next heartbeat, so within a
   third of the lease. `cancel_reason(task_info)` tells the job why: `:user` for a `cancel_task`,
   `:shutdown` when the consumer is stopping, `:lease_lost` when its lease was taken back and the
   run **will happen again** (stop, and do not assume the work is lost).
 - **Progress** set with `update_progress!` is written to the store with each renewal, so the web
-  process's `get_task_status` sees it.
+  process's `get_task_status` sees it, and a progress bar moves once per third of the lease: every 20
+  seconds by default. A shorter `lease` moves it more often, and is still bound by the pause above.
 - **Store policy is per store object**, and each process builds its own store. An error redactor
   (`set_error_redactor!`) set only in the web process does not reach the consumer, which then
   stores a failed run's full error text. Set the store's hooks where both processes run them: in
@@ -1179,7 +1193,8 @@ polling on the server and stream the changes over Server-Sent Events — there i
 with its three limits, in [Streaming And Server-Sent Events](@ref). The most important of those
 limits belongs here too: **`update_progress!` writes the in-process `TaskInfo` and not the store**,
 so intermediate progress is only visible to code running in the same process as the task. The
-durable row receives progress at a terminal transition.
+durable row receives progress at a terminal transition. A run of an [external queue](@ref External-Queues) is
+the exception: its consumer stores the progress each time it renews the lease, for every process to read.
 
 ## Worker Limits
 

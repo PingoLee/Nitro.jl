@@ -256,6 +256,8 @@ This blocks the thread and causes client timeouts.
 !!! warning "Raise `max_body_bytes` first"
     `serve(app)` refuses a request body over **64 MiB** with a `413` before your handler runs, so
     a 100 MB upload is rejected by default and the pattern below never gets a chance to stage it.
+    A client that declares the length, as every browser does, gets that `413` as plain text, before any
+    middleware and before your `error_response`: have the page act on the status, not on the body.
     Raise it on the upload route alone, to at least the largest file you accept, and leave every
     other route at the server's ceiling:
 

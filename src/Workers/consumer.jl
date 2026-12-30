@@ -142,7 +142,7 @@ Run `app`'s `External(…)` queues in **this** process, until it is told to stop
 same app code as the web process, the same setup function, and no `serve`.
 
 ```julia
-# consumer.jl, started with `julia -t 4,2 --project consumer.jl`
+# consumer.jl, started with `julia -t 5,2 --project consumer.jl`
 using MyApp, Nitro, Nitro.Workers
 app = MyApp.build_app()
 MyApp.setup_workers!(app)                  # declare_queues! + register_job!, as the web process does
@@ -163,11 +163,10 @@ What it does:
   more than the lease, for instance through a garbage-collection pause that long, can be taken
   back and run again: **the lease must exceed the worst pause your jobs cause**, and a fresh
   process's first claim, which compiles its whole path and can take seconds on a loaded host.
-- **Use the LibPQ driver for a consumer.** The heartbeat's renewal stays on the interactive thread
-  only with LibPQ. On SQLite and Postgres.jl, PormG runs the statement on a `:default` task
-  ([PormG#1280](https://github.com/PingoLee/PormG.jl/issues/1280)), so CPU-bound jobs that fill every
-  `:default` thread without yielding can still let healthy leases expire there, and their runs
-  then run twice.
+- **On SQLite, leave a `:default` thread free.** PormG runs every SQLite statement on one `:default` task,
+  the heartbeat's renewal included, so CPU-bound jobs that fill every `:default` thread without yielding
+  let healthy leases expire, and their runs then run twice. Run fewer jobs than
+  `Threads.nthreads(:default)`. On PostgreSQL the renewal stays on the interactive thread.
 - **Adjudicates expired leases** by each queue's `on_lease_expiry`, once before the first claim and
   on every heartbeat, so a crashed consumer's runs are re-queued or failed.
 - **Tells a job why it must stop.** A run whose lease is no longer this process's reads, at its
