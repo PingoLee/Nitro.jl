@@ -592,7 +592,8 @@ call or a file is not computing; it already gives the thread back. For real comp
 
   A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat. If it is
   not, use `on_lease_expiry = :fail`. Keep `checkpoint!` in its loops: that is how a cancel and a
-  deploy reach it.
+  deploy reach it. Progress and a cancel cross the processes at each heartbeat, every 20 seconds by default:
+  for a live progress bar pass `consume!(…; heartbeat = Second(2))`, not a shorter `lease`.
 
 - **Or call `yield()` every 1–2 ms** inside a loop that has to stay in the handler. It does not
   reduce the CPU the work takes, but it bounds how long a cheap request waits behind it. **Julia

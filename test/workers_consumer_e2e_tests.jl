@@ -121,12 +121,12 @@ parked_off_scheduler(log) =
 waitfile(path; kw...) = waitfor(() -> isfile(path), basename(path); kw...)
 waitstatus(id, status; kw...) = waitfor(() -> rec(id).status == status, "$id to be $status"; kw...)
 
-function start_consumer(name; mode = "")
+function start_consumer(name; mode = "", lease = LEASE, heartbeat = nothing)
     log = joinpath(dir, "$name.log")
     push!(logs, log)
     io = open(log, "w")
     cmd = `$(Base.julia_cmd()) --code-coverage=none --threads=2,2 --startup-file=no
-           --project=$(Base.active_project()) $child $dbspec $outdir $name $LEASE $(isempty(mode) ? String[] : [mode])`
+           --project=$(Base.active_project()) $child $dbspec $outdir $name $lease $mode $(heartbeat === nothing ? String[] : [string(heartbeat)])`
     cmd = addenv(cmd, "JULIA_DEBUG" => "Nitro")
     return run(pipeline(ignorestatus(cmd); stdout = io, stderr = io); wait = false), io
 end
@@ -309,6 +309,40 @@ try
         @test occursin("InterruptException", txt)
         @test pD.exitcode != 0
         @test !isfile(joinpath(outdir, "D.returned"))
+    end
+
+    # #1231: progress and a cancel follow `heartbeat`, and the lease still decides what a pause costs.
+    # A third of this lease is longer than any wait below, so the default heartbeat fails it.
+    @testset "a short heartbeat under a long lease moves progress and a cancel, and a pause costs nothing" begin
+        s6 = submit("requeue", "s6")
+        focus!(s6 => "s6")
+        pE, ioE = start_consumer("E"; lease = 300.0, heartbeat = 0.5)
+        push!(children, (pE, ioE))
+        @test waitfile(marker("s6", "started.1"))
+        @test waitfor(() -> rec(s6).progress == 40.0, "s6's progress"; timeout = 60)
+        held = rec(s6)
+        @test held.claimed_by == "E" && held.attempt == 1
+
+        # The whole process stopped for several heartbeats, as a long garbage collection stops it. The
+        # web then finds no expired lease. Windows has no SIGSTOP.
+        if !Sys.iswindows()
+            kill(pE, Sys.isbsd() ? 17 : 19)      # SIGSTOP
+            sleep(3)
+            kill(pE, Sys.isbsd() ? 19 : 18)      # SIGCONT
+            tally = _requeue_expired_tick!(runtime)
+            @test tally.requeued == 0 && tally.failed == 0
+        end
+        @test waitfor(() -> rec(s6).lease_expires_at > held.lease_expires_at + Second(3), "s6's lease to be renewed";
+                      timeout = 60)
+        after = rec(s6)
+        @test after.status == RUNNING && after.run_id == held.run_id && after.attempt == 1
+        @test !isfile(marker("s6", "reason"))
+
+        cancel_task(s6, owner; runtime)
+        @test waitfile(marker("s6", "reason"); timeout = 60)
+        @test read(marker("s6", "reason"), String) == "user"
+        @test rec(s6).status == CANCELLED
+        or_dump(after.run_id == held.run_id && isfile(marker("s6", "reason")))
     end
 
     @testset "a consumer with one interactive thread refuses to start" begin

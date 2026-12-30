@@ -283,7 +283,7 @@ consume!(app; store = pormg_nitro_worker(), queues = ["heavy" => 4])
   the queue's runs here. Two consumers with `4` run eight, and the web process's declaration says
   only *where* the queue runs.
 - **The lease** (`lease = Second(60)` by default) is how long a run stays claimed without a
-  renewal. The heartbeat renews every third of it. **It must exceed the longest pause your jobs
+  renewal. The heartbeat renews every third of it, or more often if you set `heartbeat`. **It must exceed the longest pause your jobs
   can cause**: a stop-the-world garbage collection stops the heartbeat too, and a run whose lease
   runs out is taken back and re-run (or failed, under `:fail`) even though it was healthy.
 - **On SQLite, start the consumer with more `:default` threads than the jobs it runs at once**: `-t 5,2`
@@ -297,13 +297,17 @@ consume!(app; store = pormg_nitro_worker(), queues = ["heavy" => 4])
   time, so while a job's transaction is open the renewal waits, and so does every write of the web
   process. Commit a long import in batches, or run it on PostgreSQL. If it must be one transaction, make the
   lease longer than it.
-- **Cancellation reaches a job at its next `checkpoint!`**, after the next heartbeat, so within a
-  third of the lease. `cancel_reason(task_info)` tells the job why: `:user` for a `cancel_task`,
+- **The heartbeat** (`heartbeat`, a third of the lease by default) is how often the consumer renews its
+  leases, stores the progress of its runs and learns of a cancel. For a live progress bar or a quick
+  cancel, shorten it and keep the lease long: `consume!(app; …, heartbeat = Second(2))` reacts within 2
+  seconds and still survives a pause of up to a minute. It costs one small `UPDATE` per run held, per
+  heartbeat, and none while the consumer is idle. A heartbeat above a third of the lease is refused.
+- **Cancellation reaches a job at its next `checkpoint!`**, after the next heartbeat. `cancel_reason(task_info)` tells the job why: `:user` for a `cancel_task`,
   `:shutdown` when the consumer is stopping, `:lease_lost` when its lease was taken back and the
   run **will happen again** (stop, and do not assume the work is lost).
 - **Progress** set with `update_progress!` is written to the store with each renewal, so the web
-  process's `get_task_status` sees it, and a progress bar moves once per third of the lease: every 20
-  seconds by default. A shorter `lease` moves it more often, and is still bound by the pause above.
+  process's `get_task_status` sees it, and a progress bar moves once per heartbeat: every 20
+  seconds by default.
 - **Store policy is per store object**, and each process builds its own store. An error redactor
   (`set_error_redactor!`) set only in the web process does not reach the consumer, which then
   stores a failed run's full error text. Set the store's hooks where both processes run them: in

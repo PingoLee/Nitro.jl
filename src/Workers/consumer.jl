@@ -13,8 +13,9 @@
 #   attempt loop. Its outcome is a terminal write, or a hand-back (`release_claim!`) when the run
 #   ended on `:shutdown` or `:lease_lost`, which are not the run's fault and leave it wanted.
 # * the HEARTBEAT (`:interactive`): one `renew_leases!` per tick for every run the process holds,
-#   then `requeue_expired!`. On the interactive thread because a CPU-bound job holds a `:default`
-#   thread without yielding (#467), and a starved heartbeat turns a healthy run into a stolen one.
+#   then, every third of the lease, `requeue_expired!`. On the interactive thread because a
+#   CPU-bound job holds a `:default` thread without yielding (#467), and a starved heartbeat turns
+#   a healthy run into a stolen one.
 #   It is the one Nitro loop placed there on purpose (concurrency §3), and it is pinned to an
 #   interactive thread other than thread 1, where a SIGTERM runs the drain on top of whatever
 #   thread 1 is doing (#636, `_heartbeat_thread`).
@@ -45,6 +46,7 @@ mutable struct ConsumerHandle{S <: AbstractWorkerStore}
     # fails a leased row whose queue it has no policy for.
     const policies::Dict{String, LeasePolicy}
     const lease_seconds::Float64
+    const heartbeat_seconds::Float64   # between two renewals, at most a third of the lease (#1231)
     const poll_seconds::Float64
     const drain_timeout::Float64
     # The recycle bounds (§7): past either, or idle under `exit_when_idle`, the consumer stops
@@ -94,6 +96,9 @@ mutable struct ConsumerHandle{S <: AbstractWorkerStore}
     # for it: an idle exit after a failed one would leave a crashed predecessor's expired run
     # unclaimed until the next start.
     @atomic adjudicated::Bool
+    # `time_ns()` when the last adjudication began, however it ended. The start's writes it before
+    # the heartbeat exists, and then only the heartbeat reads or writes it (`_adjudication_due`).
+    adjudicated_ns::UInt64
     # The bound that began a recycle, and then the one that ended it: `:none` until a recycle
     # begins, and `exit_reason` stays `:stopped` unless a recycle ran to its end, so a stop that
     # cut one short reads as a stop.
@@ -128,12 +133,24 @@ _positive_seconds(x::Real, what::String) = (isfinite(x) && x > 0) ? Float64(x) :
     throw(ArgumentError("`$what` must be a positive duration, got $x"))
 _positive_seconds(p::Dates.Period, what::String) = _positive_seconds(Dates.toms(p) / 1000, what)
 
+# Three chances to renew before a lease runs out: a longer heartbeat would leave fewer (#1231).
+function _heartbeat_seconds(heartbeat, lease_seconds::Float64)
+    third = lease_seconds / 3
+    heartbeat === nothing && return third
+    seconds = _positive_seconds(heartbeat, "heartbeat")
+    seconds <= third || throw(ArgumentError(
+        "`heartbeat` must be at most a third of the lease ($(round(third; digits = 3)) s for a lease " *
+        "of $lease_seconds s), so a late renewal still comes before the lease runs out, got $heartbeat"))
+    return seconds
+end
+
 # Unique per process start: a restarted consumer must not renew the previous one's leases.
 _default_consumer_id() = string(first(gethostname(), 128), ":", getpid(), ":", first(string(uuid4()), 8))
 
 """
-    consume!(app::App; store, queues, lease = Second(60), consumer_id = <host:pid:random>,
-             drain_timeout = WORKER_DRAIN_TIMEOUT_SECONDS, poll_interval = Second(1),
+    consume!(app::App; store, queues, lease = Second(60), heartbeat = <a third of lease>,
+             consumer_id = <host:pid:random>, drain_timeout = WORKER_DRAIN_TIMEOUT_SECONDS,
+             poll_interval = Second(1),
              max_runs = nothing, max_rss_mb = nothing, exit_when_idle = false,
              log_runs = false) -> Symbol
 
@@ -158,9 +175,11 @@ What it does:
 - **Claims** each queue's oldest runs from the shared store, under a **lease** of `lease`, while
   it has a free slot, and checks again every `poll_interval` when there is nothing to claim.
 - **Runs** each one as its named job, with the queue's `External(…; options)`.
-- **Keeps the leases alive** from a heartbeat on the interactive thread, every third of the lease,
-  and persists each run's `update_progress!` with it. A healthy run whose heartbeat is late by
-  more than the lease, for instance through a garbage-collection pause that long, can be taken
+- **Keeps the leases alive** from a heartbeat on the interactive thread, every `heartbeat` (a third
+  of the lease unless you set it), and persists each run's `update_progress!` with it. A shorter
+  `heartbeat` moves progress and delivers a cancel sooner under the same lease, for one small store
+  write per tick while it holds a run. It must be positive and at most a third of the lease. A
+  healthy run whose heartbeat is late by more than the lease, for instance through a garbage-collection pause that long, can be taken
   back and run again: **the lease must exceed the worst pause your jobs cause**, and a fresh
   process's first claim, which compiles its whole path and can take seconds on a loaded host.
 - **On SQLite, leave a `:default` thread free.** PormG runs every SQLite statement on one `:default` task,
@@ -168,7 +187,8 @@ What it does:
   let healthy leases expire, and their runs then run twice. Run fewer jobs than
   `Threads.nthreads(:default)`. On PostgreSQL the renewal stays on the interactive thread.
 - **Adjudicates expired leases** by each queue's `on_lease_expiry`, once before the first claim and
-  on every heartbeat, so a crashed consumer's runs are re-queued or failed.
+  then every third of the lease, whatever the `heartbeat`, so a crashed consumer's runs are
+  re-queued or failed.
 - **Tells a job why it must stop.** A run whose lease is no longer this process's reads, at its
   next [`checkpoint!`](@ref), the reason from the store: `:user` for a `cancel_task`,
   `:lease_lost` when its lease was taken back and the run will happen again, `:superseded`
@@ -240,6 +260,7 @@ zombies from here.
 """
 function consume!(app::App; store::AbstractWorkerStore, queues::AbstractVector,
                   lease::Union{Real, Dates.Period} = CONSUMER_DEFAULT_LEASE,
+                  heartbeat::Union{Nothing, Real, Dates.Period} = nothing,
                   consumer_id::AbstractString = _default_consumer_id(),
                   drain_timeout::Real = WORKER_DRAIN_TIMEOUT_SECONDS,
                   poll_interval::Union{Real, Dates.Period} = Dates.Second(1),
@@ -250,7 +271,7 @@ function consume!(app::App; store::AbstractWorkerStore, queues::AbstractVector,
     # The keywords are named, not forwarded (#607): `_start_consumer`'s `require_interactive =
     # false` turns off the interactive-thread refusal, and only the tests and the heartbeat bench
     # may reach it.
-    c = _start_consumer(app; store, queues, lease, consumer_id, drain_timeout, poll_interval,
+    c = _start_consumer(app; store, queues, lease, heartbeat, consumer_id, drain_timeout, poll_interval,
                         max_runs, max_rss_mb, exit_when_idle, log_runs)
     # A supervisor's SIGTERM, and a SIGINT outside a REPL, end the process through `exit`, which
     # runs the `atexit` hooks but never returns to the wait below (probed on 1.12 and 1.13: a hook
@@ -351,6 +372,7 @@ end
 
 function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractVector,
                          lease::Union{Real, Dates.Period} = CONSUMER_DEFAULT_LEASE,
+                         heartbeat::Union{Nothing, Real, Dates.Period} = nothing,
                          consumer_id::AbstractString = _default_consumer_id(),
                          drain_timeout::Real = WORKER_DRAIN_TIMEOUT_SECONDS,
                          poll_interval::Union{Real, Dates.Period} = Dates.Second(1),
@@ -382,6 +404,7 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
     end
     drain_timeout >= 0 || throw(ArgumentError("`drain_timeout` must be >= 0, got $drain_timeout"))
     lease_seconds = _positive_seconds(lease, "lease")
+    heartbeat_seconds = _heartbeat_seconds(heartbeat, lease_seconds)
     poll_seconds = _positive_seconds(poll_interval, "poll_interval")
     _check_consumer_id(consumer_id)
     max_runs === nothing || max_runs >= 1 ||
@@ -401,14 +424,14 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
     _seed_metrics!(runtime.metrics, first.(specs))
     c = ConsumerHandle(app, runtime, String(consumer_id), specs, placements,
                        Dict{String, LeasePolicy}(name => p.policy for (name, p) in declared),
-                       lease_seconds, poll_seconds, Float64(drain_timeout),
+                       lease_seconds, heartbeat_seconds, poll_seconds, Float64(drain_timeout),
                        max_runs === nothing ? nothing : Int(max_runs),
                        max_rss_mb === nothing ? nothing : Float64(max_rss_mb), exit_when_idle,
                        ReentrantLock(), Dict{UUID, _HeldRun}(), Dict{String, Int}(), Set{String}(), 0,
                        nothing, Base.Event(true), false, nothing, Base.Event(), false,
                        # The loop moves before the first claim, long before the main task parks.
                        require_interactive && !Sys.iswindows() && _start_io_thread!(),
-                       false, true, false, false, 0, false, :none, :stopped, nothing, nothing,
+                       false, true, false, false, 0, false, time_ns(), :none, :stopped, nothing, nothing,
                        _consumer_wake_guard(), nothing)
 
     # Every start has a stop on every path (#427): a claim loop that fails to start must not
@@ -443,7 +466,7 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
         c.wake_guard === nothing || close(c.wake_guard)
         rethrow()
     end
-    @info "Nitro.Workers: consumer started" consumer_id = c.consumer_id queues = c.queues lease_seconds max_runs max_rss_mb exit_when_idle
+    @info "Nitro.Workers: consumer started" consumer_id = c.consumer_id queues = c.queues lease_seconds heartbeat_seconds max_runs max_rss_mb exit_when_idle
     return c
 end
 
@@ -784,7 +807,7 @@ end
 # `Timer` itself, so its wake is scheduled straight onto the heartbeat's own thread; no callback
 # task exists to land on thread 1.
 function _heartbeat_park!(c::ConsumerHandle)
-    timer = Timer(c.lease_seconds / 3)
+    timer = Timer(c.heartbeat_seconds)
     @atomic c.beat_timer = timer
     try
         (@atomicswap c.beat_wake = false) && return nothing
@@ -837,6 +860,13 @@ function _heartbeat_loop(c::ConsumerHandle)
     c.wake_guard === nothing || close(c.wake_guard)
     return nothing
 end
+
+# The adjudication keeps its own pace, a third of the lease, under a shorter `heartbeat` (#1231): an
+# expired lease is another consumer's, and looking for one more often finds nothing sooner than its
+# expiry. The tick nearest that third takes it, hence the half heartbeat; under the default every tick
+# is due. Paced by the monotonic clock, which a stepped wall clock does not move.
+_adjudication_due(c::ConsumerHandle) =
+    (time_ns() - c.adjudicated_ns) / 1e9 >= c.lease_seconds / 3 - c.heartbeat_seconds / 2
 
 function _heartbeat_tick!(c::ConsumerHandle)
     store = c.runtime.store
@@ -931,7 +961,7 @@ function _heartbeat_tick!(c::ConsumerHandle)
     # Once the drain has ended, the heartbeat only keeps the runs it left going alive (#607): a
     # consumer that returned claims nothing and adjudicates nothing.
     t0 = time()
-    (@atomic c.beating) && _consumer_requeue!(c, adjudicate_at)
+    (@atomic c.beating) && _adjudication_due(c) && _consumer_requeue!(c, adjudicate_at)
     @debug "Nitro.Workers: consumer heartbeat tick" consumer_id = c.consumer_id held = length(held) thread = Threads.threadid() kept = kept_count renew_s = round(renew_s; digits = 3) renew_compile_s = round(renew_compile_s; digits = 3) requeue_s = round(time() - t0; digits = 3) claiming_s = round(claiming_s; digits = 3) tick_s = round(time() - tick_start; digits = 3) at = Dates.now(Dates.UTC)
     return nothing
 end
@@ -963,6 +993,7 @@ function _lost_claim_reason(store::AbstractWorkerStore, info::TaskInfo)
 end
 
 function _consumer_requeue!(c::ConsumerHandle, now::DateTime = current_time_utc())
+    c.adjudicated_ns = time_ns()
     try
         tally = _requeue_and_record!(c.runtime, now; policies = c.policies)
         @atomic c.adjudicated = true
@@ -971,7 +1002,7 @@ function _consumer_requeue!(c::ConsumerHandle, now::DateTime = current_time_utc(
         end
     catch e
         _is_interrupt(e) && throw(InterruptException())
-        @error "Nitro.Workers: a consumer's lease adjudication failed; retrying on the next heartbeat" exception = (loggable(e), catch_backtrace())
+        @error "Nitro.Workers: a consumer's lease adjudication failed; retrying at the next one" exception = (loggable(e), catch_backtrace())
     end
     return nothing
 end
