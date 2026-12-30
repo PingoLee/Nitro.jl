@@ -149,7 +149,8 @@ end
 
 Build the `LifecycleMiddleware` hook pair for a periodic background janitor that calls `work()`
 every `interval`. Internal; the constructors that wrap it are `SessionMiddleware`, `SessionPruner`,
-`FixedRateLimiter`, `AccessLog` when given a retention `prune` (#159), and `serve`'s log flush (#1199). Note
+`FixedRateLimiter`, `AccessLog` when given a retention `prune` (#159), and the log flushes of `serve` and of a
+Workers consumer (#1199). Note
 `FixedRateLimiter`, not `RateLimiter`: the `:sliding_window` strategy owns no background task and
 returns a `LifecycleMiddleware` with both hooks `nothing` (#172).
 
@@ -164,8 +165,8 @@ returns a `LifecycleMiddleware` with both hooks `nothing` (#172).
                spells it `interval` and `SessionMiddleware` spells it `prune_interval`; an error
                naming a keyword the caller's function does not have sends them hunting.
 - `on_interrupt` — for a janitor so frequent that it is usually the task parked last, and so the one a Ctrl-C
-               lands on: called in place of the warning, to hand the press to the server. Only the log
-               flush (#1199) passes it.
+               lands on: called in place of the warning, to hand the press to the server. Only the two
+               log flushes (#1199) pass it.
 
 `on_startup` returns the `Task` it spawned, or `nothing` if one was already running. `on_shutdown`
 returns the `Task` it signalled, or `nothing`. `startup`/`shutdown` (src/types.jl) discard both, but

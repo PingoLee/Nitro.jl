@@ -23,6 +23,10 @@ using ..Core.Errors: is_unrecoverable
 using ..Core.Errors: loggable, @error
 # A callback woken by the process's exit is not a failed run (#807); see `_run_attempts!`.
 using ..Core.Errors: process_exiting
+# A consumer's log that goes to a file (#1199, consumer.jl).
+using ..Core.Errors: flush_logs, _logs_to_file
+using ..Core.Types: _trimmed
+using ..Core.Middleware.JanitorMiddleware: _janitor
 # Named jobs (#514): arguments are written through the store's JSON path and bound back with the
 # binder `Json{T}` uses, minus the request field cap: they are stored data, not a request body.
 using ..Core.Util.BodyParsers: _json_for_storage, interns_client_strings, MAX_JSON_DEPTH

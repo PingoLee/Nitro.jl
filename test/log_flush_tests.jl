@@ -151,3 +151,82 @@ end
     @test !(Symbol("@error") in names(Nitro))           # `using Nitro` does not replace the app's
 end
 end
+
+# A consumer calls no `serve`, so it needs a flush of its own. One `:default` thread, two runs. The first can end only
+# once the parent has read its line in the file, which the once-a-second flush alone puts there. The second holds that
+# thread for good, so no periodic flush can run, and what the first run logged must be in the file already.
+@testitem "A consumer's log in a file is written while it runs, and a kill loses none of it (#1199)" tags=[:workers, :slow, :extension, :pormg] setup=[NitroCommon, LogFileChild] begin
+using Test
+
+const CONSUMER = raw"""
+using Nitro, Nitro.Workers, PormG, SQLite
+include(ENV["E2E_SETUP"])
+const DIR = ENV["DIR"]
+store = e2e_store(joinpath(DIR, "workers.sqlite"))
+setup!(app) = begin
+    declare_queues!(app, ["q" => External(on_lease_expiry = :fail)])
+    register_job!(app, "wait", String) do task, tag
+        println("the job says ", tag)
+        while !isfile(joinpath(DIR, "go")); sleep(0.05); end
+    end
+    register_job!(app, "hog", String) do task, tag
+        write(joinpath(DIR, "hogging"), tag)
+        while true; GC.safepoint(); end
+    end
+    return app
+end
+web = setup!(App())
+start!(web; store, cleanup_enabled = false, recover_zombies = false)
+submit_queued_task(web, "q", "first", Job("wait", "hello-1199"), Owner("u1"))
+sleep(0.01)                                          # the queue goes by the time of the submit
+submit_queued_task(web, "q", "second", Job("hog", "x"), Owner("u1"))
+consume!(setup!(App()); store, queues = ["q" => 1], log_runs = true)
+"""
+
+dir = mktempdir()
+log = joinpath(dir, "consumer.log")
+cmd = `$(Base.julia_cmd()) --code-coverage=none --threads=1,2 --startup-file=no --project=$(Base.active_project()) -e $CONSUMER`
+cmd = addenv(cmd, "DIR" => dir, "E2E_SETUP" => joinpath(@__DIR__, ".helpers", "consumer_e2e_setup.jl"))
+proc = run(pipeline(ignorestatus(cmd); stdout = log, stderr = log, append = true); wait = false)
+try
+    @test wait_log(log, "the job says hello-1199"; seconds = 180.0)      # from the once-a-second flush
+    @test occursin("consumer started", read(log, String))
+    @test process_running(proc)
+    touch(joinpath(dir, "go"))
+    @test timedwait(() -> isfile(joinpath(dir, "hogging")), 60.0; pollint = 0.05) === :ok
+finally
+    stop_child(proc)
+end
+text = read(log, String)
+finished = occursin("Nitro.Workers: run finished", text) && occursin("job = \"wait\"", text)
+finished || println("the log holds:\n", text)
+@test finished                                       # the first run's `log_runs` line
+@test !occursin("consumer stopped", text)            # it was killed, not stopped
+end
+
+@testitem "The consumer's log flush: started only for a file, and stopped with the consumer (#1199)" tags=[:core, :workers] setup=[NitroCommon, SharedClaimStore] begin
+using Test
+using Nitro
+using Nitro.Workers
+const W = Nitro.Workers
+
+app = App()
+declare_queues!(app, ["q" => External(on_lease_expiry = :fail)])
+run_once() = W._start_consumer(app; store = SharedStore(), queues = ["q" => 1], require_interactive = false)
+stop!(c) = (W._request_stop!(c); W._drain!(c))
+
+file = open(tempname(), "w")
+c = redirect_stdout(run_once, file)
+flush_stop = c.log_flush_stop
+@test flush_stop isa Function
+@test flush_stop.active[] !== nothing
+stop!(c)
+@test c.log_flush_stop === nothing
+@test flush_stop.active[] === nothing
+close(file)
+
+pipe = Pipe()
+c = redirect_stdio(run_once; stdout = pipe, stderr = pipe)
+@test c.log_flush_stop === nothing                   # a pipe is written at once
+stop!(c)
+end
