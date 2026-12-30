@@ -382,8 +382,8 @@ constant-time in the content, making it safe for auth-style checks such as
 
 !!! warning
     Redaction covers display and JSON, not reflection: `dump` and `getfield` still
-    reach the raw value, and serializers other than JSON (ProtoBuf, template
-    engines) see the underlying struct. This guards against *accidental*
+    reach the raw value, and serializers other than JSON (template engines)
+    see the underlying struct. This guards against *accidental*
     disclosure only.
 """
 struct SecretString

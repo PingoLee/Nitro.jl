@@ -213,11 +213,11 @@ through `using Nitro`. Add it here.
 | `src/Auth.jl`, `src/Auth/` | JWT, key sets, claims, password hashing, cookie auth, guard re-exports, and the opt-in refresh-token lifecycle (`refresh.jl`), whose store contract is data access only |
 | `src/Workers.jl`, `src/Workers/` | **`AbstractWorkerStore` is data access only**; `WorkerRuntime` (`runtime.jl`) owns everything that runs. `consumer.jl` is the consumer process, `metrics.jl` what `queue_metrics` counts, `admin.jl` the JSON admin routes, `events.jl` one task's status as SSE |
 | `src/cookies.jl`, `src/crypto.jl` | Signed and encrypted cookies, `SecretString`, AES-256-GCM, secure randomness. Every libcrypto call goes through **`OpenSSL_jll`** directly: OpenSSL.jl is deliberately not a dependency, do not re-add it. Golden vectors in `test/cookies_tests.jl` hold the token format byte for byte |
-| `src/exts.jl` | Partial definitions every package extension fills in (`pormg_nitro_worker`, `protobuf`, `mustache`, …) |
+| `src/exts.jl` | Partial definitions every package extension fills in (`pormg_nitro_worker`, `mustache`, …) |
 | `src/newapp.jl`, `src/aiskills.jl`, `src/upgrading.jl` | Developer tools: `Nitro.newapp` (the project scaffold), `Nitro.install_ai_skills` (never through a symbolic link, never deleting) and `upgrade_guide` |
 | `src/precompile.jl` | `PrecompileTools` workload: keep in sync when the hot path changes |
 | `lib/NitroOpenAPI/` | A separate package that builds an OpenAPI 3.1 document from `Nitro.describe`. It uses only Nitro's public names: a rule it lacks belongs in `src/describe.jl`. What `Res.json` writes for a type is its own `written.jl`, whose schemas `mismatches.jl` compares a test's response with |
-| `ext/` | Weak extensions (PormG, Revise, Mustache, OteraEngine, ProtoBuf, TimeZones). The **only** place a weak dependency may be imported |
+| `ext/` | Weak extensions (PormG, Revise, Mustache, OteraEngine, TimeZones). The **only** place a weak dependency may be imported |
 | `test/` | `@testitem` suite, run by Nitro's own runner (`test/runner/`). A new test file is added to `TEST_FILES` in `test/harness_manifest.jl`. A task under `errormonitor` still running after the last item fails the run |
 | `docs/src/`, `docs/design/` | User documentation (Documenter), and design records: accepted rationale and open proposals |
 | `examples/` | Standalone projects whose `[sources]` point at this checkout. `test/examples_tests.jl` instantiates and tests each; a new one owes a test item there |

@@ -15,7 +15,7 @@ using Nitro
 # Their own test files load these in-process already, so in a full run this is a no-op.
 # Revise is left out on purpose: `revise_test.jl` only ever loads it in a subprocess, and
 # loading it here would start its file watching in the shared worker.
-using Mustache, OteraEngine, PormG, ProtoBuf, TimeZones
+using Mustache, OteraEngine, PormG, TimeZones
 
 function boxed_closures(root::Module)
     seen = Set{Module}()
@@ -53,7 +53,7 @@ end
 end
 
 @testset "package extensions" begin
-    for ext in (:NitroPormGExt, :MustacheExt, :OteraEngineExt, :ProtoBufExt, :TimeZonesExt)
+    for ext in (:NitroPormGExt, :MustacheExt, :OteraEngineExt, :TimeZonesExt)
         mod = Base.get_extension(Nitro, ext)
         @test (ext, mod isa Module) == (ext, true)
         mod isa Module || continue

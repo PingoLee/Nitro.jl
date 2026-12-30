@@ -42,7 +42,7 @@ bug report (#130).
 
 !!! warning
     Redaction covers display and JSON, not reflection: `dump`, `getfield` and `err.cause` still
-    reach the raw exception, and serializers other than JSON (ProtoBuf, template engines) see the
+    reach the raw exception, and serializers other than JSON (template engines) see the
     underlying struct. This guards against *accidental* disclosure only.
 """
 struct ValidationError <: Exception

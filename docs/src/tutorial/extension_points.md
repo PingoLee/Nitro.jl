@@ -321,7 +321,7 @@ rewrite in the global list.
 ## Package extensions
 
 An **extension** lets Nitro gain a capability only when an optional package is present, without
-taking a hard dependency on it. Nitro uses this for PormG, Revise, Mustache, OteraEngine, ProtoBuf
+taking a hard dependency on it. Nitro uses this for PormG, Revise, Mustache, OteraEngine
 and TimeZones.
 
 The mechanism is Julia's, and it has three parts.

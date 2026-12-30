@@ -2,16 +2,9 @@
 This module holds all the partial function & struct definitions for all package extensions
 """
 
-export ProtoBuffer, protobuf
 export mustache, otera
 export png, svg, pdf
 export pormg_nitro_session, pormg_nitro_worker, pormg_nitro_pools, sync_pormg_env!
-
-# Serialization extension definitions
-function protobuf end
-struct ProtoBuffer{T} <: Extractor{T}
-    payload::T
-end
 
 # Templating extension definitions
 function mustache end

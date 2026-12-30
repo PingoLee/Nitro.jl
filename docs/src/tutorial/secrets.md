@@ -125,7 +125,7 @@ the raw secret is touched. Comparing a `SecretString` with `==` (against another
     `SecretString` guards against *accidental* disclosure only. Deliberate
     introspection (`dump`, `getfield`) still reaches the raw value — nothing in a
     running Julia process is hidden from reflection. The mask covers display and
-    JSON; serializers other than JSON (ProtoBuf, template engines) see the
+    JSON; serializers other than JSON (template engines) see the
     underlying struct, so do not hand one a config object and assume redaction.
 
 ## Do Sessions Need Encryption?

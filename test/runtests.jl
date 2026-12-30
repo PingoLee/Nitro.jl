@@ -1,5 +1,5 @@
 ﻿# ── Bootstrap test-only dependencies ──────────────────────────────────────────
-# Test-only deps (Suppressor, ProtoBuf, PormG, …) live in `[extras]` /
+# Test-only deps (Suppressor, PormG, …) live in `[extras]` /
 # `[targets].test`, so they are on the load path only under `Pkg.test()`. When this
 # file is run directly — `julia --project=. test/runtests.jl <args>` — they are
 # missing and every test item errors with "Package X not found in current path".
