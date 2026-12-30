@@ -1698,26 +1698,24 @@ function get_all_tasks(authority::TaskAuthority, filter_status::Union{Nothing, T
                        runtime::WorkerRuntime=default_runtime(),
                        after::Union{Nothing, String}=nothing, limit::Union{Nothing, Int}=nothing)
     paged = _check_page(after, limit)
-    task_infos = get_all_tasks(runtime, authority; status=filter_status, after, limit)
-    tasks = Vector{Dict{Symbol, Any}}()
-    for task_info in task_infos
-        push!(tasks, Dict{Symbol, Any}(
-            :id => task_info.id,
-            :owner => owner_of(task_info.id),
-            :status => string(task_info.status),
-            :progress => task_info.progress,
-            :watcher_count => length(task_info.watchers),
-            :created_at => task_info.created_at,
-            :started_at => task_info.started_at,
-            :queue_name => task_info.queue_name,
-        ))
-    end
+    tasks = Dict{Symbol, Any}[_listed(t) for t in get_all_tasks(runtime, authority; status=filter_status, after, limit)]
     # A page keeps the store's id order. Re-sorting it here would be wrong twice: by
     # `created_at` it breaks the "last `:id` is the cursor" rule, and even by id a Julia sort need
     # not agree with the collation the database paged under.
     paged || sort!(tasks, by=task -> task[:created_at])
     return tasks
 end
+
+_listed(task_info::TaskInfo) = Dict{Symbol, Any}(
+    :id => task_info.id,
+    :owner => owner_of(task_info.id),
+    :status => string(task_info.status),
+    :progress => task_info.progress,
+    :watcher_count => length(task_info.watchers),
+    :created_at => task_info.created_at,
+    :started_at => task_info.started_at,
+    :queue_name => task_info.queue_name,
+)
 
 function get_all_tasks(ctx::App, authority::TaskAuthority, filter_status::Union{Nothing, TaskStatus}=nothing;
                        key::Symbol=DEFAULT_EXTENSION_KEY, runtime::Union{Nothing, WorkerRuntime}=nothing,

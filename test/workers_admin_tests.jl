@@ -84,6 +84,28 @@ function check_admin_routes(store)
             @test first(ask_json(app, "GET", "/admin/tasks?limit=500")) == 200
         end
 
+        @testset "the most recent (#1230)" begin
+            created = [done, failed, running, waiting]      # in the order of their submits
+            _, page = ask_json(app, "GET", "/admin/tasks")
+            at = Dict(t["id"] => t["created_at"] for t in page["tasks"])
+            code, newest = ask_json(app, "GET", "/admin/tasks?recent=true")
+            @test code == 200 && newest["next"] === nothing
+            @test sort([t["id"] for t in newest["tasks"]]) == sort(created)
+            @test issorted([at[t["id"]] for t in newest["tasks"]]; rev = true)
+            # The two of the queue were submitted once the other two had ended.
+            _, two = ask_json(app, "GET", "/admin/tasks?recent=true&limit=2")
+            @test two["next"] === nothing && Set(t["id"] for t in two["tasks"]) == Set([running, waiting])
+            @test keys(first(two["tasks"])) == keys(first(page["tasks"]))
+            _, only_ = ask_json(app, "GET", "/admin/tasks?recent=true&status=FAILED")
+            @test [t["id"] for t in only_["tasks"]] == [failed]
+            code, refused = ask_json(app, "GET", "/admin/tasks?recent=true&after=x")
+            @test code == 400 && occursin("after", refused["message"])
+            for bad in ("recent=maybe", "recent=true&limit=0", "recent=true&limit=501", "recent=true&status=NOPE")
+                @test first(ask_json(app, "GET", "/admin/tasks?$bad")) == 400
+            end
+            @test ask_json(app, "GET", "/admin/tasks?recent=false&after=$(URIs.escapeuri(done))")[1] == 200
+        end
+
         @testset "the queues" begin
             code, s = ask_json(app, "GET", "/admin/queues")
             @test code == 200 && s["active_runs"] == 1 && s["abandoned_runs"] == 0
@@ -164,6 +186,24 @@ const TARGETS = (("GET", "/tasks"), ("GET", "/tasks/a%3A%3Ab"), ("POST", "/tasks
     @test_throws ArgumentError Workers.admin_routes(app; middleware = [guard], unguarded = true)
     @test length(Workers.admin_routes(app; unguarded = true)) == 5
     @test all(r -> r.middleware == [guard], Workers.admin_routes(app; middleware = [guard]))
+end
+
+@testset "the names, and what each route declares (#1230)" begin
+    routes(; kw...) = (app = App(); urlpatterns(app, "/a", Workers.admin_routes(app; unguarded = true, kw...)); app)
+    names(app) = [r.name for r in Nitro.describe(app) if r.method != "HEAD"]
+    wanted = ["tasks", "task", "task-cancel", "queues", "queue"]
+    @test Set(names(routes())) == Set("workers-admin-" .* wanted)
+    @test Set(names(routes(names = "ops"))) == Set("ops-" .* wanted)
+    @test all(isnothing, names(routes(names = nothing)))
+    @test_throws "empty `names`" routes(names = "")
+    @test url(routes(), "workers-admin-task"; id = "ana::x") == "/a/tasks/ana%3A%3Ax"
+    # Mounted twice, under one prefix and under two.
+    app = routes()
+    @test_throws "Duplicate route name" urlpatterns(app, "/b", Workers.admin_routes(app; unguarded = true))
+    app = routes()
+    urlpatterns(app, "/b", Workers.admin_routes(app; unguarded = true, names = "other"))
+    @test length(unique(names(app))) == 10
+    @test all(r -> length(r.returns) == 1 && first(first(r.returns)) == 200, Workers.admin_routes(App(); unguarded = true))
 end
 
 @testset "no route answers without it, however it is mounted" begin

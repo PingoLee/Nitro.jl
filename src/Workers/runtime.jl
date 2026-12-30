@@ -702,7 +702,16 @@ function get_all_tasks(runtime::WorkerRuntime, authority::TaskAuthority;
     else
         get_all_tasks(runtime.store, authority; status, queue_name)
     end
+    return _overlay_live!(runtime, tasks)
+end
 
+# The newest records (`recent_tasks`, #1230), with the same overlay as the listing.
+recent_tasks(runtime::WorkerRuntime, limit::Int; status::Union{Nothing, TaskStatus}=nothing) =
+    _overlay_live!(runtime, recent_tasks(runtime.store, limit; status))
+
+# The live state of the runs executing here, written onto freshly listed records: `get_all_tasks`'
+# docstring above says which, and why no other.
+function _overlay_live!(runtime::WorkerRuntime, tasks::Vector{TaskInfo})
     live = lock(runtime.active_lock) do
         isempty(runtime.active_task_infos) ? nothing : copy(runtime.active_task_infos)
     end

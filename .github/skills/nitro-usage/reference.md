@@ -601,7 +601,7 @@ queue_depth(app, System())                                    # pending, running
 Workers.task_events(app, req, task_id, Owner(user_id))        # one task live, as SSE, until it ends: return it from a guarded GET handler instead of letting the browser poll
 worker_startup(app; cancel_left_pending = true)               # at start-up, CANCELLED for in-process tasks an earlier process left PENDING; only when one process uses the store
 worker_startup(app; log_runs = true)                          # one @info line per finished run; same keyword on consume!, where it is the only view of its runs
-Workers.admin_routes(app; middleware = [auth, guard])         # JSON routes over every user's tasks; mount with include_routes. An empty list throws
+Workers.admin_routes(app; middleware = [auth, guard])         # JSON routes over every user's tasks; mount with include_routes. An empty list throws. Named `workers-admin-…`: a second mount passes `names = "…"`. `GET /tasks?recent=true` = the newest
 pormg_nitro_worker(; db_key = "db")                           # needs `using PormG`
 pormg_nitro_pools(; keys, drain_seconds = 5.0)                # needs `using PormG`; closes the pools in `on_stopped`, after terminate's drain
 update_progress!(task_info, value)                            # NEVER assign .progress directly

@@ -23,7 +23,7 @@ import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     _check_page,
     get_task_info, set_task!, replace_task!, add_watcher!, try_transition!,
     delete_task!, try_delete_task!, cleanup_tasks!, get_all_tasks,
-    list_running_task_refs, RunningTaskRef, list_left_pending_refs, PendingTaskRef, queue_backlog, QueueBacklog, get_task_state, TaskState,
+    list_running_task_refs, RunningTaskRef, list_left_pending_refs, PendingTaskRef, queue_backlog, QueueBacklog, recent_tasks, get_task_state, TaskState,
     # The optional claim capability (#514) and the helpers both backends share.
     claim_next!, renew_leases!, release_claim!, requeue_expired!, count_external_runs,
     LeaseRenewal, LeasePolicy,
@@ -757,7 +757,7 @@ Columns:
 - `progress`     — FLOAT
 - `result`       — TEXT (JSON-serialized task results)
 - `error`        — TEXT
-- `created_at`   — TIMESTAMPTZ
+- `created_at`   — TIMESTAMPTZ, indexed with `id` for `recent_tasks` ([#1230](https://github.com/PingoLee/Nitro.jl/issues/1230))
 - `started_at`   — TIMESTAMPTZ, indexed for efficient querying/pruning
 - `completed_at` — TIMESTAMPTZ, indexed for efficient querying/pruning
 - `watchers`     — TEXT (JSON-serialized list of watchers)
@@ -776,15 +776,17 @@ Columns:
                    Submission identity: written by `replace_task!`, carried by the claim
                    operations, never written by `set_task!`. Added on boot like the claim columns.
 """
-# The two composite indexes, by their fixed names: the model declares them (so `ensure_table!`
+# The composite indexes, by their fixed names: the model declares them (so `ensure_table!`
 # creates them with a new table) and `_upgrade_task_table!` creates them on an older one, from this
 # one list. `claim` serves `claim_next!`'s read: equality on the first three, then its ORDER BY
 # (#514). Plain, not partial: the ORM binds `external` and `status` as parameters, and SQLite cannot
 # use a partial index whose condition a query meets only through a parameter. `lease` serves
-# `requeue_expired!`'s scan: RUNNING rows whose lease is past.
+# `requeue_expired!`'s scan: RUNNING rows whose lease is past. `recent` serves `recent_tasks`, its whole
+# order: with `created_at` alone, SQLite sorts the table for the tie on `id` (#1230).
 const _TASK_COMPOSITE_INDEXES = (
     (name = "nitro_task_claim_idx", fields = ("queue_name", "status", "external", "created_at")),
     (name = "nitro_task_lease_idx", fields = ("status", "lease_expires_at")),
+    (name = "nitro_task_recent_idx", fields = ("created_at", "id")),
 )
 
 # The columns the model declares `db_index = true`. PormG names each such index
@@ -908,6 +910,18 @@ _backlog_rows(objects, queue_name::String, status::TaskStatus) =
 _backlog_rows(objects, queue_name::String, status::TaskStatus, external::Bool) =
     objects.filter("queue_name" => queue_name, "status" => string(status), "external" => external)
 _oldest_row(rows) = rows.order_by("created_at").values("id", "created_at")
+
+# The newest records (`recent_tasks`, #1230): `nitro_task_recent_idx` read backwards, up to `limit`.
+# Neither column is ever NULL, but where a NULL would go is part of the order an index can serve, and each
+# engine has its own default for `DESC`. PormG writes PostgreSQL's (first) on every engine, and SQLite then
+# scans and sorts the whole table, so it is asked for its own (last).
+function _recent_rows(conn, objects, limit::Int, status::Union{Nothing, TaskStatus})
+    rows = status === nothing ? objects : objects.filter("status" => string(status))
+    newest(column) = PormG.QueryBuilder.SQLOrder(column; orientation = "DESC", nulls = _desc_nulls(conn))
+    return rows.order_by(newest("created_at"), newest("id")).limit(limit)
+end
+_desc_nulls(::PormG.PormGSQLite) = :last
+_desc_nulls(::Any) = nothing      # PormG's default
 
 # The claim's write (`_claim_row!`), fenced on the run it read.
 function _claim_update(objects, task_id::String, read_run_id::String, new_run_id::String,
@@ -1797,6 +1811,20 @@ function queue_backlog(store::PormGWorkerStore, queue_name::String; external::Un
     end
 end
 
+# Logs and RETHROWS, like the listing. A row that does not decode is skipped alone (`_listed_task`).
+function recent_tasks(store::PormGWorkerStore, limit::Int; status::Union{Nothing, TaskStatus}=nothing)
+    _check_page(nothing, limit)
+    try
+        listed = (_listed_task(row) for row in
+                  _recent_rows(PormG.connection(key = store.db_key), _task_objects(store), limit, status).list())
+        return TaskInfo[t for t in listed if t !== nothing]
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGWorkerStore: failed to list the recent tasks" _db_fault(e)...
+        rethrow()
+    end
+end
+
 # A timestamp that does not parse costs the answer its time and not the counts, as one hand-edited
 # row costs the zombie scan its start time (`_running_ref_from_row`).
 function _backlog_created_at(row)::Union{Nothing, DateTime}
@@ -2245,7 +2273,7 @@ end
 
 Create the `nitro_task` table on `db_key` if it is missing, or bring an existing one up to date:
 `_ensure_session_table!`'s shape, whose docstring says why `ensure_table!` and why `force = true`
-(#791). A new table gets every column and all four indexes from the model, the two composite ones
+(#791). A new table gets every column and all five indexes from the model, the three composite ones
 through its `Index` meta (`_TASK_COMPOSITE_INDEXES`). An existing one is left to
 `_upgrade_task_table!`. Returns `:created` or `:exists`.
 """

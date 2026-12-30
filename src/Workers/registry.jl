@@ -82,7 +82,7 @@ processor tasks, the cleanup scheduler, and the process-local run handles belong
 cannot leak them by forgetting a teardown method
 ([#29](https://github.com/PingoLee/Nitro.jl/issues/29)). There is no `shutdown!` to implement.
 
-Five optional methods exist, and none is in the table above because each has a working default:
+Six optional methods exist, and none is in the table above because each has a working default:
 
 - `clear_records!(store)`, which [`reset_runtime!`](@ref) calls. The default is a no-op. Only a
   volatile backend should implement it — for a durable one the registry is rows that outlive the
@@ -97,6 +97,9 @@ Five optional methods exist, and none is in the table above because each has a w
 - [`queue_backlog`](@ref)`(store, queue_name)`, how much of a queue is waiting and since when. The
   default counts what `get_all_tasks` returns; a serializing backend should implement it as counts
   ([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)).
+- [`recent_tasks`](@ref)`(store, limit; status)`, the newest records. The default sorts what
+  `get_all_tasks` returns; a serializing backend should ask its database for them
+  ([#1230](https://github.com/PingoLee/Nitro.jl/issues/1230)).
 - [`get_task_state`](@ref)`(store, task_id, authority)`, what a [`task_events`](@ref) stream reads
   once per second. The default reads the whole record; a serializing backend should leave the
   `result` out ([#11](https://github.com/PingoLee/Nitro.jl/issues/11)).
@@ -462,6 +465,29 @@ function queue_backlog(store::AbstractWorkerStore, queue_name::String; external:
     pending, oldest = _count_and_oldest(listed(PENDING))
     running, _ = _count_and_oldest(listed(RUNNING))
     return QueueBacklog((pending, running, oldest))
+end
+
+"""
+    recent_tasks(store, limit::Int; status::Union{Nothing, TaskStatus} = nothing) -> Vector{TaskInfo}
+
+The `limit` records with the latest `created_at`, newest first, optionally only those in `status`.
+
+**Optional.** The default below sorts what `get_all_tasks(store, System(); status)` returns, so a
+backend that does not implement this still answers, at the cost of the whole listing. A serializing
+store should let its database order and cut ([#1230](https://github.com/PingoLee/Nitro.jl/issues/1230)).
+
+- Records with the same `created_at` are ordered by id, last id first, as the store compares ids. A
+  database with a collation of its own can order two ids otherwise than Julia does.
+- It is not a page: there is no cursor, and a record that no longer decodes is left out and not made
+  up for, so fewer than `limit` does not mean that there are no more.
+- A read that fails must **throw**: an empty answer means "no tasks".
+
+It takes no `TaskAuthority` and returns every user's tasks. Do not build a user-facing surface on it.
+"""
+function recent_tasks(store::AbstractWorkerStore, limit::Int; status::Union{Nothing, TaskStatus}=nothing)
+    _check_page(nothing, limit)
+    newest = sort!(get_all_tasks(store, System(); status); by = t -> (t.created_at, t.id), rev = true)
+    return first(newest, limit)
 end
 
 function _count_and_oldest(tasks)

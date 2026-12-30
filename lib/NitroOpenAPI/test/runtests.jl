@@ -429,6 +429,7 @@ include("responses.jl")
 include("operations.jl")
 include("mismatches.jl")
 include("fielddocs.jl")
+include("admin_routes.jl")
 
 # The parts of the OpenAPI 3.1 schema this output can break, checked by hand: every operation has
 # responses with descriptions, each `{name}` of a path has its parameter, ids are unique, and refs resolve.

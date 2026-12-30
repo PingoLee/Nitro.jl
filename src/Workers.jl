@@ -84,7 +84,7 @@ export TaskStatus, PENDING, RUNNING, COMPLETED, FAILED, CANCELLED,
 #   `add_watcher!`, `try_transition!`, `delete_task!`, `try_delete_task!`, `cleanup_tasks!`,
 #   `clear_records!`, `list_running_task_refs`, `RunningTaskRef`,
 #   `list_left_pending_refs`, `PendingTaskRef`, `queue_backlog`, `QueueBacklog`,
-#   `get_task_state`, `TaskState`,
+#   `recent_tasks`, `get_task_state`, `TaskState`,
 #   `task_locks`, `TaskLocks`, and the optional claim capability `claim_next!`, `renew_leases!`,
 #   `release_claim!`, `requeue_expired!`, `count_external_runs`, `LeaseRenewal`, `LeasePolicy`
 #   (#514) -- and the live-run internals

@@ -3,10 +3,10 @@
 @testsetup module Backlog
 
 using Test, Dates, Nitro, Nitro.Workers
-using Nitro.Workers: AbstractWorkerStore, TaskInfo, replace_task!, queue_backlog, get_all_tasks
+using Nitro.Workers: AbstractWorkerStore, TaskInfo, replace_task!, queue_backlog, recent_tasks, get_all_tasks
 const _W = Nitro.Workers
 
-export WatchedStore, DefaultOnly, seed!, check_backlog, backlog_app, ask_queue, queue_backlog, T0
+export WatchedStore, DefaultOnly, seed!, check_backlog, check_recent, backlog_app, ask_queue, queue_backlog, T0
 
 const T0 = DateTime(2026, 1, 1)
 
@@ -86,6 +86,27 @@ function check_backlog(store)
     @test queue_backlog(store, "q") isa _W.QueueBacklog
 end
 
+# `recent_tasks` (#1230), over every store: the same rows give the same answer.
+function check_recent(store)
+    ids(args...; kw...) = [t.id for t in recent_tasks(store, args...; kw...)]
+    @test recent_tasks(store, 5) isa Vector{TaskInfo} && isempty(recent_tasks(store, 5))
+    # Ids in the opposite order of their times, so an answer by id is a wrong one.
+    for (i, id) in enumerate(("z::1", "y::2", "x::3", "w::4", "v::5"))
+        seed!(store, id; at = T0 + Minute(i), status = iseven(i) ? _W.COMPLETED : _W.PENDING, external = i == 5)
+    end
+    seed!(store, "zz::old"; at = T0)             # written last, created first
+    @test ids(3) == ["v::5", "w::4", "x::3"]
+    @test ids(1) == ["v::5"]
+    @test ids(50) == ["v::5", "w::4", "x::3", "y::2", "z::1", "zz::old"]
+    @test ids(2; status = _W.PENDING) == ["v::5", "x::3"]
+    @test ids(9; status = _W.COMPLETED) == ["w::4", "y::2"]
+    @test isempty(ids(9; status = _W.FAILED))
+    # The same instant: last id first.
+    seed!(store, "b"; at = T0 + Hour(1)); seed!(store, "a"; at = T0 + Hour(1)); seed!(store, "c"; at = T0 + Hour(1))
+    @test ids(4) == ["c", "b", "a", "v::5"]
+    @test_throws ArgumentError recent_tasks(store, 0)
+end
+
 function backlog_app(rt; kw...)
     app = App()
     Workers.install!(app, rt)
@@ -104,11 +125,47 @@ using Test, Nitro, Nitro.Workers
 const _W = Nitro.Workers
 
 check_backlog(InMemoryWorkerStore())
-@test !Nitro.Core.Errors.implements_contract_method(queue_backlog, DefaultOnly, _W.AbstractWorkerStore, 2)
+@test !Nitro.Core.Errors.implements_contract_method(queue_backlog, DefaultOnly, _W.AbstractWorkerStore, 1)
 check_backlog(DefaultOnly(InMemoryWorkerStore()))
 # Optional: a store without it still owes nothing.
 @test !(:queue_backlog in [nameof(f) for (f, _) in _W.WORKER_STORE_INTERFACE])
 @test Base.infer_return_type(queue_backlog, (InMemoryWorkerStore, String)) === _W.QueueBacklog
+end
+
+@testitem "Workers -- recent_tasks: one contract over every store (#1230)" tags=[:extension, :pormg, :workers] setup=[NitroCommon, Backlog] begin
+using Test, Dates, Nitro, Nitro.Workers, PormG, SQLite
+const _W = Nitro.Workers
+
+check_recent(InMemoryWorkerStore())
+@test !Nitro.Core.Errors.implements_contract_method(_W.recent_tasks, DefaultOnly, _W.AbstractWorkerStore, 1)
+check_recent(DefaultOnly(InMemoryWorkerStore()))
+@test !(:recent_tasks in [nameof(f) for (f, _) in _W.WORKER_STORE_INTERFACE])
+
+key = "nitro_recent_1230"
+haskey(PormG.config, key) && error("test-only PormG connection key is already registered: $key")
+file = joinpath(mktempdir(), "$key.sqlite")
+PormG.register_connection(key, file; adapter = "SQLite", env = "test", change_data = true)
+try
+    store = pormg_nitro_worker(db_key = key)
+    @test Nitro.Core.Errors.implements_contract_method(_W.recent_tasks, typeof(store), _W.AbstractWorkerStore, 1)
+    check_recent(store)
+
+    db = SQLite.DB(file)
+    ext = Base.get_extension(Nitro, :NitroPormGExt)
+    rendered = ext._recent_rows(PormG.connection(key = key), ext._task_objects(store), 3, nothing).list(; show_query = :sql)
+    sql = replace(rendered isa AbstractString ? rendered : rendered[:sql], r"\?\d*|\$\d+" => "3")
+    plan = [String(r.detail) for r in SQLite.DBInterface.execute(db, "EXPLAIN QUERY PLAN " * sql)]
+    @test length(plan) == 1 && occursin("USING INDEX nitro_task_recent_idx", first(plan))      # no sort
+
+    # A row that does not decode is left out alone; a read that fails throws.
+    SQLite.execute(db, "UPDATE nitro_task SET watchers = '{not json' WHERE id = 'b'")
+    @test [t.id for t in (@test_logs (:warn,) match_mode=:any _W.recent_tasks(store, 3))] == ["c", "a"]
+    SQLite.execute(db, "ALTER TABLE nitro_task RENAME TO nitro_task_gone")
+    @test_logs (:warn, r"failed to list the recent tasks") match_mode=:any (@test_throws Exception _W.recent_tasks(store, 3))
+    SQLite.close(db)
+finally
+    PormG.Configuration.unregister_connection(key)
+end
 end
 
 @testitem "Workers -- queue_backlog over PormG on SQLite (#1100)" tags=[:extension, :pormg, :workers] setup=[NitroCommon, Backlog] begin

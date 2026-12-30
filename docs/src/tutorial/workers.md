@@ -955,6 +955,13 @@ long backlog costs no more memory than a short one. What runs is counted in the 
 the store for an external queue. For the runs of all your processes, use
 [`queue_depth`](@ref Nitro.Workers.queue_depth).
 
+`GET /tasks` pages by id, so its first page belongs to the owner whose id sorts first. For what ran just now, ask for
+`GET /tasks?recent=true`: the newest tasks by `created_at`, at most `limit`, with no next page.
+
+The routes have names, `workers-admin-tasks` and so on, and declare what they answer, so an
+[OpenAPI document](openapi.md) describes them with nothing to add. An app that mounts them twice, for two
+runtimes, gives the second another prefix: `admin_routes(app; key = :reports, names = "reports-admin", …)`.
+
 A task's result is left out, and its error is only on the route for that task. `include_result = true`
 and `include_ids = true` show more. Task ids and owners are always there. The access log
 records request paths, so it records the ids an operator looks up. The routes, the
