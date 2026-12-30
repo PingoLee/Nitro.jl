@@ -5,7 +5,7 @@
 # Why this exists.
 #
 # The `test/` suite needs its whole test environment: the `[extras]` / `[targets].test`
-# packages (PormG, Aqua, ProtoBuf, Revise, ...). When one of them cannot load on a given
+# packages (PormG, Aqua, Revise, ...). When one of them cannot load on a given
 # Julia version, `Pkg.test()` fails before executing a single assertion — and Nitro then
 # has zero verification on that version, even though nothing in `src/` is at fault.
 #

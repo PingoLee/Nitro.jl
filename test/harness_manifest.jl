@@ -41,7 +41,6 @@ const TEST_FILES = [
     # ── Extension Tests ───────────────────────────────────────────────────────
     "extensions/timezone_tests.jl",
     "extensions/templating_tests.jl",
-    "extensions/protobuf/protobuf_tests.jl",
     "extensions/crypto_tests.jl",
     "extensions/pormg_session_tests.jl",
     "extensions/pormg_worker_tests.jl",
@@ -238,8 +237,7 @@ const KNOWN_TAGS = Set([
 # (`test/runner/collect.jl`), so the guard flags exactly the files a directory run would
 # execute. `test/.helpers/` holds `run_auth_tests.jl`, a helper whose name ends in
 # `_tests.jl` -- it is skipped for being under a dot-directory, so the guard does not cry
-# wolf. (`.TestPackage/` and `extensions/protobuf/.messages/` are pruned by the same rule;
-# nothing in them currently matches the suffixes.)
+# wolf. (`.TestPackage/` is pruned by the same rule; nothing in it currently matches the suffixes.)
 #
 # Scope note: this walks `test/`. A stray `src/foo_tests.jl` would be invisible here -- not
 # reachable, since the launcher only ever passes paths under `test/` or named explicitly.

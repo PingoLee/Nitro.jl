@@ -1,5 +1,5 @@
 # A `String` or `Char` Nitro binds from a request body is valid UTF-8, or the request is refused (#1165).
-# `test/extensions/` holds the protobuf half, and the stored sessions and task results that stay readable.
+# `test/extensions/` holds the stored sessions and task results that stay readable.
 
 @testitem "Body UTF-8 -- JSON: raw bytes and lone surrogate escapes, at each reader (#1165)" tags=[:core, :security] setup=[NitroCommon] begin
 using Test

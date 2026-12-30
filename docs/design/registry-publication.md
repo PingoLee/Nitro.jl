@@ -45,7 +45,7 @@ Nitro fails it on exactly one name. Every other entry in `Project.toml` was chec
 |---|---|---|
 | `[deps]`, non-stdlib | Bcrypt, JSON, MIMEs, OpenSSL_jll, PrecompileTools, Reexport, Reseau, URIs | **all** — including Reseau at 1.7.1, which satisfies the `~1.7` pin; OpenSSL_jll is registered under General's `jll/` tree and is also a stdlib on Julia 1.13 |
 | `[deps]`, stdlib | Base64, Dates, Printf, Random, SHA, Sockets, TOML, UUIDs | exempt (stdlib table) |
-| `[weakdeps]` | Mustache, OteraEngine, ProtoBuf, Revise, TimeZones | **all** |
+| `[weakdeps]` | Mustache, OteraEngine, Revise, TimeZones | **all** |
 | `[weakdeps]` | **PormG** (`7d8d7541-4d3d-4580-80a2-17064efb0993`) | **no** |
 
 The dependency list was re-checked against `Project.toml` and General on 2026-12-01: LRUCache

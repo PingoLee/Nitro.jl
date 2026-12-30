@@ -139,7 +139,6 @@ end
     # ...which puts `middleware/` ahead of `middleware_cache_tests.jl` (`/` sorts first).
     @test before("test/middleware/access_log_tests.jl", "test/middleware_cache_tests.jl")
     @test before("test/middleware/websocket_origins_tests.jl", "test/middleware_tests.jl")
-    @test before("test/extensions/protobuf/protobuf_tests.jl", "test/extensions/templating_tests.jl")
 end
 
 @testset "a path is a file, a directory, or an error" begin

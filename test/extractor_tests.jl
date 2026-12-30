@@ -4,18 +4,14 @@ using Base: @kwdef
 using Test
 using HTTP
 using Suppressor
-using ProtoBuf
 using Nitro
-using Nitro: extract, Param, LazyRequest, Extractor, ProtoBuffer, isbodyparam, FormFile, Files
+using Nitro: extract, Param, LazyRequest, Extractor, isbodyparam, FormFile, Files
 # HTTP.jl v2 exports `Form`/`Cookie` at the top level, which collide with Nitro's
 # extractors under `using HTTP`. Import the Nitro ones explicitly to disambiguate.
 using Nitro: Form, Cookie
 
 # extend the built-in validate function
 import Nitro: validate
-
-include("extensions/protobuf/.messages/test_pb.jl")
-using .test_pb: MyMessage
 
 # `Json{T}`/`JsonFragment{T}` require a JSON Content-Type since #327.
 const JSON_CT = ["Content-Type" => "application/json"]
@@ -285,9 +281,6 @@ validate(s::BoundedPerson) = s.value < 10
         path("/json", function(req, data::Json{BoundedPerson})
             return data.payload
         end, method="POST"),
-        path("/protobuf", function(req, data::ProtoBuffer{MyMessage})
-            return protobuf(data.payload)
-        end, method="POST"),
         path("/json/partial", function(req, p1::JsonFragment{PersonWithDefault}, p2::JsonFragment{PersonWithDefault})
             return Res.json((p1=p1.payload, p2=p2.payload))
         end, method="POST"),
@@ -392,23 +385,6 @@ validate(s::BoundedPerson) = s.value < 10
     @test p2["name"] == "kim"
     @test p2["age"] == 25
     @test p2["value"] == 100
-
-    message = MyMessage(-1, ["a", "b"])
-    r = internalrequest(protobuf(message, "/protobuf"))
-    decoded_msg = protobuf(r, MyMessage)
-
-    @test decoded_msg isa MyMessage
-    @test decoded_msg.a == -1
-    @test decoded_msg.b == ["a", "b"]
-
-    # #325: a body that breaks the decode bounds is the client's error. 101 nested unknown
-    # groups decoded, and answered 200, on the unbounded decoder. The lying prefix was a 400
-    # there too, but only after allocating the 64 MiB it claimed. The bounds themselves are
-    # tested in test/extensions/protobuf/protobuf_tests.jl.
-    groups101 = vcat(fill(0x1b, 101), fill(0x04, 101))
-    for body in (groups101, UInt8[0x12, 0x80, 0x80, 0x80, 0x20])
-        @test internalrequest(Request("POST", "/protobuf", ["Content-Type" => "application/protobuf"], body)).status == 400
-    end
 
 end
 
@@ -1122,7 +1098,7 @@ end
     @test_throws MethodError Cookie("a", String, t -> true)
 end
 
-# An extractor type defined outside `src/extractors.jl` (`ProtoBuffer{T}` is one) goes through the
+# An extractor type defined outside `src/extractors.jl` goes through the
 # same type-level `validate`, and must not turn its own default into a 500.
 struct NoValidatorExtractor{T} <: Nitro.Types.Extractor{T}
     payload::T

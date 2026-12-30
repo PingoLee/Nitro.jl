@@ -23,10 +23,9 @@ background task behind it. See the streaming tutorial for the shape. Its compani
 The bare names `text`, `json` and `binary` are *request body parsers*
 (`Nitro.BodyParsers`), not response builders. One name, one direction.
 
-Two other places build responses, neither of them for handler code. One is
-`Nitro.Util.response`, which the Mustache and OteraEngine template extensions render through; it
-**content-sniffs** unless the caller's `headers` or the template's `mime_type` set a
-`Content-Type`. The other is `protobuf` in the ProtoBuf extension. Middleware and core also
+One other place builds responses, and it is not for handler code: `Nitro.Util.response`, which the
+Mustache and OteraEngine template extensions render through. It **content-sniffs** unless the
+caller's `headers` or the template's `mime_type` set a `Content-Type`. Middleware and core also
 construct fixed error and redirect responses directly.
 
 Caller-supplied `headers` are applied **last** in every builder, so they override the

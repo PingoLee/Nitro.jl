@@ -254,17 +254,8 @@ a field of a struct and bind the body with `Json{T}`.
 A body Nitro cannot bind is **client input**, not a server fault: it becomes a `400 Bad Request`
 with a fixed body, never a `500` and never a logged backtrace. A body of the wrong media type — JSON
 for a `Json{T}` parameter sent without a JSON `Content-Type`, a non-form type sent to a `Form{T}`,
-a non-multipart request to a `MultipartForm{T}`, or a `ProtoBuffer{T}` sent without a protobuf type — is a
+or a non-multipart request to a `MultipartForm{T}` — is a
 `415 Unsupported Media Type` instead, raised as an `UnsupportedMediaTypeError` and treated the same way.
-
-A `ProtoBuffer{T}` parameter accepts these types, in any letter case and with any parameters after them:
-
-- `application/protobuf`, `application/x-protobuf` and `application/vnd.google.protobuf`
-- `application/octet-stream`, which `protobuf(content, url)` sends
-- any `application/*+proto` or `application/*+protobuf`
-
-A request with no `Content-Type` is a `415` too. `protobuf(req, T)`, called in a handler, reads the body whatever
-its type.
 
 To answer these in your application's own shape, do not catch them in every handler: pass
 `App(error_response = f)` once ([Your own error bodies](@ref)). For a refusal of your own, found after
@@ -310,7 +301,6 @@ is refused, whichever reader takes it:
 | JSON | bytes that are not UTF-8, and a surrogate escape without its pair (`"\ud800"`), in any key or value | `400` from `Json{T}`, `JsonFragment{T}` and `json(req, T)`; `getjson(req)` and `json(req)` return `nothing` |
 | a multipart text field | bytes that are not UTF-8, or a part that declares another `charset` | `400` |
 | `Body{T}` | bytes that are not UTF-8 | `400` |
-| a protobuf `string` | bytes that are not UTF-8 | `400` from `ProtoBuffer{T}` |
 | a JWT header or claim | as JSON | `401` |
 
 A client that sends Latin-1 has to convert it first: Nitro does not guess. A multipart text part with
