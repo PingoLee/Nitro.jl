@@ -424,88 +424,6 @@ end
 end
 
 # ---------------------------------------------------------------------------------------------
-# The refresh-token store (#231). Two rotations of one token must not both pass, whichever process they are
-# in: the UPDATE that waited for the other's row lock has to check its WHERE again on what that one left. The
-# holder plays the call that got there first.
-@testset "the refresh store decides after a row-lock wait (#231)" begin
-    rstore = pg_refresh_store()
-    far = 10^10
-    record(jti, family; subject = "7", expires_at = far) = RefreshTokenRecord(jti, family, subject, expires_at)
-    held(label, stmt, params) = hold!(label, stmt, params; table = "nitro_refresh_family")
-    stored(family) = scalar(admin, "SELECT count(*) FROM nitro_refresh_family WHERE family = \$1", [family])
-
-    # Compiled before the first race, as for the worker store above.
-    @test failed_refresh_store_checks(rstore; rounds = 2, tasks = 4) == String[]
-
-    @testset "a consume that waited for another consume is a reuse" begin
-        @test record_refresh_token!(rstore, record("j1", "F1"); new_family = true)
-        first_ = held("refresh-consume-consume", "UPDATE nitro_refresh_family SET current_jti = NULL WHERE family = \$1 AND current_jti = \$2", ["F1", "j1"])
-        outcome = consume_refresh_token!(rstore, "F1", "j1"; at = 0)
-        fetch(first_)
-        @test waited("refresh-consume-consume") >= 1
-        @test outcome isa RefreshTokenMiss && outcome.reason === :reused
-    end
-
-    @testset "a consume that waited for a revocation finds no family" begin
-        @test record_refresh_token!(rstore, record("j1", "F2"); new_family = true)
-        first_ = held("refresh-consume-revoke", "DELETE FROM nitro_refresh_family WHERE family = \$1", ["F2"])
-        outcome = consume_refresh_token!(rstore, "F2", "j1"; at = 0)
-        fetch(first_)
-        @test waited("refresh-consume-revoke") >= 1
-        @test outcome isa RefreshTokenMiss && outcome.reason === :unknown
-    end
-
-    @testset "a record that waited for a revocation is refused" begin
-        @test record_refresh_token!(rstore, record("j1", "F3"); new_family = true)
-        @test consume_refresh_token!(rstore, "F3", "j1"; at = 0) isa RefreshTokenRecord
-        first_ = held("refresh-record-revoke", "DELETE FROM nitro_refresh_family WHERE subject = \$1", ["7"])
-        recorded = record_refresh_token!(rstore, record("j2", "F3"); new_family = false)
-        fetch(first_)
-        @test waited("refresh-record-revoke") >= 1
-        @test recorded === false && stored("F3") == 0
-    end
-
-    @testset "a revocation that waited for a record removes what it recorded" begin
-        for (label, revoke) in (("refresh-revoke-family-record", () -> revoke_refresh_family!(rstore, "F4")),
-                                ("refresh-revoke-subject-record", () -> @test(revoke_refresh_subject!(rstore, "7") == 1)))
-            @test record_refresh_token!(rstore, record("j1", "F4"); new_family = true)
-            @test consume_refresh_token!(rstore, "F4", "j1"; at = 0) isa RefreshTokenRecord
-            first_ = held(label, "UPDATE nitro_refresh_family SET current_jti = \$2 WHERE family = \$1", ["F4", "j2"])
-            revoke()
-            fetch(first_)
-            @test waited(label) >= 1
-            @test stored("F4") == 0
-        end
-    end
-
-    @testset "a prune that waited for a rotation leaves the family it extended" begin
-        @test record_refresh_token!(rstore, record("j1", "F5"; expires_at = 1_000); new_family = true)
-        first_ = held("refresh-prune-record", "UPDATE nitro_refresh_family SET lives_until = \$2 WHERE family = \$1", ["F5", far])
-        prune_refresh_tokens!(rstore; at = 1_000)
-        fetch(first_)
-        @test waited("refresh-prune-record") >= 1
-        @test stored("F5") == 1
-        revoke_refresh_family!(rstore, "F5")
-    end
-
-    @testset "control: a read and then an unguarded write lets both through" begin
-        # If this stopped passing twice, the holder would no longer stage the race the scenarios above need.
-        @test record_refresh_token!(rstore, record("j1", "F6"); new_family = true)
-        first_ = held("refresh-control", "UPDATE nitro_refresh_family SET current_jti = NULL WHERE family = \$1 AND current_jti = \$2", ["F6", "j1"])
-        @test scalar(admin, "SELECT current_jti FROM nitro_refresh_family WHERE family = 'F6'") == "j1"
-        r = sql(admin, "UPDATE nitro_refresh_family SET current_jti = NULL WHERE family = 'F6'")
-        fetch(first_)
-        @test waited("refresh-control") >= 1 && LibPQ.num_affected_rows(r) == 1
-        revoke_refresh_family!(rstore, "F6")
-    end
-
-    @testset "the contract, with its own races" begin
-        @test failed_refresh_store_checks(rstore; rounds = 20, tasks = 8) == String[]
-        @test scalar(admin, "SELECT count(*) FROM nitro_refresh_family") == 0
-    end
-end
-
-# ---------------------------------------------------------------------------------------------
 @testset "get_task_state reads a task without its result, for who may see it (#11)" begin
     reset_rows!()
     put_task!(store, "u1::s"; queue = "q", status = RUNNING)
@@ -628,6 +546,88 @@ end
         @test caught[] isa PormG.DatabaseError
         @test out === :returned
         @test rows("mine") == 1
+    end
+end
+
+# ---------------------------------------------------------------------------------------------
+# The refresh-token store (#231). Two rotations of one token must not both pass, whichever process they are
+# in: the UPDATE that waited for the other's row lock has to check its WHERE again on what that one left. The
+# holder plays the call that got there first.
+@testset "the refresh store decides after a row-lock wait (#231)" begin
+    rstore = pg_refresh_store()
+    far = 10^10
+    record(jti, family; subject = "7", expires_at = far) = RefreshTokenRecord(jti, family, subject, expires_at)
+    held(label, stmt, params) = hold!(label, stmt, params; table = "nitro_refresh_family")
+    stored(family) = scalar(admin, "SELECT count(*) FROM nitro_refresh_family WHERE family = \$1", [family])
+
+    # Compiled before the first race, as for the worker store above.
+    @test failed_refresh_store_checks(rstore; rounds = 2, tasks = 4) == String[]
+
+    @testset "a consume that waited for another consume is a reuse" begin
+        @test record_refresh_token!(rstore, record("j1", "F1"); new_family = true)
+        first_ = held("refresh-consume-consume", "UPDATE nitro_refresh_family SET current_jti = NULL WHERE family = \$1 AND current_jti = \$2", ["F1", "j1"])
+        outcome = consume_refresh_token!(rstore, "F1", "j1"; at = 0)
+        fetch(first_)
+        @test waited("refresh-consume-consume") >= 1
+        @test outcome isa RefreshTokenMiss && outcome.reason === :reused
+    end
+
+    @testset "a consume that waited for a revocation finds no family" begin
+        @test record_refresh_token!(rstore, record("j1", "F2"); new_family = true)
+        first_ = held("refresh-consume-revoke", "DELETE FROM nitro_refresh_family WHERE family = \$1", ["F2"])
+        outcome = consume_refresh_token!(rstore, "F2", "j1"; at = 0)
+        fetch(first_)
+        @test waited("refresh-consume-revoke") >= 1
+        @test outcome isa RefreshTokenMiss && outcome.reason === :unknown
+    end
+
+    @testset "a record that waited for a revocation is refused" begin
+        @test record_refresh_token!(rstore, record("j1", "F3"); new_family = true)
+        @test consume_refresh_token!(rstore, "F3", "j1"; at = 0) isa RefreshTokenRecord
+        first_ = held("refresh-record-revoke", "DELETE FROM nitro_refresh_family WHERE subject = \$1", ["7"])
+        recorded = record_refresh_token!(rstore, record("j2", "F3"); new_family = false)
+        fetch(first_)
+        @test waited("refresh-record-revoke") >= 1
+        @test recorded === false && stored("F3") == 0
+    end
+
+    @testset "a revocation that waited for a record removes what it recorded" begin
+        for (label, revoke) in (("refresh-revoke-family-record", () -> revoke_refresh_family!(rstore, "F4")),
+                                ("refresh-revoke-subject-record", () -> @test(revoke_refresh_subject!(rstore, "7") == 1)))
+            @test record_refresh_token!(rstore, record("j1", "F4"); new_family = true)
+            @test consume_refresh_token!(rstore, "F4", "j1"; at = 0) isa RefreshTokenRecord
+            first_ = held(label, "UPDATE nitro_refresh_family SET current_jti = \$2 WHERE family = \$1", ["F4", "j2"])
+            revoke()
+            fetch(first_)
+            @test waited(label) >= 1
+            @test stored("F4") == 0
+        end
+    end
+
+    @testset "a prune that waited for a rotation leaves the family it extended" begin
+        @test record_refresh_token!(rstore, record("j1", "F5"; expires_at = 1_000); new_family = true)
+        first_ = held("refresh-prune-record", "UPDATE nitro_refresh_family SET lives_until = \$2 WHERE family = \$1", ["F5", far])
+        prune_refresh_tokens!(rstore; at = 1_000)
+        fetch(first_)
+        @test waited("refresh-prune-record") >= 1
+        @test stored("F5") == 1
+        revoke_refresh_family!(rstore, "F5")
+    end
+
+    @testset "control: a read and then an unguarded write lets both through" begin
+        # If this stopped passing twice, the holder would no longer stage the race the scenarios above need.
+        @test record_refresh_token!(rstore, record("j1", "F6"); new_family = true)
+        first_ = held("refresh-control", "UPDATE nitro_refresh_family SET current_jti = NULL WHERE family = \$1 AND current_jti = \$2", ["F6", "j1"])
+        @test scalar(admin, "SELECT current_jti FROM nitro_refresh_family WHERE family = 'F6'") == "j1"
+        r = sql(admin, "UPDATE nitro_refresh_family SET current_jti = NULL WHERE family = 'F6'")
+        fetch(first_)
+        @test waited("refresh-control") >= 1 && LibPQ.num_affected_rows(r) == 1
+        revoke_refresh_family!(rstore, "F6")
+    end
+
+    @testset "the contract, with its own races" begin
+        @test failed_refresh_store_checks(rstore; rounds = 20, tasks = 8) == String[]
+        @test scalar(admin, "SELECT count(*) FROM nitro_refresh_family") == 0
     end
 end
 
