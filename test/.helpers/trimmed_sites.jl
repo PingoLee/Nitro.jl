@@ -67,6 +67,8 @@ const TRIMMED_SITES = Dict{Tuple{String, String}, Any}(
     ("src/core/lifecycle.jl", "_start_log_flush!") => (:exempt,
         "the flush of a log that goes to a file, and a trimmed image writes no record"),
     ("src/core/lifecycle.jl", "_stop_log_flush!") => (:exempt, "the stop of that flush, which never started"),
+    ("src/Workers/consumer.jl", "_start_consumer_log_flush!") => (:exempt,
+        "the same flush in a consumer process, and a trimmed image writes no record"),
     ("src/routeendpoint.jl", "RouteEndpoint") => (:exempt,
         "the route endpoint's ccall to an exported thunk, which only a --trim build has: " *
         "test/juliac_internals_contract_tests.jl"),
