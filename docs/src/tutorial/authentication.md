@@ -701,8 +701,8 @@ Give the client a short-lived **access** token and a long-lived **refresh** toke
 the refresh token on every use. `Nitro.Auth` keeps the server-side state that needs:
 
 - **A store** with one row per **family**, the chain of tokens one sign-in produced, holding that
-  family's current token (its `jti`). `MemoryRefreshTokenStore` ships in core, and
-  `AbstractRefreshTokenStore` is the contract for your own.
+  family's current token (its `jti`). `MemoryRefreshTokenStore` ships in core, `pormg_nitro_refresh`
+  keeps the families in your database, and `AbstractRefreshTokenStore` is the contract for your own.
 - **Rotation.** `rotate_refresh_token` spends the presented token and issues the next one in
   the same family. A captured token stops working the next time the real client refreshes.
 - **Reuse detection.** Every token carries its family id, signed. A token of a live family that
@@ -871,11 +871,37 @@ counts concurrent sign-ins, never refreshes, and reuse detection lasts as long a
 Eviction **fails closed**: every token of an evicted family is refused, never accepted, and the
 store logs one warning the first time it evicts. Put a `RateLimiter` on the **login** route: it is
 the only route that adds a row, so a client that loops it can fill the table and sign everyone
-else out. Put one on the refresh route as well. Behind more than one process, implement
-`AbstractRefreshTokenStore` on your database. Its docstring is the contract, and the rule that
+else out. Put one on the refresh route as well.
+
+**To stay signed in across a restart, or behind more than one process, keep the families in the
+database.** With PormG, one call creates the `nitro_refresh_family` table and returns the store:
+
+```julia
+using Nitro, Nitro.Auth, PormG
+
+refresh_store = pormg_nitro_refresh(db_key = "db")
+serve(app; middleware = [RefreshTokenPruner(refresh_store)])
+```
+
+Everything above works with it unchanged. Two things differ from the in-memory store:
+
+- **Run the pruner.** The table has no bound of its own, and nothing else deletes the families whose
+  tokens have all expired.
+- **Do not call `rotate_refresh_token` inside a transaction of your own.** A reuse revokes the family and
+  then throws, and a transaction that rolls back on that error undoes the revocation.
+
+For another database, implement `AbstractRefreshTokenStore`. Its docstring is the contract, and the rule that
 matters most is that `consume_refresh_token!` checks and clears the current token in **one**
 atomic step. Its `revoke_refresh_subject!` is a `DELETE … WHERE subject = $1` that returns the row
 count; it is required, since a sign-out-everywhere that quietly signed nobody out would fail open.
+Then let Nitro run the contract against your store, with two rotations of one token at once included:
+
+```julia
+@test isempty(failed_refresh_store_checks(MyRefreshStore(connection)))
+```
+
+It returns one sentence for each promise the store broke. Run it on the database you deploy on, and with
+several threads: a race that never happened proves nothing.
 
 #### Without a store: two tokens that differ by a claim
 

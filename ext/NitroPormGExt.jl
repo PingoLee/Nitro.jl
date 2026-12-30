@@ -10,7 +10,11 @@ import Nitro.Auth: make_password, check_password, password_needs_upgrade
 import Nitro.Core.Types: AbstractSessionStore, SessionPayload, get_session, set_session!, update_session!, rotate_session!, delete_session!, cleanup_expired_sessions!, session_store_full, is_expired, Nullable
 using Nitro.Core.Types: _store_call
 import Nitro.Core.Cookies: storesession!
-import Nitro: pormg_nitro_session, sync_pormg_env!
+import Nitro: pormg_nitro_session, pormg_nitro_refresh, sync_pormg_env!
+# The refresh-token store contract (#231).
+import Nitro.Core.Types: AbstractRefreshTokenStore, RefreshTokenRecord, RefreshTokenMiss,
+    record_refresh_token!, consume_refresh_token!, revoke_refresh_family!, revoke_refresh_subject!,
+    prune_refresh_tokens!
 # Stored JSON is read through the same depth bound as request JSON, and written only when it can
 # be read back (#344). `is_unrecoverable` is the #254 catch policy every request-path site uses.
 import Nitro.Core.Util.BodyParsers: _parse_json_bounded, _json_for_storage
@@ -729,6 +733,224 @@ function pormg_nitro_session(; db_key::String="db", max_sessions::Nullable{Integ
     end
     _ensure_session_table!(db_key, model)
     return PormGSessionStore(model=model, db_key=db_key, max_sessions=max_sessions)
+end
+
+# ============================================================================
+# SECTION 5: PormGRefreshTokenStore (#231)
+# ============================================================================
+#
+# The contract is `AbstractRefreshTokenStore` (`src/types.jl`): data access only. Rotation, and what a
+# reuse means, belong to `src/Auth/refresh.jl`.
+#
+# Nothing here logs a token, a jti, a family or a subject: a failed statement is logged through
+# `_db_fault`, and `show` prints the connection key.
+
+"""
+The `nitro_refresh_family` table, one row per family:
+
+- `family`: VARCHAR(255), primary key. Rotation makes it, 22 characters.
+- `current_jti`: VARCHAR(255), NULL between a consume and its record. What the compare-and-swap guards.
+- `subject`: VARCHAR(255), indexed for `revoke_refresh_subject!`. A family never changes it.
+- `expires_at`: BIGINT, the current token's `exp`.
+- `lives_until`: BIGINT, the latest `exp` of any token of the family, indexed for the prune.
+
+The instants are Unix seconds, as the contract passes them, so that no engine converts a time zone.
+"""
+function _define_refresh_model(db_key::String)
+    m = PormG.Models.Model("nitro_refresh_family",
+        family      = PormG.Models.CharField(max_length=_REFRESH_TEXT_MAX, primary_key=true),
+        current_jti = PormG.Models.CharField(max_length=_REFRESH_TEXT_MAX, null=true, blank=true),
+        subject     = PormG.Models.CharField(max_length=_REFRESH_TEXT_MAX, db_index=true),
+        expires_at  = PormG.Models.BigIntegerField(),
+        lives_until = PormG.Models.BigIntegerField(db_index=true),
+    )
+    _bind_model!(m, db_key)
+    return m
+end
+
+const _REFRESH_TEXT_MAX = 255
+
+"""
+    PormGRefreshTokenStore(; db_key="db")
+
+The refresh-token store over PormG. Build it with `pormg_nitro_refresh`, which also creates the table.
+"""
+struct PormGRefreshTokenStore <: AbstractRefreshTokenStore
+    model::Any
+    db_key::String
+end
+PormGRefreshTokenStore(; model=nothing, db_key::String="db") =
+    PormGRefreshTokenStore(isnothing(model) ? _define_refresh_model(db_key) : model, db_key)
+
+Base.show(io::IO, store::PormGRefreshTokenStore) =
+    print(io, "PormGRefreshTokenStore(db_key = ", repr(store.db_key), ")")
+
+# Through `.db(…)`, as `_session_objects` does (#199, #532).
+_refresh_objects(store::PormGRefreshTokenStore) = store.model.objects.db(store.db_key)
+
+# -- The statements --
+#
+# One function each, `:sql` renders. Each is reached only from inside its store method's policy catch (#917).
+
+_refresh_read(objects, family::String; show_query::Symbol = :execute) =
+    objects.filter("family" => family).first(; show_query)
+
+# Skips a family that exists, and the count says so. Not an INSERT that fails on it: LibPQ logs a constraint
+# violation itself, with the key in its text.
+_refresh_create(objects, record::RefreshTokenRecord; show_query::Symbol = :execute) =
+    PormG.bulk_insert(objects, [(family = record.family, current_jti = record.jti, subject = record.subject,
+                                 expires_at = record.expires_at, lives_until = record.expires_at)];
+                      on_conflict = :nothing, show_query)
+
+_refresh_consume(objects, family::String, jti::String, at::Int; show_query::Symbol = :execute) =
+    objects.filter("family" => family, "current_jti" => jti, "expires_at__@gt" => at).update(
+        "current_jti" => nothing; show_query)
+
+_refresh_succeed(objects, record::RefreshTokenRecord; show_query::Symbol = :execute) =
+    objects.filter("family" => record.family, "current_jti__@isnull" => true, "subject" => record.subject).update(
+        "current_jti" => record.jti, "expires_at" => record.expires_at,
+        "lives_until" => PormG.Functions.Greatest("lives_until", PormG.Functions.Value(record.expires_at)); show_query)
+
+# PormG's `delete()` returns `(total, per-table breakdown)`, and `(0, …)` with no DELETE when nothing matches.
+_refresh_delete(objects, filter::Pair; show_query::Symbol = :execute) = objects.filter(filter).delete(; show_query)
+
+# -- The store --
+#
+# What a failed statement does, in every method: it is logged with no value of the row, and thrown on. An
+# outage must never read as `:unknown`, "the family exists" or "nothing to revoke".
+
+# A stored id has no NUL (#1204), so one that does names nothing: asked for, it is a miss and not a
+# database error.
+_no_such_refresh_id(id::String) = '\0' in id
+
+# A single `SELECT`, so it may be retried.
+function _read_refresh_family(store::PormGRefreshTokenStore, family::String)
+    try
+        return _read_retrying(() -> _refresh_read(_refresh_objects(store), family))
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to read a refresh-token family" _db_fault(e)...
+        rethrow()
+    end
+end
+
+# Why `jti` cannot be consumed from `row`, in the in-memory store's order, or `nothing` if it can.
+function _refresh_miss(row, jti::String, at::Int)::Nullable{RefreshTokenMiss}
+    row === nothing && return RefreshTokenMiss(:unknown)
+    isequal(row[:current_jti], jti) || return RefreshTokenMiss(:reused)      # NULL included
+    Int(row[:expires_at]) <= at && return RefreshTokenMiss(:expired)
+    return nothing
+end
+
+# The compare-and-swap: one UPDATE whose WHERE has the family, the presented jti and the expiry, and whose
+# count is the answer. On PostgreSQL an UPDATE that waited for another's row lock checks its WHERE again
+# on the row as that one left it, so the second of two consumes matches nothing. SQLite has one writer.
+#
+# The row is read first because PormG's `update` returns a count and no row. The read decides only a
+# refusal. What it gives the record cannot be stale when the UPDATE matches: a family never changes its
+# subject, and `expires_at` changes only with `current_jti`, which never returns to an old value.
+# It comes before the UPDATE, so nothing stands between the consume and the record that follows it.
+#
+# The UPDATE is never retried: after a lost reply, a retry would find its own write and report a reuse,
+# which revokes the family.
+function consume_refresh_token!(store::PormGRefreshTokenStore, family::String, jti::String; at::Int)
+    _no_such_refresh_id(family) && return RefreshTokenMiss(:unknown)
+    row = _read_refresh_family(store, family)
+    # It also answers for a jti with a NUL, which is no family's current token.
+    miss = _refresh_miss(row, jti, at)
+    miss === nothing || return miss
+    matched = try
+        _refresh_consume(_refresh_objects(store), family, jti, at)
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to consume a refresh token" _db_fault(e)...
+        rethrow()
+    end
+    matched == 1 && return RefreshTokenRecord(jti, family, String(row[:subject]), Int(row[:expires_at]))
+    # Another call came between the read and the UPDATE: a consume, or a revocation. A row that still
+    # looks consumable cannot have been refused by the guard, so that fails closed, as a reuse.
+    late = _refresh_miss(_read_refresh_family(store, family), jti, at)
+    return late === nothing ? RefreshTokenMiss(:reused) : late
+end
+
+record_refresh_token!(store::PormGRefreshTokenStore, record::RefreshTokenRecord; new_family::Bool) =
+    new_family ? _create_refresh_family!(store, record) : _record_successor!(store, record)
+
+function _create_refresh_family!(store::PormGRefreshTokenStore, record::RefreshTokenRecord)::Bool
+    # SQLite takes any length and PostgreSQL refuses it, and the subject is the application's.
+    for (what, text) in (("subject", record.subject), ("family", record.family), ("jti", record.jti))
+        (length(text) <= _REFRESH_TEXT_MAX && !('\0' in text)) || throw(ArgumentError(
+            "PormGRefreshTokenStore: the $what must have at most $_REFRESH_TEXT_MAX characters and no NUL"))
+    end
+    try
+        return _refresh_create(_refresh_objects(store), record).count == 1
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to record a refresh-token family" _db_fault(e)...
+        rethrow()
+    end
+end
+
+# The one call between a consume and the client's new token, so one UPDATE and nothing before it. Its WHERE
+# is the whole condition: the family is there (a revocation deletes it), a consume took its token, and it is
+# this subject's. Never retried, for the consume's reason.
+function _record_successor!(store::PormGRefreshTokenStore, record::RefreshTokenRecord)::Bool
+    try
+        return _refresh_succeed(_refresh_objects(store), record) == 1
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to record a rotated refresh token" _db_fault(e)...
+        rethrow()
+    end
+end
+
+# Revoking is deleting, as in memory: a family that is not there is `:unknown`, and refuses every record.
+function revoke_refresh_family!(store::PormGRefreshTokenStore, family::String)
+    _no_such_refresh_id(family) && return nothing
+    try
+        _refresh_delete(_refresh_objects(store), "family" => family)
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to revoke a refresh-token family" _db_fault(e)...
+        rethrow()
+    end
+    return nothing
+end
+
+function revoke_refresh_subject!(store::PormGRefreshTokenStore, subject::String)::Int
+    _no_such_refresh_id(subject) && return 0
+    try
+        return Int(first(_refresh_delete(_refresh_objects(store), "subject" => subject)))
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to revoke a subject's refresh tokens" _db_fault(e)...
+        rethrow()
+    end
+end
+
+# The janitor's tick. A failure is logged and not thrown, as the session prune does: an expired token is
+# refused whether or not its row is there, and the next tick tries again.
+function prune_refresh_tokens!(store::PormGRefreshTokenStore; at::Int)
+    try
+        _refresh_delete(_refresh_objects(store), "lives_until__@lte" => at)
+    catch e
+        is_unrecoverable(e) && rethrow()
+        @warn "PormGRefreshTokenStore: failed to prune expired refresh tokens" _db_fault(e)...
+    end
+    return nothing
+end
+
+# Deliberately no docstring: `src/exts.jl` owns it. The table is created as `_ensure_session_table!` creates
+# its own, and for the reasons given there. It is new, so there is no older shape to upgrade.
+function pormg_nitro_refresh(; db_key::String="db")
+    store = PormGRefreshTokenStore(; db_key)
+    try
+        PormG.Migrations.ensure_table!(store.model, db_key; force = true)
+    catch e
+        is_unrecoverable(e) && rethrow()
+        rethrow()
+    end
+    return store
 end
 
 # ============================================================================
@@ -2389,7 +2611,7 @@ function __init__()
     # reverse-engineers them into user models. The knowledge lives here — next to the model
     # definitions above — rather than being hardcoded into PormG itself.
     if isdefined(PormG, :register_ignore_tables!)
-        PormG.register_ignore_tables!(["nitro_session", "nitro_task"])
+        PormG.register_ignore_tables!(["nitro_session", "nitro_refresh_family", "nitro_task"])
     end
 
     # Do not build the models here. Both carry a `connect_key` (what it is for is on

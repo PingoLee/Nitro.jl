@@ -603,6 +603,7 @@ worker_startup(app; cancel_left_pending = true)               # at start-up, CAN
 worker_startup(app; log_runs = true)                          # one @info line per finished run; same keyword on consume!, where it is the only view of its runs
 Workers.admin_routes(app; middleware = [auth, guard])         # JSON routes over every user's tasks; mount with include_routes. An empty list throws
 pormg_nitro_worker(; db_key = "db")                           # needs `using PormG`
+pormg_nitro_refresh(; db_key = "db")                          # needs `using PormG`; refresh tokens that survive a restart. Run RefreshTokenPruner(store) beside it
 pormg_nitro_pools(; keys, drain_seconds = 5.0)                # needs `using PormG`; closes the pools in `on_stopped`, after terminate's drain
 update_progress!(task_info, value)                            # NEVER assign .progress directly
 ```

@@ -147,9 +147,10 @@ For each moved package your app also lists:
   the move covers only Nitro's side. PormG's guide covers your models and queries.
 - **Data migrations.** Some entries are one-time rewrites of rows already stored, not code edits.
   PormG has shipped several, for example re-normalizing SQLite `DateTimeField` values to UTC. Nitro's
-  own tables (`nitro_session` for the session store, `nitro_task` for the worker store) live in your
-  database. Nitro's entry for each PormG move says whether they need the rewrite. Run a data
-  migration on a copy first, keep a backup, and apply it before the new code serves traffic.
+  own tables (`nitro_session` for the session store, `nitro_task` for the worker store,
+  `nitro_refresh_family` for the refresh-token store) live in your database. Nitro's entry for each
+  PormG move says whether they need the rewrite. Run a data migration on a copy first, keep a backup,
+  and apply it before the new code serves traffic.
 
 A package Nitro **dropped** is no longer installed through it. If your code still uses it, add it to
 your own `[deps]`.

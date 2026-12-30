@@ -169,6 +169,73 @@ end
     @test err isa RefreshTokenError && err.reason === :unknown
 end
 
+@testitem "refresh tokens: failed_refresh_store_checks passes a store that keeps the contract, and names what another breaks (#231)" tags=[:auth, :core, :security] setup=[NitroCommon] begin
+    using Test
+    using Nitro.Auth
+
+    memory = MemoryRefreshTokenStore()
+    @test failed_refresh_store_checks(memory) == String[]
+    @test isempty(memory.families) && isempty(memory.subjects)            # it removed what it wrote
+    @test_throws ArgumentError failed_refresh_store_checks(memory; rounds = 0)
+    @test_throws ArgumentError failed_refresh_store_checks(memory; tasks = 1)
+
+    struct Nothing_ <: AbstractRefreshTokenStore end
+    @test failed_refresh_store_checks(Nothing_()) ==
+          ["$name is not implemented" for name in missing_refresh_store_methods(Nothing_)]
+
+    # The in-memory store with one method broken at a time.
+    struct Broken{B} <: AbstractRefreshTokenStore
+        inner::MemoryRefreshTokenStore
+    end
+    Broken(b::Symbol) = Broken{b}(MemoryRefreshTokenStore())
+    Nitro.Auth.record_refresh_token!(s::Broken, r::RefreshTokenRecord; new_family::Bool) =
+        record_refresh_token!(s.inner, r; new_family)
+    Nitro.Auth.consume_refresh_token!(s::Broken, f::String, j::String; at::Int) = consume_refresh_token!(s.inner, f, j; at)
+    Nitro.Auth.revoke_refresh_family!(s::Broken, f::String) = revoke_refresh_family!(s.inner, f)
+    Nitro.Auth.revoke_refresh_subject!(s::Broken, x::String) = revoke_refresh_subject!(s.inner, x)
+    Nitro.Auth.prune_refresh_tokens!(s::Broken; at::Int) = prune_refresh_tokens!(s.inner; at)
+    row(s, f) = lock(() -> get(s.inner.families, f, nothing), s.inner.lock)
+    current(s, f, j, at) = (r = row(s, f); r !== nothing && r.current == j && r.expires_at > at)
+
+    # A read, then a write: two concurrent rotations both pass the check.
+    function Nitro.Auth.consume_refresh_token!(s::Broken{:cas}, f::String, j::String; at::Int)
+        passed, r = current(s, f, j, at), row(s, f)
+        yield()
+        outcome = consume_refresh_token!(s.inner, f, j; at)
+        return passed ? RefreshTokenRecord(j, f, r.subject, r.expires_at) : outcome
+    end
+    # The same between a successor's check and its write, which brings back a family revoked meanwhile.
+    function Nitro.Auth.record_refresh_token!(s::Broken{:revival}, r::RefreshTokenRecord; new_family::Bool)
+        new_family && return record_refresh_token!(s.inner, r; new_family)
+        state = row(s, r.family)
+        (state === nothing || state.current !== nothing || state.subject != r.subject) && return false
+        yield()
+        record_refresh_token!(s.inner, r; new_family = false) && return true
+        return row(s, r.family) === nothing && record_refresh_token!(s.inner, r; new_family = true)
+    end
+    Nitro.Auth.revoke_refresh_subject!(s::Broken{:subject}, x::String) = 0
+    Nitro.Auth.prune_refresh_tokens!(s::Broken{:prune}; at::Int) = nothing
+    Nitro.Auth.consume_refresh_token!(s::Broken{:case}, f::String, j::String; at::Int) =
+        consume_refresh_token!(s.inner, f, (r = row(s, f); r !== nothing && r.current !== nothing &&
+                                            lowercase(r.current) == lowercase(j)) ? r.current : j; at)
+    Nitro.Auth.revoke_refresh_family!(s::Broken{:throws}, f::String) = error("connection to S3NT1NEL lost")
+
+    failures(b) = failed_refresh_store_checks(Broken(b))
+    @test isempty(failures(:none))
+    @test "of several consumes of one token at once, exactly one gets the record" in failures(:cas)
+    @test any(contains("keeps it alive") , failures(:revival)) || any(contains("keeps a family alive"), failures(:revival))
+    @test "revoking a subject answers how many families it removed" in failures(:subject)
+    @test "a prune drops a family at the second it expires" in failures(:prune)
+    @test failures(:case) == ["a token's id is compared with its case"]
+    thrown = failures(:throws)
+    @test "revoking a family: threw ErrorException" in thrown
+    @test !any(contains("S3NT1NEL"), thrown)
+
+    # An interrupt is not a failed check.
+    Nitro.Auth.prune_refresh_tokens!(s::Broken{:interrupt}; at::Int) = throw(InterruptException())
+    @test_throws InterruptException failures(:interrupt)
+end
+
 # ── Rotation ────────────────────────────────────────────────────────────────────────────────
 
 @testitem "refresh tokens: rotation spends the old jti and issues a new one (#231)" tags=[:auth, :core] setup=[NitroCommon] begin

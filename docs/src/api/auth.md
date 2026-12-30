@@ -52,6 +52,8 @@ Nitro.Auth.revoke_refresh_family!
 Nitro.Auth.revoke_refresh_subject!
 Nitro.Auth.prune_refresh_tokens!
 Nitro.Auth.missing_refresh_store_methods
+Nitro.Auth.failed_refresh_store_checks
+Nitro.pormg_nitro_refresh
 ```
 
 ## Passwords

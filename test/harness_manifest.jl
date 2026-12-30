@@ -42,6 +42,7 @@ const TEST_FILES = [
     "extensions/timezone_tests.jl",
     "extensions/templating_tests.jl",
     "extensions/crypto_tests.jl",
+    "extensions/pormg_refresh_tests.jl",
     "extensions/pormg_session_tests.jl",
     "extensions/pormg_worker_tests.jl",
     "extensions/pormg_worker_nul_tests.jl",

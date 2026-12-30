@@ -4,7 +4,7 @@ This module holds all the partial function & struct definitions for all package 
 
 export mustache, otera
 export png, svg, pdf
-export pormg_nitro_session, pormg_nitro_worker, pormg_nitro_pools, sync_pormg_env!
+export pormg_nitro_session, pormg_nitro_refresh, pormg_nitro_worker, pormg_nitro_pools, sync_pormg_env!
 
 # Templating extension definitions
 function mustache end
@@ -86,6 +86,50 @@ serve(middleware=[SessionMiddleware(store=store)])
 ```
 """
 function pormg_nitro_session end
+
+"""
+    pormg_nitro_refresh(; db_key="db") -> PormGRefreshTokenStore
+
+One-call setup for refresh tokens kept in the database
+([#231](https://github.com/PingoLee/Nitro.jl/issues/231)): creates the `nitro_refresh_family` table and
+its indexes if they do not exist, and returns an `AbstractRefreshTokenStore` for `issue_refresh_token`,
+`rotate_refresh_token`, `revoke_refresh_token`, `revoke_refresh_subject` and `RefreshTokenPruner`.
+Every process sees the same tokens and a restart signs nobody out, unlike `MemoryRefreshTokenStore`.
+
+```julia
+using Nitro, Nitro.Auth, PormG
+PormG.Configuration.load("db"; env = something(sync_pormg_env!(), current_env()))
+
+refresh_store = pormg_nitro_refresh()
+serve(app; middleware = [RefreshTokenPruner(refresh_store)])
+```
+
+**One row per sign-in**: the id (`jti`) of its current token, its subject, that token's expiry, and the
+latest expiry of any token it was given. A rotation rewrites the row, a sign-out or a detected reuse
+deletes it, and **[`RefreshTokenPruner`](@ref Nitro.Auth.RefreshTokenPruner) deletes the expired
+ones: run it**, since the table has no bound of its own. No token is stored. A `jti` alone signs nobody
+in: the token is signed.
+
+**Rotation is decided by one guarded `UPDATE`**, whose `WHERE` has the family, the presented `jti` and
+the expiry, so of several rotations of one token, in any number of processes, one wins. Recording the
+successor is one guarded `UPDATE` too. Neither is retried: after a lost reply, a second try would read
+its own write as a reuse.
+
+**Do not rotate inside a transaction of your own.** A detected reuse revokes the family and then throws,
+and a transaction that rolls back on that error undoes the revocation.
+
+The table is created as [`pormg_nitro_session`](@ref) creates its own: through PormG's `ensure_table!`,
+whatever `change_db` says, and never inside an open transaction on that connection, where it raises
+`TransactionError`.
+
+A subject has at most 255 characters and no NUL: recording one that does not fit is an `ArgumentError`,
+on every engine. A failed statement logs a warning that names no token, `jti`, family or subject, and is
+thrown on; only a failed prune is not, since the next one retries it. `db_key` names the PormG
+connection for the table and for every query.
+
+Requires `using PormG` and a configured connection; without the extension loaded this is a `MethodError`.
+"""
+function pormg_nitro_refresh end
 
 """
     sync_pormg_env!(; force::Bool = false) -> Union{String, Nothing}

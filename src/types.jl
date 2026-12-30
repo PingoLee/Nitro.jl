@@ -517,8 +517,8 @@ end
     AbstractRefreshTokenStore
 
 The storage contract behind `Nitro.Auth`'s refresh-token rotation (`issue_refresh_token`,
-`rotate_refresh_token`, `revoke_refresh_token`). `MemoryRefreshTokenStore` ships in `Nitro.Auth`;
-an application may add its own.
+`rotate_refresh_token`, `revoke_refresh_token`). `MemoryRefreshTokenStore` ships in `Nitro.Auth`, and
+`pormg_nitro_refresh` builds one over PormG; an application may add its own.
 
 **Data access only**, like [`AbstractSessionStore`](@ref) and the worker store: a store records,
 consumes, revokes and prunes, and never decides anything. When to rotate, that a stale token coming
@@ -577,6 +577,9 @@ A store that loses a family (eviction, a missing row) must **fail closed**. Its 
 ```julia
 @test isempty(missing_refresh_store_methods(MyRefreshStore))
 ```
+
+`Nitro.Auth.failed_refresh_store_checks(store)` runs this contract against a store, races included,
+and lists what it broke.
 """
 abstract type AbstractRefreshTokenStore end
 
