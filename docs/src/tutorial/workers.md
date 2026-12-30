@@ -644,7 +644,7 @@ write happens while the process tears down. Its record stays `RUNNING`, as it wo
 Two things reclaim it: the next start's zombie sweep (`recover_zombies = true`) for an in-process
 queue, and lease expiry, under the queue's policy, for an `External` one. With
 `recover_zombies = false`, nothing does: run `recover_zombie_tasks!` yourself at startup. A queued
-task the process never got to stays `PENDING`, and nothing reclaims it: see
+task the process never got to stays `PENDING`, and nothing reclaims it unless you ask: see
 [When a signal stops the server](@ref).
 
 The error text names the shutdown, so alerting that treats `CANCELLED` as "a person did this" can
@@ -674,25 +674,28 @@ records stay as they were:
 | The task was… | Its record | After the next start |
 |---|---|---|
 | running | `RUNNING` | `FAILED`, by the zombie sweep |
-| waiting in an in-process queue | `PENDING` | still `PENDING`: the queue was in memory, and nothing will run it |
+| waiting to start, in an in-process queue | `PENDING` | still `PENDING`: the queue was in memory, and nothing will run it. `CANCELLED` with `cancel_left_pending = true` |
 
 An `atexit` hook that calls `terminate(app)` is not a way around this today. The hook runs on top of the main task, and
 in our runs the teardown waited out the whole `shutdown_timeout` and then failed.
 
 - **Work that must survive a restart belongs in an [external queue](@ref "External Queues").** Its tasks wait in the
   store, and its consumer does drain on `SIGTERM`.
-- **Close the tasks an in-process queue left behind** at start-up, after `worker_startup(app; …)` is called and before
-  `serve`. Without this, a client that polls one sees `PENDING` for good, and submitting the same key again joins the
-  old record and runs nothing:
+- **Close the tasks an earlier process left waiting** with `cancel_left_pending = true`. Without it, a client that
+  polls one sees `PENDING` for good, and submitting the same key again joins the old record and runs nothing:
 
   ```julia
-  for task in get_all_tasks(app, System(), PENDING)
-      task[:queue_name] == "reports" && cancel_task(app, task[:id], System())
-  end
+  worker_startup(app; queues = ["reports"], store = persistent_store, cancel_left_pending = true)
   ```
 
-  The tasks end as `CANCELLED`, and the same key can be submitted again. **Do this only when one process uses the
-  store**: it would also cancel what another live process has in its queue.
+  At start-up the tasks become `CANCELLED`, with the text a drain writes, `"Cancelled by worker shutdown"`, and the
+  same key can be submitted again. They are not run: a closure cannot be, once its process has ended. Tasks of an
+  external queue, and tasks this process submitted, are left alone. A crash or a `SIGKILL` leaves the same records,
+  and this closes them too.
+
+  **Set it only when one process uses the store.** A record does not say which process has it in its queue, so the
+  sweep would also cancel what another live one is about to run. A deploy that starts the new version before it stops
+  the old one counts as two.
 
 ## Polling Task Status
 

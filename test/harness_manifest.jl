@@ -45,6 +45,7 @@ const TEST_FILES = [
     "extensions/pormg_session_tests.jl",
     "extensions/pormg_worker_tests.jl",
     "extensions/pormg_worker_nul_tests.jl",
+    "extensions/pormg_left_pending_tests.jl",
     "extensions/pormg_worker_log_exposure_tests.jl",
     "extensions/pormg_env_tests.jl",
     "extensions/pormg_pools_tests.jl",
