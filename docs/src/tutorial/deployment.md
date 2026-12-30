@@ -737,11 +737,13 @@ julia --project=/srv/myapp main.jl 2>&1 | cat >> /var/log/myapp.log
 
 Julia writes to a pipe or a terminal at once, but it keeps output to a **file** in a buffer (`> app.log`,
 `nohup`, `StandardError=append:…`). Nitro writes that buffer out after each error record of its own, and
-about once a second while the server runs. A hard kill (`SIGKILL`, the kernel's out-of-memory killer, a
+about once a second while the server runs. A [consumer](@ref Running-A-Consumer) does the same, and also each time
+a run ends. A hard kill (`SIGKILL`, the kernel's out-of-memory killer, a
 crash) can still lose:
 
 - up to the last second of access lines, `@info` and `@warn` records, and anything your handlers print;
-- your own `@error` records in that second. Call `flush(stderr)` after one that must survive.
+- your own `@error` records in that second. Call `flush(stderr)` after one that must survive;
+- in a consumer, what a job logged while jobs that never yield held every `:default` thread.
 
 A clean stop loses nothing.
 

@@ -104,6 +104,8 @@ mutable struct ConsumerHandle{S <: AbstractWorkerStore}
     # Held for the consumer's lifetime on the Julia versions `_needs_wake_guard` names, closed by
     # the drain. See `_consumer_wake_guard`.
     const wake_guard::Union{Nothing, Timer}
+    # Stops the log flush, `nothing` when the output is no file (`_start_consumer_log_flush!`).
+    log_flush_stop::Union{Nothing, Function}
 end
 
 const CONSUMER_DEFAULT_LEASE = Dates.Second(60)
@@ -227,6 +229,9 @@ scheduler starts for rare heavy jobs: it runs one, or none if there is nothing t
 the job name, the status, the wait and the run time ([`WorkerRuntime`](@ref) lists the fields). A
 consumer serves no HTTP, so this line is how its runs are seen: [`queue_metrics`](@ref) in the web
 process counts only what the web process finished. A run it hands back to its queue has no line.
+
+When the output goes to a file, which Julia buffers, it is written out about once a second and each time a
+run ends, so a hard kill loses little of it.
 
 It returns why it ended: `:max_runs`, `:max_rss`, `:idle`, or `:stopped` for a stop request,
 which includes one that cut a recycle short.
@@ -405,7 +410,7 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
                        # The loop moves before the first claim, long before the main task parks.
                        require_interactive && !Sys.iswindows() && _start_io_thread!(),
                        false, true, false, false, 0, false, :none, :stopped, nothing, nothing,
-                       _consumer_wake_guard())
+                       _consumer_wake_guard(), nothing)
 
     # Every start has a stop on every path (#427): a claim loop that fails to start must not
     # leave the heartbeat it started renewing nothing for ever, nor the guard open.
@@ -430,8 +435,10 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
         c.heartbeat_task = errormonitor(thread === nothing ?
             _spawn_detached(() -> _heartbeat_loop(c); pool = Threads.nthreads(:interactive) > 0 ? :interactive : :default) :
             _spawn_pinned(() -> _heartbeat_loop(c), thread))
+        _start_consumer_log_flush!(c)
         c.claim_task = errormonitor(_spawn_detached(() -> _claim_loop(c)))
     catch
+        _stop_consumer_log_flush!(c)
         @atomic c.beating = false
         _wake_heartbeat!(c)
         c.wake_guard === nothing || close(c.wake_guard)
@@ -439,6 +446,29 @@ function _start_consumer(app::App; store::AbstractWorkerStore, queues::AbstractV
     end
     @info "Nitro.Workers: consumer started" consumer_id = c.consumer_id queues = c.queues lease_seconds max_runs max_rss_mb exit_when_idle
     return c
+end
+
+# A consumer calls no `serve`, so `serve`'s flush of a log that goes to a file (#1199) never starts here:
+# this one writes it out once a second, for as long as the consumer runs. It runs on `:default`, off
+# thread 1 (concurrency §2), so jobs that hold every `:default` thread hold it back too. That is why
+# `_run_claimed!` also flushes when a run ends: what a run logged is in the file before its slot goes to
+# the next one, which may be the one that gets the process killed.
+function _start_consumer_log_flush!(c::ConsumerHandle)
+    (_trimmed() || !_logs_to_file()) && return nothing     # a trimmed image prints no records
+    start, stop = _janitor(flush_logs, Dates.Second(1), "Workers", "consumer log flush", "interval";
+                           on_interrupt = () -> _request_stop!(c))
+    c.log_flush_stop = stop
+    start()
+    return nothing
+end
+
+function _stop_consumer_log_flush!(c::ConsumerHandle)
+    stop = c.log_flush_stop
+    stop === nothing && return nothing
+    c.log_flush_stop = nothing
+    stop()
+    flush_logs()
+    return nothing
 end
 
 # -- Claiming --
@@ -716,6 +746,7 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
         end
         # The last straggler of a drain that timed out: the heartbeat stops now, not a tick later.
         emptied && !(@atomic c.beating) && _wake_heartbeat!(c)
+        flush_logs()              # `_start_consumer_log_flush!` says why here
         # The bound first: freeing the slot wakes the claim loop, which must already see it. The
         # release also finishes a recycle this run was the last of; a handed-off slot is released,
         # and the recycle finished, when the abandoned callback returns.
@@ -1010,6 +1041,7 @@ function _drain!(c::ConsumerHandle)
         catch e
             _is_interrupt(e) || @error "Nitro.Workers: the consumer's stop did not finish cleanly" exception = (loggable(e), catch_backtrace())
         end
+        _stop_consumer_log_flush!(c)
         # Last, once both loops are done parking: they are what it guards. A heartbeat still
         # renewing closes it itself when it ends.
         (hb === nothing || istaskdone(hb)) && c.wake_guard !== nothing && close(c.wake_guard)

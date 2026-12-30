@@ -316,7 +316,8 @@ their leases to expire, exactly as after a crash.
 
 **Seeing its runs.** `log_runs = true` writes one line per run the consumer finishes, which is how to
 see them: a consumer serves no HTTP, so nothing can ask it for
-[`queue_metrics`](@ref Nitro.Workers.queue_metrics).
+[`queue_metrics`](@ref Nitro.Workers.queue_metrics). In a [log that goes to a file](@ref log-files), the line is
+written when the run ends.
 
 A consumer never runs the zombie sweep: from its point of view, every run the web process
 executes in-process looks like a zombie.
