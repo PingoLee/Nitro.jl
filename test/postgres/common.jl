@@ -32,6 +32,9 @@ function pg_register!()
     return nothing
 end
 
+# The refresh-token store (#231), on the same connection.
+pg_refresh_store() = (pg_register!(); Nitro.pormg_nitro_refresh(db_key = PG_DB_KEY))
+
 pg_store() = (pg_register!(); Nitro.pormg_nitro_worker(db_key = PG_DB_KEY))
 
 # The drain job: it records which consumer ran which task, one marker file per (tag, consumer),

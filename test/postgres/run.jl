@@ -1,7 +1,8 @@
 # The PostgreSQL race suite (#407): what the PormG worker store promises only on a real
 # PostgreSQL -- the guarded deletes' re-check after a row-lock wait, `claim_next!`'s
 # `SKIP LOCKED`, `requeue_expired!` against a renewal, the upgrade boot, and several consumer
-# processes draining one queue. SQLite serializes writers, so the `@testitem` suite cannot stage
+# processes draining one queue -- and what the refresh-token store promises there (#231). SQLite
+# serializes writers, so the `@testitem` suite cannot stage
 # any of it; `test/extensions/pormg_worker_tests.jl` pins the rendered SQL shapes instead.
 #
 #   NITRO_PG_CONNINFO="host=… port=… user=… password=… dbname=…" \
@@ -12,7 +13,8 @@
 # or `Postgres`. CI runs both, in the `postgres` job of `.github/workflows/ci.yml`. Postgres.jl
 # connects over TCP only, so give it `host=127.0.0.1`, not a Unix-socket directory.
 #
-# The database must be disposable: the suite drops and recreates `nitro_task` there, and needs a
+# The database must be disposable: the suite drops and recreates `nitro_task` and
+# `nitro_refresh_family` there, and needs a
 # superuser for the upgrade scenario's event trigger.
 #
 # A separate entry point rather than `@testitem`s, on purpose: the default suite stays

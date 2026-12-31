@@ -21,7 +21,7 @@ import ..Core.Types: record_refresh_token!, consume_refresh_token!, revoke_refre
                      revoke_refresh_subject!, prune_refresh_tokens!
 using ..Core.Crypto: _empty_hmac_key, _hmac_sha256, _pbkdf2_hmac_sha256, base64url_encode, base64url_decode,
                      secure_random_bytes
-using ..Core.Errors: RefreshTokenError
+using ..Core.Errors: RefreshTokenError, is_unrecoverable
 using ..Core.Middleware.JanitorMiddleware: _janitor
 using ..Core.Util.BodyParsers: _parse_json_bounded, _parse_json_dict_bounded, _check_json_text
 using ..Core.Util: _auth_credential, _takes_request, BoundedLRU, _count_one, lru_oldest
@@ -44,7 +44,7 @@ export AuthError,
     AbstractRefreshTokenStore, MemoryRefreshTokenStore, RefreshTokenPruner,
     RefreshTokenRecord, RefreshTokenMiss, RefreshTokenError, RefreshRotation,
     record_refresh_token!, consume_refresh_token!, revoke_refresh_family!, revoke_refresh_subject!,
-    prune_refresh_tokens!, missing_refresh_store_methods,
+    prune_refresh_tokens!, missing_refresh_store_methods, failed_refresh_store_checks,
     issue_refresh_token, rotate_refresh_token, revoke_refresh_token, revoke_refresh_subject
 
 struct AuthError <: Exception
@@ -61,5 +61,6 @@ include("Auth/passwords.jl")
 include("Auth/validators.jl")
 include("Auth/guards.jl")
 include("Auth/refresh.jl")
+include("Auth/refresh_checks.jl")
 
 end
