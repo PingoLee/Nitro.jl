@@ -30,6 +30,7 @@ Nitro.Workers.RunningTaskRef
 Nitro.Workers.list_left_pending_refs
 Nitro.Workers.PendingTaskRef
 Nitro.Workers.queue_backlog
+Nitro.Workers.recent_tasks
 Nitro.Workers.get_task_state
 Nitro.Workers.TaskState
 Nitro.Workers.QueueBacklog

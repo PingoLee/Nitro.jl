@@ -138,7 +138,7 @@ function sync_pormg_env! end
 """
     pormg_nitro_worker(; db_key="db") -> PormGWorkerStore
 
-One-call setup for PormG-backed workers: creates the `nitro_task` table and **four** indexes if
+One-call setup for PormG-backed workers: creates the `nitro_task` table and **five** indexes if
 they do not already exist, and returns a ready-to-use `PormGWorkerStore`. A missing table is
 created the way `pormg_nitro_session` creates its own: through PormG's `ensure_table!`, whatever
 `change_db` says, and never inside an open transaction on that connection, where it raises

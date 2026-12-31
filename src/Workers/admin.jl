@@ -11,7 +11,7 @@ const _ADMIN_MAX_IDS = 100
 
 """
     admin_routes(app; middleware, unguarded = false, include_result = false, include_ids = false,
-                 key = :workers, runtime = nothing) -> Vector{RouteDefinition}
+                 names = "workers-admin", key = :workers, runtime = nothing) -> Vector{RouteDefinition}
 
 Routes that list, inspect and cancel background tasks, as JSON
 ([#1100](https://github.com/PingoLee/Nitro.jl/issues/1100)).
@@ -30,13 +30,26 @@ admin = Workers.admin_routes(app; middleware = [
 urlpatterns(app, "", include_routes("/admin/workers", admin))
 ```
 
-| Route | Answer |
-|---|---|
-| `GET /tasks?status=&after=&limit=` | `tasks`, one page ordered by id, and `next`: the `after` of the next page, or `null` |
-| `GET /tasks/<str:id>` | one task, with its `error` |
-| `POST /tasks/<str:id>/cancel` | `id` and `status` |
-| `GET /queues` | [`runtime_status`](@ref): this process's queues and load |
-| `GET /queues/<str:name>` | one queue: whether it runs (`running`), how much is `executing` and `pending`, and `oldest_pending_at`: when the task waiting longest was submitted, or `null` |
+| Route | Name | Answer |
+|---|---|---|
+| `GET /tasks?status=&after=&limit=` | `workers-admin-tasks` | `tasks`, one page ordered by id, and `next`: the `after` of the next page, or `null` |
+| `GET /tasks?recent=true&status=&limit=` | the same | `tasks`, the newest by `created_at`, newest first; `next` is `null` |
+| `GET /tasks/<str:id>` | `workers-admin-task` | one task, with its `error` |
+| `POST /tasks/<str:id>/cancel` | `workers-admin-task-cancel` | `id` and `status` |
+| `GET /queues` | `workers-admin-queues` | [`runtime_status`](@ref): this process's queues and load |
+| `GET /queues/<str:name>` | `workers-admin-queue` | one queue: whether it runs (`running`), how much is `executing` and `pending`, and `oldest_pending_at`: when the task waiting longest was submitted, or `null` |
+
+Each route declares the JSON of its `200` (`path(…; returns = …)`), so the OpenAPI document and
+`Nitro.describe` have it, `include_result` and `include_ids` included.
+
+`recent = true` is not a page: it answers at most `limit` tasks, with no cursor. To read every task,
+page by id.
+
+# The names
+
+`names` is the prefix of the routes' names, for `url` and the OpenAPI document. A name belongs to one
+path in an app, so an app that mounts these routes twice gives each its own prefix. `names = nothing`
+leaves them unnamed.
 
 # The guard
 
@@ -72,7 +85,7 @@ id when it is read; it is left out of the list, and its own route is a `500` wit
 
 | Status | When |
 |---|---|
-| `400` | `status` is not one of `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; `limit` is not a number from 1 to $(_ADMIN_MAX_LIMIT) (default $(_ADMIN_DEFAULT_LIMIT)); `after` holds a NUL character |
+| `400` | `status` is not one of `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`; `limit` is not a number from 1 to $(_ADMIN_MAX_LIMIT) (default $(_ADMIN_DEFAULT_LIMIT)); `after` holds a NUL character, or is given with `recent = true` |
 | `404` | no such task, or no such queue |
 | `409` | the task to cancel already finished, or changed while it was being cancelled |
 | `503` | the app has no worker runtime installed |
@@ -90,6 +103,7 @@ before it forwards the request makes such an id a `404`; nginx does that when `p
 """
 function admin_routes(app::App; middleware::Union{Nothing, AbstractVector} = nothing, unguarded::Bool = false,
                       include_result::Bool = false, include_ids::Bool = false,
+                      names::Union{Nothing, AbstractString} = "workers-admin",
                       key::Symbol = DEFAULT_EXTENSION_KEY, runtime::Union{Nothing, WorkerRuntime} = nothing)
     guarded = middleware !== nothing && !isempty(middleware)
     guarded || unguarded || throw(ArgumentError(
@@ -99,27 +113,52 @@ function admin_routes(app::App; middleware::Union{Nothing, AbstractVector} = not
     guarded && unguarded && throw(ArgumentError(
         "Workers.admin_routes got both `middleware` and `unguarded = true`; give one of them."))
 
+    names !== nothing && isempty(names) && throw(ArgumentError(
+        "Workers.admin_routes got an empty `names`; pass a prefix, or `nothing` to leave the routes unnamed."))
+
     # Resolved per request, as every `(app, …)` call does: the routes are declared before the
     # runtime is installed, and a restart installs another one.
     rt() = _resolve_runtime(app; key, runtime)
 
     list_tasks(req::Request, status::Union{Nothing, String} = nothing, after::Union{Nothing, String} = nothing,
-               limit::Int = 100) = Res.json(_admin_task_page(rt(), status, after, limit))
+               limit::Int = 100, recent::Bool = false) = Res.json(_admin_task_page(rt(), status, after, limit, recent))
     show_task(req::Request, id::String) = Res.json(_admin_task(rt(), id, include_result))
-    cancel(req::Request, id::String) = Res.json(_admin_cancel(rt(), id))
+    # The request is unnamed: a handler that receives it may read a body, and the OpenAPI report would say so.
+    cancel(::Request, id::String) = Res.json(_admin_cancel(rt(), id))
     list_queues(req::Request) = Res.json(_admin_queues(rt()))
     show_queue(req::Request, name::String) = Res.json(_admin_queue(rt(), name, include_ids))
 
     # A list per route, so no two routes share one a caller could change.
     layers() = guarded ? collect(Any, middleware) : nothing
+    named(suffix) = names === nothing ? nothing : string(names, "-", suffix)
     return RouteDefinition[
-        path("/tasks", list_tasks; method = "GET", middleware = layers()),
-        path("/tasks/<str:id>", show_task; method = "GET", middleware = layers()),
-        path("/tasks/<str:id>/cancel", cancel; method = "POST", middleware = layers()),
-        path("/queues", list_queues; method = "GET", middleware = layers()),
-        path("/queues/<str:name>", show_queue; method = "GET", middleware = layers()),
+        path("/tasks", list_tasks; method = "GET", name = named("tasks"), middleware = layers(), returns = _AdminTaskPage),
+        path("/tasks/<str:id>", show_task; method = "GET", name = named("task"), middleware = layers(),
+             returns = include_result ? _AdminTaskWithResult : _AdminTask),
+        path("/tasks/<str:id>/cancel", cancel; method = "POST", name = named("task-cancel"), middleware = layers(),
+             returns = _AdminCancelled),
+        path("/queues", list_queues; method = "GET", name = named("queues"), middleware = layers(), returns = _AdminQueues),
+        path("/queues/<str:name>", show_queue; method = "GET", name = named("queue"), middleware = layers(),
+             returns = include_ids ? _AdminQueueWithIds : _AdminQueue),
     ]
 end
+
+# What each route declares it answers (#1230). `lib/NitroOpenAPI/test/admin_routes.jl` compares real
+# answers with them, so a field added below without its type here fails there.
+const _AdminTaskRow = @NamedTuple{id::String, owner::Union{Nothing, String}, status::TaskStatus, progress::Float64,
+    queue_name::Union{Nothing, String}, created_at::DateTime, started_at::Union{Nothing, DateTime}}
+const _AdminTaskPage = @NamedTuple{tasks::Vector{_AdminTaskRow}, next::Union{Nothing, String}}
+_with_fields(::Type{NamedTuple{N, T}}, ::Type{NamedTuple{M, U}}) where {N, T, M, U} =
+    NamedTuple{(N..., M...), Tuple{fieldtypes(T)..., fieldtypes(U)...}}
+const _AdminTask = _with_fields(_AdminTaskRow, @NamedTuple{completed_at::Union{Nothing, DateTime}, error::Union{Nothing, String}})
+const _AdminTaskWithResult = _with_fields(_AdminTask, @NamedTuple{result::Any})
+const _AdminCancelled = @NamedTuple{id::String, status::TaskStatus}
+const _AdminQueues = @NamedTuple{queues::Vector{@NamedTuple{queue::String, concurrency::Int}}, external_queues::Vector{String},
+    max_concurrent_runs::Union{Nothing, Int}, counted_runs::Int, active_runs::Int, abandoned_runs::Int, cleanup_scheduler_running::Bool}
+const _AdminQueue = @NamedTuple{queue::String, external::Bool, running::Bool, concurrency::Union{Nothing, Int},
+    executing::Int, pending::Int, oldest_pending_at::Union{Nothing, DateTime}}
+const _AdminQueueWithIds = _with_fields(_AdminQueue,
+    @NamedTuple{pending_ids::Vector{String}, executing_ids::Vector{String}, ids_truncated::Bool})
 
 # Compared with the enum's own names: `Symbol(text)` would intern whatever a client sends (#306).
 _admin_status(::Nothing) = nothing
@@ -135,10 +174,15 @@ _admin_task_fields(t::Dict{Symbol, Any}) =
     (; id = t[:id], owner = t[:owner], status = t[:status], progress = t[:progress],
        queue_name = t[:queue_name], created_at = t[:created_at], started_at = t[:started_at])
 
-function _admin_task_page(runtime::WorkerRuntime, status, after, limit::Int)
+function _admin_task_page(runtime::WorkerRuntime, status, after, limit::Int, recent::Bool)
     1 <= limit <= _ADMIN_MAX_LIMIT ||
         throw(ApiError(400, "limit must be from 1 to $(_ADMIN_MAX_LIMIT)"))
     after !== nothing && _no_such_id(after) && throw(ApiError(400, "after is not a task id"))
+    if recent
+        after === nothing || throw(ApiError(400, "recent has no pages, so it takes no after"))
+        newest = recent_tasks(runtime, limit; status = _admin_status(status))
+        return (; tasks = map(_admin_task_fields ∘ _listed, newest), next = nothing)
+    end
     tasks = get_all_tasks(System(), _admin_status(status); runtime, after, limit)
     next = length(tasks) == limit ? last(tasks)[:id] : nothing
     return (; tasks = map(_admin_task_fields, tasks), next)

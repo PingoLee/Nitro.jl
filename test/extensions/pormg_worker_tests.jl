@@ -4745,7 +4745,7 @@ end
 const CURRENT_COLUMNS = Set(["id", "run_id", "status", "progress", "result", "error", "created_at",
     "started_at", "completed_at", "watchers", "queue_name", "external", "claimed_by",
     "lease_expires_at", "attempt", "job_name", "job_args"])
-const CURRENT_INDEXES = Set(["nitro_task_started_at_idx", "nitro_task_completed_at_idx",
+const CURRENT_INDEXES = Set(["nitro_task_recent_idx", "nitro_task_started_at_idx", "nitro_task_completed_at_idx",
     "nitro_task_claim_idx", "nitro_task_lease_idx"])
 
 # The composite indexes' columns, in order, as SQLite reports them.
@@ -4758,7 +4758,7 @@ function index_columns(path::String, index::String)
     end
 end
 
-@testset "a missing table is created from the model, all four indexes included" begin
+@testset "a missing table is created from the model, all five indexes included" begin
     with_sqlite_key("nitro_task_create_791") do path
         key = "nitro_task_create_791"
         @test !PormG.config[key].change_db
@@ -4770,6 +4770,7 @@ end
         @test s.indexes == CURRENT_INDEXES
         @test index_columns(path, "nitro_task_claim_idx") == ["queue_name", "status", "external", "created_at"]
         @test index_columns(path, "nitro_task_lease_idx") == ["status", "lease_expires_at"]
+        @test index_columns(path, "nitro_task_recent_idx") == ["created_at", "id"]
         @test ext._ensure_task_table!(key, ext.task_model(key)) === :exists
         @test schema(path, "nitro_task") == s
     end
@@ -4789,7 +4790,7 @@ end
 @testset "a table an older Nitro created boots as before" begin
     # The oldest shape: before `run_id` (#108) and before the claim and named-job columns (#514),
     # with only the two timestamp indexes, and one row in it. `ensure_table!` reports `:exists`, so
-    # the upgrade path adds the seven columns and the two claim indexes after them.
+    # the upgrade path adds the seven columns, the claim indexes after them, and `recent_tasks`'s (#1230).
     prepare(path) = sqlite_exec(path,
         """CREATE TABLE "nitro_task" ("id" TEXT(255) PRIMARY KEY NOT NULL, "status" TEXT(20) NOT NULL,
            "progress" REAL NOT NULL DEFAULT 0.0, "result" TEXT NOT NULL DEFAULT '',

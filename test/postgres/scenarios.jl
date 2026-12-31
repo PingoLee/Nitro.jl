@@ -18,7 +18,7 @@ include(joinpath(@__DIR__, "common.jl"))
 using Test
 using UUIDs
 using Nitro.Workers: get_task_info, replace_task!, try_delete_task!, cleanup_tasks!,
-    claim_next!, renew_leases!, requeue_expired!, LeaseRenewal, LeasePolicy, queue_backlog
+    claim_next!, renew_leases!, requeue_expired!, LeaseRenewal, LeasePolicy, queue_backlog, recent_tasks
 
 const HOLD_S = 2.0
 const DRAIN_CONSUMERS = 3
@@ -145,7 +145,7 @@ store = nothing
         # The one-column names PormG derives for `db_index` (#1341) are the old fixed ones, and the
         # composite ones come from the model's `Index` meta: a fresh database and an upgraded one
         # hold the same indexes.
-        @test named_indexes("nitro_task") == Set(["nitro_task_started_at_idx", "nitro_task_completed_at_idx",
+        @test named_indexes("nitro_task") == Set(["nitro_task_recent_idx", "nitro_task_started_at_idx", "nitro_task_completed_at_idx",
                                                   "nitro_task_claim_idx", "nitro_task_lease_idx"])
         @test named_indexes("nitro_session") == Set(["nitro_session_expires_at_idx"])
         claim = scalar(admin, "SELECT indexdef FROM pg_indexes WHERE indexname = 'nitro_task_claim_idx'")
@@ -182,7 +182,7 @@ store = nothing
         outcomes = sort!(Symbol[fetch(t) for t in boots])
         @test outcomes == [:created, :exists]
         @test created("nitro_task") == 1
-        @test named_indexes("nitro_task") == Set(["nitro_task_started_at_idx", "nitro_task_completed_at_idx",
+        @test named_indexes("nitro_task") == Set(["nitro_task_recent_idx", "nitro_task_started_at_idx", "nitro_task_completed_at_idx",
                                                   "nitro_task_claim_idx", "nitro_task_lease_idx"])
     finally
         isready(release) || put!(release, nothing)   # never leave the holder parked on the lock
@@ -243,6 +243,7 @@ end
         indexes = Set(String.(column(admin, """
             SELECT indexname FROM pg_indexes
              WHERE schemaname = current_schema() AND tablename = 'nitro_task'""")))
+        @test "nitro_task_recent_idx" in indexes      # `recent_tasks`, #1230
         @test "nitro_task_claim_idx" in indexes
         @test "nitro_task_lease_idx" in indexes
         # `>= 6` because `_ensure_column!` adds one column per `ALTER TABLE` today, and the event
@@ -419,6 +420,36 @@ end
     @test queue_backlog(store, "q") == (pending = 2, running = 1, oldest_pending = t0 + Second(10))
     @test queue_backlog(store, "q"; external = false) == (pending = 1, running = 1, oldest_pending = t0 + Second(20))
     @test queue_backlog(store, "q"; external = true) == (pending = 1, running = 0, oldest_pending = t0 + Second(10))
+end
+
+# ---------------------------------------------------------------------------------------------
+@testset "recent_tasks orders and cuts in the database, from the index (#1230)" begin
+    reset_rows!()
+    t0 = floor(ago(Hour(1)), Second)
+    @test isempty(recent_tasks(store, 5))
+    # Ids in the opposite order of their times, so an answer by id is a wrong one.
+    for (i, id) in enumerate(("z::1", "y::2", "x::3", "w::4", "v::5"))
+        done = iseven(i)
+        put_task!(store, id; queue = "q", created = t0 + Second(i), status = done ? COMPLETED : PENDING,
+                  completed = done ? t0 + Minute(1) : nothing)
+    end
+    # Written after them and created before them all: what is newest is `created_at`, not the row.
+    put_task!(store, "zz::old"; queue = "q", created = t0)
+    ids(args...; kw...) = [t.id for t in recent_tasks(store, args...; kw...)]
+    @test ids(3) == ["v::5", "w::4", "x::3"]
+    @test ids(50) == ["v::5", "w::4", "x::3", "y::2", "z::1", "zz::old"]
+    @test ids(2; status = PENDING) == ["v::5", "x::3"]
+    @test ids(2; status = CANCELLED) == String[]
+    sql(admin, "INSERT INTO nitro_task (id, run_id, status, progress, result, error, created_at, watchers, queue_name, external, attempt) " *
+               "SELECT 'bulk::' || i, '', 'COMPLETED', 0, '', '', now() - interval '1 day' - i * interval '1 second', '[]', 'q', false, 0 " *
+               "FROM generate_series(1, 5000) i")
+    sql(admin, "ANALYZE nitro_task")
+    ext = Base.get_extension(Nitro, :NitroPormGExt)
+    rendered = ext._recent_rows(PormG.connection(key = store.db_key), ext._task_objects(store), 3, nothing).list(; show_query = :sql)
+    text = rendered isa AbstractString ? rendered : rendered[:sql]
+    plan = join(String.(column(admin, "EXPLAIN " * replace(text, r"\$\d+" => "3"))), "\n")
+    @test occursin("nitro_task_recent_idx", plan)
+    reset_rows!()
 end
 
 # ---------------------------------------------------------------------------------------------
