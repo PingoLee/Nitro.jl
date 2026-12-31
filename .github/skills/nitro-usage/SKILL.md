@@ -590,7 +590,9 @@ call or a file is not computing; it already gives the thread back. For real comp
   consume!(app; store = pormg_nitro_worker(db_key = "db"), queues = ["heavy" => 4], log_runs = true)
   ```
 
-  A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat. If it is
+  A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat: for an
+  email or a charge, record in the same database that it was done, or send an idempotency key. A deploy
+  repeats the run whatever the queue's policy. After a consumer that died, you choose: if it should
   not, use `on_lease_expiry = :fail`. Keep `checkpoint!` in its loops: that is how a cancel and a
   deploy reach it. Progress and a cancel cross the processes at each heartbeat, every 20 seconds by default:
   for a live progress bar pass `consume!(…; heartbeat = Second(2))`, not a shorter `lease`.

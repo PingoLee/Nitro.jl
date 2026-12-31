@@ -35,6 +35,8 @@ bench/
 │   └── db/             # the database routes (#589): PormG env, world.jl, seed.jl, env.sh (DB=…), smoke.sh
 ├── tasks/              # Julia tasks vs goroutines, no HTTP: tasks.jl, go/, run.sh
 ├── scope/              # collide.jl: what one @with costs when its ScopedValue key shares a HAMT slot (#633)
+├── consumer/           # rss_recycle.jl: what a consumer keeps after a heavy run; heartbeat_lateness.jl (both #514);
+│                       #   faults.py with faults_app.jl: kills, stops and cuts under a web and a consumer process
 ├── workers/            # store_throughput.jl: one process's submit/finish rate through a worker store's task lock (#548)
 ├── results/            # JSON run outputs — gitignored (machine-specific)
 └── .gitignore          # ignores results/, Manifest.toml and per-version Manifest-v*.toml

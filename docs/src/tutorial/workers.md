@@ -212,8 +212,14 @@ because only you know whether your job may run twice:
   consumer then records the run `FAILED` once, as an in-process run is recorded. But if the store
   refuses that write too, the run is left to its lease, as a dead consumer's would be, and `:requeue`
   runs it again. That is one more reason a `:requeue` job must be idempotent.
-- `:fail` records it `FAILED` on the first expiry. Choose it for a job with a side effect that must
-  not repeat, such as an email or a charge.
+- `:fail` records it `FAILED` on the first expiry. Choose it for a job with a side effect that is worse
+  repeated than lost, such as an email or a charge.
+
+  **It covers a consumer that died, not one that was stopped.** A deploy that sends the consumer a
+  `SIGTERM` hands the runs in progress back to their queue under either policy, and the next consumer
+  runs them again, even one that finished its work during the drain (see
+  [Running A Consumer](#Running-A-Consumer)). So a job that must never repeat has to check for itself:
+  record in the same database that the email was sent, or give the payment provider an idempotency key.
 
 A re-queued run goes back to its original place in the queue, so it can overtake runs submitted
 after it: an external queue is not a strict FIFO across a consumer crash.
