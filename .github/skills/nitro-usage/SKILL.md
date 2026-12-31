@@ -590,8 +590,9 @@ call or a file is not computing; it already gives the thread back. For real comp
   consume!(app; store = pormg_nitro_worker(db_key = "db"), queues = ["heavy" => 4], log_runs = true)
   ```
 
-  A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat. A deploy
-  repeats it on every queue, and `on_lease_expiry` decides only for a consumer that died. If it is
+  A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat: for an
+  email or a charge, record in the same database that it was done, or send an idempotency key. A deploy
+  repeats the run whatever the queue's policy. After a consumer that died, you choose: if it should
   not, use `on_lease_expiry = :fail`. Keep `checkpoint!` in its loops: that is how a cancel and a
   deploy reach it.
 
