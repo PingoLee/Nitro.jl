@@ -261,6 +261,8 @@ Refused at `start!`/`worker_startup`/`consume!`, never later:
   holds in one `renew_leases!` call per tick, at a third of the lease. A per-run heartbeat inside
   `checkpoint!` would let a job that never calls it lose its lease while healthy, which is the failure
   a heartbeat exists to prevent.
+  *Since [#1231](https://github.com/PingoLee/Nitro.jl/issues/1231), `consume!(…; heartbeat)` sets a
+  shorter tick under the same lease, for progress and cancels. The adjudication keeps a third.*
 - **The heartbeat runs on the interactive thread.** A CPU-bound job holds a `:default` thread without
   yielding (#467), so a heartbeat on `:default` can be starved by the very jobs it reports on. This
   is the one place Nitro puts its own work on the interactive thread on purpose; it is a cheap

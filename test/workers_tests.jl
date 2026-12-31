@@ -8358,6 +8358,67 @@ end
     end
 end
 
+# #1231: the lease is how long a run survives a pause, the heartbeat how soon progress and a cancel move.
+@testset "`heartbeat` paces the renewals, and the adjudication keeps a third of the lease" begin
+    start(lease, heartbeat) = _start_consumer(setup!(App()); store = SharedStore(), queues = ["heavy" => 1],
+                                              lease, heartbeat, poll_interval = 0.05, require_interactive = false)
+    for bad in (0, -1, Second(0), Second(-1), Inf, NaN)
+        @test_throws "`heartbeat` must be a positive duration" start(60, bad)
+    end
+    @test_throws "at most a third of the lease" start(60, 20.001)
+    @test_throws "at most a third of the lease" start(Second(60), Second(21))
+    # The bound itself, and the default, which is the same number.
+    for (lease, heartbeat) in ((60, 20), (Second(60), Second(20)), (Minute(1), nothing), (60, nothing))
+        c = start(lease, heartbeat)
+        @test c.heartbeat_seconds == 20.0
+        _drain!(c)
+    end
+
+    # A lease long enough that nothing below can wait for a third of it.
+    store = SharedStore()
+    web, c, _ = pair(; store, lease = 600, heartbeat = 0.05)
+    renewals, sweeps = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
+    store.renew_hook[] = _ -> Threads.atomic_add!(renewals, 1)
+    store.requeue_hook[] = () -> Threads.atomic_add!(sweeps, 1)
+    try
+        id = submit(web, "hb", "progress")
+        @test waitfor(() -> get_task_info(store, id).progress == 40.0)
+        @test waitfor(() -> renewals[] >= 5)
+        @test sweeps[] == 0
+        notify(gate("hb"))
+        @test waitfor(() -> status(store, id) == COMPLETED)
+
+        looping = submit(web, "hbc", "loop")
+        @test waitfor(() -> status(store, looping) == RUNNING)
+        cancel_task(looping, Owner("u1"); runtime = worker_runtime(web))
+        @test waitfor(() -> seen("hbc") === :user)
+        @test sweeps[] == 0
+    finally
+        store.renew_hook[] = nothing
+        store.requeue_hook[] = nothing
+        stop!(web, c)
+    end
+
+    # Under a short heartbeat it still runs, once per third of the lease: another consumer's expired
+    # run is taken back.
+    store = SharedStore()
+    web, c, _ = pair(; store, lease = 3.0, heartbeat = 0.05, queues = ["other" => 1])
+    at = Float64[]
+    at_lock = ReentrantLock()
+    store.requeue_hook[] = () -> lock(() -> push!(at, time_ns() / 1e9), at_lock)
+    try
+        id = submit(web, "dead", "return")
+        claim_next!(store, "heavy", "gone"; lease_seconds = 0.01)
+        @test waitfor(() -> status(store, id) == PENDING)
+        @test waitfor(() -> lock(() -> length(at), at_lock) >= 3; timeout = 20)
+        # A lower bound only: a busy host makes a tick late, never early.
+        @test all(>=(0.9), diff(lock(() -> copy(at), at_lock)))
+    finally
+        store.requeue_hook[] = nothing
+        stop!(web, c)
+    end
+end
+
 # #608: one run's failed lookup costs that run's signal, not the other runs' nor the tick's adjudication.
 @testset "a heartbeat tick goes on past one lost run's failed lookup" begin
     store = SharedStore()
