@@ -1107,3 +1107,33 @@ end
     end
 end
 end
+
+# The record is captured after the handler returns, and `ExtractIP` resolves the client on the
+# request itself, so the order of the two layers does not change the recorded address.
+@testitem "AccessLog records the address ExtractIP resolved, in either order" tags=[:middleware] setup=[NitroCommon] begin
+using Nitro
+using Sockets
+using Nitro.Core: startup
+full_stop!(lf) = (Nitro.Core.Types.shutdown(lf); Nitro.Core.Types.stopped(lf); nothing)
+
+const PROXY = ip"10.0.0.1"
+
+# What `AccessLog` records for one request that a proxy at `PROXY` forwarded for 203.0.113.7.
+function recorded_ip(chain)
+    records = AccessRecord[]
+    lk = ReentrantLock()
+    log = AccessLog(recs -> lock(() -> append!(records, recs), lk); batch = 10)
+    extract = ExtractIP(forwarded_header = :x_real_ip, trusted_proxies = ["10.0.0.1"])
+    req = Request("GET", "/x", ["X-Real-IP" => "203.0.113.7"])
+    Nitro.Core._state(req).ip = PROXY
+    startup(log)
+    chain(log.middleware, extract)(req)
+    full_stop!(log)
+    return only(records).ip
+end
+
+ok(_req) = Response(200, "ok")
+@test recorded_ip((log, extract) -> extract(log(ok))) == "203.0.113.7"   # ExtractIP outermost
+@test recorded_ip((log, extract) -> log(extract(ok))) == "203.0.113.7"   # AccessLog outermost
+@test recorded_ip((log, _) -> log(ok)) == "10.0.0.1"                     # no ExtractIP: the socket peer
+end

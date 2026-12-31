@@ -21,10 +21,11 @@ using ...Types: Request
 # persisted and HOW `context` (identity, tenant, session…) is populated. That keeps
 # Nitro free of any storage dependency.
 #
-# Client IP is the address `getip(req)` reports, read through the total `_peek_ip` (#1009). It is set by the `ExtractIP` middleware, which derives
-# it from the socket peer and only trusts forwarding headers from configured proxies.
-# Put `ExtractIP` before `AccessLog` in the chain to get a trustworthy IP; without it,
-# `ip` is `nothing`.
+# Client IP is the address `getip(req)` reports, read through the total `_peek_ip` (#1009): the
+# socket peer, or the client `ExtractIP` resolved, which trusts forwarding headers only from
+# configured proxies. It is read after the request was handled, from the same request, so
+# `ExtractIP` may come before or after `AccessLog` in the chain. Behind a proxy without
+# `ExtractIP`, `ip` is the proxy's address.
 
 import ...Messages
 using Dates

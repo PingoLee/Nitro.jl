@@ -233,8 +233,8 @@ layers have; leave out the ones you do not use:
 
 | Order | Layer | Why it sits here |
 |--:|---|---|
-| 1 | `ExtractIP` | Resolves the client address `getip(req)` returns. Everything below that reads it (the access log, the rate limiter, your handlers) must come after it. |
-| 2 | `AccessLog` | Records every request that reaches it, including the ones a layer below refuses (a `429`, a CSRF `403`), with the address `ExtractIP` resolved. |
+| 1 | `ExtractIP` | Resolves the client address `getip(req)` returns. Everything that reads it on the way in (the rate limiter, your own layers) must come after it. |
+| 2 | `AccessLog` | Records every request that reaches it, including the ones a layer below refuses (a `429`, a CSRF `403`), with the address `ExtractIP` resolved. It reads that address after the request was handled, so it may also come before `ExtractIP`. |
 | 3 | `RateLimiter` | Refuses a flood before any session is loaded or body parsed. |
 | 4 | `Cors` | Answers a preflight (`OPTIONS`) itself, before routing and before anything that needs credentials, since a preflight carries none. On every other request it adds its headers to whatever comes back from below, a `401` or `403` included, so a browser can read the refusal. |
 | 5 | `SessionMiddleware` | Loads the session the layers below read. |
