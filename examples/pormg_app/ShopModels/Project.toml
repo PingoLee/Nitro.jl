@@ -7,10 +7,10 @@ version = "0.1.0"
 PormG = "7d8d7541-4d3d-4580-80a2-17064efb0993"
 
 [sources]
-PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"}
+PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "53000ff6f008f3938b2eedc3849977acfe9d4961"}
 
 [compat]
-PormG = "^0.13"
+PormG = "^0.14"
 julia = "1.13"
 
 [extras]

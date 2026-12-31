@@ -65,7 +65,7 @@ Hook for PormG's `normalize_field_value` on `PasswordField` with `auto_hash=true
 - A password longer than `Nitro.Auth.MAX_PASSWORD_BYTES` (4096) bytes throws `ArgumentError`
   out of the save, as `make_password` does. Validate the length before assigning it.
 
-Contract for PormG's side of the seam, which does not exist yet (PormG, as of 0.13, has no
+Contract for PormG's side of the seam, which does not exist yet (PormG, as of 0.14, has no
 `register_field_hook`, so this hook is registered only when it appears): the hook must run on
 values the **application assigns**, never on a value read back from the database, or saving
 a loaded row would hash its hash.
@@ -2629,7 +2629,7 @@ end
 
 function __init__()
     # Register the password field hook with PormG when it has the seam for one. PormG, as of
-    # 0.13, does not, so this does nothing (see `hash_password_field`).
+    # 0.14, does not, so this does nothing (see `hash_password_field`).
     if isdefined(PormG, :register_field_hook)
         PormG.register_field_hook(:PasswordField, :auto_hash, hash_password_field)
     end
@@ -2690,10 +2690,11 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
     # pin*), and Nitro is tested against this commit, not whichever PormG happens to be loaded.
     pin = Nitro._newapp_pormg_pin()
     # name => (uuid, compat). Kept equal to PormG's own `[weakdeps]`/`[compat]` by
-    # `test/extensions/newapp_pormg_tests.jl`.
+    # `test/extensions/newapp_pormg_tests.jl`, except that Postgres.jl gets PormG's floor only: PormG
+    # holds it to one minor series (`2.9 - 2.9`), and the resolver applies that bound anyway.
     drivers = Dict("SQLite" => ("0aa819cd-b072-5ff4-a722-6bc24af294d9", "1.6.1"),
                    "LibPQ" => ("194296ae-ab2e-5f79-8cd4-7183a0a5a0d1", "1"),
-                   "Postgres" => ("8f23287e-300e-4f50-bc2b-9f1dfe95da84", "2.6"))
+                   "Postgres" => ("8f23287e-300e-4f50-bc2b-9f1dfe95da84", "2.9"))
     db(names) = Nitro._NewappDB(
         usings = join(["using Nitro", "PormG", names...], ", "),
         # The models are included, not `@import_models`ed: registering them needs their

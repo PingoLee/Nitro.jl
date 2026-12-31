@@ -10,4 +10,4 @@ SQLite = "0aa819cd-b072-5ff4-a722-6bc24af294d9"
 
 [sources]
 Nitro = {path = "../../.."}
-PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"}
+PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "53000ff6f008f3938b2eedc3849977acfe9d4961"}

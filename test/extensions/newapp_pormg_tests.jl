@@ -116,7 +116,8 @@ end
     @test haskey(pormg_project["weakdeps"], "LibPQ")
     @test pormg_project["compat"]["LibPQ"] == "1"
     @test haskey(pormg_project["weakdeps"], "Postgres")
-    @test pormg_project["compat"]["Postgres"] == "2.6"
+    # One minor series: PormG 0.14 refuses an older Postgres.jl when it connects (PormG #2049).
+    @test pormg_project["compat"]["Postgres"] == "2.9 - 2.9"
 end
 
 # What `newapp` writes beside the app: the package that compiles PormG's queries (#1211). It works only while it loads
@@ -192,7 +193,8 @@ end
         check_beside(pg, "PgDriver", :postgres)
         @test pg_drivers(pg) == [package]
         @test pg_project(pg)["deps"][package] == pormg_project["weakdeps"][package]
-        @test pg_project(pg)["compat"][package] == pormg_project["compat"][package]
+        # PormG's floor. Its upper bound on Postgres.jl stays PormG's own.
+        @test pg_project(pg)["compat"][package] == first(split(pormg_project["compat"][package], " - "))
     end
 end
 
