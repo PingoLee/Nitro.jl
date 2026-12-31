@@ -29,8 +29,9 @@ PormG = "7d8d7541-4d3d-4580-80a2-17064efb0993"
 Revise = "295af30f-e4ad-537b-8983-00126c2a3abe"
 TimeZones = "f269a46b-ccf7-5d73-abea-4c690281aa53"
 
-[sources]
-PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"}
+[sources.PormG]
+rev = "550c9e37b4c4f4863b2e33692444e7bfaf07bfef"
+url = "https://github.com/PingoLee/PormG.jl.git"
 
 [extensions]
 MustacheExt = "Mustache"
@@ -56,7 +57,7 @@ PrecompileTools = "^1.3"
 Printf = "^1"
 Random = "^1"
 Reexport = "^1"
-Reseau = "~1.7"
+Reseau = "~1.7, 1"
 Revise = "^3"
 SHA = "^0.7, 1"
 SQLite = "^1.6.1"
