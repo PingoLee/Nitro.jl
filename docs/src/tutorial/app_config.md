@@ -223,17 +223,30 @@ Build the value in code. It needs no file and no variable, and has the same type
 config = Nitro.Settings(custom = ShopSettings(mail_key = SecretString("test")))
 ```
 
+## The First Load
+
+The code that fills your structs is compiled for them, the first time `load_settings` runs. That takes from a tenth of a
+second to a few seconds, and grows with the number of fields. One line after `load_config` moves it to the precompilation
+of your package:
+
+```julia
+load_config(root::AbstractString) = Nitro.load_settings(AppConfig, joinpath(root, "config", "settings.toml");
+                                                        env_names = ("custom.mail_key" => "MAIL_KEY",))
+precompile(load_config, (String,))
+```
+
+It compiles the call and does not run it, so the file and the variables may be absent while the package compiles.
+[`Nitro.newapp`](@ref) writes the line for you.
+
+`load_settings` also runs in an executable built with `juliac --trim`. Give it a path there, not a dictionary.
+
 ## Limits
 
 - **A default computed from another field keeps its old value.** With `root::String = "/srv"` and
   `logs::String = root * "/logs"` in a nested struct, a file that sets only `root` leaves `logs` at `/srv/logs`.
-- **A default's expression can run more than once**, so it should have no side effects.
+- **A default's expression and an inner constructor can run more than once**, so neither should have side effects.
 - **An inner constructor that validates can see a value the file's nested tables are not applied to yet.** Put a check that
   involves a nested struct in `Nitro.validate`, which sees only the final value.
-
-- **`load_settings` does not run in a trimmed executable** (`juliac --trim`): it builds your structs from what a file says,
-  which the trimmer cannot follow, and the program stops at start-up. A JuliaC executable built without `--trim` loads its
-  settings as usual. In a trimmed one, build the value in code: `Nitro.Settings(server = …, custom = …)`.
 
 ## Recommended Bootstrap Order
 

@@ -459,6 +459,7 @@ bench/juliac/build.sh safe                              # the goal
 ENTRY=probe bench/juliac/build.sh unsafe-warn           # the request path, past whatever walls the listener
 ENTRY=fatal bench/juliac/build.sh unsafe-warn           # a start-up failure with secrets in reach
 bench/juliac/fatal_check.sh bench/juliac/out/nitro-fatal-unsafe-warn   # ...and whether its stderr leaks them
+ENTRY=settings bench/juliac/build.sh unsafe-warn        # `load_settings` from a file (#1248)
 julia bench/juliac/frames.jl bench/results/juliac-<stamp>-<entry>-<mode>.log   # errors by first frame in src/
 bench/juliac/smoke.sh bench/juliac/out/nitro-min-no     # first vs warm /plaintext, RSS, OS threads
 bench/juliac/smoke.sh jit                               # the same app under the JIT, as the baseline
@@ -482,6 +483,9 @@ bench/juliac/smoke.sh jit                               # the same app under the
   leaks. `FATAL_ROUTES=0`, read at build time, registers no route. `fatal_check.sh <exe|jit>`
   runs every mode and greps `stderr` for the sentinels. For an executable it exits 1 if a judged
   mode leaks, and that now holds for `--trim=no` and for a no-route trimmed build too.
+- `settings.jl` (#1248) loads the TOML file named in its first argument with `Nitro.load_settings`, into a
+  struct with every shape the loader fills. `settings_good.toml` loads, with `MAIL_KEY` set.
+  `settings_bad.toml` is refused with every problem on `stderr` and exit 1.
 - `build.sh` pins `--project` to `bench/juliac`, instantiates it under the building Julia (into
   its own `Manifest-v<major>.<minor>.toml`, so builds under two Julia minors do not re-resolve
   each other), and logs to `results/juliac-<stamp>-<entry>-<mode>.log` with the Julia, the

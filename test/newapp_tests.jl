@@ -140,6 +140,9 @@ end
         return Base.invokelatest(getglobal(conf, :load_config), root; kw...)
     end
     conf = load(source)
+    # The line that compiles the first load with the package (#1248), and that it names a call that exists.
+    @test occursin("\nprecompile(load_config, (String,))\n", source)
+    @test Base.invokelatest(precompile, getglobal(conf, :load_config), (String,))
     @test startswith(Nitro._NEWAPP_SETTINGS, "# The values that change between machines. This file goes to git: NO SECRETS HERE.")
     withenv(none...) do
         c = call(conf)

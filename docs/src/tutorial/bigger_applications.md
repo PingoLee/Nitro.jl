@@ -399,6 +399,9 @@ load_config(root::AbstractString; env::AbstractString = current_env()) =
             #   "custom.mail_key" => "MAIL_KEY",
         ))
 
+# Compiled with the package, so the first call at start-up does not. It reads no file and no variable.
+precompile(load_config, (String,))
+
 end # module
 ```
 <!-- /newapp -->
@@ -642,7 +645,8 @@ What to keep in mind as the app grows:
   for its exact middleware, so a stack the workload did not see is compiled during the first request.
 - **`build` runs while the package precompiles.** It may not open a connection or read the environment. A middleware of your own connects in its
   `on_startup` hook.
-- **The workload builds a config and never loads one**: the file and the variables may be absent while the
+- **The workload builds a config and never loads one**, and `precompile(load_config, (String,))` compiles the loading
+  without running it: the file and the variables may be absent while the
   package compiles. Give each setting that has no default a placeholder there, such as
   `AppSettings(mail_key = SecretString("x"^32))`. A setting that decides *which* middleware is used must be the
   same in both, or the workload compiles another server.

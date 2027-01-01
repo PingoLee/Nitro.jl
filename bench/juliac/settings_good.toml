@@ -1,0 +1,17 @@
+[server]
+port = 9001
+host = "0.0.0.0"
+[prod.server]
+port = 9002
+[custom]
+name = "north"
+ratio = 2
+tags = ["x", "y"]
+[custom.keys]
+partner = "pk"
+[custom.limits]
+low = 5
+[custom.mail]
+retries = 4
+[custom.optional]
+b = 2
