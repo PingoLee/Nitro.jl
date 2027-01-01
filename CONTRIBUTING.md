@@ -128,7 +128,7 @@ section before writing code in the area.
 | Never consume or close a buffered response body | [nitro-core §4](.github/instructions/nitro-core.instructions.md) |
 | `PormG` may be imported only inside `ext/NitroPormGExt.jl` — never in `src/` | [nitro-core §6](.github/instructions/nitro-core.instructions.md) |
 | No `Any` in the request hot path | [nitro-core §7](.github/instructions/nitro-core.instructions.md) |
-| No `Nitro.config` global — applications own their typed config structs | [nitro-config §1](.github/instructions/nitro-config.instructions.md) |
+| No `Nitro.config` global — `Nitro.Settings{T}` holds the common blocks and the application's struct, and is passed explicitly | [nitro-config §1](.github/instructions/nitro-config.instructions.md) |
 | Bootstrap order: load config → resolve secrets → run initializers → `serve(context=...)` | [nitro-config §2](.github/instructions/nitro-config.instructions.md) |
 | Task submission requires `user_id`; new backends implement `AbstractWorkerStore` | [workers §2](.github/instructions/workers.instructions.md) |
 | Worker DB logic lives only in `ext/NitroPormGExt.jl` | [workers §6](.github/instructions/workers.instructions.md) |
@@ -203,6 +203,7 @@ through `using Nitro`. Add it here.
 | `src/describe.jl` | `Nitro.describe(app)`: an app's routes as data. It serves nothing, and never returns a validator, a key, a denial factory or a default's value |
 | `src/rejectedfield.jl` | Which field a refused `Json`, `JsonFragment`, `Query` or `Form` got wrong, for the debug record. Runs only after a refusal with debug logging on, and never repeats a value or a key the client sent |
 | `src/websockets.jl` | `Nitro.WebSocket`, the server half of RFC 6455: frame codec, read task, close handshake. No permessage-deflate, no client. Oracle test: `test/websocket_codec_tests.jl` |
+| `src/settings.jl` | `Nitro.Settings{T}`, its blocks, `load_settings`, and the summary and warning `serve` gives for them. It names paths and variables, never a value, and starts nothing. A block belongs here only if exactly one call reads it |
 | `src/environment.jl` | `current_env()` and the `NITRO_ENV`/`GENIE_ENV` precedence. Reports the environment; deliberately gates nothing |
 | `src/response.jl` | `Res`, the response builders handlers use (`json`, `html`, `send`, `status`, `file`, `redirect`, `stream`, `sse`), and the methods of the streamed bodies |
 | `src/utilities/` | `Util`, included by `src/util.jl`. `bodyparsers.jl` (request bodies), `misc.jl` (`parseparam`, `format_response`, `handlerequest`, and `response`, a markup sink), `fileutil.jl` (static-mount enumeration), `typememo.jl`, `boundedlru.jl` (no lock of its own: the owner holds one), `locked.jl` (only where a trimmed build reports a `lock(…) do` site) |

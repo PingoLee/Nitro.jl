@@ -32,6 +32,8 @@ using ..Core.Middleware.JanitorMiddleware: _janitor
 using ..Core.Util.BodyParsers: _json_for_storage, interns_client_strings, MAX_JSON_DEPTH
 using ..Core.Extractors: stored_json_bind
 # The admin routes (#1100) are ordinary routes, built with the public routing and response API.
+using ..Core.SettingsLoader: SettingsLoader, WorkerSettings      # the `[workers]` block (#162)
+using ..Core.Constants: NotGiven, NOT_GIVEN, DEFAULT_CLEANUP_INTERVAL_HOURS, DEFAULT_CLEANUP_RETAIN_DAYS
 using ..Core: path, RouteDefinition, Request, Res, ApiError
 # The live status of one task (#11): `events.jl`.
 using ..Core: Messages

@@ -25,6 +25,13 @@ struct PrecompilePlain
     score::Float64
 end
 
+# An application's settings for `load_settings` (#162): one default, one required secret, as the app
+# `Nitro.newapp` writes grows them.
+Base.@kwdef struct PrecompileSettings
+    page_size::Int = 50
+    key::SecretString
+end
+
 # A multipart upload shape for `MultipartForm{T}` (#551): one text field and one file.
 Base.@kwdef struct PrecompileUpload
     category::String = ""
@@ -570,6 +577,30 @@ end
                                headers = ["Content-Type" => "multipart/form-data; boundary=$boundary"], body);
             catch_errors=false,
         )
+    end
+
+    # ── Settings (#162) ──────────────────────────────────────────────────────────────────
+    #
+    # The first `load_settings` of a process is nearly all compilation. Every layer is used, an
+    # environment's table and a variable included, and so is the summary `serve` prints. The variables
+    # are this block's own: one the build machine happens to export must not reach it.
+    mktempdir() do dir
+        file = joinpath(dir, "settings.toml")
+        write(file, """
+            [server]
+            port = 8000
+            [workers]
+            cleanup_retain_days = 7
+            [custom]
+            page_size = 20
+            [prod.server]
+            port = 8080
+            """)
+        withenv("HOST" => nothing, "PORT" => "8081", "NITRO_PRECOMPILE_KEY" => "placeholder") do
+            config = load_settings(Settings{PrecompileSettings}, file; env = "prod",
+                                   env_names = ("custom.key" => "NITRO_PRECOMPILE_KEY",))
+            Core.SettingsLoader._settings_report(ctx, config, true)
+        end
     end
 
     # The server `serve` runs, Nitro's own HTTP/1.1 loop, for the default shape

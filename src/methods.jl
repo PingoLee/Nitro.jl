@@ -65,7 +65,7 @@ function _blocking_serve_cleanup!(app::App, won::Base.RefValue{UInt64})::Bool
 end
 
 """
-    serve(; middleware=(), host="127.0.0.1", port=8080, kwargs...) -> Union{H1Server, Nothing}
+    serve(; middleware=(), host="127.0.0.1", port=8080, settings=nothing, kwargs...) -> Union{H1Server, Nothing}
 
 Start the Nitro HTTP server with the registered routes. Runs until `terminate()`
 (or `Ctrl-C`); pass `async=true` to return as soon as the server is listening, its startup
@@ -102,6 +102,12 @@ that is explicit introspection, not accidental disclosure.)
   `505 HTTP Version Not Supported` and disconnected. There is no keyword to change that:
   `allow_h2c` is refused with an `ArgumentError`, whatever its value (#1037). Put
   HTTP/2 and TLS at the proxy, and have it speak HTTP/1.1 upstream.
+- `settings=nothing`: a [`Nitro.ServerSettings`](@ref Nitro.Core.SettingsLoader.ServerSettings), the
+  `[server]` block of the application's settings (#162), which gives `host` and `port`. A `host` or
+  `port` given to this call wins over it, also when it equals the default. With a
+  [`Nitro.Settings`](@ref Nitro.Core.SettingsLoader.Settings) as `context`, `serve` prints what was
+  set and from where, names only, and warns about a block that was set and that this app did not use.
+  `show_banner = false` silences the summary, not the warning.
 - `async=false`: when `true`, return the running server instead of blocking.
 - Every request runs on its own `Threads.@spawn` task in Julia's default thread pool; there is
   no option to turn it off (#525). This is what lets `--threads` reach your handlers: Nitro's
@@ -1197,6 +1203,12 @@ below).
 The startup hook still does the running part: the zombie sweep, each queue's processors (as many
 as its declared concurrency), and the retention scheduler. The shutdown hook drains and uninstalls, and a later
 `serve` reinstalls the same runtime. Passing both `store` and `runtime` throws here.
+
+`settings` takes a [`Nitro.WorkerSettings`](@ref Nitro.Core.SettingsLoader.WorkerSettings), the
+`[workers]` block of the application's settings (#162): `settings = config.workers` gives
+`cleanup_interval_hours`, `cleanup_retain_days` and, in hours, `zombie_min_age`. A keyword given here
+wins over the block, `zombie_min_age = nothing` included. It starts nothing by itself. It also records
+that `app` uses the block, so `serve` does not warn about it.
 
 `log_runs = true` writes one line per run this process finishes, and `false` turns that off. Left out,
 a runtime passed as `runtime = …` keeps what it was built with. The fields are on

@@ -337,6 +337,17 @@ _serve_cookies(current::CookieConfig, secret_key, httponly, secure, samesite)::C
                  isnothing(secure) ? current.secure : secure,
                  isnothing(samesite) ? current.samesite : samesite)
 
+# The settings summary, which `show_banner = false` silences, and the warnings, which it does not (#162).
+_report_settings(::App, _, ::Bool, ::Bool)::Nothing = nothing
+function _report_settings(ctx::App, settings::Settings, server_used::Bool, show_banner::Bool)::Nothing
+    report = SettingsLoader._settings_report(ctx, settings, server_used)
+    show_banner && _with_stdout(out -> print(out, report.summary))
+    for line in report.unused
+        @warn line
+    end
+    return nothing
+end
+
 # Documented on the public `Nitro.serve` (src/methods.jl), which is the binding users call and
 # the one `docs/` renders. A docstring here is a second copy Documenter counts as missing (#186).
 #
@@ -347,8 +358,10 @@ serve(ctx::App; kwargs...)::Union{Types.AbstractH1Server, Nothing} = _serve_with
 # `serve`'s body.
 function _serve_with(ctx::App;
     middleware::Union{Tuple,Vector}=(),
-    host="127.0.0.1",
-    port=8080,
+    # `NOT_GIVEN`, so that an explicit keyword wins over `settings`, its default included (#162).
+    host=NOT_GIVEN,
+    port=NOT_GIVEN,
+    settings=nothing,
     async=false,
     serialize=true,
     catch_errors=true,
@@ -398,6 +411,12 @@ function _serve_with(ctx::App;
     # are part of the type, so the check folds away for a valid call. `handler` and `allow_h2c`
     # (#1037) get refusals of their own, which say why.
     _refuse_unforwarded(kwargs)
+
+    # Before any mutation (#162). On the types of `host`, `port` and `settings`, so both calls fold.
+    settings === nothing || settings isa ServerSettings ||
+        throw(SettingsLoader._wrong_block("serve", "server", "ServerSettings", typeof(settings)))
+    bind_host = SettingsLoader._setting(host, settings, Val(:host), DEFAULT_HOST)
+    bind_port = SettingsLoader._setting(port, settings, Val(:port), DEFAULT_PORT)
 
     # Before any mutation (#401): the hook runs on every logged request, so a wrong shape -- a
     # non-function, or a one-argument `req -> Bool` -- is refused at the call that has it.
@@ -529,7 +548,7 @@ function _serve_with(ctx::App;
         end
         ctx.service.cookies[] = cookies
 
-        ctx.service.external_url[] = external_url isa String ? external_url : "http://$host:$port"
+        ctx.service.external_url[] = external_url isa String ? external_url : "http://$bind_host:$bind_port"
         ctx.service.prefix[] = global_prefix
         # Stored rather than passed through, because the *blocking* `serve()` calls `terminate()`
         # from its own `finally` (the Ctrl-C path) with no way to hand it a keyword.
@@ -561,6 +580,10 @@ function _serve_with(ctx::App;
         # `LifecycleMiddleware`, so it has nothing to register.
         register_serve_lifecycle!(ctx, middleware)
 
+        # After the middleware is built, so `worker_startup` has said whether it used its block, and
+        # before anything listens (#162). A no-op unless the context is a `Nitro.Settings`.
+        ismissing(context) || _report_settings(ctx, context, settings !== nothing, show_banner)
+
         # No warning for running on one thread (#149): single-threaded is a valid deployment, not a
         # misconfiguration, and the banner already reports the thread count.
 
@@ -576,7 +599,7 @@ function _serve_with(ctx::App;
         if Types._trimmed() || revise == :none
             return _serve_pipeline(ctx, setupmiddleware(ctx; middleware, pipeline_kwargs...),
                                    body_limit, request_limit, upgraded_limit, security_headers,
-                                   handler_timeout_ns, spool_root, revise, host, port, show_banner, async, kwargs,
+                                   handler_timeout_ns, spool_root, revise, bind_host, bind_port, show_banner, async, kwargs,
                                    claim)
         end
         # Prepended without `insert!`, so the `Tuple` form works too. Dev-only, and dynamic on
@@ -584,7 +607,7 @@ function _serve_with(ctx::App;
         return _serve_pipeline(ctx, setupmiddleware(ctx; middleware = (ReviseHandler(), middleware...),
                                                     pipeline_kwargs...),
                                body_limit, request_limit, upgraded_limit, security_headers,
-                               handler_timeout_ns, spool_root, revise, host, port, show_banner, async, kwargs,
+                               handler_timeout_ns, spool_root, revise, bind_host, bind_port, show_banner, async, kwargs,
                                claim)
     catch
         claim.owns && _abandon_start!(ctx, claim)
@@ -1370,7 +1393,7 @@ const _LISTEN_KWARGS = (:reuseaddr, _SERVER_TIMEOUT_KWARGS..., _SERVER_TIMEOUT_N
 # `revise`, and the internal `_won_run`. test/server_lifecycle_tests.jl holds this list to
 # `serve`'s method, so a keyword added there and not here fails a test rather than being refused by
 # `precompile_server`.
-const _SERVE_OWN_KWARGS = (:host, :port, :async, :show_banner, :external_url, :prefix, :context,
+const _SERVE_OWN_KWARGS = (:host, :port, :settings, :async, :show_banner, :external_url, :prefix, :context,
                            :secret_key, :httponly, :secure, :samesite, :shutdown_timeout,
                            :max_body_bytes, :max_fields, :max_json_fields, :max_concurrent_requests,
                            :max_upgraded_connections, :handler_timeout, :spool_dir)

@@ -2593,6 +2593,10 @@ function pormg_nitro_pools(; keys::AbstractVector{<:AbstractString}, drain_secon
     return Nitro.Core.Types.LifecycleMiddleware(; middleware = passthrough, on_stopped)
 end
 
+# The databases line of the settings summary (#162): the loaded keys, by name. It connects nothing.
+Nitro.Core.SettingsLoader._loaded_databases(::Val{:pormg})::Vector{String} =
+    sort!(collect(String, PormG.Configuration.loaded_keys()))
+
 # ============================================================================
 # SECTION 9: Environment bridge
 # ============================================================================

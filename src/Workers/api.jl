@@ -619,8 +619,8 @@ process still has in its queues. It is off by default for that reason.
 function start!(ctx::App;
     queues::AbstractVector=String[],
     cleanup_enabled::Bool=true,
-    cleanup_interval_hours::Real=24,
-    cleanup_retain_days::Int=7,
+    cleanup_interval_hours::Real=DEFAULT_CLEANUP_INTERVAL_HOURS,
+    cleanup_retain_days::Int=DEFAULT_CLEANUP_RETAIN_DAYS,
     recover_zombies::Bool=true,
     zombie_min_age::Union{Nothing, Dates.Period}=nothing,
     cancel_left_pending::Bool=false,
@@ -660,25 +660,50 @@ function start!(ctx::App;
     return resolved
 end
 
+# The `zombie_min_age` of a `worker_startup` call: the explicit keyword, else the block's hours (#162).
+# In a field of a declared type: the block's is a period or `nothing`, decided at run time, and a
+# closure that captured it bare would have no inferred type, nor would `serve`'s pipeline around it.
+struct _ZombieAge{P <: Union{Nothing, Dates.Period}}
+    period::P
+end
+_zombie_age(given::Union{Nothing, Dates.Period}, _) = _ZombieAge(given)
+_zombie_age(::NotGiven, ::Nothing) = _ZombieAge(nothing)
+function _zombie_age(::NotGiven, settings::WorkerSettings)
+    hours = settings.zombie_min_age_hours
+    return _ZombieAge{Union{Nothing, Dates.Millisecond}}(
+        hours === nothing ? nothing : Dates.Millisecond(round(Int, hours * 3_600_000)))
+end
+
 function startup(ctx::App;
     queues::AbstractVector=String[],
     cleanup_enabled::Bool=true,
-    cleanup_interval_hours::Real=24,
-    cleanup_retain_days::Int=7,
+    # `NOT_GIVEN`, so that an explicit keyword wins over `settings`, `nothing` and the default
+    # included (#162).
+    cleanup_interval_hours::Union{NotGiven, Real}=NOT_GIVEN,
+    cleanup_retain_days::Union{NotGiven, Int}=NOT_GIVEN,
     recover_zombies::Bool=true,
-    zombie_min_age::Union{Nothing, Dates.Period}=nothing,
+    zombie_min_age::Union{NotGiven, Nothing, Dates.Period}=NOT_GIVEN,
     cancel_left_pending::Bool=false,
     key::Symbol=DEFAULT_EXTENSION_KEY,
     store::Union{Nothing, AbstractWorkerStore}=nothing,
     runtime::Union{Nothing, WorkerRuntime}=nothing,
     drain_timeout::Real=WORKER_DRAIN_TIMEOUT_SECONDS,
     log_runs::Union{Nothing, Bool}=nothing,
+    settings=nothing,
 )
     # Refused here, where the middleware is built, not from the startup hook once serving began.
     # Every check runs BEFORE the install below, so a refused call leaves nothing installed. A
     # negative `drain_timeout` would otherwise install fine and then throw from `uninstall!` in
     # `on_shutdown`, leaving a runtime nothing ever tears down.
-    _check_zombie_min_age(zombie_min_age)
+    settings === nothing || settings isa WorkerSettings ||
+        throw(SettingsLoader._wrong_block("worker_startup", "workers", "WorkerSettings", typeof(settings)))
+    # New names, not the keywords reassigned: `on_startup` below captures them (#364).
+    interval_hours = SettingsLoader._setting(cleanup_interval_hours, settings, Val(:cleanup_interval_hours),
+                                             DEFAULT_CLEANUP_INTERVAL_HOURS)
+    retain_days = SettingsLoader._setting(cleanup_retain_days, settings, Val(:cleanup_retain_days),
+                                          DEFAULT_CLEANUP_RETAIN_DAYS)
+    age = _zombie_age(zombie_min_age, settings)
+    _check_zombie_min_age(age.period)
     drain_timeout >= 0 || throw(ArgumentError(
         "drain_timeout must be >= 0 (got $(drain_timeout)); 0 releases without waiting"))
     # Checked here so a malformed or conflicting declaration is refused when the middleware is
@@ -701,23 +726,28 @@ function startup(ctx::App;
     # variable that is assigned twice is a `Core.Box` (#364).
     declared_specs, _ = _declare_with_app!(ctx, installed, queue_specs, external)
 
+    # Nothing refused the call, so this App uses the block: `serve` warns about one that is set and
+    # not used (#162).
+    settings === nothing || SettingsLoader._mark_used!(ctx, :workers)
+
     passthrough = function(handle::Function)
         return function(req)
             return handle(req)
         end
     end
 
-    on_startup = () -> begin
+    # A function of the age, so the call below splits on its two types instead of dispatching.
+    start_with = min_age -> begin
         # `runtime = installed`, never `store = store`: the store form mints a runtime whenever
         # the slot holds a different one, and after `terminate`'s `uninstall!` the slot is empty.
         # Re-serving must put back THIS runtime, the one policy may already hang off.
         start!(ctx;
             queues=declared_specs,
             cleanup_enabled=cleanup_enabled,
-            cleanup_interval_hours=cleanup_interval_hours,
-            cleanup_retain_days=cleanup_retain_days,
+            cleanup_interval_hours=interval_hours,
+            cleanup_retain_days=retain_days,
             recover_zombies=recover_zombies,
-            zombie_min_age=zombie_min_age,
+            zombie_min_age=min_age,
             cancel_left_pending=cancel_left_pending,
             key=key,
             runtime=installed,
@@ -725,6 +755,7 @@ function startup(ctx::App;
         )
         return nothing
     end
+    on_startup = () -> start_with(age.period)
 
     on_shutdown = () -> begin
         # `terminate` runs this BEFORE it closes the listener, so this drain and

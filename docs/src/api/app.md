@@ -42,6 +42,18 @@ port = running.server.port
 Nitro.H1Server
 ```
 
+## Settings
+
+Nitro's common settings and an application's own struct, filled from a TOML file and the environment. The names are public
+but not exported, so write them qualified. [Application Config Example](../tutorial/app_config.md) shows them together.
+
+```@docs
+Nitro.Core.SettingsLoader.Settings
+Nitro.Core.SettingsLoader.load_settings
+Nitro.Core.SettingsLoader.ServerSettings
+Nitro.Core.SettingsLoader.WorkerSettings
+```
+
 ## Warming a Server in a Precompile Workload
 
 A server with its own `middleware` compiles its connection loop on its first request.
