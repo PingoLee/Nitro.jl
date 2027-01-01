@@ -732,7 +732,8 @@ In rare cases a Julia process that gets a `SIGTERM` never exits. The signal's ex
 was doing, and it can wait for a lock that the interrupted code holds
 ([JuliaLang/julia#63988](https://github.com/JuliaLang/julia/issues/63988)). In one set of runs at
 `--threads=2`, about half of them under load, 2 stops in 47 hung ([#1224](https://github.com/PingoLee/Nitro.jl/issues/1224)). Only a
-`SIGKILL` ends such a process, so the supervisor has to send one, and soon: systemd waits 90 seconds by default, and a
+`SIGKILL` ends such a process. A stop is most likely to hang while the process is still starting (2 of 26 tries in one
+test), so a quick rollback needs the deadline most. The supervisor has to send that `SIGKILL`, and soon: systemd waits 90 seconds by default, and a
 restart is down for all of them.
 
 **Set the timeout yourself, a little above what a healthy stop takes.** What that is depends on how the process stops:

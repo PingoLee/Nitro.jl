@@ -111,7 +111,7 @@ holding it for a bounded time, and taking it back.
 |---|---|
 | `claim_next!(store, queue_name, consumer_id; lease_seconds)` | Atomically pick the oldest `PENDING` row of `queue_name` **that was submitted as external** (`external = true`), move it to `RUNNING` with a **fresh** `run_id`, `claimed_by = consumer_id`, `lease_expires_at = now + lease` and `attempt + 1`, and return it; `nothing` if there is none |
 | `renew_leases!(store, consumer_id, runs, lease_seconds)` | `runs` is `(run_id, progress)` pairs. Push `lease_expires_at` forward and write `progress` for each, **fenced on `run_id` and on `status = RUNNING`**; return the run ids that matched. A run missing from the answer is no longer this consumer's to run (§6 says how it finds out why) |
-| `release_claim!(store, task_id, run_id)` | Hand a claim back: `RUNNING` → `PENDING` with a fresh `run_id` and `claimed_by` cleared, fenced on `run_id`. `attempt` is **not** charged back, so a run a consumer gives up on voluntarily still counts toward `max_attempts` |
+| `release_claim!(store, task_id, run_id)` | Hand a claim back: `RUNNING` → `PENDING` with a fresh `run_id` and `claimed_by` cleared, fenced on `run_id`. `attempt` goes back to what it was before the claim (§16; until #1240 it was kept, so a hand-back counted toward `max_attempts`) |
 | `requeue_expired!(store, now; policies)` | For every `RUNNING` row whose lease expired: back to `PENDING` with a fresh `run_id` and `claimed_by` cleared, or `FAILED`, per its queue's policy and attempt bound. A row whose queue has **no** known policy (the queue is no longer declared anywhere) is `FAILED` with an error saying so: fail-closed, never stranded |
 
 - **PostgreSQL:** `claim_next!` is `UPDATE … WHERE id = (SELECT id … WHERE queue_name = $1 AND
@@ -192,8 +192,8 @@ main semantic difference from the in-process mode.
   **`:fail`** records `FAILED` on the first expiry, and `max_attempts` does not apply.
 - **A run handed back on purpose is not an expiry.** A drain or a lost lease returns the claim with
   `release_claim!` (§7), whatever the policy: nothing failed, and a `:fail` queue would otherwise lose
-  every run in flight at each deploy. `attempt` is still charged, so a job that keeps being handed
-  back still reaches its bound.
+  every run in flight at each deploy. `attempt` is given back, so only an expired lease counts toward the
+  bound (§16; until #1240 a hand-back counted too).
 - **Uniqueness is already the task id.** A `:user`- or `:global`-scoped key already deduplicates a
   submit onto a live run (#19), across processes, because the check is the store's.
 - **Ordering:** an external queue's items start in submit order per claim, but a re-queued item goes
@@ -313,7 +313,8 @@ that unwinds on it is recorded `CANCELLED` (PR #523). A consumer must not do tha
 wanted, and the next consumer should run it. So on a consumer, a run that ends on `:shutdown` or
 `:lease_lost` (whether through `checkpoint!` or a callback that polls `cancel_requested` and returns)
 hands its claim back with `release_claim!` instead of recording a terminal state, and its return value
-is discarded. A `:lease_lost` run's `release_claim!` simply loses its fence, since the claim is
+is discarded. (Since #1240, §16: on `:shutdown` only when the job was told of it. One that returned without
+having asked ran to its end, and is `COMPLETED`.) A `:lease_lost` run's `release_claim!` simply loses its fence, since the claim is
 already gone. Only a cancel a person or a deadline asked for is terminal.
 
 - **Stopping.** Nitro has no SIGTERM handler today; `serve` drains on Ctrl-C and on `terminate`. The
@@ -596,7 +597,7 @@ store-counted admission, the start-time refusals, `requeue_expired!` on the rete
   `lock_tasks`. Since [#711](https://github.com/PingoLee/Nitro.jl/issues/711) that lock is the
   key's stripe, so the count and the write it admits also hold the store's admission lock, which
   keeps the bounds exact against this process's own concurrent submits.
-- **`release_claim!(…; policy)` enforces the attempt bound in the store**, as proposed on #514
+- *(Reversed by #1240, §16.)* **`release_claim!(…; policy)` enforces the attempt bound in the store**, as proposed on #514
   (2026-10-15): at the bound under `:requeue` the run is `FAILED`, under `:fail` a hand-back is
   never failed, because nothing expired. Its error has its own wording ("Handed back … not
   re-queued"), not `_lease_expiry_error`'s "Lease expired", since nothing did; the bound itself is
@@ -625,7 +626,7 @@ store-counted admission, the start-time refusals, `requeue_expired!` on the rete
   from in-process to external is a restart, and the old web process's teardown cancels the runs
   still buffered in its channel, as every teardown does. They do not stay and run; the tutorial
   already said so.
-- **Under `:requeue`, every hand-back counts toward `max_attempts`.** `claim_next!` increments
+- *(Reversed by #1240, §16.)* **Under `:requeue`, every hand-back counts toward `max_attempts`.** `claim_next!` increments
   `attempt` whatever ended the previous claim, so a run handed back at each deploy drain is
   recorded `FAILED` once it has been claimed `max_attempts` times. The tutorial says so.
 - **`set_task!` still writes `created_at` and `queue_name`** (§11). The consumer in 3b writes
@@ -680,7 +681,7 @@ two-process test, which adds SQLite.jl as a test dependency. Where it departs fr
       claimed yet, so no run waits on it.
   - A second signal during the drain is bounded: the second drain caller waits at most
     `drain_timeout + 10` seconds.
-  - A run that finishes during the drain is handed back too, and so runs again. A consumer cannot
+  - *(Reversed by #1240, §16.)* A run that finishes during the drain is handed back too, and so runs again. A consumer cannot
     tell a job that completed from one that saw `:shutdown` and returned early, and recording the
     second as done would lose work (§7). A run the drain reaches before its task starts is handed
     back without running.
@@ -764,7 +765,7 @@ two-process test, which adds SQLite.jl as a test dependency. Where it departs fr
   never-firing `Timer(typemax(Int32))` for its lifetime, under the same `_needs_wake_guard()` gate,
   and the drain closes it once both loops are done. One gate meant one place to lower when the
   fixed release shipped: since #609 its upper bound is 1.13.4, where a consumer holds no guard.
-- **Every hand-back costs an attempt** (maintainer, #605). Claiming increments `attempt`, and a
+- *(Reversed by #1240, §16.)* **Every hand-back costs an attempt** (maintainer, #605). Claiming increments `attempt`, and a
   hand-back keeps it (§4, #603), including the hand-back of a run that completed during the drain
   and of one the drain reached before it started. Under `:requeue` with the default
   `max_attempts = 3`, a long run that lives through three rolling deploys is recorded `FAILED`
@@ -916,3 +917,35 @@ one run holding 1 GiB of small objects for 5 s, then returning):
   - each firing spent about 11 s loading the app before it claimed. That is the per-run cost §7
     accepts for heavy, rare jobs, and a sysimage lowers it.
 - The Kubernetes `CronJob` is written but was **not** run: no cluster was available.
+
+## 16. What a stop does to a run: two decisions reversed (2027-01-01, #1240)
+
+**What was seen.** In a test app on PostgreSQL, 15 restarts at random moments while exports and imports ran: 108 of 109
+jobs finished, and one import of about 20 s was caught by three stops and recorded `FAILED` without having failed. And
+under `:fail`, the policy for an email or a charge, an email sent in the last second before a deploy was sent again.
+
+**A hand-back gives its attempt back.** This reverses "every hand-back costs an attempt" (#603, #605). `release_claim!`
+writes `attempt - 1` in the same fenced statement, and the bound is `requeue_expired!`'s alone. The store method loses its
+`policy` and `now`, and the "Handed back … not re-queued" outcome is gone. `max_attempts` is there to stop a job that kills
+its consumer, and such a job leaves an expired lease. Sidekiq works the same way: at shutdown it pushes unfinished jobs back
+outside its retry count.
+
+- *What the old rule was for:* a job that is handed back for ever, because it is longer than the time between two deploys.
+  That can happen now, without a bound. One `@info` line per hand-back and `oldest_pending_at` are how it is noticed. A count
+  of its own for hand-backs was the alternative: one more column and one more number to choose, for a case nobody has met.
+- A job that makes its supervisor send `SIGTERM`, through memory pressure for instance, is handed back without a bound too.
+  One that gets the process killed still counts.
+
+**A job that returned without having been told of the stop is `COMPLETED`.** This reverses "a run that finishes during the
+drain is handed back too". The reason given was that a consumer cannot tell a job that completed from one that saw the token
+and returned early. It can, if the run remembers whether the job was told. `cancel_reason`, `cancel_requested` and
+`checkpoint!` are the only public ways to learn of the stop, and the first sets `TaskInfo.told` when it reports a cause.
+Nitro's own checks read the cause through `_settled_cause`, which does not. The mark is written only once a cause exists, so a
+run that nobody stops pays nothing.
+
+- A job that asked and went on to its end is still handed back: it was told, and only running it again is safe.
+- `:lease_lost` is unchanged, marked or not: the run is another consumer's by then.
+- **The completing write of such a job is retried as usual during the drain.** Elsewhere a drain cuts those retries short
+  (#1015). Here the run is done and its lease is still renewed, so one write that blinked must not record it `FAILED`.
+
+Together they give `:fail` a contract of one sentence: *a stop makes the job run again only if the job itself stopped early.*

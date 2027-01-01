@@ -2307,7 +2307,7 @@ else
                 () -> claim_next!(store_i, "heavy", "c1"; lease_seconds = 60),
                 () -> PormGExt._fail_undecodable_head!(store_i, row, now917, ErrorException),
                 () -> renew_leases!(store_i, "c1", [LeaseRenewal((t.id, t.run_id, 0.0))]; lease_seconds = 60),
-                () -> release_claim!(store_i, t.id, t.run_id; policy = LeasePolicy(:requeue)),
+                () -> release_claim!(store_i, t.id, t.run_id),
                 () -> count_external_runs(store_i, [PENDING]),
                 () -> requeue_expired!(store_i, now917; policies),
                 () -> PormGExt.PormGSessionStore(model = ThrowingTaskModel(ctrl_c), max_sessions = 10),
@@ -4045,27 +4045,27 @@ else
                     @test renew_leases!(s, "c1", renewals[1:1]; lease_seconds = 1,
                                         now = later + Hour(5)) == [c1.run_id]
 
-                    # Release: a new PENDING run that keeps its place and its attempt count.
-                    @test !release_claim!(s, "a1", a1.run_id; policy = LeasePolicy(:requeue))
-                    @test release_claim!(s, "a1", c1.run_id; policy = LeasePolicy(:requeue))
+                    # Release: a new PENDING run that keeps its place, and gives back the attempt its claim took (#1240).
+                    @test !release_claim!(s, "a1", a1.run_id)
+                    @test release_claim!(s, "a1", c1.run_id)
                     durable = get_task_info(s, "a1")
                     @test durable.status == PENDING
                     @test !(durable.run_id in (a1.run_id, c1.run_id))
                     @test (durable.claimed_by, durable.lease_expires_at, durable.started_at) ==
                           (nothing, nothing, nothing)
-                    @test durable.attempt == 1
+                    @test durable.attempt == 0
                     @test durable.progress == 0.0
                     @test durable.created_at == t0
-                    @test !release_claim!(s, "a1", c1.run_id; policy = LeasePolicy(:requeue))  # already handed back
+                    @test !release_claim!(s, "a1", c1.run_id)  # already handed back
                     # A run a process executes as its own is never handed back: from PENDING,
                     # nothing would ever pick it up again.
                     inproc = get_task_info(s, "in-proc")
                     @test try_transition!(s, "in-proc", (PENDING,), RUNNING; run_id = inproc.run_id)
-                    @test !release_claim!(s, "in-proc", inproc.run_id; policy = LeasePolicy(:requeue))
+                    @test !release_claim!(s, "in-proc", inproc.run_id)
                     @test get_task_info(s, "in-proc").status == RUNNING
                     again = claim("c2")
                     @test again.id == "a1"
-                    @test again.attempt == 2
+                    @test again.attempt == 1
 
                     # A re-submit is a new submission: it does not inherit the claim or its count.
                     replace_task!(s, "a1", TaskInfo("a1"; queue_name = "heavy", external = true))
@@ -4083,13 +4083,14 @@ else
             for (label, s) in claim_backends()
                 @testset "$label" begin
                     claim!(q; now = t0) = claim_next!(s, q, "c1"; lease_seconds = 60, now)
-                    seed_claimable!(s, "rq-1"; queue = "rq"); rq1 = claim!("rq")
                     seed_claimable!(s, "rq-2"; queue = "rq2tmp")
-                    # Two claims, so its attempt count is at the bound when its lease runs out.
-                    rq2 = claim!("rq2tmp")
-                    @test release_claim!(s, "rq-2", rq2.run_id; policy = LeasePolicy(:requeue))
+                    # Its lease expired once already, so the second claim puts its count at the bound.
+                    # First, while it is the only run with a lease.
+                    claim!("rq2tmp")
+                    @test requeue_expired!(s, t0 + Minute(2); policies = Dict("rq2tmp" => policies["rq"])).requeued == 1
                     rq2 = claim!("rq2tmp")
                     @test rq2.attempt == 2
+                    seed_claimable!(s, "rq-1"; queue = "rq"); rq1 = claim!("rq")
                     seed_claimable!(s, "fq-1"; queue = "fq"); fq1 = claim!("fq")
                     seed_claimable!(s, "gone-1"; queue = "gone"); claim!("gone")
                     seed_claimable!(s, "fresh"; queue = "rq"); fresh = claim!("rq"; now = expiry)
@@ -4258,41 +4259,33 @@ else
             @test m2._table["good"]["status"] == "PENDING"
         end
 
-        @testset "release_claim! enforces the queue's attempt bound in the store (#514)" begin
+        @testset "release_claim! gives back the attempt the claim took; only an expiry counts (#1240)" begin
             t0 = DateTime(2026, 1, 1)
-            bounded = LeasePolicy(:requeue; max_attempts = 2)
+            policies = Dict("heavy" => LeasePolicy(:requeue; max_attempts = 2))
             for (label, s) in claim_backends()
                 @testset "$label" begin
                     claim!() = claim_next!(s, "heavy", "c1"; lease_seconds = 60, now = t0)
                     seed_claimable!(s, "b1")
-                    first_run = claim!()
-                    @test first_run.attempt == 1
-                    # Below the bound: back to PENDING, as before.
-                    @test release_claim!(s, "b1", first_run.run_id; policy = bounded, now = t0)
-                    @test get_task_info(s, "b1").status == PENDING
-                    second_run = claim!()
-                    @test second_run.attempt == 2
-                    # At the bound: FAILED, by the store, whatever the consumer would have done.
-                    @test release_claim!(s, "b1", second_run.run_id; policy = bounded, now = t0 + Minute(1))
-                    durable = get_task_info(s, "b1")
-                    @test durable.status == FAILED
-                    @test durable.error == "Handed back on queue 'heavy' after 2 attempt(s) " *
-                                           "(max_attempts = 2); not re-queued"
-                    @test durable.completed_at == t0 + Minute(1)
-                    @test claim!() === nothing
-                    # The fence still holds: a run already gone writes nothing.
-                    @test !release_claim!(s, "b1", second_run.run_id; policy = bounded)
-
-                    # `:fail` is about a LOST lease; a hand-back is not one, so it never fails here.
-                    seed_claimable!(s, "f1")
-                    fail_policy = LeasePolicy(:fail; max_attempts = 1)
                     for _ in 1:3
                         run = claim!()
-                        @test run.id == "f1"
-                        @test release_claim!(s, "f1", run.run_id; policy = fail_policy)
+                        @test run.attempt == 1
+                        @test release_claim!(s, "b1", run.run_id)
+                        back = get_task_info(s, "b1")
+                        @test back.status == PENDING && back.attempt == 0
+                        # The fence holds: a run already handed back writes nothing, the count included.
+                        @test !release_claim!(s, "b1", run.run_id)
+                        @test get_task_info(s, "b1").attempt == 0
                     end
-                    @test get_task_info(s, "f1").status == PENDING
-                    @test get_task_info(s, "f1").attempt == 3
+                    # Two expired leases reach the bound of 2, whatever was handed back in between.
+                    @test claim!().attempt == 1
+                    @test requeue_expired!(s, t0 + Hour(1); policies).requeued == 1
+                    run = claim!()
+                    @test run.attempt == 2
+                    @test release_claim!(s, "b1", run.run_id)
+                    @test claim!().attempt == 2
+                    @test requeue_expired!(s, t0 + Hour(1); policies).failed == 1
+                    durable = get_task_info(s, "b1")
+                    @test durable.status == FAILED && occursin("max_attempts = 2", durable.error)
                 end
             end
         end

@@ -10,8 +10,8 @@
 #   `wake` when there is nothing to claim. It is the only task that claims, so a slot count it
 #   reads cannot be raised behind its back.
 # * one RUN TASK per claimed run (`:default`, detached): binds the named job and runs the shared
-#   attempt loop. Its outcome is a terminal write, or a hand-back (`release_claim!`) when the run
-#   ended on `:shutdown` or `:lease_lost`, which are not the run's fault and leave it wanted.
+#   attempt loop. Its outcome is a terminal write, or a hand-back (`release_claim!`) when a stop it was
+#   told of (`:shutdown`) or a lost lease (`:lease_lost`) ended it, which leaves it wanted.
 # * the HEARTBEAT (`:interactive`): one `renew_leases!` per tick for every run the process holds,
 #   then, every third of the lease, `requeue_expired!`. On the interactive thread because a
 #   CPU-bound job holds a `:default` thread without yielding (#467), and a starved heartbeat turns
@@ -196,11 +196,19 @@ What it does:
 
 **Stopping.** A supervisor's `SIGTERM`, a `SIGINT` (Ctrl-C), or an interrupt in a REPL drains the
 consumer: it stops claiming, sets `:shutdown` on every run it holds, keeps renewing their leases
-for up to `drain_timeout` seconds, and returns. A run that ends in that window is **handed back**
-to its queue, not cancelled, so the next consumer runs it again, even one that finished: its
-result is discarded, because a job that saw the token and returned early looks the same as one
-that completed. A run still going when `consume!` returns **in a process that lives on**, as in a
-REPL, keeps being renewed until it returns, and is handed back then: it finishes under a live
+for up to `drain_timeout` seconds, and returns. What becomes of a run that ends in that window depends on
+whether its job was told of the stop ([#1240](https://github.com/PingoLee/Nitro.jl/issues/1240)):
+
+- **It stopped early**: [`checkpoint!`](@ref) ended it, or it asked `cancel_requested` or `cancel_reason`,
+  was told, and returned. It is **handed back** to its queue, so the next consumer runs it again. The attempt
+  its claim took is given back too, so a deploy never uses up `max_attempts`, and one `@info` line names the task
+  and its queue.
+- **It returned without having asked**: it ran to its end, and is recorded `COMPLETED`.
+- **It threw an error of its own**: that is a failure, as at any other time.
+
+A run the stop reaches before it starts is handed back unrun. A run still going when `consume!` returns **in a
+process that lives on**, as in a
+REPL, keeps being renewed until it returns, and is settled then by the same rules: it finishes under a live
 lease, and no other consumer runs it at the same time. A run that never returns keeps its lease,
 and the heartbeat, for as long as the process lives. A run still going when the process
 exits keeps its lease until it expires, and is then re-queued or failed by its queue's policy. On
@@ -698,21 +706,27 @@ end
 
 # -- Running a claimed run --
 
-# A run that ended because this process is stopping, or because its lease is gone, is still
-# wanted: it goes back to its queue rather than to a terminal state (§7).
-_gives_back(info::TaskInfo) = cancel_reason(info) in (:shutdown, :lease_lost)
+# A run that this process's stop, or the loss of its lease, ended early is still wanted: it goes back
+# to its queue rather than to a terminal state (§7). Read through `_settled_cause`, never the public
+# `cancel_reason`, which records that the JOB was told (`told`, #1240).
+_gives_back(info::TaskInfo) = _settled_cause(info) in (:shutdown, :lease_lost)
+
+# The same for a job that RETURNED. Under a stop, one that was never told of it ran to its end, and its
+# result is stored; one that was told may have returned early, and only running it again is safe. A lost
+# lease gives back either way: the run is another's by now, and the write loses its fence.
+function _gives_back_result(info::TaskInfo)
+    cause = _settled_cause(info)
+    return cause === :lease_lost || (cause === :shutdown && (@atomic info.told))
+end
 
 function _hand_back!(c::ConsumerHandle, info::TaskInfo, queue::String)
     t0 = time()
     try
         # Outside `lock_tasks`, as every claim operation must be (workers §2).
-        policy = c.placements[queue].policy
-        run_seconds = _run_seconds(info)
-        released = release_claim!(c.runtime.store, info.id, info.run_id; policy)
-        # A hand-back at the queue's attempt bound is recorded FAILED, so it finished here (#10). Any
-        # other goes back to its queue, and whoever finishes it counts it.
-        released && _release_bound_error(queue, policy, info.attempt) !== nothing &&
-            _record_run!(c.runtime, _finished(info, FAILED, run_seconds))
+        released = release_claim!(c.runtime.store, info.id, info.run_id)
+        # A hand-back has no bound (#1240), so this line is how a job that goes back at every deploy is
+        # noticed. Whoever finishes the run counts it.
+        released && @info "Nitro.Workers: a run was handed back to its queue" task_id = info.id queue
         @debug "Nitro.Workers: consumer hand-back" consumer_id = c.consumer_id task_id = info.id released elapsed_s = round(time() - t0; digits = 3) at = Dates.now(Dates.UTC)
     catch e
         _is_interrupt(e) && throw(InterruptException())
@@ -736,7 +750,7 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
         else
             callback = _job_run(c.app, something(run.job_name), something(run.job_args, "null"))
             _run_attempts!(c.runtime, run, callback, placement.options, handoff;
-                on_complete = (info, result) -> _gives_back(info) ? _hand_back!(c, info, queue) :
+                on_complete = (info, result) -> _gives_back_result(info) ? _hand_back!(c, info, queue) :
                                                                     _complete_task!(c.runtime, info, result),
                 on_cancel = info -> _gives_back(info) ? _hand_back!(c, info, queue) :
                                                         _cancel_task!(c.runtime, info),
@@ -749,7 +763,9 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
                 # unrecoverable exception (a Ctrl-C), wrapped or not, takes `_record_outcome!`'s own
                 # arm, on this path as on the in-process one (#367, #917).
                 on_complete_failed = (info, e) -> _record_unstored_outcome!(c.runtime, info, e,
-                                                                            "its lease to expire"))
+                                                                            "its lease to expire"),
+                # This consumer's own stop does not cut those retries short (#1240).
+                retries_write = info -> _settled_cause(info) in (:none, :shutdown))
         end
     catch e
         _is_interrupt(e) && throw(InterruptException())
@@ -760,7 +776,7 @@ function _run_claimed!(c::ConsumerHandle, run::TaskInfo, queue::String)
     finally
         # Whether the job saw a stop, and why: a drain that hangs after it began (#677) shows here
         # whether its run ever returned.
-        @debug "Nitro.Workers: consumer run ended" consumer_id = c.consumer_id task_id = run.id cancel_reason = cancel_reason(run) elapsed_s = round(time() - t0; digits = 3) at = Dates.now(Dates.UTC)
+        @debug "Nitro.Workers: consumer run ended" consumer_id = c.consumer_id task_id = run.id cancel_reason = _settled_cause(run) told = (@atomic run.told) elapsed_s = round(time() - t0; digits = 3) at = Dates.now(Dates.UTC)
         emptied = lock(c.lock) do
             delete!(c.held, run.run_id)
             @atomic c.held_count = length(c.held)
@@ -1010,9 +1026,9 @@ end
 # -- Stopping --
 
 # The drain (§7): stop claiming, set `:shutdown` on every held run, and wait up to `drain_timeout`
-# for them. Runs that stop in the window hand themselves back (`_gives_back`). Runs still going
-# when it ends keep the heartbeat renewing their leases until they return, and hand themselves back
-# then (#607); a process that exits first takes them with it, and their leases expire. It runs
+# for them. Each run that ends in the window settles itself: handed back if its job was told of the stop,
+# recorded if it ran to its end (`_gives_back_result`). Runs still going when it ends keep the heartbeat
+# renewing their leases until they return, and settle themselves then (#607); a process that exits first takes them with it, and their leases expire. It runs
 # once: a second caller -- the `atexit` hook after a normal return, or a stop while it runs --
 # waits for the first. It never throws (#427): every failure is logged and the stop still completes.
 function _drain!(c::ConsumerHandle)

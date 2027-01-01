@@ -318,7 +318,7 @@ class Round:
             elif row["status"] == "CANCELLED" and not asked:
                 self.problems.append(f"{row['tag']}: CANCELLED, and nobody asked: {error}")
             elif row["status"] == "FAILED":
-                known = r"^Lease expired|^Handed back|could not be stored"
+                known = r"^Lease expired|could not be stored"
                 if not re.search(known, error):
                     self.problems.append(f"{row['tag']}: FAILED with {error!r}")
                 elif queue == "requeue" and row["attempt"] < MAX_ATTEMPTS and "could not be stored" not in error:
