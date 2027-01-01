@@ -453,15 +453,14 @@ In the application entry point, pass the routes and config to Nitro:
 # src/MyApp.jl / main.jl
 const app = App(mod = @__MODULE__)
 
-function start_server(env::String = "development")
-    config = load_config(env)
+function main(; root::AbstractString = pkgdir(@__MODULE__))
+    config = load_config(root)        # a Nitro.Settings, see Application Config Example
 
     # Register all routes
     Nitro.urlpatterns(app, "", Routes.urlpatterns(config))
 
     serve(app;
-        host       = config.server[:host],
-        port       = config.server[:port],
+        settings   = config.server,   # host and port
         context    = config,          # read it with getcontext(req) in middleware
         middleware = [startup_middleware(config)],
     )

@@ -20,12 +20,9 @@ Base.@kwdef struct _NewappDB
     # `main()`'s first lines, which bind `config`: before `boot`, so a bad `PORT` stops the start-up
     # before anything connects.
     config::Vector{String} =
-        ["config = load_config()    # here, not in the module body, which runs only at precompile time"]
+        ["config = load_config(root)    # here, not in the module body, which runs only at precompile time"]
     boot::Vector{String} = String[]             # `main()` lines between `config` and the routes
-    main_kwargs::String = ""                    # `main`'s keywords before `kwargs...`
-    main_doc::Vector{String} = String[]         # `main`'s docstring lines on those keywords
-    entry_kwargs::String = ""                   # what `main.jl` passes to `main`
-    entry_comment::Vector{String} = String[]    # `main.jl`'s comment lines on those
+    folders::String = "`config/`"               # what `root` holds, in the comments
     store::String                               # the worker-store expression
     middleware::Vector{String} = String[]       # global layers `serve` lists before the workers
     workload_note::Vector{String} = String[]    # the workload's comment on the database
@@ -67,7 +64,7 @@ const _NEWAPP_TAKEN_NAMES =
 # A module's own name is bound inside it, so the generated module cannot be named after what it
 # defines or includes itself; Nitro's exports are refused separately, for the same reason.
 const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "server_options", "Routes", "HealthHandlers",
-                                "Config", "AppConfig", "load_config")
+                                "Config", "AppConfig", "AppSettings", "load_config")
 
 """
     Nitro.newapp(name; path = ".", pormg = true) -> String
@@ -83,11 +80,12 @@ path/
 ├── main.jl                      # the entry point: `julia --project main.jl`, or a JuliaC build
 ├── dev.jl                       # the same app with hot reload: `julia --project dev.jl`
 ├── openapi.json                 # what the routes take and answer, for your clients' tools
+├── config/settings.toml         # the values that change between machines: host, port, yours
 ├── db/                          # pormg = true only — written by PormG.setup
 ├── MyAppPrecompile/             # pormg = true only: compiles PormG's queries, apart from the app
 ├── src/
 │   ├── MyApp.jl                 # the module, its main() boot and its precompile workload
-│   ├── Config.jl                # AppConfig, read from the environment by load_config()
+│   ├── Config.jl                # AppConfig, filled by load_config(root) from that file and variables
 │   ├── Routes.jl                # one path("/health", …)
 │   └── Handlers/HealthHandlers.jl
 └── test/runtests.jl             # one internalrequest test, and one that openapi.json is current
@@ -95,11 +93,14 @@ path/
 
 The module body holds only `using`, `const app = App(mod = @__MODULE__)`, `include`s, and a
 precompile workload (#1099).
-Everything that connects or starts runs in `main(; kwargs...)`. It builds the app's `AppConfig` with
-`load_config()`, which reads `HOST` (default `127.0.0.1`) and `PORT` (default `8000`) from the
-environment, reads `API_SECRET_KEY` (at least 32 bytes), and passes `kwargs` to [`serve`](@ref).
-The config is the app's context, so a handler reads it with `getcontext(req, AppConfig)`. A `PORT`
-that is no port number stops the start-up with a message that names the variable. A module body runs at precompile time and never again, so a connection opened
+Everything that connects or starts runs in `main(; root, kwargs...)`. It builds the app's `AppConfig`, a
+[`Nitro.Settings`](@ref Nitro.Core.SettingsLoader.Settings), with `load_config(root)`, which reads
+`config/settings.toml` (host `127.0.0.1`, port `8000`) and then the variables `HOST` and `PORT`. It reads
+`API_SECRET_KEY` (at least 32 bytes) from the environment, and passes `kwargs` to [`serve`](@ref).
+The config is the app's context, so a handler reads it with `getcontext(req, AppConfig)`. Your own settings
+are the fields of the generated `AppSettings`, under `[custom]` in the file. The file goes to git, so it
+holds no secret. A mistake in it, or a `PORT` that is no port number, stops the start-up with a message that
+names the setting. A module body runs at precompile time and never again, so a connection opened
 there would be gone at runtime.
 
 The workload compiles the server and the routes while the package precompiles, so the first request
@@ -121,16 +122,18 @@ you include them, stores worker tasks through [`pormg_nitro_worker`](@ref), and 
 `terminate` closes the `"db"` pools once the server has stopped. The models are `include`d in the
 module body rather than `@import_models`ed: PormG registers models only against a folder already
 loaded, and loading in the module body would read `db/connection.yml` while the package
-precompiles. The folder holding `db/` is `main`'s `root` keyword, by default the package's own
+precompiles.
+
+The folder holding `config/`, and `db/`, is `main`'s `root` keyword, by default the package's own
 directory, `pkgdir`.
 
 `main.jl` is the program: `(@main)` calls `main` inside a `try` and, when start-up fails, prints
 one line built by [`Nitro.startup_failure_text`](@ref Nitro.Core.Errors.startup_failure_text) on
 `Core.stderr` and exits with `1`. In a compiled executable an exception that escapes `main` is
-printed field by field, secrets included, so nothing is let out raw. With `pormg = true` it passes
+printed field by field, secrets included, so nothing is let out raw. It passes
 `root = get(ENV, "APP_ROOT", pwd())`: a JuliaC executable's `pkgdir` names the temporary copy of
 the project it was built from, which is gone at run time, so set `APP_ROOT` to the folder that
-holds `db/`, or start the executable there.
+holds `config/` and `db/`, or start the executable there.
 
 `dev.jl` runs the same `main`, with the same arguments, under `revise = :lazy`: edit a handler and the
 next request runs the new code. Revise is a development tool and is not in the generated `[deps]`:
@@ -232,10 +235,11 @@ function _newapp_files(name::String, db::_NewappDB, nitro_rev::String)::Vector{P
     files = [
         "Project.toml" => _newapp_project(name, db, nitro_rev, beside, beside_uuid),
         "main.jl" => _newapp_entry(name, db),
-        "dev.jl" => _newapp_dev(name, db),
+        "dev.jl" => _newapp_dev(name),
         "openapi.json" => _newapp_openapi(name),
         "src/$name.jl" => _newapp_module(name, db),
         "src/Config.jl" => _NEWAPP_CONFIG,
+        "config/settings.toml" => _NEWAPP_SETTINGS,
         "src/Routes.jl" => _NEWAPP_ROUTES,
         "src/Handlers/HealthHandlers.jl" => _NEWAPP_HEALTH,
         "test/runtests.jl" => _newapp_test(name),
@@ -428,29 +432,28 @@ function _newapp_module(name::String, db::_NewappDB)
     isempty(db.module_body) || append!(lines, db.module_body, [""])
     append!(lines, [
         "include(\"Config.jl\")",
-        "using .Config: AppConfig, load_config",
+        "using .Config: AppConfig, AppSettings, load_config",
         "",
         "include(\"Handlers/HealthHandlers.jl\")",
         "include(\"Routes.jl\")",
         "",
         "\"\"\"",
-        "    main(; $(db.main_kwargs)kwargs...)",
+        "    main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)",
         "",
-        "Boot the app and serve it. `load_config` reads `HOST` and `PORT`, and `API_SECRET_KEY` must hold",
-        "at least 32 bytes; keyword arguments go to `serve` (tests pass `async = true`).",
-    ])
-    isempty(db.main_doc) || append!(lines, db.main_doc)
-    append!(lines, [
+        "Boot the app and serve it. `load_config` reads `config/settings.toml`, then `HOST` and `PORT`, and",
+        "`API_SECRET_KEY` must hold at least 32 bytes; keyword arguments go to `serve` (tests pass",
+        "`async = true`).",
+        "",
+        "`root` is the folder that holds $(db.folders). `main.jl` passes `APP_ROOT`, else the",
+        "working directory: in a JuliaC executable `pkgdir` names the folder it was built from.",
         "\"\"\"",
-        "function main(; $(db.main_kwargs)kwargs...)",
+        "function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)",
     ])
     append!(lines, ("    " * l for l in db.config))
     append!(lines, ("    " * l for l in db.boot))
     append!(lines, [
         "    urlpatterns(app, \"\", Routes.urlpatterns())",
-        "    serve(app; server_options(app, $(db.store))...,",
-        "          host = config.host, port = config.port,",
-        "          context = config,    # a handler reads it with getcontext(req, AppConfig)",
+        "    serve(app; server_options(app, config, $(db.store))...,",
         "          secret_key = SecretString(ENV[\"API_SECRET_KEY\"]), kwargs...)",
         "end",
         "",
@@ -458,13 +461,15 @@ function _newapp_module(name::String, db::_NewappDB)
     # A `Tuple`, which `serve` folds at a type known before the first request; a `Vector` is
     # converted at run time, so the pipeline's type and the listener's are not (#572, #744). A
     # one-element tuple needs its trailing comma.
-    layers = [db.middleware; "worker_startup(app; queues = [\"reports\"], store)"]
+    layers = [db.middleware; "worker_startup(app; settings = config.workers, queues = [\"reports\"], store)"]
     append!(lines, [
-        "# What `serve` gets besides the port and the secret, for `main` and for the workload below. Add",
+        "# What `serve` gets besides the cookie secret, for `main` and for the workload below. Add",
         "# global middleware here: a server's code is compiled for its exact middleware, so a stack only",
         "# `main` had would be compiled during the first request. A Tuple, not a Vector: a Tuple keeps",
         "# that type known before the first request.",
-        "server_options(app, store) = (;",
+        "server_options(app, config, store) = (;",
+        "    settings = config.server,    # host and port",
+        "    context = config,            # a handler reads it with getcontext(req, AppConfig)",
     ])
     if length(layers) == 1
         push!(lines, "    middleware = ($(only(layers)),),")
@@ -476,16 +481,17 @@ function _newapp_module(name::String, db::_NewappDB)
         "",
         "# Compiles the server and the routes while the package precompiles, so the first request does",
         "# not. It runs on an App of its own: nothing here may serve, connect, start a task or read a",
-        "# secret, since what a module body does at precompile time is gone at run time. A middleware or a",
-        "# route that needs a secret takes it as an argument, as `store` is: `main` passes the real one, and",
-        "# this block a placeholder of the same type.",
+        "# secret or a file, since what a module body does at precompile time is gone at run time. So the",
+        "# config is built here, not loaded: give each setting that has no default a placeholder, such as",
+        "# `AppSettings(mail_key = SecretString(\"x\"^32))`. Only its type matters.",
     ])
     append!(lines, db.workload_note)
     body = [
         "workload_app = App(mod = @__MODULE__)",
         "urlpatterns(workload_app, \"\", Routes.urlpatterns())",
         "Nitro.precompile_routes(workload_app)      # every route, none called",
-        "options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())",
+        "config = AppConfig(custom = AppSettings())",
+        "options = server_options(workload_app, config, Nitro.Workers.InMemoryWorkerStore())",
         "Nitro.precompile_server(workload_app; options...)      # binds no port",
         "internalrequest(workload_app, Nitro.precompile_request(\"GET\", \"/health\"))",
     ]
@@ -500,6 +506,9 @@ function _newapp_module(name::String, db::_NewappDB)
     return join(lines, "\n") * "\n"
 end
 
+# What `main.jl` and `dev.jl` pass to `main` (#798).
+const _NEWAPP_ROOT = "root = get(ENV, \"APP_ROOT\", pwd())"
+
 # `main.jl`, the program. It catches (#798) because, before `serve`'s own swap starts (#749, #752),
 # an exception from the boot would reach the runtime's fatal printer, which writes its fields.
 function _newapp_entry(name::String, db::_NewappDB)
@@ -512,9 +521,10 @@ function _newapp_entry(name::String, db::_NewappDB)
         "function (@main)(args::Vector{String})::Cint",
         "    try",
     ]
-    append!(lines, ("        " * l for l in db.entry_comment))
     append!(lines, [
-        "        $name.main($(isempty(db.entry_kwargs) ? "" : "; " * db.entry_kwargs))",
+        "        # The folder that holds $(replace(db.folders, '`' => "")). Not `pkgdir`: in a JuliaC executable that is the",
+        "        # temporary copy of the project it was built from, gone by the time it runs.",
+        "        $name.main(; $_NEWAPP_ROOT)",
         "    catch e",
         "        e isa InterruptException && rethrow()",
         "        # Not `@error \"…\" exception = e`: a trimmed image cannot show an arbitrary",
@@ -530,8 +540,7 @@ end
 
 # `dev.jl`: the same `main` under Revise. Revise is looked up rather than declared, so the generated
 # `[deps]` stays what production runs; the default load path adds the global environment to the app's.
-function _newapp_dev(name::String, db::_NewappDB)
-    args = join(filter!(!isempty, [db.entry_kwargs, "revise = :lazy"]), ", ")
+function _newapp_dev(name::String)
     return """
         # Development: `julia --project dev.jl` serves the app with hot reload. Edit a handler, and the
         # next request runs the new code. `main` runs once, so a new route, new middleware or a changed
@@ -545,48 +554,65 @@ function _newapp_dev(name::String, db::_NewappDB)
         using Revise      # before the app, so that Revise tracks the app's files
         using $name
 
-        $name.main(; $args)
+        $name.main(; $_NEWAPP_ROOT, revise = :lazy)
         """
 end
 
-# The app's own typed configuration (docs/src/tutorial/app_config.md has the full pattern). Every value
-# comes from the environment; loading config files is #162.
+# The app's typed configuration (#162): Nitro's blocks, and a struct of the app's own under `custom`
+# (docs/src/tutorial/app_config.md).
 const _NEWAPP_CONFIG = """
     module Config
 
-    using Nitro: current_env
+    using Nitro: Nitro, SecretString, current_env
 
-    export AppConfig, load_config
+    export AppConfig, AppSettings, load_config
 
-    # What the app reads from its environment, once, when `main` starts.
-    struct AppConfig
-        env::String
-        host::String
-        port::Int
+    # The app's own settings: `[custom]` in config/settings.toml. Replace the example with yours.
+    Base.@kwdef struct AppSettings
+        page_size::Int = 50
         # A secret is a `SecretString`, which prints as `****`, and has no default: a missing one must
-        # stop the start-up. Import `SecretString` from Nitro as well.
+        # stop the start-up. Name its variable below, and give the workload in the app's module one.
         #   mail_key::SecretString
     end
 
-    load_config(env::AbstractString = current_env()) = AppConfig(
-        env,
-        get(ENV, "HOST", "127.0.0.1"),
-        port_number("PORT", "8000"),
-        #   SecretString(required("MAIL_KEY")),
-    )
+    # Nitro's blocks (`config.server`, `config.workers`), and the app's own (`config.custom`).
+    const AppConfig = Nitro.Settings{AppSettings}
 
-    # The errors name the variable and never its value.
-    function port_number(name, default)
-        port = tryparse(Int, get(ENV, name, default))
-        (port === nothing || !(0 <= port <= 65535)) &&
-            throw(ArgumentError("\$name must be a port number, from 0 to 65535"))
-        return port
-    end
-
-    required(name) =
-        haskey(ENV, name) ? ENV[name] : throw(ArgumentError("\$name must be set"))
+    # The defaults, then config/settings.toml, then the environment's tables in it, then variables.
+    # `HOST` and `PORT` are built in. Every problem is reported at once, by name and without its value.
+    load_config(root::AbstractString; env::AbstractString = current_env()) =
+        Nitro.load_settings(AppConfig, joinpath(root, "config", "settings.toml"); env,
+            env_names = (
+                #   "custom.mail_key" => "MAIL_KEY",
+            ))
 
     end # module
+    """
+
+# Each commented block loads as it stands once its "# " is gone: `test/newapp_tests.jl` removes them one by one.
+# The port is the scaffold's own: `serve`'s default is 8080.
+const _NEWAPP_SETTINGS = """
+    # The values that change between machines. This file goes to git: NO SECRETS HERE.
+    # A secret comes from a variable, which src/Config.jl names. `HOST` and `PORT` win over [server].
+    # A block only holds values. It starts nothing, and the code passes it on.
+
+    [server]
+    host = "127.0.0.1"
+    port = 8000
+
+    # Not set: Nitro's defaults apply. Remove the "# " to change them.
+    # [workers]
+    # cleanup_interval_hours = 24
+    # cleanup_retain_days = 7
+    # zombie_min_age_hours = 12      # only when several processes share one task table
+
+    # The fields of AppSettings, in src/Config.jl.
+    # [custom]
+    # page_size = 50
+
+    # Only in prod (`NITRO_ENV=prod`). The rest of [server] still applies. [dev] and [test] work the same way.
+    # [prod.server]
+    # port = 8080
     """
 
 # `using Nitro: path, …` rather than `using Nitro`: this module defines its own `urlpatterns`.

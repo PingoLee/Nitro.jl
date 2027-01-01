@@ -1108,7 +1108,7 @@ is one. Two more things matter for a deployed executable:
 
 - **Tell it where the app lives.** In an executable, `pkgdir` and `@__DIR__` name the temporary
   copy of the project JuliaC built from, which is gone at run time. Pass the folder that holds
-  `db/` (with its `connection.yml`) and any static files in an environment variable. The generated
+  `config/`, `db/` (with its `connection.yml`) and any static files in an environment variable. The generated
   `main.jl` reads `APP_ROOT`, else the working directory. That folder is the *deploy root*: it
   ships next to the executable, never inside it.
 - **Pass `serve`'s `middleware` as a `Tuple`**, as the generated `main.jl` does. The listener's
@@ -1139,7 +1139,7 @@ systemd-run --user --scope -p MemoryHigh=12G -p MemoryMax=14G -p MemorySwapMax=7
 - **Never pass `--verbose`:** it prints the whole environment, secrets included.
 
 **Secrets stay out of the build.** Read configuration and secrets when the executable starts,
-never while it is built: `ENV` in `main`, and `db/connection.yml` loaded by `main` from the deploy
+never while it is built: `ENV` and `config/settings.toml` read in `main`, and `db/connection.yml` loaded by `main` from the deploy
 root. Do not load them in the module body, which runs while the image is built and would put
 them in it (see *Setting up PormG models* in [Bigger Applications](bigger_applications.md)).
 #744 and [#975](https://github.com/PingoLee/Nitro.jl/issues/975) checked that the measured
@@ -1237,8 +1237,8 @@ end
 ```
 
 An app written by `Nitro.newapp` already has this entry point, as `main.jl` (see
-[Bigger Applications](bigger_applications.md)). Its `main` takes the folder that holds `db/` as
-`root`, and `main.jl` passes `APP_ROOT`, else the working directory: an executable cannot find it
+[Bigger Applications](bigger_applications.md)). Its `main` takes the folder that holds `config/`
+and `db/` as `root`, and `main.jl` passes `APP_ROOT`, else the working directory: an executable cannot find it
 with `pkgdir` or `@__DIR__`, which name the temporary copy of the project JuliaC built from.
 
 Use `Core.stderr` and `Nitro.startup_failure_text`, not `@error "…" exception = e`: a trimmed

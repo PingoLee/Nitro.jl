@@ -22,7 +22,7 @@ end
     # A module's own name is bound inside it: `App` would make `App(mod = …)` call the module,
     # `app`/`main` collide with what it defines, and the other two with what it includes.
     for name in ("App", "app", "main", "server_options", "Routes", "HealthHandlers", "Config",
-                 "AppConfig", "load_config", "serve")
+                 "AppConfig", "AppSettings", "load_config", "serve")
         @test_throws "uses itself" Nitro.newapp(name; path = target, pormg = false)
     end
     @test !ispath(target)
@@ -52,13 +52,13 @@ end
     root = Nitro.newapp("DemoApp"; path = joinpath(mktempdir(), "demo"), pormg = false)
     files = sort!([replace(relpath(joinpath(d, f), root), '\\' => '/')
                    for (d, _, fs) in walkdir(root) for f in fs])
-    @test files == sort!(["Project.toml", "main.jl", "dev.jl", "openapi.json", "src/DemoApp.jl", "src/Config.jl", "src/Routes.jl",
+    @test files == sort!(["Project.toml", "main.jl", "dev.jl", "openapi.json", "src/DemoApp.jl", "src/Config.jl", "src/Routes.jl", "config/settings.toml",
                           "src/Handlers/HealthHandlers.jl", "test/runtests.jl"])
     @test !isdir(joinpath(root, "db"))
 
     src = read(joinpath(root, "src", "DemoApp.jl"), String)
     @test !occursin("PormG", src)
-    @test occursin("serve(app; server_options(app, Nitro.Workers.InMemoryWorkerStore())...,", src)
+    @test occursin("serve(app; server_options(app, config, Nitro.Workers.InMemoryWorkerStore())...,", src)
     # Before `main`, the module body holds only `using`, the App const and `include`s: nothing that
     # connects or starts, because a module body runs at precompile time and never again.
     body = first(split(src, "\"\"\"\n    main"))
@@ -66,12 +66,11 @@ end
     for call in ("serve(", "worker_startup(", "urlpatterns(", "load_many", "load_config(")
         @test !occursin(call, body)
     end
-    @test occursin("function main(; kwargs...)\n    config = load_config()", src)
-    @test occursin("host = config.host, port = config.port,", src)
+    @test occursin("function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)\n    config = load_config(root)", src)
+    @test occursin("settings = config.server,", src)
     @test occursin("context = config,", src)
     # A one-element Tuple, trailing comma included: `(workers)` would be the bare middleware.
-    @test occursin("middleware = (worker_startup(app; queues = [\"reports\"], store),),", src)
-    @test occursin("function main(; kwargs...)", src)   # no `root`: there is no db/ to find
+    @test occursin("middleware = (worker_startup(app; settings = config.workers, queues = [\"reports\"], store),),", src)
     @test Meta.parseall(src) isa Expr   # it is Julia
 
     # The precompile workload (#1099): on an App of its own, from the same `server_options` that
@@ -80,9 +79,9 @@ end
     @test occursin("using PrecompileTools: @compile_workload", body)
     @test occursin("workload_app = App(mod = @__MODULE__)", workload)
     @test occursin("Nitro.precompile_routes(workload_app)", workload)
-    @test occursin("options = server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
+    @test occursin("options = server_options(workload_app, config, Nitro.Workers.InMemoryWorkerStore())", workload)
     @test occursin("Nitro.precompile_server(workload_app; options...)", workload)
-    for call in ("serve(", "ENV", "SecretString", "register_offline", "load_config")
+    for call in ("serve(", "ENV", "register_offline", "load_config")
         @test !occursin(call, workload)
     end
 
@@ -91,19 +90,18 @@ end
     entry = read(joinpath(root, "main.jl"), String)
     @test occursin("using DemoApp, Nitro", entry)
     @test occursin("function (@main)(args::Vector{String})::Cint", entry)
-    @test occursin("        DemoApp.main()\n    catch e\n", entry)
+    @test occursin("        DemoApp.main(; root = get(ENV, \"APP_ROOT\", pwd()))\n    catch e\n", entry)
     @test occursin("e isa InterruptException && rethrow()", entry)
     @test occursin("println(Core.stderr, \"start-up failed: \", Nitro.startup_failure_text(e))",
                    entry)
     @test occursin("return Cint(1)", entry)
-    @test !occursin("APP_ROOT", entry)
     @test !occursin(r"^\s*@error"m, entry) && !occursin("showerror", entry)
     @test Meta.parseall(entry) isa Expr
 
     # The development entry (#1100): the same `main`, Revise first, and Revise in no `[deps]`.
     dev = read(joinpath(root, "dev.jl"), String)
     @test occursin("using Revise      # before the app, so that Revise tracks the app's files\nusing DemoApp\n", dev)
-    @test occursin("\nDemoApp.main(; revise = :lazy)\n", dev)
+    @test occursin("\nDemoApp.main(; root = get(ENV, \"APP_ROOT\", pwd()), revise = :lazy)\n", dev)
     @test Meta.parseall(dev) isa Expr && !occursin("Revise", entry) && !occursin("Revise", src)
 
     project = TOML.parsefile(joinpath(root, "Project.toml"))
@@ -132,37 +130,61 @@ end
     @test project["sources"]["NitroOpenAPI"] == merge(project["sources"]["Nitro"], Dict("subdir" => "lib/NitroOpenAPI"))
 end
 
-@testset "the generated AppConfig (#1100)" begin
+@testset "the generated settings file and AppConfig (#162)" begin
+    none = ("NITRO_ENV" => nothing, "GENIE_ENV" => nothing, "HOST" => nothing, "PORT" => nothing)
     source = replace(Nitro._NEWAPP_CONFIG, r"^module Config$"m => "module GeneratedConfig")
     load(text) = (m = Module(); Base.include_string(m, text); Base.invokelatest(getglobal, m, :GeneratedConfig))
-    call(f, args...) = Base.invokelatest(getglobal(f, :load_config), args...)
-    none = ("NITRO_ENV" => nothing, "GENIE_ENV" => nothing, "HOST" => nothing, "PORT" => nothing)
+    function call(conf, file = Nitro._NEWAPP_SETTINGS; kw...)
+        root = mktempdir()
+        mkpath(joinpath(root, "config"))
+        write(joinpath(root, "config", "settings.toml"), file)
+        return Base.invokelatest(getglobal(conf, :load_config), root; kw...)
+    end
     conf = load(source)
+    @test startswith(Nitro._NEWAPP_SETTINGS, "# The values that change between machines. This file goes to git: NO SECRETS HERE.")
     withenv(none...) do
         c = call(conf)
-        @test (c.env, c.host, c.port) == ("dev", "127.0.0.1", 8000)
+        @test (c.server.host, c.server.port, c.custom.page_size) == ("127.0.0.1", 8000, 50)
         withenv("PORT" => "9001", "HOST" => "0.0.0.0", "NITRO_ENV" => "prod") do
             c = call(conf)
-            @test (c.env, c.host, c.port) == ("prod", "0.0.0.0", 9001)
+            @test (c.server.host, c.server.port) == ("0.0.0.0", 9001)
         end
         for bad in ("S3NT1NEL", "", "-1", "65536", "80.5")
             err = withenv(() -> (try call(conf) catch e; e end), "PORT" => bad)
-            @test err isa ArgumentError && startswith(err.msg, "PORT must be a port number")
+            @test err isa ArgumentError && occursin("variable PORT", err.msg)
             bad == "S3NT1NEL" && @test !occursin(bad, Nitro.startup_failure_text(err))
         end
     end
+
+    # Every commented block, uncommented as the file says to: alone, and then all together.
+    blocks = [m.match for m in eachmatch(r"^# \[[a-z.]+\]\n(?:# [a-z_]+ = .*\n)+"m, Nitro._NEWAPP_SETTINGS)]
+    uncomment(text) = replace(text, r"^# "m => "")
+    @test [match(r"\[(.*?)\]", b)[1] for b in blocks] == ["workers", "custom", "prod.server"]
+    # No key is commented out anywhere else, so none escapes the loop below.
+    @test count(r"^# *[a-z_]+ = "m, Nitro._NEWAPP_SETTINGS) == sum(b -> count(" = ", b), blocks)
+    withenv(none...) do
+        for b in blocks
+            @test call(conf, replace(Nitro._NEWAPP_SETTINGS, b => uncomment(b))) isa Nitro.Settings
+        end
+        all_on = foldl((text, b) -> replace(text, b => uncomment(b)), blocks; init = Nitro._NEWAPP_SETTINGS)
+        c = call(conf, all_on; env = "prod")
+        @test (c.server.host, c.server.port, c.workers.zombie_min_age_hours, c.custom.page_size) == ("127.0.0.1", 8080, 12.0, 50)
+        # What is written there as Nitro's default is Nitro's default.
+        d = Nitro.WorkerSettings()
+        @test (c.workers.cleanup_interval_hours, c.workers.cleanup_retain_days) == (d.cleanup_interval_hours, d.cleanup_retain_days)
+    end
+
     # The commented secret, uncommented as the template says to.
-    secret = replace(source, "using Nitro: current_env" => "using Nitro: current_env, SecretString",
-                     "#   mail_key" => "mail_key", "#   SecretString(" => "SecretString(")
+    secret = replace(source, "#   mail_key" => "mail_key", "#   \"custom.mail_key\"" => "\"custom.mail_key\"")
     @test count("#   ", secret) == 0
     conf = load(secret)
     withenv(none..., "MAIL_KEY" => "S3NT1NEL") do
         c = call(conf)
-        @test Nitro.reveal(c.mail_key) == "S3NT1NEL"
+        @test Nitro.reveal(c.custom.mail_key) == "S3NT1NEL"
         @test !occursin("S3NT1NEL", string(repr(c), sprint(show, MIME"text/plain"(), c)))
     end
     err = withenv(() -> (try call(conf) catch e; e end), none..., "MAIL_KEY" => nothing)
-    @test err isa ArgumentError && err.msg == "MAIL_KEY must be set"
+    @test err isa ArgumentError && occursin("`custom.mail_key` is required", err.msg)
 end
 
 @testset "outside a checkout, Nitro's rev comes from the manifest that provides it" begin
@@ -261,14 +283,14 @@ end
     # The workload compiled the server `main` is about to start (#1099): the connection loop has
     # code for exactly the pipeline type these options give, and nothing here has served yet.
     P = typeof(Nitro.Core._pipeline_for(DemoApp.app;
-        DemoApp.server_options(DemoApp.app, Nitro.Workers.InMemoryWorkerStore())...))
+        DemoApp.server_options(DemoApp.app, DemoApp.load_config(pkgdir(DemoApp)), Nitro.Workers.InMemoryWorkerStore())...))
     compiled(f, S) = any(mi isa Core.MethodInstance && mi.specTypes.parameters[2] === S &&
                          isdefined(mi, :cache) for m in methods(f) for mi in Base.specializations(m))
     compiled(Nitro.Core._h1_conn_loop, Nitro.Core.H1Server{P}) ||
         error("the precompile workload did not compile the connection loop `main` serves with")
 
     urlpatterns(DemoApp.app, "", path("/port",
-        req -> Res.send("port=" * string(getcontext(req, DemoApp.AppConfig).port)); method = "GET"))
+        req -> Res.send("port=" * string(getcontext(req, DemoApp.AppConfig).server.port)); method = "GET"))
     DemoApp.main(; host = "127.0.0.1", async = true, show_banner = false)
     try
         # Over a raw socket: the generated app has no HTTP client (#1049 step 6).
@@ -319,7 +341,7 @@ end
 timedwait(() -> process_exited(proc), 120) === :timed_out && (kill(proc); wait(proc))
 err = read(badfile, String)
 @test proc.exitcode == 1
-@test occursin("start-up failed: ArgumentError: PORT must be a port number", err) && !occursin("S3NT1NEL", err)
+@test occursin("start-up failed: ArgumentError: settings (config", err) && occursin("the variable PORT does not hold an integer", err) && !occursin("S3NT1NEL", err)
 
 # `dev.jl` (#1100). Without Revise on the load path: one line that says what to do, and exit code 1.
 sep = Sys.iswindows() ? ';' : ':'

@@ -143,6 +143,8 @@ Use extractors when you need typed validation instead of a merged dictionary.
 ## App Context Pipeline
 
 Keep config in the application layer and pass it into Nitro at startup.
+`Nitro.load_settings` fills such a struct from a TOML file and the environment, beside Nitro's own blocks for the server
+and the workers: see [Application Config Example](tutorial/app_config.md).
 
 ```julia
 using Nitro
