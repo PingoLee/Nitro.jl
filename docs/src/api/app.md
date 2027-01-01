@@ -57,15 +57,16 @@ Nitro.Core.SettingsLoader.WorkerSettings
 ## Warming a Server in a Precompile Workload
 
 A server with its own `middleware` compiles its connection loop on its first request.
-Calling `Nitro.precompile_server` from your package's workload, with the keywords you pass to
-`serve`, caches that code in the package image. The recipe is in
-[Warming your own server shape](@ref). A workload that also runs requests through
+Calling `Nitro.precompile_app` from your package's workload, with the function that describes the server
+`main` serves, caches that code in the package image. The recipe is in
+[Warming your own server shape](@ref). `Nitro.precompile_server` is the part that compiles the server alone. A workload that also runs requests through
 `internalrequest` builds them with `Nitro.precompile_request`, so they have the type a served
 request has; see [Warming your own routes](@ref). `Nitro.precompile_routes` compiles every
 registered route's handler without calling it, which reaches the routes a workload cannot request,
 such as one that needs a database.
 
 ```@docs
+Nitro.precompile_app
 Nitro.precompile_server
 Nitro.precompile_request
 Nitro.precompile_routes

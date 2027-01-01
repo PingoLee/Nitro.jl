@@ -40,7 +40,7 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
 
 @testset "the boot loads and binds in main(), never in the module body" begin
     body, main = split(src, "\"\"\"\n    main"; limit = 2)
-    main, workload = split(main, "# Compiles the server and the routes"; limit = 2)
+    main, workload = split(main, "# Compiles that server while"; limit = 2)
     @test occursin("using Nitro, PormG, SQLite", body)
     # PormG refuses `@import_models` against a folder no `load` has loaded, outside a REPL
     # (PormG #1226), and a precompile is never one: the models are included, and bound in main.
@@ -61,21 +61,19 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     # The default in the signature (written twice: docstring and definition) and the docstring's
     # note on JuliaC. Nothing in the body: `load_many` and `set_models` take `root`.
     @test count("pkgdir", main) == 3
-    @test occursin("server_options(app, config, pormg_nitro_worker(db_key = \"db\"))...", main)
+    @test occursin("build(app, config, pormg_nitro_worker(db_key = \"db\"))...", main)
     # The pools close on `terminate` (#810), and the layer is first: teardown is LIFO, so they
     # close after the worker runtime's hooks.
-    @test occursin("    middleware = (\n        pormg_nitro_pools(keys = [\"db\"]),\n" *
-                   "        worker_startup(app; settings = config.workers, queues = [\"reports\"], store),\n    ),", main)
-    # The workload (#1099) registers the key offline, so nothing connects and connection.yml is not
-    # read; it does not run while an executable is built, where PormG refuses the registration.
-    @test occursin("if Base.JLOptions().incremental != 0\n    @compile_workload begin", workload)
-    @test occursin("PormG.Configuration.register_offline(\"db\")", workload)
-    @test occursin("PormG.Configuration.unregister_connection(\"db\")", workload)
-    @test occursin("server_options(workload_app, config, Nitro.Workers.InMemoryWorkerStore())", workload)
+    @test occursin("        middleware = (\n            pormg_nitro_pools(keys = [\"db\"]),\n" *
+                   "            worker_startup(app; settings = config.workers, queues = [\"reports\"], store),\n        ),", main)
+    # The workload (#1099, #1238) registers the key offline, so nothing connects and connection.yml is not
+    # read. The store is built inside the block, once the key exists.
+    @test occursin("@compile_workload Nitro.precompile_app(AppConfig(custom = AppSettings()); databases = (\"db\",),", workload)
+    @test occursin("    build(app, config, pormg_nitro_worker(db_key = \"db\", create_table = false))", workload)
     # PormG's queries are compiled in the package beside the app, so that an edit does not compile them again (#1211).
     @test !occursin("PormG.precompile_workload", src)
     @test occursin(r"^using MyAppPrecompile\b"m, body)
-    for call in ("load_many", "pormg_nitro_worker", "ENV", "serve(", "load_config")
+    for call in ("load_many", "ENV", "serve(", "load_config")
         @test !occursin(call, workload)
     end
 end
@@ -406,14 +404,14 @@ mv(joinpath(root, "db", "connection.yml"), joinpath(root, "db", "connection.yml.
     ENV["API_SECRET_KEY"] = "x"^32    # a placeholder: the boot requires 32 bytes
     # The servers whose connection loop is compiled before anything is served. As in
     # `test/newapp_tests.jl`, one must be the server `main` starts, although the workload's key was
-    # registered offline and its store was in memory (#1099).
+    # registered offline (#1099).
     precompiled_servers = Any[mi.specTypes.parameters[2] for m in methods(Nitro.Core._h1_conn_loop)
                               for mi in Base.specializations(m)
                               if mi isa Core.MethodInstance && isdefined(mi, :cache)]
     ShopApp.main(; root = $(repr(alt)), host = "127.0.0.1", async = true, show_banner = false,
                  access_log = nothing)
     P = typeof(Nitro.Core._pipeline_for(App(mod = ShopApp);
-        ShopApp.server_options(App(mod = ShopApp), ShopApp.load_config($(repr(alt))), pormg_nitro_worker(db_key = "db"))...))
+        ShopApp.build(App(mod = ShopApp), ShopApp.load_config($(repr(alt))), pormg_nitro_worker(db_key = "db"))...))
     Nitro.Core.H1Server{P} in precompiled_servers ||
         error("the precompile workload did not compile the connection loop `main` serves with")
     # The pool's open handles, the way `close_pool!` leaves them: every slot emptied (#810).

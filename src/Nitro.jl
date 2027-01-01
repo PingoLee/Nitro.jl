@@ -154,6 +154,9 @@ public precompile_server
 # registered route's leaf without calling it.
 public precompile_routes
 
+# Public, not exported (#1238): the two above for the server one function describes.
+public precompile_app
+
 # Public, not exported (#921): beside it in a workload, `Nitro.precompile_request(method, target;
 # …)` builds a request in the type the transport serves. It takes no `App`, so it lives in Core
 # beside `internalrequest`, not in methods.jl.
