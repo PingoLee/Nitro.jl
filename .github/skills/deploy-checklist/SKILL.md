@@ -17,6 +17,7 @@ Read `nitro-config.instructions.md` for config ownership rules before recommendi
 ## 1. Environment and secrets
 
 - [ ] Production config does not rely on committed secrets.
+- [ ] `config/settings.toml` is deployed with the app and holds no secret, and the start-up summary names the expected environment and no unused block.
 - [ ] Session/crypto secrets (`SECRET_KEY`, cookie keys, JWT secrets) come from environment or a non-committed local file.
 - [ ] Error handling is production-safe. Nitro **never** sends stack traces to clients:
       a handler that throws returns a generic `{"message": "500: Internal Server Error"}`

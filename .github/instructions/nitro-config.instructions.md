@@ -7,9 +7,13 @@ description: Nitro.jl app configuration — no framework singleton, typed app co
 When designing configuration, bootstrapping applications, or proposing developer ergonomics for **Nitro.jl**, follow these rules:
 
 ## 1. Config ownership
-- **Nitro provides the pipeline, not the schema**: Hooks and conventions for loading app config are fine; the config object lives in the application layer.
+- **Nitro ships the common blocks, the application owns the rest.** `Nitro.Settings{T}` holds Nitro's own blocks
+  (`server`, `workers`) and the application's struct `T` under `custom`. A block belongs in Nitro only when Nitro uses it, it
+  changes between dev and prod, and exactly one call reads it.
+- **Settings are values, never switches.** A block in the file starts nothing. The code passes it to the call that uses it, and
+  `serve` warns about a block that is set and not in use.
 - **No global `Nitro.config` singleton**: Do not add a Genie-style mutable framework-wide config object.
-- **Typed app config**: Applications define their own structs (`AppConfig`, `ServerConfig`, `AuthConfig`, `WorkerConfig`, `DatabaseConfig`, etc.).
+- **Typed app config**: the application's settings are its own structs, in `custom` or in a struct that is all its own.
 
 ## 2. Bootstrap flow
 - **Explicit startup only**: load config → resolve secrets/env → run initializers → build routes/middleware → `serve(context=...)`.
@@ -18,8 +22,9 @@ When designing configuration, bootstrapping applications, or proposing developer
 
 ## 3. Separation of concerns
 - **Framework config stays small**: host/port, cookies, middleware composition, request handling.
-- **App config stays in the app**: auth, workers, PormG, feature flags, business rules.
-- **Do not move app-specific config into Nitro `src/`**.
+- **App config stays in the app**: auth, PormG, feature flags and business rules, in the application's struct.
+- **Do not move app-specific config into Nitro `src/`**. `load_settings` is generic: it knows Nitro's blocks and no
+  application's.
 
 ## 4. Environment strategy
 - Environment **files** (`config/env/dev.jl`, etc.) are an **app** convention, not core Nitro.

@@ -48,7 +48,7 @@ main.jl                     # the program: `julia --project main.jl`, or the fil
 dev.jl                      # the same main() with hot reload; needs Revise in the global environment
 src/
 ├── MyApp.jl                # the module: `const app = App(mod = @__MODULE__)` and its main()
-├── Config.jl               # AppConfig and load_config(): env variables, read inside main()
+├── Config.jl               # AppConfig and load_config(root): config/settings.toml, then variables, read inside main()
 ├── Routes.jl               # every path() declaration
 └── Handlers/
     └── ProductHandlers.jl  # handler logic, one module per domain
@@ -204,7 +204,7 @@ read with `Nitro.body_read!`. The *Testing* page of the docs has a route-guard t
 req  = Nitro.test_request(app, "POST", "/api/products";
                           headers = ["Content-Type" => "application/json"],
                           body = """{"name":"widget"}""",
-                          context = AppConfig(env = "test"), user = Dict("sub" => "user-1"))
+                          context = AppConfig(custom = AppSettings()), user = Dict("sub" => "user-1"))
 resp = ProductHandlers.create_product(req)
 @test resp.status == 201
 ```
@@ -592,7 +592,9 @@ call or a file is not computing; it already gives the thread back. For real comp
 
   A run can happen twice (a consumer that died, a deploy), so the job must be safe to repeat: for an
   email or a charge, record in the same database that it was done, or send an idempotency key. A deploy
-  repeats the run whatever the queue's policy. After a consumer that died, you choose: if it should
+  repeats a run whose job was told of the stop, or that had not started, whatever the queue's policy, and gives its
+  attempt back. A job that returns without asking is `COMPLETED`. `max_attempts` counts expired leases, which a long job
+  with no `checkpoint!` still meets at a deploy (#1240). After a consumer that died, you choose: if it should
   not, use `on_lease_expiry = :fail`. Keep `checkpoint!` in its loops: that is how a cancel and a
   deploy reach it. Progress and a cancel cross the processes at each heartbeat, every 20 seconds by default:
   for a live progress bar pass `consume!(…; heartbeat = Second(2))`, not a shorter `lease`.
@@ -643,14 +645,27 @@ Explicit startup only: **load config → resolve secrets → run initializers �
 middleware → `serve(context=…)`.**
 
 ```julia
-config = AppConfig(...)                       # your struct — Nitro has no config global
+Base.@kwdef struct AppSettings                # yours: a default, or none for what must be given
+    page_size::Int = 50
+    mail_key::SecretString
+end
+const AppConfig = Nitro.Settings{AppSettings} # Nitro's blocks, and yours under `custom`
+
+config = Nitro.load_settings(AppConfig, joinpath(root, "config", "settings.toml");
+                             env_names = ("custom.mail_key" => "MAIL_KEY",))
 
 urlpatterns(app, "", Routes.routes(config))   # register routes FIRST
 
-serve(app; host="0.0.0.0", port=8080,         # the app is serve's ONLY positional argument —
-      middleware=[...],                       # never a port, never the routes
-      context=config)                         # reach it from a handler with getcontext(req)
+serve(app; settings = config.server,          # host and port; the app is serve's ONLY positional argument
+      middleware = (worker_startup(app; settings = config.workers, queues = ["reports"]),),
+      context = config)                       # reach it from a handler with getcontext(req, AppConfig)
 ```
+
+`load_settings` fills the structs' defaults, then the file, then its `[dev]`/`[test]`/`[prod]` tables for the
+environment (`[prod.server]`), then variables: `HOST` and `PORT` are built in, and `env_names` adds yours. It reports
+every problem at once, by name and never with a value. The file goes to git, so **it holds no secret**: a secret is a
+`SecretString` field with no default, from a variable. **A block starts nothing by itself**: pass each one to its call.
+`serve` prints what was set, and warns about a block that nothing uses. An explicit keyword wins over the block.
 
 Inside a package, all of this runs in `main()`, never in the module body: a module body runs once,
 in the precompile worker, so anything it connects or starts is gone at run time. The program is
@@ -661,7 +676,7 @@ field, secrets included, and `serve` only sanitizes its own errors, not the star
 it. Never interpolate a secret into an `error(...)` or `ArgumentError` message thrown at start-up:
 the line keeps those messages verbatim.
 
-There is **no `Nitro.config`**. Applications own their typed config structs; inject through the app
+There is **no `Nitro.config`**. The config is a value the application loads and passes on; inject it through the app
 context, never a hidden global. Config must be swappable in tests without mutating framework state:
 a handler's unit test passes its own with `Nitro.test_request(app, …; context = cfg)` (§3).
 
@@ -670,7 +685,7 @@ a handler's unit test passes its own with `Nitro.test_request(app, …; context 
 unrecognised value throws at `serve()`. Do not write your own `get(ENV, "APP_ENV", "dev")`:
 
 ```julia
-config = load_config(current_env())      # Nitro resolves the NAME; the app decides what it means
+config = Nitro.load_settings(AppConfig, path; env = current_env())   # the default; it selects the file's tables
 ```
 
 With PormG, **name the environment at the `load` call**: outside a REPL PormG refuses a
@@ -723,12 +738,10 @@ a re-serve): add `pormg_nitro_pools(keys = ["db"])` to `serve`'s middleware. It 
 drain. A key that is not loaded is an error when it is built, so build it after `load_many`.
 
 **Warm the first request in the package's precompile workload**, or it pays the compile. Without
-one, a small app's first requests took about 1.5 s; with the three public helpers, about 50 ms on
-the first and under 4 ms on the rest. Build `serve`'s keywords in one function and hand the same
-ones to the workload, since a different middleware tuple is a different server type and the
-first request compiles it again. `Nitro.newapp` writes this (#1099): add global middleware to its
-`server_options`, never to `main` alone. With PormG it registers the key with
-`PormG.Configuration.register_offline("db")` for the workload, which connects nothing.
+one, a small app's first requests took about 1.5 s. Describe the server in one function, `build`, and give the same
+one to `main` and to the workload, since a different middleware tuple is a different server type and the
+first request compiles it again. `Nitro.newapp` writes this (#1238): add routes and global middleware to its
+`build`, never to `main` alone.
 
 **PormG's queries are compiled in a package beside the app**, `MyAppPrecompile/`, a `path` dependency the app loads
 with `using MyAppPrecompile`. It calls `PormG.precompile_workload(; adapter = :sqlite)` (`:postgres` for Postgres.jl
@@ -738,29 +751,35 @@ and LibPQ), so an edit of the app does not compile them again. Its `using` line 
 `[sources]` and `[compat]`: DataFrames or a second driver that only the app loads makes the first query compile for
 many seconds. **Load one database driver per process**, the one the app uses. The recipe for an existing app: *Deployment → The first database query*.
 
-The app's own workload, by hand:
+The app's own workload:
 
 ```julia
 using PrecompileTools: @compile_workload
 
-server_options() = (; middleware = (ExtractIP(),), access_log = false)   # what `main` serves with
+function build(app, config, store)             # registers the routes, returns serve's keywords
+    urlpatterns(app, "", Routes.urlpatterns())
+    return (; settings = config.server, context = config,
+              middleware = (worker_startup(app; settings = config.workers, queues = ["reports"], store),))
+end
 
-@compile_workload begin
-    wapp = App(mod = @__MODULE__)              # never the served `app`: nothing here may serve
-    urlpatterns(wapp, "", Routes.urlpatterns())
-    Nitro.precompile_routes(wapp)                 # every handler and route chain, none called
-    Nitro.precompile_server(wapp; server_options()...)   # the connection loop for that stack
-    Nitro.internalrequest(wapp, Nitro.precompile_request("GET", "/health"))
+# in `main`: serve(app; build(app, config, pormg_nitro_worker(db_key = "db"))..., secret_key = …)
+
+@compile_workload Nitro.precompile_app(AppConfig(custom = AppSettings(mail_key = SecretString("x"^32)));
+                                       databases = ("db",),
+                                       requests = (Nitro.precompile_request("GET", "/health"),)) do app, config
+    build(app, config, pormg_nitro_worker(db_key = "db", create_table = false))
 end
 ```
 
-- `precompile_server` is the one that matters most: a workload that only runs requests through
-  `internalrequest` still leaves about 0.8 s on the first served request, for the server loop.
-- `precompile_routes` compiles a handler without calling it, so it reaches routes that need a
-  database or a worker runtime; a workload installs neither.
-- Each middleware is constructed at precompile time, and so is each route's, so neither may connect or
-  read `ENV` when it is built. One that needs a secret takes it as an argument,
-  `server_options(jwt_secret)`: `main` passes the real one, the workload `SecretString("x"^32)`. The recipe and its rules: *Deployment → Warming your own server shape*.
+- `precompile_app` runs `build` on an `App` of its own. It compiles every route without calling it, the server for that
+  exact middleware, and the `requests`, which may need no database and no worker. It does nothing while an executable is built.
+- **`databases` registers each PormG key offline for the call**, a key that never connects (`"db" => :sqlite` names an
+  adapter). Build a PormG store **inside the `do` block**, with `create_table = false`: the call's own arguments are
+  evaluated before the key exists. `pormg_nitro_session` and `pormg_nitro_refresh` take it too.
+- `build` runs at precompile time, so neither it nor a middleware it builds may connect or read `ENV`. What needs a secret
+  takes it as an argument: `main` passes the real one, the workload a placeholder of the same type.
+- Another shape: call `Nitro.precompile_routes`, `Nitro.precompile_server` and `Nitro.precompile_request` yourself. The
+  recipe and its rules: *Deployment → Warming your own server shape*.
 
 `current_env()` **reports**; it must never **gate**. Selecting a config file, log verbosity, seed
 data: fine. Deciding whether a cookie gets `Secure`, whether CSRF is enforced, or whether error
