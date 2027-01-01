@@ -178,10 +178,8 @@ is accepted, and the summary says that it came from there.
 
 `SecretString` is deliberately **not** an `AbstractString`, so it cannot flow into a string
 operation or a log line unnoticed. What takes a key takes one directly: `serve(app; secret_key = …)`,
-`configcookies`, `CSRFMiddleware`, `CookieAuthMiddleware` and `JWTKeyset`, with which
-`encode_jwt(claims, keys)` and `jwt_validator(keys)` need no unwrapping. `encode_jwt` and `jwt_validator`
-with one plain secret take a `String`, so unwrap with `reveal` at the call itself rather than
-storing a revealed copy in the config.
+`configcookies`, `CSRFMiddleware`, `CookieAuthMiddleware`, `JWTKeyset`, `encode_jwt` and `jwt_validator`. For
+anything else, unwrap with `reveal` at the call itself rather than storing a revealed copy in the config.
 
 Because `reveal` is the only unwrap point, `grep -rn "reveal("` over the app audits every place the
 raw secret is touched. The masking rules, and what they do and do not cover, are in
