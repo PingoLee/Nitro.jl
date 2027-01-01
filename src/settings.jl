@@ -13,8 +13,16 @@
 # * **A partial block changes only what it sets**, over the default INSTANCE its parent struct
 #   declares. `server = ServerSettings(port = 8010)` with only `host` in the file keeps 8010.
 #
-# The loader runs once, at start-up, so it is dynamic on purpose and compiled once for every type
-# (`@nospecialize`); only the public entry point asserts its result's type.
+# The loader runs in a `juliac --trim` executable too (#1248), so no call in it may depend on a type found
+# at run time. It has two halves:
+#
+# * **The walks** (unknown keys, wrong types, variables, the record) read a `_Node`, a description of
+#   the struct as plain values. They are compiled once, for every application.
+# * **The typed step** (`_build`, `_validate!`) is compiled for each struct. It is kept small: what one field
+#   needs is a function of the field's type, shared by every struct that has such a field.
+#
+# test/settings_static_tests.jl fails when a call stops being static, and bench/juliac/settings.jl is
+# the executable the verifier reads.
 module SettingsLoader
 
 import TOML
@@ -24,7 +32,6 @@ using ..Constants: NotGiven, NOT_GIVEN, DEFAULT_HOST, DEFAULT_PORT, DEFAULT_CLEA
     DEFAULT_CLEANUP_RETAIN_DAYS
 using ..Environment: current_env, NITRO_ENVS
 using ..Extractors: Extractors, validate
-using ..Reflection: kw_constructible
 using ..AppContext: App, set_extension!, has_extension
 
 export Settings, ServerSettings, WorkerSettings, load_settings
@@ -191,16 +198,16 @@ Two limits:
 
 - A default computed from another field (`logs = root * "/logs"`) keeps the value it had in the
   default instance when the file sets only the other field of a nested struct.
-- Default expressions can run more than once, and an inner constructor that validates can see a
-  value in which the file's nested tables are not applied yet. Put a check that involves a nested
-  struct in `Nitro.validate`, which runs on the final value only.
+- Default expressions and inner constructors can run more than once, and an inner constructor that
+  validates can see a value in which the file's nested tables are not applied yet. Put a check that
+  involves a nested struct in `Nitro.validate`, which runs on the final value only.
 
 Public, not exported: call it as `Nitro.load_settings`.
 """
 load_settings(::Type{T}, path::AbstractString; env::AbstractString = current_env(), env_names = ()) where {T} =
-    _load(T, _read_file(String(path)), _shown_path(String(path)), String(env), env_names)::T
+    _load(T, _read_file(String(path)), _shown_path(String(path)), String(env), _asked(env_names))
 load_settings(::Type{T}, table::AbstractDict; env::AbstractString = current_env(), env_names = ()) where {T} =
-    _load(T, table, "a table", String(env), env_names)::T
+    _load(T, _tree(table), "a table", String(env), _asked(env_names))
 
 # Relative to the working directory when the file is inside it, which is how a person names it.
 function _shown_path(path::String)::String
@@ -214,7 +221,7 @@ function _read_file(path::String)
     # Its line and column only: the parser's own text prints the line it stopped at.
     parsed isa TOML.ParserError && throw(ArgumentError(
         "settings: $path is not valid TOML: it stops at line $(parsed.line), column $(parsed.column)"))
-    return parsed
+    return _plain!(parsed)
 end
 
 # A variable's text, in the tree where a file's value would be.
@@ -223,61 +230,39 @@ struct _FromVariable
     text::String
 end
 
-struct _Bad end           # a value that did not convert; the problem is already reported
-const _BAD = _Bad()
-
 const _Tree = Dict{String, Any}
 
-function _load(@nospecialize(T), source::AbstractDict, file::String, env::String, env_names)
-    problems = String[]
-    for name in _fields(T)
-        String(name) in NITRO_ENVS && throw(ArgumentError(
-            "settings: $T has a top-level field named `$name`, which is the name of an environment's table. Rename it"))
+# The walks know one table type, `_Tree`, and one array type, `Vector{Any}`. TOML.jl gives its tables as
+# `_Tree`, and its arrays as one of these types and no other (`parse_array` in Base's TOML parser).
+function _plain!(table::_Tree)::_Tree
+    for (k, v) in table
+        table[k] = _plain_value(v)
     end
-    raw = _tree(source)
-    layers = _Tree()
-    for name in NITRO_ENVS
-        haskey(raw, name) || continue
-        table = pop!(raw, name)
-        table isa _Tree || (push!(problems, "`$name` must be a table: it holds the settings of that environment"); continue)
-        layers[name] = table
-    end
-
-    # Every table of the file on its own, the other environments' included, before they are merged.
-    _check_table(problems, T, raw, "", NITRO_ENVS)
-    for name in NITRO_ENVS
-        haskey(layers, name) && _check_table(problems, T, layers[name], name, ())
-    end
-
-    tree = haskey(layers, env) ? _merge!(raw, layers[env]) : raw
-    _place_variables!(problems, T, tree, env_names)
-    value = _build(problems, T, tree, _BAD, "")
-    entries = SettingSource[]
-    _record!(entries, T, tree, "")
-    value === _BAD || _validate!(problems, value, "", entries)
-    isempty(problems) || throw(_settings_error(unique!(problems), file, env))
-    return _with_record(value, SettingsRecord(file, env, entries))
+    return table
 end
-
-_with_record(@nospecialize(value), ::SettingsRecord) = value
-_with_record(s::Settings{T}, record::SettingsRecord) where {T} = Settings{T}(s.server, s.workers, s.custom, record)
-
-function _settings_error(problems::Vector{String}, file::String, env::String)::ArgumentError
-    n = length(problems)
-    return ArgumentError(string("settings (", file, ", ", env, "): ", n == 1 ? "1 problem" : "$n problems",
-                                (string("\n  - ", p) for p in problems)...))
+function _plain_value(@nospecialize(v))
+    v isa _Tree && return _plain!(v)
+    v isa Vector{Any} && return map!(_plain_value, v, v)
+    v isa Vector{Int64} && return _untyped(v)
+    v isa Vector{Float64} && return _untyped(v)
+    v isa Vector{String} && return _untyped(v)
+    v isa Vector{Bool} && return _untyped(v)
+    v isa Vector{UInt64} && return _untyped(v)
+    return v
 end
+_untyped(v::Vector)::Vector{Any} = copyto!(Vector{Any}(undef, length(v)), v)
 
-# A copy with `String` keys, so a YAML package's `Dict{Any,Any}` reads like TOML's, and the merge
-# below never writes into the caller's table.
+# Any format's table, as a copy: a YAML package's `Dict{Any,Any}` reads like TOML's, and the merge below
+# never writes into the caller's. Dynamic, and outside what a trimmed executable reads: that is a file.
 function _tree(source::AbstractDict)::_Tree
     out = _Tree()
     for (k, v) in source
-        out[string(k)] = v isa AbstractDict ? _tree(v) :
-                         v isa AbstractVector ? Any[x isa AbstractDict ? _tree(x) : x for x in v] : v
+        out[string(k)] = _tree_value(v)
     end
     return out
 end
+_tree_value(@nospecialize(v)) = v isa AbstractDict ? _tree(v) : v isa AbstractVector ? Any[_tree_value(x) for x in v] :
+                                v isa AbstractString ? String(v) : v
 
 function _merge!(base::_Tree, over::_Tree)::_Tree
     for (k, v) in over
@@ -285,6 +270,75 @@ function _merge!(base::_Tree, over::_Tree)::_Tree
         base[k] = old isa _Tree && v isa _Tree ? _merge!(old, v) : v
     end
     return base
+end
+
+# One pair without its tuple's trailing comma iterates as its two halves.
+_asked(pair::Pair) = [String(first(pair)) => String(last(pair))]
+_asked(pairs) = Pair{String, String}[String(first(p)) => String(last(p)) for p in pairs]
+
+@enum _Kind::UInt8 _BLOCK _MAP _LIST _LEAF
+
+# What the walks know of a field's type. `nodes` has one per name for a struct, and the element's alone
+# for a `Dict` and a list.
+struct _Node
+    kind::_Kind
+    type::Any                            # for `isa`, which is static on a type held as a value
+    name::String
+    takes::String                        # what a message says it takes: "an integer"
+    nullable::Bool
+    buildable::Bool
+    names::Vector{String}
+    nodes::Vector{_Node}
+end
+_is_secret(node::_Node)::Bool = node.type === SecretString
+
+function _load(::Type{T}, raw::_Tree, file::String, env::String, asked::Vector{Pair{String, String}})::T where {T}
+    problems = String[]
+    entries = SettingSource[]
+    tree = _prepare!(problems, entries, _describe(T), raw, env, _builtin_names(T), asked)
+    value = _build_root(problems, T, tree)
+    value isa _Bad || _validate!(problems, value, "", entries)
+    # Never an error that lists nothing, if a refusal above forgot to say why.
+    value isa _Bad && isempty(problems) && push!(problems, "a value does not fit its field")
+    isempty(problems) || throw(_settings_error(unique!(problems), file, env))
+    return _with_record(value, SettingsRecord(file, env, entries))
+end
+
+_with_record(value, ::SettingsRecord) = value
+_with_record(s::Settings{T}, record::SettingsRecord) where {T} = Settings{T}(s.server, s.workers, s.custom, record)
+
+# The one tree the value is built from: the file, the table of its environment, then the variables.
+function _prepare!(problems::Vector{String}, entries::Vector{SettingSource}, node::_Node, raw::_Tree, env::String,
+                   names::Vector{Pair{String, String}}, asked::Vector{Pair{String, String}})::_Tree
+    envs = String[NITRO_ENVS...]
+    for name in node.names
+        name in envs && throw(ArgumentError(string("settings: ", node.name, " has a top-level field named `", name,
+                                                   "`, which is the name of an environment's table. Rename it")))
+    end
+    layers = Dict{String, _Tree}()
+    for name in envs
+        haskey(raw, name) || continue
+        table = pop!(raw, name)
+        table isa _Tree || (push!(problems, "`$name` must be a table: it holds the settings of that environment"); continue)
+        layers[name] = table
+    end
+
+    # Every table of the file on its own, the other environments' included, before they are merged.
+    _check_table(problems, node, raw, "", envs)
+    for name in envs
+        haskey(layers, name) && _check_table(problems, node, layers[name], name, String[])
+    end
+
+    tree = haskey(layers, env) ? _merge!(raw, layers[env]) : raw
+    _place_variables!(problems, node, tree, names, asked)
+    _record!(entries, node, tree, "")
+    return tree
+end
+
+function _settings_error(problems::Vector{String}, file::String, env::String)::ArgumentError
+    n = length(problems)
+    return ArgumentError(string("settings (", file, ", ", env, "): ", n == 1 ? "1 problem" : "$n problems",
+                                join(string("\n  - ", p) for p in problems)))
 end
 
 # ── Types ────────────────────────────────────────────────────────────────────────────────────
@@ -304,64 +358,145 @@ function _is_block(@nospecialize(T))::Bool
            !(T <: AbstractDict) && !(T <: AbstractArray) && !(T <: Dates.AbstractTime) && !(T <: Tuple) &&
            T !== SecretString && T !== Nothing && T !== Symbol
 end
-_is_buildable(@nospecialize(T))::Bool = T <: Settings || kw_constructible(T)
 
-_join(path::String, name) = isempty(path) ? String(name) : string(path, '.', name)
+_join(path::String, name::String)::String = isempty(path) ? name : string(path, '.', name)
+
+# A type's name without its module, which `string(T)` prints or not by what `Main` can see.
+_shown(@nospecialize(T))::String = T isa DataType && isempty(T.parameters) ? String(nameof(T)) : string(T)
 
 _type_name(@nospecialize(T))::String =
     T <: Bool ? "true or false" : T <: Integer ? "an integer" : T <: Real ? "a number" :
     T <: AbstractString ? "a string" : T === SecretString ? "a string" : _is_list(T) ? "an array" :
-    _is_table_map(T) || _is_block(T) ? "a table" : string("a value of type ", T)
+    _is_table_map(T) || _is_block(T) ? "a table" : string("a value of type ", _shown(T))
 
 _kind(@nospecialize(v))::String =
     v isa Bool ? "true or false" : v isa Integer ? "an integer" : v isa Real ? "a number" :
-    v isa AbstractString ? "a string" : v isa AbstractVector ? "an array" : v isa AbstractDict ? "a table" :
-    v === nothing ? "empty" : string("a ", nameof(typeof(v)))
+    v isa AbstractString ? "a string" : v isa Vector{Any} ? "an array" : v isa _Tree ? "a table" :
+    v === nothing ? "empty" : string("a ", String(nameof(typeof(v))))
+
+# The fields of `T` that have no default, as a `Val` of their names. A `@generated` body may not ask the
+# method table, so the question goes to inference, which folds the answer into the code: does the
+# keyword constructor, given every field but this one, always throw? Nothing of the application runs.
+# A default that always throws counts as no default. test/settings_static_tests.jl pins the answers.
+@generated function _required(::Type{T}) where {T}
+    names = _fields(T)
+    asked = map(names) do name
+        rest = Tuple(n for n in names if n !== name)
+        given = NamedTuple{rest, Tuple{(fieldtype(T, n) for n in rest)...}}
+        :((Core.Compiler.return_type(Core.kwcall, Tuple{$given, Type{T}}) === Union{} ? ($(QuoteNode(name)),) : ())...)
+    end
+    # Most structs have a default for every field, and one question says so.
+    return :(Core.Compiler.return_type(T, Tuple{}) !== Union{} ? Val{()}() : Val{($(asked...),)}())
+end
+
+# Whether `T` has a keyword constructor that takes every field, asked the same way.
+@generated function _is_buildable(::Type{T}) where {T}
+    (T <: Settings || isempty(fieldnames(T))) && return true
+    given = NamedTuple{fieldnames(T), Tuple{fieldtypes(T)...}}
+    return :(Core.Compiler.return_type(Core.kwcall, Tuple{$given, Type{T}}) !== Union{})
+end
+
+_kind_of(@nospecialize(T))::_Kind = _is_table_map(T) ? _MAP : _is_list(T) ? _LIST : _is_block(T) ? _BLOCK : _LEAF
+
+# The name of `FT`'s node in `_describe`'s body, with the code that makes it and links its fields' nodes to
+# it. Defined before that function: a generator sees only what comes before it.
+function _describe!(seen::Vector{Any}, make::Vector{Any}, link::Vector{Any}, @nospecialize(FT))::Symbol
+    at = findfirst(x -> x === FT, seen)
+    at === nothing || return Symbol(:node, at)
+    push!(seen, FT)
+    me, T = Symbol(:node, length(seen)), _inner(FT)
+    kind = _kind_of(T)
+    names = kind === _BLOCK ? _fields(T) : ()
+    below = kind === _BLOCK ? Any[fieldtype(T, n) for n in names] :
+            kind === _MAP ? Any[valtype(T)] : kind === _LIST ? Any[eltype(T)] : Any[]
+    push!(make, :($me = _Node($kind, $T, $(_shown(T)), $(_type_name(T)), $(FT !== T),
+                              $(kind === _BLOCK ? :(_is_buildable($T)) : true),
+                              String[$(map(String, names)...)], _Node[])))
+    for B in below
+        push!(link, :(push!($me.nodes, $(_describe!(seen, make, link, B)))))
+    end
+    return me
+end
+
+# One flat body for the whole tree of types: a function that called itself for each field would be a cycle
+# of method instances, which the trimmer leaves unresolved. A type met twice is one node, so a struct
+# may hold a list of itself.
+@generated function _describe(::Type{Root}) where {Root}
+    seen, make, link = Any[], Any[], Any[]
+    root = _describe!(seen, make, link, Root)
+    return Expr(:block, make..., link..., root)
+end
 
 # ── Checking a table's keys and the types of its values ──────────────────────────────────────
 
-function _check_table(problems::Vector{String}, @nospecialize(T), table::_Tree, path::String, tables)
-    if !_is_buildable(T)
-        push!(problems, _not_buildable(T, path))
+function _check_table(problems::Vector{String}, node::_Node, table::_Tree, path::String, tables::Vector{String})
+    if !node.buildable
+        push!(problems, _not_buildable(node.name, path))
         return nothing
     end
-    names = _fields(T)
     for key in sort!(collect(keys(table)))
-        i = findfirst(n -> String(n) == key, names)
+        i = findfirst(==(key), node.names)
         if i === nothing
-            push!(problems, _unknown_key(key, path, (map(String, names)..., tables...)))
+            push!(problems, _unknown_key(key, path, vcat(node.names, tables)))
         else
-            _check_value(problems, fieldtype(T, names[i]), table[key], _join(path, key))
+            _check_value(problems, node.nodes[i], table[key], _join(path, key))
         end
     end
     return nothing
 end
 
-function _check_value(problems::Vector{String}, @nospecialize(FT), @nospecialize(v), path::String)
-    T = _inner(FT)
-    if v isa _Tree && _is_block(T)
-        _check_table(problems, T, v, path, ())
-    elseif v isa _Tree && _is_table_map(T)
+function _check_value(problems::Vector{String}, node::_Node, @nospecialize(v), path::String)
+    if v isa _Tree && node.kind === _BLOCK
+        _check_table(problems, node, v, path, String[])
+    elseif v isa _Tree && node.kind === _MAP
         for key in sort!(collect(keys(v)))
-            _check_value(problems, valtype(T), v[key], _join(path, key))
+            _check_value(problems, node.nodes[1], v[key], _join(path, key))
         end
-    elseif v isa AbstractVector && _is_list(T)
-        for (i, x) in enumerate(v)
-            _check_value(problems, eltype(T), x, "$path[$i]")
+    elseif v isa Vector{Any} && node.kind === _LIST
+        for i in eachindex(v)
+            _check_value(problems, node.nodes[1], v[i], "$path[$i]")
         end
-    else
-        _leaf(problems, FT, v, path)
+    elseif !_fits(node, v)
+        push!(problems, _is_secret(node) && v isa String ? "`$path` is empty" : _wrong_type(path, node.takes, v))
     end
     return nothing
 end
 
-_not_buildable(@nospecialize(T), path::String) = string(
-    isempty(path) ? "" : "`$path`: ", "$T has no keyword constructor, so nothing can fill it. Declare it with `Base.@kwdef`")
+_wrong_type(path::String, takes::String, @nospecialize(v))::String =
+    string("`", path, "` must be ", takes, ", and the file has ", _kind(v))
 
-function _unknown_key(key::String, path::String, known)::String
+# Whether `_convert` will take `v`, from the description alone. What only the type can answer, it reports.
+function _fits(node::_Node, @nospecialize(v))::Bool
+    T = node.type::Type
+    v === nothing && return node.nullable || v isa T
+    T === SecretString && return v isa SecretString || (v isa String && !isempty(v))
+    v isa T && return true
+    # A `Bool` is an `Integer` to Julia, and not to a reader, in the file or as the field's type.
+    (node.kind === _LEAF && !(v isa Bool) && T !== Bool) || return false
+    T <: Integer && return v isa Integer && _in_range(T, v)
+    T <: AbstractFloat && return v isa Real
+    return T <: AbstractString && v isa String
+end
+
+# The integers a file, or another format's table, can hold, and the floats.
+const _INTS = (Int64, Int128, UInt64, UInt128, BigInt, Int32, Int16, Int8, UInt32, UInt16, UInt8)
+const _FLOATS = (Float64, Float32, Float16)
+# Their ranges, on a type held as a value. The others' are `_convert`'s to judge.
+const _RANGED = (Int64, UInt64, Int32, UInt32, Int16, UInt16, Int8, UInt8)
+@eval function _in_range(@nospecialize(T), @nospecialize(v))::Bool
+    x = v isa Int64 ? Int128(v) : v isa UInt64 ? Int128(v) : v isa Int128 ? v : nothing
+    x === nothing && return !($(Expr(:||, (:(T === $S) for S in _RANGED)...)))     # wider than every one of them
+    $((:(T === $S && return typemin($S) <= x <= typemax($S)) for S in _RANGED)...)
+    return true
+end
+
+_not_buildable(name::String, path::String)::String = string(
+    isempty(path) ? "" : "`$path`: ", name, " has no keyword constructor, so nothing can fill it. Declare it with `Base.@kwdef`")
+
+function _unknown_key(key::String, path::String, known::Vector{String})::String
     full = _join(path, key)
     isempty(known) && return "`$full` is not a setting: nothing is known there"
-    d, best = findmin(k -> _edit_distance(lowercase(key), k), known)
+    d, best = findmin([_edit_distance(lowercase(key), k) for k in known])
     near = known[best]
     return d <= max(2, length(near) ÷ 3) ? "`$full` is not a setting. Did you mean `$(_join(path, near))`?" :
                                           "`$full` is not a setting. Known there: " * join(known, ", ")
@@ -379,69 +514,15 @@ function _edit_distance(a::String, b::String)::Int
     return row[end]
 end
 
-# ── One value ────────────────────────────────────────────────────────────────────────────────
-
-# `v` as a field of type `FT`, or `_BAD` with the problem reported.
-function _leaf(problems::Vector{String}, @nospecialize(FT), @nospecialize(v), path::String)
-    T = _inner(FT)
-    if v isa _FromVariable
-        out = _parse(T, v.text)
-        out === _BAD || return out
-        push!(problems, T === SecretString ? "`$path`: the variable $(v.name) is empty" :
-                        "`$path`: the variable $(v.name) does not hold $(_type_name(T))")
-        return _BAD
-    end
-    v === nothing && FT !== T && return nothing
-    out = _convert(T, v)
-    out === _BAD || return out
-    push!(problems, T === SecretString && v isa AbstractString ? "`$path` is empty" :
-                    "`$path` must be $(_type_name(T)), and the file has $(_kind(v))")
-    return _BAD
-end
-
-# A file's value: no conversion but an integer to a wider or floating type.
-function _convert(@nospecialize(T), @nospecialize(v))
-    T === SecretString && return v isa AbstractString && !isempty(v) ? SecretString(v) :
-                                 v isa SecretString ? v : _BAD
-    v isa T && return v
-    v isa Bool && return _BAD                       # a `Bool` is an `Integer` to Julia, not to a reader
-    T <: AbstractString && return v isa AbstractString ? _try(T, v) : _BAD
-    T <: Integer && return v isa Integer && T !== Bool ? _try(T, v) : _BAD
-    T <: AbstractFloat && return v isa Real ? _try(T, v) : _BAD
-    return _BAD
-end
-_try(@nospecialize(T), @nospecialize(v)) = try T(v) catch e; e isa InterruptException && rethrow(); _BAD end
-
-# A variable's text.
-function _parse(@nospecialize(T), text::String)
-    T === SecretString && return isempty(text) ? _BAD : SecretString(text)
-    (T === Any || T === String || T === AbstractString) && return text
-    if _is_list(T)
-        isempty(strip(text)) && return eltype(T)[]
-        out = eltype(T)[]
-        for part in eachsplit(text, ',')
-            x = _parse(_inner(eltype(T)), String(strip(part)))
-            x === _BAD && return _BAD
-            push!(out, x)
-        end
-        return out
-    end
-    (T <: Number || T <: Dates.TimeType) && isconcretetype(T) || return _BAD
-    out = try tryparse(T, text) catch e; e isa InterruptException && rethrow(); nothing end
-    return out === nothing ? _BAD : out
-end
-
 # ── Variables ────────────────────────────────────────────────────────────────────────────────
 
-_builtin_names(@nospecialize(_)) = Pair{String, String}[]
+_builtin_names(::Type) = Pair{String, String}[]
 _builtin_names(::Type{<:Settings}) = ["server.host" => "HOST", "server.port" => "PORT"]
 
-function _place_variables!(problems::Vector{String}, @nospecialize(T), tree::_Tree, env_names)
-    names = _builtin_names(T)
+function _place_variables!(problems::Vector{String}, node::_Node, tree::_Tree, names::Vector{Pair{String, String}},
+                           asked::Vector{Pair{String, String}})
     given = Set{String}()
-    # One pair without its tuple's trailing comma iterates as its two halves.
-    for (key, name) in (env_names isa Pair ? (env_names,) : env_names)
-        path, variable = String(key), String(name)
+    for (path, variable) in asked
         if path in given
             push!(problems, "`env_names` names `$path` twice")
             continue
@@ -451,247 +532,390 @@ function _place_variables!(problems::Vector{String}, @nospecialize(T), tree::_Tr
         i === nothing ? push!(names, path => variable) : (names[i] = path => variable)
     end
     for (path, variable) in names
-        problem = _path_problem(T, path)
+        problem = _path_problem(node, path)
         if problem !== nothing
             push!(problems, "`env_names`: `$path` $problem")
             continue
         end
         text = get(ENV, variable, nothing)
         text === nothing && continue
-        parts = split(path, '.')
+        parts = map(String, split(path, '.'))
         table = tree
         for part in parts[1:end-1]
             next = get(table, part, nothing)
             # Something other than a table there is reported already; the variable then has its own.
-            next isa _Tree || (next = table[String(part)] = _Tree())
+            next isa _Tree || (next = table[part] = _Tree())
             table = next
         end
-        table[String(parts[end])] = _FromVariable(variable, text)
+        table[parts[end]] = _FromVariable(variable, text)
     end
     return nothing
 end
 
 # Why `path` cannot take a variable, or `nothing`.
-function _path_problem(@nospecialize(T), path::String)::Union{Nothing, String}
-    at = T
+function _path_problem(node::_Node, path::String)::Union{Nothing, String}
+    at = node
     for part in eachsplit(path, '.')
-        if _is_table_map(at)
-            at = _inner(valtype(at))
-        elseif _is_block(at)
-            i = findfirst(n -> String(n) == part, _fields(at))
+        if at.kind === _MAP
+            at = at.nodes[1]
+        elseif at.kind === _BLOCK
+            i = findfirst(==(part), at.names)
             i === nothing && return "is not a setting"
-            at = _inner(fieldtype(at, _fields(at)[i]))
+            at = at.nodes[i]
         else
             return "is not a setting"
         end
     end
-    return _is_block(at) || _is_table_map(at) ? "is a table, and a variable holds one value" : nothing
+    return at.kind === _BLOCK || at.kind === _MAP ? "is a table, and a variable holds one value" : nothing
 end
 
-# ── Building ─────────────────────────────────────────────────────────────────────────────────
+# ── One value ────────────────────────────────────────────────────────────────────────────────
 
-# A `T` from `table`, over the instance `over`, or from `T`'s own defaults when `over` is `_BAD`.
-# `_BAD` when it cannot be built; whatever stopped it is in `problems`. The file's unknown keys and
-# wrong types are `_check_table`'s to report, so here they are only skipped.
-function _build(problems::Vector{String}, @nospecialize(T), table::_Tree, @nospecialize(over), path::String)
-    _is_buildable(T) || (push!(problems, _not_buildable(T, path)); return _BAD)
-    names = _fields(T)
-    given = Dict{Symbol, Any}()          # fields whose whole value is known
-    partial = Symbol[]                   # fields a table changes in part: they need the default first
-    bad = false
-    for name in names
-        haskey(table, String(name)) || continue
-        FT = fieldtype(T, name)
-        v = table[String(name)]
-        if v isa _Tree && (_is_block(_inner(FT)) || _is_table_map(_inner(FT)))
-            push!(partial, name)
-            continue
-        end
-        x = _value(problems, FT, v, _BAD, _join(path, name))
-        x === _BAD ? (bad = true) : (given[name] = x)
-    end
-    # Assigned once: the closure below captures it, and a reassigned capture is boxed (#364).
-    base = over === _BAD ? _instance(problems, T, given, table, path) : over
-    base === _BAD && return _BAD
-    isempty(partial) && (over === _BAD || isempty(given)) && return bad ? _BAD : base
-    for name in partial
-        # Built by `_instance` already when it has no default: built over itself, it is the same.
-        x = _value(problems, fieldtype(T, name), table[String(name)], getfield(base, name), _join(path, name))
-        x === _BAD ? (bad = true) : (given[name] = x)
-    end
-    bad && return _BAD
-    # Every field passed, so no default expression runs again.
-    return _construct(problems, T, Pair{Symbol, Any}[n => get(() -> getfield(base, n), given, n) for n in names], path)
+struct _Bad end           # a value that did not convert; the problem is already reported
+
+# A value of the tree. A concrete type, because `@nospecialize` does nothing on a `@generated` method: a
+# call with an argument inferred `Any` is then dynamic wherever it is not inlined.
+struct _Raw
+    v::Any
 end
 
-# A field's value from what the tree holds for it, over `base`, the value it would have without.
-function _value(problems::Vector{String}, @nospecialize(FT), @nospecialize(v), @nospecialize(base), path::String)
-    T = _inner(FT)
-    if v isa _Tree && _is_block(T)
-        return _build(problems, T, v, base isa T ? base : _BAD, path)
-    elseif v isa _Tree && _is_table_map(T)
-        V = valtype(T)
-        out = Dict{String, V}()
-        base isa AbstractDict && merge!(out, base)
-        for key in sort!(collect(keys(v)))
-            x = _value(problems, V, v[key], get(out, key, _BAD), _join(path, key))
-            x === _BAD && return _BAD
-            out[key] = x
-        end
-        return out isa T ? out : _try(T, out)
-    elseif v isa AbstractVector && _is_list(T)
-        out = eltype(T)[]
-        for (i, x) in enumerate(v)
-            y = _value(problems, eltype(T), x, _BAD, "$path[$i]")
-            y === _BAD && return _BAD
-            push!(out, y)
+# A field on its way. Its state says whether `value` can be read, so a field's type never becomes a `Union`
+# with a marker.
+@enum _State::UInt8 _UNSET _GIVEN _DEFAULT _REFUSED
+mutable struct _Slot{FT}
+    state::_State
+    value::FT
+    _Slot{FT}() where {FT} = new{FT}(_UNSET)
+end
+_set!(slot::_Slot{FT}, x::FT, state::_State = _GIVEN) where {FT} = (slot.value = x; slot.state = state; true)
+_refuse!(slot::_Slot)::Bool = (slot.state = _REFUSED; false)
+_holds(slot::_Slot)::Bool = slot.state === _GIVEN || slot.state === _DEFAULT
+
+_try(::Type{T}, v) where {T} = try T(v)::T catch e; e isa InterruptException && rethrow(); _Bad() end
+
+# A file's value: no conversion but an integer to a wider or floating type.
+@generated function _convert(::Type{T}, raw::_Raw) where {T}
+    T === SecretString && return quote
+        v = raw.v
+        v isa String && !isempty(v) ? SecretString(v) : v isa SecretString ? v : _Bad()
+    end
+    from = T === Bool ? () : T <: AbstractString ? (String,) : T <: Integer ? _INTS :
+           T <: AbstractFloat ? (_INTS..., _FLOATS...) : ()
+    return quote
+        v = raw.v
+        v isa T && return v
+        $((:(v isa $S && return _try(T, v)) for S in from if S !== T)...)
+        return _Bad()
+    end
+end
+
+# A variable's text.
+@generated function _parse(::Type{T}, text::String) where {T}
+    T === SecretString && return :(isempty(text) ? _Bad() : SecretString(text))
+    (T === Any || T === String || T === AbstractString) && return :text
+    _is_list(T) && return quote
+        out = $(eltype(T))[]
+        isempty(strip(text)) && return out
+        for part in eachsplit(text, ',')
+            x = _parse($(_inner(eltype(T))), String(strip(part)))
+            x isa _Bad && return _Bad()
+            push!(out, x)
         end
         return out
     end
-    # The file's own wrong types are reported by `_check_table`; a variable's only here.
-    return _leaf(v isa _FromVariable ? problems : String[], FT, v, path)
+    (T <: Number || T <: Dates.TimeType) && isconcretetype(T) || return :(_Bad())
+    return quote
+        out = try tryparse(T, text) catch e; e isa InterruptException && rethrow(); nothing end
+        out === nothing ? _Bad() : out
+    end
 end
 
-# `T` from its own defaults, with the fields in `given`. What has no default is found by asking: the
-# keyword constructor throws `UndefKeywordError` for it. A struct with no default instance is built
-# from its own type, so a field missing inside it is reported with its own path.
-function _instance(problems::Vector{String}, @nospecialize(T), given::Dict{Symbol, Any}, table::_Tree, path::String)
-    T <: Settings && return _settings_instance(problems, T, given, table, path)
-    out = _attempt(T, collect(Pair{Symbol, Any}, given))
-    out isa _Threw || return out
-    required = Symbol[n for n in _fields(T) if !haskey(given, n) && _is_required(T, n)]
-    isempty(required) && return _refused(problems, out, path)
-    complete = true
-    for name in required
-        FT = fieldtype(T, name)
-        if haskey(table, String(name)) || _is_block(FT)
-            sub = get(table, String(name), _Tree())
-            x = sub isa _Tree ? _value(problems, FT, sub, _BAD, _join(path, name)) : _BAD
-            x === _BAD ? (complete = false) : (given[name] = x)
-        else
-            push!(problems, "`$(_join(path, name))` is required, and nothing sets it")
-            complete = false
+# ── Building ─────────────────────────────────────────────────────────────────────────────────
+#
+# Each of these answers whether the slot, or the struct, was filled. When it was not, what stopped it is in
+# `problems`. The file's unknown keys and wrong types are `_check_table`'s to report, so here they are only
+# skipped.
+
+# A field's value from what the tree holds for it, over the value the slot has already.
+@noinline @generated function _value!(problems::Vector{String}, slot::_Slot{FT}, raw::_Raw, path::String)::Bool where {FT}
+    T = _inner(FT)
+    kind = _kind_of(T)
+    nested = kind === _BLOCK ? :(v isa _Tree && return _block!(problems, slot, $T, v, path)) :
+             kind === _MAP ? :(v isa _Tree && return _map!(problems, slot, $T, v, path)) :
+             kind === _LIST ? :(v isa Vector{Any} && return _list!(problems, slot, $T, v, path)) : nothing
+    # A type `_fits` judges by class alone: an application's own number, an `Int128`. A value of the class that
+    # the type refuses is reported here; every other wrong type has been, under its table's path.
+    class = T <: Integer ? Integer : T <: AbstractFloat ? Real : T <: AbstractString ? String : Union{}
+    by_class = class !== Union{} && !(T in (_RANGED..., _FLOATS..., Bool, String))
+    return quote
+        v = raw.v
+        $nested
+        if v isa _FromVariable
+            x = _parse($T, v.text)
+            x isa _Bad || return _set!(slot, convert(FT, x))
+            push!(problems, $(T === SecretString) ? "`$path`: the variable $(v.name) is empty" :
+                            string("`", path, "`: the variable ", v.name, " does not hold ", $(_type_name(T))))
+            return _refuse!(slot)
         end
+        $(FT === T ? nothing : :(v === nothing && return _set!(slot, nothing)))
+        y = _convert($T, raw)
+        y isa _Bad || return _set!(slot, convert(FT, y))
+        $(by_class ? :(v isa $class && !(v isa Bool) && push!(problems, _wrong_type(path, $(_type_name(T)), v))) : nothing)
+        return _refuse!(slot)
     end
-    complete || return _BAD
-    return _construct(problems, T, collect(Pair{Symbol, Any}, given), path)
 end
 
-# `custom` is the only field without a default, so nothing is asked.
-function _settings_instance(problems::Vector{String}, @nospecialize(T), given::Dict{Symbol, Any}, table::_Tree, path::String)
-    if !haskey(given, :custom)
-        sub = get(table, "custom", _Tree())
-        custom = sub isa _Tree ? _value(problems, fieldtype(T, :custom), sub, _BAD, _join(path, "custom")) : _BAD
-        if custom === _BAD
-            # The other blocks' problems are still to be found.
-            for name in _BLOCKS
-                block = get(table, String(name), nothing)
-                block isa _Tree && _build(problems, fieldtype(T, name), block, _BAD, _join(path, name))
-            end
-            return _BAD
-        end
-        given[:custom] = custom
+function _block!(problems::Vector{String}, slot::_Slot, ::Type{T}, table::_Tree, path::String)::Bool where {T}
+    over = _Slot{T}()
+    if _holds(slot)
+        x = slot.value
+        x isa T && _set!(over, x)
     end
-    return T(; given...)
+    out = _build(problems, T, table, over, path)
+    return out isa _Bad ? _refuse!(slot) : _set!(slot, out)
+end
+
+function _map!(problems::Vector{String}, slot::_Slot{FT}, ::Type{T}, table::_Tree, path::String)::Bool where {FT, T}
+    if !(String <: keytype(T))
+        push!(problems, string("`", path, "` cannot be filled: a table's keys are strings, and its type is ", _name_of(T)))
+        return _refuse!(slot)
+    end
+    V = valtype(T)
+    out = Dict{String, V}()
+    if _holds(slot)
+        x = slot.value
+        x isa T && merge!(out, x)
+    end
+    for key in sort!(collect(keys(table)))
+        item = _Slot{V}()
+        haskey(out, key) && _set!(item, out[key], _DEFAULT)
+        _value!(problems, item, _Raw(table[key]), _join(path, key)) || return _refuse!(slot)
+        out[key] = item.value
+    end
+    y = out isa T ? out : _try(T, out)
+    y isa _Bad || return _set!(slot, convert(FT, y))
+    push!(problems, string("`", path, "` could not be built from a table as ", _name_of(T)))
+    return _refuse!(slot)
+end
+@generated _name_of(::Type{T}) where {T} = _shown(T)
+
+function _list!(problems::Vector{String}, slot::_Slot{FT}, ::Type{T}, list::Vector{Any}, path::String)::Bool where {FT, T}
+    E = eltype(T)
+    out = E[]
+    for i in eachindex(list)
+        item = _Slot{E}()
+        _value!(problems, item, _Raw(list[i]), "$path[$i]") || return _refuse!(slot)
+        push!(out, item.value)
+    end
+    return _set!(slot, convert(FT, out))
 end
 
 # What a constructor threw: its type's name, never the exception, whose text can quote a value.
 struct _Threw
-    name::Symbol
+    name::String
 end
 
-function _attempt(@nospecialize(T), fields::Vector{Pair{Symbol, Any}})
-    try
-        return T(; fields...)
-    catch e
-        e isa InterruptException && rethrow()
-        return _Threw(nameof(typeof(e)))
+# `T` from the fields `names`, each from its slot. The slots come in, not their values: a tuple with a few
+# `Union{Nothing, …}` values has no concrete type, and the call would be dynamic. The `NamedTuple` made here
+# has the fields' declared types, so it always has one.
+@generated function _attempt(::Type{T}, ::Val{names}, slots::Tuple)::Union{T, _Threw} where {T, names}
+    given = NamedTuple{names, Tuple{(S.parameters[1] for S in slots.parameters)...}}
+    values = (:(slots[$i].value) for i in eachindex(names))
+    return quote
+        try
+            return $(isempty(names) ? :(T()) : :(Core.kwcall($(Expr(:new, given, values...)), T)))::T
+        catch e
+            e isa InterruptException && rethrow()
+            return _Threw(String(nameof(typeof(e))))
+        end
     end
 end
 
-# Whether `name` has no default. Every other field is passed, so the only default that can run is
-# `name`'s own. `nothing` stands in for them: an `UndefKeywordError` comes before any conversion.
-function _is_required(@nospecialize(T), name::Symbol)::Bool
-    try
-        T(; (n => nothing for n in _fields(T) if n !== name)...)
-        return false
-    catch e
-        e isa InterruptException && rethrow()
-        return e isa UndefKeywordError && e.var === name
-    end
-end
-
-function _construct(problems::Vector{String}, @nospecialize(T), fields::Vector{Pair{Symbol, Any}}, path::String)
-    out = _attempt(T, fields)
-    return out isa _Threw ? _refused(problems, out, path) : out
-end
-
-function _refused(problems::Vector{String}, threw::_Threw, path::String)
+function _refused(problems::Vector{String}, threw::_Threw, path::String)::_Bad
     push!(problems, string(isempty(path) ? "the settings" : "`$path`",
-                           " could not be built: its constructor threw $(threw.name) (the message is withheld)"))
-    return _BAD
+                           " could not be built: its constructor threw ", threw.name, " (the message is withheld)"))
+    return _Bad()
 end
+
+# The three steps of a field in `_fill`, compiled once for a field's type and never into a struct's own body.
+
+# 1. What the tree gives whole. A table over a struct or a `Dict` waits for the default it changes.
+@noinline function _take!(problems::Vector{String}, slot::_Slot, table::_Tree, key::String, partial::Bool, path::String)::Bool
+    haskey(table, key) || return true
+    v = table[key]
+    partial && v isa _Tree && return true
+    return _value!(problems, slot, _Raw(v), _join(path, key))
+end
+# 2. A field without a default. A struct that nothing sets is built from its own type, so a field missing
+#    inside it is reported with its own path.
+@noinline function _need!(problems::Vector{String}, slot::_Slot, table::_Tree, key::String, block::Bool, path::String)::Bool
+    slot.state === _UNSET || return slot.state === _GIVEN
+    set = haskey(table, key)
+    if !(set || block)
+        push!(problems, "`$(_join(path, key))` is required, and nothing sets it")
+        return false
+    end
+    return _value!(problems, slot, _Raw(set ? table[key] : _Tree()), _join(path, key))
+end
+# 3. A table over the field's default.
+@noinline function _overlay!(problems::Vector{String}, slot::_Slot, table::_Tree, key::String, path::String)::Bool
+    slot.state === _DEFAULT && haskey(table, key) || return slot.state !== _REFUSED
+    v = table[key]
+    return v isa _Tree ? _value!(problems, slot, _Raw(v), _join(path, key)) : true
+end
+
+# A `T` from `table`, over the instance `over` holds, or from `T`'s own defaults.
+function _build(problems::Vector{String}, ::Type{T}, table::_Tree, over::_Slot{T}, path::String) where {T}
+    _is_buildable(T) && return _fill(problems, T, table, over, path, _required(T))
+    push!(problems, _not_buildable(_name_of(T), path))
+    return _Bad()
+end
+
+@generated function _fill(problems::Vector{String}, ::Type{T}, table::_Tree, over::_Slot{T}, path::String,
+                          ::Val{Required}) where {T, Required}
+    names = _fields(T)
+    each = eachindex(names)
+    slots = [Symbol(:slot, i) for i in each]
+    types = [fieldtype(T, n) for n in names]
+    keys = map(String, names)
+    partial = [_kind_of(_inner(F)) in (_BLOCK, _MAP) for F in types]
+    required = [n in Required for n in names]
+    # A call of the constructor with the fields `which`, each from its slot.
+    attempt(which) = :(_attempt(T, $(Val(Tuple(names[i] for i in which))), ($((slots[i] for i in which)...),)))
+
+    takes = [:(_take!(problems, $(slots[i]), table, $(keys[i]), $(partial[i]), path) || (bad = true)) for i in each]
+    from_over = [:($(slots[i]).state === _UNSET && _set!($(slots[i]), getfield(base, $(QuoteNode(names[i]))), _DEFAULT)) for i in each]
+    needs = [:(_need!(problems, $(slots[i]), table, $(keys[i]), $(_kind_of(types[i]) === _BLOCK), path) || (complete = false))
+             for i in each if required[i]]
+    # A default may be computed from the fields before it, so each run of unset fields is read from an
+    # instance built with every field before the run, and with the required ones after it.
+    defaults = map(filter(i -> !required[i], each)) do i
+        before = [j for j in each if j < i || required[j]]
+        only_required = [j for j in each if required[j]]
+        quote
+            if _holds($(slots[i]))
+                found.state = _UNSET
+            else
+                if found.state === _UNSET
+                    x = $(attempt(before))
+                    # A constructor that checks fields together can refuse some of them without the rest.
+                    $(before == only_required ? nothing : :(x isa _Threw && (x = $(attempt(only_required)))))
+                    x isa _Threw && return _refused(problems, x, path)
+                    _set!(found, x)
+                end
+                _set!($(slots[i]), getfield(found.value, $(QuoteNode(names[i]))), _DEFAULT)
+            end
+        end
+    end
+    overlays = [:(_overlay!(problems, $(slots[i]), table, $(keys[i]), path) || (bad = true)) for i in each if partial[i]]
+    return quote
+        $((:($(slots[i]) = _Slot{$(types[i])}()) for i in each)...)
+        bad = false
+        $(takes...)
+        if _holds(over)
+            base = over.value
+            $(from_over...)
+        else
+            complete = true
+            $(needs...)
+            complete || return _Bad()
+            found = _Slot{T}()
+            $(defaults...)
+        end
+        $(overlays...)
+        bad && return _Bad()
+        # Every field passed, so no default expression runs again.
+        built = $(attempt(each))
+        return built isa _Threw ? _refused(problems, built, path) : built
+    end
+end
+
+# A `Settings` is the root and never a field. Its blocks have defaults, and `custom` is required.
+_build_root(problems::Vector{String}, ::Type{T}, tree::_Tree) where {T} = _build(problems, T, tree, _Slot{T}(), "")
+function _build_root(problems::Vector{String}, ::Type{Settings{C}}, tree::_Tree) where {C}
+    # Each one is built whatever the others did: their problems are still to be found.
+    server = _build(problems, ServerSettings, _table(tree, "server"), _over(ServerSettings()), "server")
+    workers = _build(problems, WorkerSettings, _table(tree, "workers"), _over(WorkerSettings()), "workers")
+    custom = _build(problems, C, _table(tree, "custom"), _Slot{C}(), "custom")
+    (server isa _Bad || workers isa _Bad || custom isa _Bad) && return _Bad()
+    return Settings{C}(server, workers, custom, SettingsRecord())
+end
+_over(x::T) where {T} = (slot = _Slot{T}(); _set!(slot, x); slot)
+_table(tree::_Tree, key::String)::_Tree = (v = get(tree, key, nothing); v isa _Tree ? v : _Tree())
 
 # ── Recording and validating ─────────────────────────────────────────────────────────────────
 
-function _record!(entries::Vector{SettingSource}, @nospecialize(T), tree::_Tree, path::String)
-    for name in _fields(T)
-        haskey(tree, String(name)) || continue
-        _record_value!(entries, fieldtype(T, name), tree[String(name)], _join(path, name))
-    end
-    return entries
-end
-
-function _record_value!(entries::Vector{SettingSource}, @nospecialize(FT), @nospecialize(v), path::String)
-    T = _inner(FT)
-    if v isa _Tree && _is_block(T)
-        _record!(entries, T, v, path)
-    elseif v isa _Tree && _is_table_map(T)
+function _record!(entries::Vector{SettingSource}, node::_Node, @nospecialize(v), path::String)
+    if v isa _Tree && node.kind === _BLOCK
+        for i in eachindex(node.names)
+            name = node.names[i]
+            haskey(v, name) && _record!(entries, node.nodes[i], v[name], _join(path, name))
+        end
+    elseif v isa _Tree && node.kind === _MAP
         for key in sort!(collect(keys(v)))
-            _record_value!(entries, valtype(T), v[key], _join(path, key))
+            _record!(entries, node.nodes[1], v[key], _join(path, key))
         end
     else
-        secret = T === SecretString || (_is_list(T) && _inner(eltype(T)) === SecretString)
+        secret = _is_secret(node) || (node.kind === _LIST && _is_secret(node.nodes[1]))
         push!(entries, SettingSource(path, v isa _FromVariable ? v.name : "", secret))
     end
     return nothing
 end
 
 # `Nitro.validate` on every struct of the final value, the inner ones first.
-function _validate!(problems::Vector{String}, @nospecialize(x), path::String, entries::Vector{SettingSource})
-    if x isa AbstractDict
+@generated function _validate!(problems::Vector{String}, x::T, path::String, entries::Vector{SettingSource}) where {T}
+    kind = _kind_of(T)
+    kind === _LEAF && return nothing
+    kind === _MAP && return quote
         for (k, v) in x
             _validate!(problems, v, _join(path, string(k)), entries)
         end
-        return nothing
-    elseif x isa AbstractVector
+    end
+    kind === _LIST && return quote
         for (i, v) in enumerate(x)
             _validate!(problems, v, "$path[$i]", entries)
         end
+    end
+    inner = (:(_validate!(problems, getfield(x, $(QuoteNode(n))), _join(path, $(String(n))), entries)) for n in _fields(T))
+    return quote
+        _is_buildable(T) || return nothing
+        $(inner...)
+        _ask_validate!(problems, x, path, entries)
         return nothing
     end
-    _is_block(typeof(x)) && _is_buildable(typeof(x)) || return nothing
-    for name in _fields(typeof(x))
-        _validate!(problems, getfield(x, name), _join(path, name), entries)
-    end
+end
+
+function _ask_validate!(problems::Vector{String}, x, path::String, entries::Vector{SettingSource})
+    threw = ""
     answer = try
-        validate(x)
+        said = validate(x)
+        said === true ? true : said === false ? false : nothing
     catch e
         e isa InterruptException && rethrow()
-        _Threw(nameof(typeof(e)))
+        threw = String(nameof(typeof(e)))
+        nothing
     end
-    answer === true && return nothing
-    subject = isempty(path) ? "the settings are" : "`$path` is"
-    if answer === false
-        from = ["`$(e.path)` comes from the variable $(e.variable)" for e in entries
-                if !isempty(e.variable) && (isempty(path) || startswith(e.path, path * "."))]
-        push!(problems, string(subject, " refused by `Nitro.validate`", _requirement(x),
-                               isempty(from) ? "" : " (" * join(from, ", ") * ")"))
-    else
-        what = answer isa _Threw ? "threw $(answer.name) (the message is withheld)" : "did not return true or false"
-        push!(problems, string(subject, " not validated: `Nitro.validate` ", what))
-    end
+    answer === true || push!(problems, _not_valid(answer, threw, _requirement(x), path, entries))
     return nothing
+end
+
+function _not_valid(answer::Union{Nothing, Bool}, threw::String, requirement::String, path::String,
+                    entries::Vector{SettingSource})::String
+    subject = isempty(path) ? "the settings are" : "`$path` is"
+    if answer === nothing
+        what = isempty(threw) ? "did not return true or false" : "threw $threw (the message is withheld)"
+        return string(subject, " not validated: `Nitro.validate` ", what)
+    end
+    from = String["`$(e.path)` comes from the variable $(e.variable)" for e in entries
+                  if !isempty(e.variable) && (isempty(path) || startswith(e.path, path * "."))]
+    return string(subject, " refused by `Nitro.validate`", requirement, isempty(from) ? "" : " (" * join(from, ", ") * ")")
+end
+
+# Each of these calls itself for a type inside the one it was given, and that ends with the type. Inference
+# does not know it, and would widen the inner call, which a trimmed image cannot then resolve.
+for f in (_value!, _block!, _map!, _list!, _take!, _need!, _overlay!, _build, _fill, _parse, _validate!),
+    m in methods(f, @__MODULE__)
+    m.recursion_relation = Returns(true)
 end
 
 # ── What `serve` and `worker_startup` read ───────────────────────────────────────────────────

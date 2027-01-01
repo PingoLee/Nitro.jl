@@ -570,6 +570,9 @@ const _NEWAPP_CONFIG = """
                 #   "custom.mail_key" => "MAIL_KEY",
             ))
 
+    # Compiled with the package, so the first call at start-up does not. It reads no file and no variable.
+    precompile(load_config, (String,))
+
     end # module
     """
 

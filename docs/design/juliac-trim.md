@@ -179,6 +179,8 @@ A change that moves either total updates this paragraph in the same PR. The week
 workflow (`.github/workflows/trim-count.yml`, #863) reads the two totals from the `pinned:` comment
 under this paragraph, so that comment moves with the numbers. On 1.14 alpha2, measured
 locally and outside CI, the app reads 0 and the probe 11 (§3.15).
+#1248 added a third entry, `settings.jl` (§3.18), whose count is **0**: `load_settings` in a trimmed
+executable. The app and the probe do not move with it.
 <!-- pinned: app=4 probe=11 -->
 
 How the count got here:
@@ -1741,6 +1743,34 @@ before and after moving the pin from `2d461c3a` to `v0.10.0`, with `--trim=unsaf
   query-node slots (#1698).
 - **The 136 row is not directly comparable.** It was counted on an older Nitro tree, and §3.16
   reports it as one total.
+
+### 3.18 `load_settings` (#1248)
+
+`Nitro.load_settings` walked the application's struct at run time, with types held as values. The issue's
+small entry had 204 errors, and the executable stopped with a `MethodError`. The file was never the
+obstacle: TOML.jl's parser verifies with 0. `bench/juliac/settings.jl` now builds with **0** errors. Given
+`settings_good.toml` it loads the file, and given `settings_bad.toml` it lists every problem on
+`Core.stderr` and exits with 1. Built with Julia 1.13.5 and JuliaC 0.3.12.
+
+- **Which fields have no default, in a generated body.** A `@generated` function may not ask the method
+  table. `_required` asks inference instead: `Core.Compiler.return_type` of the keyword constructor given
+  every field but one is `Union{}` when that one is required. Inference folds the answer into the code,
+  and nothing of the application runs. Two other ways worked and were not taken. An
+  `@assume_effects :foldable` probe runs the application's constructors inside the compiler, and a
+  generator that reads the constructor's lowered code depends on the form of that code.
+- **A `v::Any` argument of a `@generated` method is dynamic where it is not inlined**: `@nospecialize`
+  does nothing there. The value travels in a concrete wrapper (`_Raw`).
+- **A tuple with a few `Union{Nothing, …}` values has no concrete type**, so a call that takes it is
+  dynamic once there are more combinations than the compiler splits. `_attempt` takes the slots, which
+  have one, and builds the `NamedTuple` with the fields' declared types.
+- **Recursion over the types of the fields is limited by inference**, which leaves the inner call
+  unresolved (§3.11). Where a description is enough there is no recursion: `_describe` is one flat body.
+  Where each struct needs its own code, `recursion_relation` says that it ends.
+- **`test/settings_static_tests.jl` holds this without a build**: the required fields, and no unresolved
+  call in the loader's own methods, as inference shows them. It does not read code of Base or TOML.
+
+**A build with 0 errors prints no `Trim verify finished` line.** The absence of the line means 0 only when
+the build ended well (`build: rc=0`). In a log cut short it means nothing (§1).
 
 ## 4. The decision: `--trim=safe` is a target
 
