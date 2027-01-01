@@ -1150,6 +1150,94 @@ function precompile_routes(app::App)::Bool
 end
 precompile_routes()::Bool = precompile_routes(CONTEXT[])
 
+"""
+    Nitro.precompile_app(build, args...; requests = (), routes = true, databases = ()) -> Bool
+
+Compile, in a package's precompile workload, the server that `build` describes
+([#1238](https://github.com/PingoLee/Nitro.jl/issues/1238)). `build(app, args...)` registers the routes on
+`app` and returns the keywords of `serve`. `main` serves what it returns and the workload compiles it, so the
+two cannot drift apart:
+
+```julia
+function build(app, config, store)
+    urlpatterns(app, "", Routes.urlpatterns())
+    return (; settings = config.server, context = config,
+              middleware = (worker_startup(app; settings = config.workers, queues = ["reports"], store),))
+end
+
+function main(; root = pkgdir(@__MODULE__))
+    config = load_config(root)
+    serve(app; build(app, config, pormg_nitro_worker())...)
+end
+
+@compile_workload Nitro.precompile_app(AppConfig(custom = AppSettings()); databases = ("db",)) do app, config
+    build(app, config, pormg_nitro_worker(create_table = false))
+end
+```
+
+It runs `build` on an `App` of its own, then [`Nitro.precompile_routes`](@ref) and
+[`Nitro.precompile_server`](@ref) with what `build` returned. It opens no socket and runs no lifecycle hook.
+
+- **`build` may not connect or read the environment**: it runs while the package precompiles. Give it
+  placeholders of the types `main` uses. When it throws, the error names the exception's type and never shows its
+  text, which can quote a value.
+- **`requests`** are run through the app's routes as [`internalrequest`](@ref) runs them, without the global
+  middleware, and with the `context` that `build` returned. Build them with [`Nitro.precompile_request`](@ref). Name
+  only routes that need no database and no worker.
+- **`routes = false`** skips `precompile_routes`, for an application whose many routes make each precompilation slow.
+- **`databases`** names the PormG keys that `build` needs, such as `("db",)`, or `("db" => :sqlite,)` for an adapter
+  other than `:postgres`. Each is registered offline, a key PormG never connects, before `build` runs, and removed
+  afterwards. A key that is already loaded is left alone. **A store of a key is built inside `build`, or inside the
+  `do` block**, as above: the call's own arguments are evaluated before the key exists. Needs PormG loaded.
+
+Returns `true` when everything compiled. Returns `false` when a signature no longer applies, and does nothing and
+returns `false` while an executable or a system image is built. Public, not exported. The three functions it calls
+stay public, for an application that needs another shape.
+"""
+function precompile_app(build, args...; requests = (), routes::Bool = true, databases = ())::Bool
+    _building_image() && return false
+    registered = String[]
+    try
+        if !isempty(databases)
+            isempty(methods(_register_offline!)) && throw(ArgumentError(
+                "precompile_app: `databases` needs PormG loaded: run `using PormG` first"))
+            _register_offline!(registered, databases)
+        end
+        app = App()
+        options = _run_build(build, app, args)
+        ok = !routes || precompile_routes(app)
+        ok &= precompile_server(app; options...)
+        for req in requests
+            internalrequest(app, req; context = get(options, :context, missing))
+        end
+        return ok
+    finally
+        isempty(registered) || _unregister_offline!(registered)
+    end
+end
+
+# Thrown outside the `catch`, so that no "caused by" prints the original, whose text can quote a value.
+function _run_build(build, app::App, args::Tuple)::NamedTuple
+    thrown = try
+        options = build(app, args...)
+        options isa NamedTuple && return options
+        nothing
+    catch e
+        e isa InterruptException && rethrow()
+        nameof(typeof(e))
+    end
+    thrown === nothing && throw(ArgumentError(
+        "precompile_app: `build` must return the keywords of `serve`, as a NamedTuple such as `(; middleware = (…,))`"))
+    throw(ArgumentError("precompile_app: `build` threw an exception of type $thrown. It runs while the package precompiles, so it may " *
+                        "not connect or read the environment. Its text is withheld, because it can quote a value: call " *
+                        "`build` in a REPL to see it"))
+end
+
+# Whether Julia writes a heap image now, an executable or a sysimage: output that is not incremental, as a
+# package image is. `incremental` alone is 0 in an ordinary session too.
+_building_image()::Bool = _heap_image(ccall(:jl_generating_output, Cint, ()) == 1, Base.JLOptions().incremental != 0)
+_heap_image(generating::Bool, incremental::Bool)::Bool = generating && !incremental
+
 # What a `RouteEndpoint` calls: `obj(req)`, which the JIT dispatches on `obj`'s type.
 _precompile_endpoint(e::Nitro.Core.Types.RouteEndpoint, request::Type)::Bool = precompile(e.obj, (request,))
 

@@ -21,7 +21,7 @@ end
     end
     # A module's own name is bound inside it: `App` would make `App(mod = …)` call the module,
     # `app`/`main` collide with what it defines, and the other two with what it includes.
-    for name in ("App", "app", "main", "server_options", "Routes", "HealthHandlers", "Config",
+    for name in ("App", "app", "main", "build", "Routes", "HealthHandlers", "Config",
                  "AppConfig", "AppSettings", "load_config", "serve")
         @test_throws "uses itself" Nitro.newapp(name; path = target, pormg = false)
     end
@@ -58,7 +58,7 @@ end
 
     src = read(joinpath(root, "src", "DemoApp.jl"), String)
     @test !occursin("PormG", src)
-    @test occursin("serve(app; server_options(app, config, Nitro.Workers.InMemoryWorkerStore())...,", src)
+    @test occursin("serve(app; build(app, config, Nitro.Workers.InMemoryWorkerStore())...,", src)
     # Before `main`, the module body holds only `using`, the App const and `include`s: nothing that
     # connects or starts, because a module body runs at precompile time and never again.
     body = first(split(src, "\"\"\"\n    main"))
@@ -70,17 +70,16 @@ end
     @test occursin("settings = config.server,", src)
     @test occursin("context = config,", src)
     # A one-element Tuple, trailing comma included: `(workers)` would be the bare middleware.
-    @test occursin("middleware = (worker_startup(app; settings = config.workers, queues = [\"reports\"], store),),", src)
+    @test occursin("        middleware = (worker_startup(app; settings = config.workers, queues = [\"reports\"], store),),", src)
     @test Meta.parseall(src) isa Expr   # it is Julia
 
-    # The precompile workload (#1099): on an App of its own, from the same `server_options` that
-    # `main` serves with, and with nothing in it that serves, reads the environment or connects.
-    workload = last(split(src, "@compile_workload begin"))
+    # The precompile workload (#1099, #1238): the `build` that `main` serves, and nothing in it that
+    # serves, reads the environment or connects.
+    workload = last(split(src, "\n@compile_workload "))
     @test occursin("using PrecompileTools: @compile_workload", body)
-    @test occursin("workload_app = App(mod = @__MODULE__)", workload)
-    @test occursin("Nitro.precompile_routes(workload_app)", workload)
-    @test occursin("options = server_options(workload_app, config, Nitro.Workers.InMemoryWorkerStore())", workload)
-    @test occursin("Nitro.precompile_server(workload_app; options...)", workload)
+    @test startswith(workload, "Nitro.precompile_app(build, AppConfig(custom = AppSettings()), Nitro.Workers.InMemoryWorkerStore();")
+    @test occursin("requests = (Nitro.precompile_request(\"GET\", \"/health\"),))", workload)
+    @test occursin("function build(app, config, store)\n    urlpatterns(app, \"\", Routes.urlpatterns())", src)
     for call in ("serve(", "ENV", "register_offline", "load_config")
         @test !occursin(call, workload)
     end
@@ -283,7 +282,7 @@ end
     # The workload compiled the server `main` is about to start (#1099): the connection loop has
     # code for exactly the pipeline type these options give, and nothing here has served yet.
     P = typeof(Nitro.Core._pipeline_for(DemoApp.app;
-        DemoApp.server_options(DemoApp.app, DemoApp.load_config(pkgdir(DemoApp)), Nitro.Workers.InMemoryWorkerStore())...))
+        DemoApp.build(App(mod = DemoApp), DemoApp.load_config(pkgdir(DemoApp)), Nitro.Workers.InMemoryWorkerStore())...))
     compiled(f, S) = any(mi isa Core.MethodInstance && mi.specTypes.parameters[2] === S &&
                          isdefined(mi, :cache) for m in methods(f) for mi in Base.specializations(m))
     compiled(Nitro.Core._h1_conn_loop, Nitro.Core.H1Server{P}) ||

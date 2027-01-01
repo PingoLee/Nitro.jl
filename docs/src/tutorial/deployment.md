@@ -826,11 +826,8 @@ handlers.
 
 ### Warming your own server shape
 
-When your application is a package, its own precompile workload can cache the loop for the server
-it really runs. [`Nitro.precompile_server`](@ref) takes the same keywords as `serve`, builds the
-pipeline `serve` would build from them, and compiles the server's accept, connection and request
-tasks, its connection loop and its response write for that type. It binds no socket and runs no
-request:
+When your application is a package, its own precompile workload can cache the code of the server it really runs.
+Describe the server once, in a function that `main` serves and [`Nitro.precompile_app`](@ref) compiles:
 
 ```julia
 module MyApp
@@ -839,34 +836,45 @@ using Nitro
 using PrecompileTools: @compile_workload
 
 const app = App(mod = @__MODULE__)
-urlpatterns(app, "", path("/health", req -> "ok"))
 
-# One set of keywords for `serve` and for the workload, so the two cannot differ.
-server_options() = (; middleware = (MyAuth(), MyAudit()), security_headers = SecurityHeaders())
-
-run(; port = 8080) = serve(app; server_options()..., host = "0.0.0.0", port)
-
-@compile_workload begin
-    Nitro.precompile_server(app; server_options()...)
+function build(app)
+    urlpatterns(app, "", path("/health", req -> "ok"))
+    return (; middleware = (MyAuth(), MyAudit()), security_headers = SecurityHeaders())
 end
+
+main(; port = 8080) = serve(app; build(app)..., host = "0.0.0.0", port)
+
+@compile_workload Nitro.precompile_app(build)
 
 end
 ```
 
-It accepts every keyword `serve` takes and ignores the ones that do not change the handler's type
-(`host`, `port`, `secret_key`, the timeouts, the limits), so one `NamedTuple` serves both calls.
-It returns `true` when every signature compiled, and `false`, as `precompile` does, when one no
-longer applies.
+`precompile_app` runs `build` on an app of its own, compiles every route's handler and the route's middleware without
+calling them, and compiles the server for that exact middleware. It binds no socket. `build` may take more arguments,
+such as a config and a store: pass them after it, as placeholders of the types `main` uses.
 
-**The keywords must match `serve`'s.** A middleware that differs, or a flag such as
-`security_headers` given to one call and not the other, gives the workload a different type than
-the server has: nothing fails, and the first request pays the 1.5 seconds again. Building both
-calls from one function, as above, is what keeps them in step. Each middleware is constructed
-while your package precompiles, so it must not open a connection or read the environment when
-it is built. A middleware of your own connects in its `on_startup` hook; one that needs a secret, such
-as `BearerAuth`, takes it as an argument of `server_options`, with a placeholder of the same type in the
-workload ([Warming the first request](@ref) has the example). `revise = :lazy` or `:eager` changes the
-type too and is not worth warming: with it the call compiles nothing and returns `false`.
+**`build` runs while your package precompiles**, so neither it nor a middleware it constructs may open a connection or
+read the environment. A middleware of your own connects in its `on_startup` hook. One that needs a secret, such as
+`BearerAuth`, takes it from an argument ([Warming the first request](@ref) has the example). When `build` throws, the
+error names the exception's type only, because its text can quote a value.
+
+**A store in a PormG database** is built with `create_table = false`, which does not connect, on a key that `databases`
+registers for the call. Build it inside a `do` block, because the call's own arguments are evaluated before the key exists:
+
+```julia
+@compile_workload Nitro.precompile_app(AppConfig(custom = AppSettings()); databases = ("db",)) do app, config
+    build(app, config, pormg_nitro_worker(create_table = false))
+end
+```
+
+That store also serves an app with an `External(…)` queue, which the in-memory store does not.
+
+For another shape, call the parts yourself. [`Nitro.precompile_server`](@ref) compiles only the server, and takes the same
+keywords as `serve`. It ignores the ones that do not change the handler's type (`host`, `port`, `secret_key`, the timeouts,
+the limits). **They must match `serve`'s**: a middleware that differs, or a flag such as `security_headers` given to one
+call only, gives the workload a type that no server has. Nothing fails, and the first request pays the 1.5 seconds again.
+It returns `false`, as `precompile` does, when a signature no longer applies. `revise = :lazy` or `:eager` changes the type
+too and is not worth warming: with it the call compiles nothing and returns `false`.
 
 ### The first database query
 
@@ -957,52 +965,33 @@ PormG's guide has [the example](https://pingolee.github.io/PormG.jl/dev/backends
 
 ### Warming your own routes
 
-`precompile_server` compiles the server, not your handlers. To cache a route's first request too,
-run it from the workload through `internalrequest`, and build the request with
-[`Nitro.precompile_request`](@ref):
+`precompile_app` compiles every route's handler without calling it. To cache the rest of what a route's first request
+does, have the workload make the request, built with [`Nitro.precompile_request`](@ref):
 
 ```julia
-@compile_workload begin
-    Nitro.precompile_server(app; server_options()...)
-    for req in (Nitro.precompile_request("GET", "/health"),
+@compile_workload Nitro.precompile_app(build;
+    requests = (Nitro.precompile_request("GET", "/health"),
                 Nitro.precompile_request("POST", "/items";
                                          headers = ["Content-Type" => "application/json"],
-                                         body = """{"name":"widget","quantity":3}"""))
-        Nitro.internalrequest(app, req)
-    end
-end
+                                         body = """{"name":"widget","quantity":3}""")))
 ```
 
 `precompile_request` builds the request with the function the transport uses, so it is exactly
 what a socket delivers: its body adopted as bytes (no body is the one shared empty vector), and no
 trailers. Since `Request` is one concrete type, `Request("POST", "/items", headers, body)` compiles
-the same code.
+the same code. The requests run through the routes and their own middleware, with the `context` that `build` returned,
+and without the global middleware.
 
-A route whose first request needs a database connection stays out of that loop: the workload
-runs while your package precompiles, where no connection should be opened. Such a route can still
-have its handler compiled, without being called, by [`Nitro.precompile_routes`](@ref) (#972):
-
-```julia
-@compile_workload begin
-    app = App(mod = @__MODULE__)
-    urlpatterns(app, "", routes...)          # the table `serve` will serve, database routes too
-    Nitro.precompile_routes(app)
-    Nitro.precompile_server(app; server_options()...)
-end
-```
-
-It compiles every registered route's handler, with the response formatting Nitro folds into it,
-and the route's own middleware chain, for the request types the server builds. Nothing runs, so
-nothing connects. A middleware or store the routes need is built the way `serve` builds it, with
-the same types: a database-backed session store can take a placeholder in the workload, as long as
-it is the same store type. The routes need not be on the `App` you serve; a route registered with
-the same handler and middleware compiles to the same code.
+Leave out a route that needs a database connection: the workload runs while your package precompiles, where no connection
+should be opened. Its handler is compiled all the same, by [`Nitro.precompile_routes`](@ref) (#972), which `precompile_app`
+calls and which you can call yourself on any `App`. It compiles every registered route's handler, with the response
+formatting Nitro folds into it, and the route's own middleware chain, for the request types the server builds.
 
 What it compiles is what inference reaches from the handler. A call the compiler cannot resolve
 inside it, such as a write of an untyped value or a call into a library that dispatches on run-time
-types, still compiles at the first request that reaches it. `precompile_routes` returns `false`
-when a signature no longer applies, so a workload can check it:
-`Nitro.precompile_routes(app) || error("a route no longer precompiles")`.
+types, still compiles at the first request that reaches it. `precompile_app` returns `false`
+when a signature no longer applies, so a workload can check it. `routes = false` skips this step, for an application
+whose many routes make each precompilation slow.
 
 ### The PormG stores
 

@@ -257,7 +257,7 @@ function _check_max_sessions(max_sessions::Nullable{Integer})
 end
 
 function PormGSessionStore(; model=nothing, db_key::String="db",
-                           max_sessions::Nullable{Integer}=nothing)
+                           max_sessions::Nullable{Integer}=nothing, count_rows::Bool=true)
     _check_max_sessions(max_sessions)
     # A SUPPLIED model is used exactly as given -- the caller owns its `connect_key`, and
     # the test doubles that pass one here are immutable structs that could not take the
@@ -267,12 +267,16 @@ function PormGSessionStore(; model=nothing, db_key::String="db",
         error("PormGSessionStore requires PormG.Models to be available. Ensure PormG is properly loaded.")
     end
     store = PormGSessionStore(m, db_key, max_sessions === nothing ? nothing : Int(max_sessions),
-                              Threads.Atomic{Int}(0))
-    _capped(store) && _recount_sessions!(store)
+                              Threads.Atomic{Int}(count_rows ? 0 : _NOT_COUNTED))
+    count_rows && _capped(store) && _recount_sessions!(store)
     return store
 end
 
 _capped(store::PormGSessionStore) = store.max_sessions !== nothing
+
+# The count of a store built without connecting (`create_table = false`, #1238). So far below zero that
+# the store's own additions leave it there, until `session_store_full` counts.
+const _NOT_COUNTED = typemin(Int) ÷ 2
 
 # The exact row count, read into `store.count` (#440). Expired rows included: they hold the disk
 # until the janitor deletes them. Called at construction and on every prune tick, never per request.
@@ -286,9 +290,13 @@ function _recount_sessions!(store::PormGSessionStore)
     end
 end
 
-# Called on the request path, before every anonymous insert: an atomic read, never a query.
-session_store_full(store::PormGSessionStore) =
-    _capped(store) && store.count[] >= something(store.max_sessions)
+# Called on the request path, before every anonymous insert: an atomic read, and a query only the first
+# time for a store built without connecting.
+function session_store_full(store::PormGSessionStore)
+    _capped(store) || return false
+    store.count[] < _NOT_COUNTED ÷ 2 && _recount_sessions!(store)
+    return store.count[] >= something(store.max_sessions)
+end
 
 # Route every session query to the store's configured connection, exactly as `_task_objects`
 # does for the worker store. Without this the query falls back to the model's own
@@ -725,14 +733,14 @@ _canonical_utc(t::DateTime) = Dates.format(t, dateformat"yyyy-mm-ddTHH:MM:SS.sss
 # Deliberately no docstring: the authoritative one is on the weakdep stub in `src/exts.jl`, which
 # is also what `?pormg_nitro_session` resolves to. Two docstrings on one function render as two
 # conflicting help entries and drift apart independently (#33).
-function pormg_nitro_session(; db_key::String="db", max_sessions::Nullable{Integer}=nothing)
+function pormg_nitro_session(; db_key::String="db", max_sessions::Nullable{Integer}=nothing, create_table::Bool=true)
     _check_max_sessions(max_sessions)
     model = session_model(db_key)
     if isnothing(model)
         error("pormg_nitro_session: PormG.Models is not available. Ensure PormG is properly loaded.")
     end
-    _ensure_session_table!(db_key, model)
-    return PormGSessionStore(model=model, db_key=db_key, max_sessions=max_sessions)
+    create_table && _ensure_session_table!(db_key, model)
+    return PormGSessionStore(; model, db_key, max_sessions, count_rows=create_table)
 end
 
 # ============================================================================
@@ -942,8 +950,9 @@ end
 
 # Deliberately no docstring: `src/exts.jl` owns it. The table is created as `_ensure_session_table!` creates
 # its own, and for the reasons given there. It is new, so there is no older shape to upgrade.
-function pormg_nitro_refresh(; db_key::String="db")
+function pormg_nitro_refresh(; db_key::String="db", create_table::Bool=true)
     store = PormGRefreshTokenStore(; db_key)
+    create_table || return store
     try
         PormG.Migrations.ensure_table!(store.model, db_key; force = true)
     catch e
@@ -2530,12 +2539,12 @@ function _upgrade_task_table!(conn)
 end
 
 # Deliberately no docstring -- see the note on `pormg_nitro_session` above; `src/exts.jl` owns it.
-function pormg_nitro_worker(; db_key::String="db")
+function pormg_nitro_worker(; db_key::String="db", create_table::Bool=true)
     model = task_model(db_key)
     if isnothing(model)
         error("pormg_nitro_worker: PormG.Models is not available. Ensure PormG is properly loaded.")
     end
-    _ensure_task_table!(db_key, model)
+    create_table && _ensure_task_table!(db_key, model)
     return PormGWorkerStore(model=model, db_key=db_key)
 end
 
@@ -2592,6 +2601,18 @@ end
 # The databases line of the settings summary (#162): the loaded keys, by name. It connects nothing.
 Nitro.Core.SettingsLoader._loaded_databases(::Val{:pormg})::Vector{String} =
     sort!(collect(String, PormG.Configuration.loaded_keys()))
+
+# `Nitro.precompile_app`'s `databases` (#1238). A key that is loaded, offline or not, is the caller's.
+function Nitro._register_offline!(registered::Vector{String}, databases)
+    for entry in (databases isa Union{AbstractString, Pair} ? (databases,) : databases)
+        key, adapter = entry isa Pair ? (String(first(entry)), last(entry)) : (String(entry), :postgres)
+        key in PormG.Configuration.loaded_keys() && continue
+        PormG.Configuration.register_offline(key; adapter)
+        push!(registered, key)
+    end
+    return nothing
+end
+Nitro._unregister_offline!(registered::Vector{String}) = foreach(PormG.Configuration.unregister_connection, registered)
 
 # ============================================================================
 # SECTION 9: Environment bridge
@@ -2739,19 +2760,20 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
         # `pormg_nitro_pools` refuses a key that is not loaded, and loading one reads
         # connection.yml, so the workload registers `"db"` offline (#1099): PormG renders for such a
         # key and refuses to connect it. The middleware's type does not depend on the key, nor on
-        # the worker store. PormG refuses the registration while an executable or a sysimage is
+        # the worker store. Nothing is registered while an executable or a sysimage is
         # written, where the module body can run again; `main` is compiled into those anyway.
-        workload_note = [
-            "# `\"db\"` is registered offline, a key PormG never connects. PormG registers no key while a JuliaC",
-            "# executable is built, hence the `if`.",
+        # The store is built inside the block: a model binds only to a key that is registered.
+        workload_note = ["# `databases` registers `\"db\"` offline for the call, a key PormG never connects."],
+        workload = [
+            "@compile_workload Nitro.precompile_app(AppConfig(custom = AppSettings()); databases = (\"db\",),",
+            "                                       requests = (Nitro.precompile_request(\"GET\", \"/health\"),)) do app, config",
+            "    build(app, config, pormg_nitro_worker(db_key = \"db\", create_table = false))",
+            "end",
         ],
         # In a package beside the app (#1211), which loads what the app loads. In the app's own workload they
         # would be compiled again at every edit. `:postgres` serves both drivers.
         precompile_calls = ["PormG.precompile_workload(; adapter = :$a)" for a in
                             unique(n == "SQLite" ? "sqlite" : "postgres" for n in names)],
-        workload_guard = "Base.JLOptions().incremental != 0",
-        workload_setup = ["PormG.Configuration.register_offline(\"db\")"],
-        workload_teardown = ["PormG.Configuration.unregister_connection(\"db\")"],
         deps = ["PormG" => string(Base.PkgId(PormG).uuid); [n => drivers[n][1] for n in names]],
         sources = ["PormG" => "{url = \"$(pin.url)\", rev = \"$(pin.rev)\"}"],
         compat = ["PormG" => pin.compat; [n => drivers[n][2] for n in names]],

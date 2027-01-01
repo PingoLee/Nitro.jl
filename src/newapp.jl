@@ -29,9 +29,7 @@ Base.@kwdef struct _NewappDB
     # The calls that compile the database's queries, in a package of their own beside the app (#1211).
     # `nothing` for no such package; empty for one that only loads what the app loads.
     precompile_calls::Union{Nothing, Vector{String}} = nothing
-    workload_guard::String = ""                 # a condition the workload runs under
-    workload_setup::Vector{String} = String[]   # what `server_options` needs built first ...
-    workload_teardown::Vector{String} = String[] # ... undone in a `finally`
+    workload::Vector{String}                    # the workload itself
     deps::Vector{Pair{String,String}} = Pair{String,String}[]      # name => uuid
     sources::Vector{Pair{String,String}} = Pair{String,String}[]   # name => inline table
     compat::Vector{Pair{String,String}} = Pair{String,String}[]    # name => compat
@@ -39,7 +37,11 @@ Base.@kwdef struct _NewappDB
 end
 
 const _NEWAPP_MEMORY =
-    _NewappDB(usings = "using Nitro", store = "Nitro.Workers.InMemoryWorkerStore()")
+    _NewappDB(usings = "using Nitro", store = "Nitro.Workers.InMemoryWorkerStore()",
+              workload = [
+                  "@compile_workload Nitro.precompile_app(build, AppConfig(custom = AppSettings()), Nitro.Workers.InMemoryWorkerStore();",
+                  "                                       requests = (Nitro.precompile_request(\"GET\", \"/health\"),))",
+              ])
 
 # Kept equal to Nitro's own `julia` compat by `test/newapp_tests.jl`. The generated app does not
 # depend on HTTP.jl: its handlers take Nitro's own `Request`.
@@ -63,7 +65,7 @@ const _NEWAPP_TAKEN_NAMES =
 
 # A module's own name is bound inside it, so the generated module cannot be named after what it
 # defines or includes itself; Nitro's exports are refused separately, for the same reason.
-const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "server_options", "Routes", "HealthHandlers",
+const _NEWAPP_TEMPLATE_NAMES = ("app", "main", "build", "Routes", "HealthHandlers",
                                 "Config", "AppConfig", "AppSettings", "load_config")
 
 """
@@ -104,10 +106,8 @@ names the setting. A module body runs at precompile time and never again, so a c
 there would be gone at runtime.
 
 The workload compiles the server and the routes while the package precompiles, so the first request
-of a new process does not. It runs [`precompile_routes`](@ref Nitro.precompile_routes) and
-[`precompile_server`](@ref Nitro.precompile_server) on an `App` of its own, with the middleware
-`main` serves with: both call the generated `server_options`, which is where you add global
-middleware. It opens no socket and no connection, starts no task, and reads neither the environment
+of a new process does not. It calls [`Nitro.precompile_app`](@ref) with the generated `build`, which
+describes the server `main` serves, and is where you add routes and global middleware. It opens no socket and no connection, starts no task, and reads neither the environment
 nor `db/connection.yml`.
 
 With `pormg = true` a small package beside the app, `MyAppPrecompile/`, compiles PormG's common queries, and
@@ -452,8 +452,7 @@ function _newapp_module(name::String, db::_NewappDB)
     append!(lines, ("    " * l for l in db.config))
     append!(lines, ("    " * l for l in db.boot))
     append!(lines, [
-        "    urlpatterns(app, \"\", Routes.urlpatterns())",
-        "    serve(app; server_options(app, config, $(db.store))...,",
+        "    serve(app; build(app, config, $(db.store))...,",
         "          secret_key = SecretString(ENV[\"API_SECRET_KEY\"]), kwargs...)",
         "end",
         "",
@@ -463,45 +462,30 @@ function _newapp_module(name::String, db::_NewappDB)
     # one-element tuple needs its trailing comma.
     layers = [db.middleware; "worker_startup(app; settings = config.workers, queues = [\"reports\"], store)"]
     append!(lines, [
-        "# What `serve` gets besides the cookie secret, for `main` and for the workload below. Add",
-        "# global middleware here: a server's code is compiled for its exact middleware, so a stack only",
-        "# `main` had would be compiled during the first request. A Tuple, not a Vector: a Tuple keeps",
-        "# that type known before the first request.",
-        "server_options(app, config, store) = (;",
-        "    settings = config.server,    # host and port",
-        "    context = config,            # a handler reads it with getcontext(req, AppConfig)",
+        "# The server: its routes, and what `serve` gets besides the cookie secret. `main` serves it, and the",
+        "# workload below compiles it. Add global middleware here: a server's code is compiled for its exact",
+        "# middleware. A Tuple, not a Vector, keeps that type known before the first request.",
+        "function build(app, config, store)",
+        "    urlpatterns(app, \"\", Routes.urlpatterns())",
+        "    return (;",
+        "        settings = config.server,    # host and port",
+        "        context = config,            # a handler reads it with getcontext(req, AppConfig)",
     ])
     if length(layers) == 1
-        push!(lines, "    middleware = ($(only(layers)),),")
+        push!(lines, "        middleware = ($(only(layers)),),")
     else
-        append!(lines, ["    middleware = ("; ["        $l," for l in layers]; "    ),"])
+        append!(lines, ["        middleware = ("; ["            $l," for l in layers]; "        ),"])
     end
     append!(lines, [
-        ")",
+        "    )",
+        "end",
         "",
-        "# Compiles the server and the routes while the package precompiles, so the first request does",
-        "# not. It runs on an App of its own: nothing here may serve, connect, start a task or read a",
-        "# secret or a file, since what a module body does at precompile time is gone at run time. So the",
-        "# config is built here, not loaded: give each setting that has no default a placeholder, such as",
-        "# `AppSettings(mail_key = SecretString(\"x\"^32))`. Only its type matters.",
+        "# Compiles that server while the package precompiles, so the first request does not. `build` may not",
+        "# connect or read a file, a secret or the environment here, so the config is built, not loaded: give a",
+        "# setting that has no default a placeholder, such as `AppSettings(mail_key = SecretString(\"x\"^32))`.",
     ])
     append!(lines, db.workload_note)
-    body = [
-        "workload_app = App(mod = @__MODULE__)",
-        "urlpatterns(workload_app, \"\", Routes.urlpatterns())",
-        "Nitro.precompile_routes(workload_app)      # every route, none called",
-        "config = AppConfig(custom = AppSettings())",
-        "options = server_options(workload_app, config, Nitro.Workers.InMemoryWorkerStore())",
-        "Nitro.precompile_server(workload_app; options...)      # binds no port",
-        "internalrequest(workload_app, Nitro.precompile_request(\"GET\", \"/health\"))",
-    ]
-    if !isempty(db.workload_setup)
-        body = [db.workload_setup; "try"; "    " .* body; "finally"; "    " .* db.workload_teardown; "end"]
-    end
-    workload = ["@compile_workload begin"; "    " .* body; "end"]
-    isempty(db.workload_guard) ||
-        (workload = ["if $(db.workload_guard)"; "    " .* workload; "end"])
-    append!(lines, workload)
+    append!(lines, db.workload)
     append!(lines, ["", "end # module"])
     return join(lines, "\n") * "\n"
 end

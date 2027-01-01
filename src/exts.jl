@@ -16,7 +16,7 @@ function svg end
 function pdf end
 
 """
-    pormg_nitro_session(; db_key="db", max_sessions=nothing) -> PormGSessionStore
+    pormg_nitro_session(; db_key="db", max_sessions=nothing, create_table=true) -> PormGSessionStore
 
 One-call setup for PormG-backed sessions: creates the `nitro_session` table and its expiry
 index if they do not already exist, and returns a ready-to-use `PormGSessionStore`. Sessions are
@@ -58,6 +58,11 @@ table is created on that connection, and the returned store routes every session
 write, delete and prune — to the same one. Pass a different key when your session database uses
 another PormG connection, for example `db_key="sessions"`.
 
+`create_table = false` builds the store and does not connect, for a precompile workload
+([`Nitro.precompile_app`](@ref)), where there is no database. It works on a key that
+`PormG.Configuration.register_offline` registered. The table must exist before the store is used. With `max_sessions`, the rows are then counted
+at the first anonymous session.
+
 `max_sessions` bounds the table against a flood of anonymous sessions (#440). **The default,
 `nothing`, is unbounded**: unlike `MemoryStore`, a database store has no size limit of its own.
 With a bound, once the table holds `max_sessions` rows `SessionMiddleware` stops saving new
@@ -88,7 +93,7 @@ serve(middleware=[SessionMiddleware(store=store)])
 function pormg_nitro_session end
 
 """
-    pormg_nitro_refresh(; db_key="db") -> PormGRefreshTokenStore
+    pormg_nitro_refresh(; db_key="db", create_table=true) -> PormGRefreshTokenStore
 
 One-call setup for refresh tokens kept in the database
 ([#231](https://github.com/PingoLee/Nitro.jl/issues/231)): creates the `nitro_refresh_family` table and
@@ -126,6 +131,10 @@ A subject has at most 255 characters and no NUL: recording one that does not fit
 on every engine. A failed statement logs a warning that names no token, `jti`, family or subject, and is
 thrown on; only a failed prune is not, since the next one retries it. `db_key` names the PormG
 connection for the table and for every query.
+
+`create_table = false` builds the store and does not connect, for a precompile workload
+([`Nitro.precompile_app`](@ref)), where there is no database. It works on a key that
+`PormG.Configuration.register_offline` registered. The table must exist before the store is used.
 
 Requires `using PormG` and a configured connection; without the extension loaded this is a `MethodError`.
 """
@@ -180,7 +189,7 @@ PormG.Configuration.load_many(["db"])
 function sync_pormg_env! end
 
 """
-    pormg_nitro_worker(; db_key="db") -> PormGWorkerStore
+    pormg_nitro_worker(; db_key="db", create_table=true) -> PormGWorkerStore
 
 One-call setup for PormG-backed workers: creates the `nitro_task` table and **five** indexes if
 they do not already exist, and returns a ready-to-use `PormGWorkerStore`. A missing table is
@@ -198,6 +207,10 @@ means. Each column is probed first and altered only when missing
 `UndefinedColumn` warning) for its probe.
 The two claim indexes are plain `CREATE INDEX` statements, so on a large PostgreSQL table the boot
 that creates them blocks writes to it while they build.
+
+`create_table = false` builds the store and does not connect, for a precompile workload
+([`Nitro.precompile_app`](@ref)), where there is no database. It works on a key that
+`PormG.Configuration.register_offline` registered. The table must exist before the store is used.
 
 A task's return value is stored as JSON, and may nest at most **512** levels deep, the same
 bound as request JSON (`MAX_JSON_DEPTH`). A deeper result makes the completing write throw an
@@ -269,6 +282,11 @@ serve(app; middleware = [pormg_nitro_pools(keys = ["db", "db_audit"])])
 ```
 """
 function pormg_nitro_pools end
+
+# `Nitro.precompile_app`'s `databases` (#1238). `NitroPormGExt` gives each its one method; no method means
+# PormG is not loaded. The first pushes each key as it registers it, so a failure half way is undone too.
+function _register_offline! end
+function _unregister_offline! end
 
 # `Nitro.newapp(name; pormg = true)`'s PormG half (#417), documented on `newapp` in
 # `src/newapp.jl`. `NitroPormGExt` gives it its one method: it writes the app through the callback
