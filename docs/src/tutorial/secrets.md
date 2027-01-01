@@ -63,7 +63,8 @@ end
 serve(app; context=config)
 ```
 
-For a comprehensive guide on building `AppConfig`, refer to the [Application Config Example](app_config.md).
+`Nitro.load_settings` does the same from a list of variables, `env_names = ("custom.secret_key" => "SECRET_KEY",)`, and
+names every missing one at once: see [Application Config Example](app_config.md).
 
 ## Keeping Secrets Out of Logs and REPL Output
 

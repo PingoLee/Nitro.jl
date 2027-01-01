@@ -619,8 +619,8 @@ process still has in its queues. It is off by default for that reason.
 function start!(ctx::App;
     queues::AbstractVector=String[],
     cleanup_enabled::Bool=true,
-    cleanup_interval_hours::Real=24,
-    cleanup_retain_days::Int=7,
+    cleanup_interval_hours::Real=DEFAULT_CLEANUP_INTERVAL_HOURS,
+    cleanup_retain_days::Int=DEFAULT_CLEANUP_RETAIN_DAYS,
     recover_zombies::Bool=true,
     zombie_min_age::Union{Nothing, Dates.Period}=nothing,
     cancel_left_pending::Bool=false,
@@ -660,25 +660,43 @@ function start!(ctx::App;
     return resolved
 end
 
+# `zombie_min_age` as `worker_startup` takes it, from the block's hours (#162).
+_zombie_min_age(::Nothing) = nothing
+function _zombie_min_age(settings::WorkerSettings)::Union{Nothing, Dates.Millisecond}
+    hours = settings.zombie_min_age_hours
+    return hours === nothing ? nothing : Dates.Millisecond(round(Int, hours * 3_600_000))
+end
+
 function startup(ctx::App;
     queues::AbstractVector=String[],
     cleanup_enabled::Bool=true,
-    cleanup_interval_hours::Real=24,
-    cleanup_retain_days::Int=7,
+    # `NOT_GIVEN`, so that an explicit keyword wins over `settings`, `nothing` and the default
+    # included (#162).
+    cleanup_interval_hours::Union{NotGiven, Real}=NOT_GIVEN,
+    cleanup_retain_days::Union{NotGiven, Int}=NOT_GIVEN,
     recover_zombies::Bool=true,
-    zombie_min_age::Union{Nothing, Dates.Period}=nothing,
+    zombie_min_age::Union{NotGiven, Nothing, Dates.Period}=NOT_GIVEN,
     cancel_left_pending::Bool=false,
     key::Symbol=DEFAULT_EXTENSION_KEY,
     store::Union{Nothing, AbstractWorkerStore}=nothing,
     runtime::Union{Nothing, WorkerRuntime}=nothing,
     drain_timeout::Real=WORKER_DRAIN_TIMEOUT_SECONDS,
     log_runs::Union{Nothing, Bool}=nothing,
+    settings=nothing,
 )
     # Refused here, where the middleware is built, not from the startup hook once serving began.
     # Every check runs BEFORE the install below, so a refused call leaves nothing installed. A
     # negative `drain_timeout` would otherwise install fine and then throw from `uninstall!` in
     # `on_shutdown`, leaving a runtime nothing ever tears down.
-    _check_zombie_min_age(zombie_min_age)
+    settings === nothing || settings isa WorkerSettings ||
+        throw(SettingsLoader._wrong_block("worker_startup", "workers", "WorkerSettings", typeof(settings)))
+    # New names, not the keywords reassigned: `on_startup` below captures them (#364).
+    interval_hours = SettingsLoader._setting(cleanup_interval_hours, settings, Val(:cleanup_interval_hours),
+                                             DEFAULT_CLEANUP_INTERVAL_HOURS)
+    retain_days = SettingsLoader._setting(cleanup_retain_days, settings, Val(:cleanup_retain_days),
+                                          DEFAULT_CLEANUP_RETAIN_DAYS)
+    min_age = zombie_min_age isa NotGiven ? _zombie_min_age(settings) : zombie_min_age
+    _check_zombie_min_age(min_age)
     drain_timeout >= 0 || throw(ArgumentError(
         "drain_timeout must be >= 0 (got $(drain_timeout)); 0 releases without waiting"))
     # Checked here so a malformed or conflicting declaration is refused when the middleware is
@@ -701,6 +719,10 @@ function startup(ctx::App;
     # variable that is assigned twice is a `Core.Box` (#364).
     declared_specs, _ = _declare_with_app!(ctx, installed, queue_specs, external)
 
+    # Nothing refused the call, so this App uses the block: `serve` warns about one that is set and
+    # not used (#162).
+    settings === nothing || SettingsLoader._mark_used!(ctx, :workers)
+
     passthrough = function(handle::Function)
         return function(req)
             return handle(req)
@@ -714,10 +736,10 @@ function startup(ctx::App;
         start!(ctx;
             queues=declared_specs,
             cleanup_enabled=cleanup_enabled,
-            cleanup_interval_hours=cleanup_interval_hours,
-            cleanup_retain_days=cleanup_retain_days,
+            cleanup_interval_hours=interval_hours,
+            cleanup_retain_days=retain_days,
             recover_zombies=recover_zombies,
-            zombie_min_age=zombie_min_age,
+            zombie_min_age=min_age,
             cancel_left_pending=cancel_left_pending,
             key=key,
             runtime=installed,

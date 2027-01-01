@@ -16,7 +16,8 @@ export PACKAGE_DIR,
     SPECIAL_METHODS, METHOD_ALIASES, TYPE_ALIASES,
     SHUTDOWN_TIMEOUT_SECONDS,
     DEFAULT_READ_HEADER_TIMEOUT_SECONDS, DEFAULT_IDLE_TIMEOUT_SECONDS,
-    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_FIELDS, DEFAULT_MAX_JSON_FIELDS
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_FIELDS, DEFAULT_MAX_JSON_FIELDS,
+    DEFAULT_HOST, DEFAULT_PORT, NOT_GIVEN
 
 # Generate a reliable path to our package directory
 const PACKAGE_DIR = @__DIR__
@@ -48,6 +49,20 @@ const METHOD_ALIASES :: Dict{String,String} = Dict(
 const TYPE_ALIASES :: Dict{String, Type} = Dict(
     WEBSOCKET   => WebSocket
 )
+
+# The defaults of the values a settings block can hold (#162), in one place: `serve` and
+# `worker_startup` use them when neither the call nor a block gives one, and `ServerSettings()` and
+# `WorkerSettings()` (src/settings.jl) are made of them.
+const DEFAULT_HOST :: String = "127.0.0.1"
+const DEFAULT_PORT :: Int = 8080
+const DEFAULT_CLEANUP_INTERVAL_HOURS :: Int = 24
+const DEFAULT_CLEANUP_RETAIN_DAYS :: Int = 7
+
+# What a keyword that a settings block can also give defaults to (#162): an explicit keyword wins over
+# the block, also when it equals the default and also when it is `nothing`, so "not given" needs a value
+# of its own. A singleton type, so the choice is made on the type and folds.
+struct NotGiven end
+const NOT_GIVEN = NotGiven()
 
 """
 Default ceiling, in seconds, on `terminate()`'s graceful drain before Nitro force-closes

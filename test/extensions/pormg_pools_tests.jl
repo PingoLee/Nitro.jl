@@ -153,3 +153,19 @@ dir = something(findfirst(startswith("DIR="), lines), 0)
 dir == 0 || @test !occursin(lines[dir][5:end], err) || err
 
 end
+
+@testitem "the settings summary names the loaded databases, and connects none (#162)" tags=[:extension, :pormg] setup=[NitroCommon] begin
+using Test, Nitro
+@eval using PormG
+
+key = "settings_summary_db"
+PormG.Configuration.register_offline(key)       # a key PormG refuses to connect
+try
+    config = Nitro.Settings(custom = (; a = 1))
+    report = Nitro.Core.SettingsLoader._settings_report(App(), config, true)
+    line = only(filter(startswith("  databases"), split(report.summary, '\n')))
+    @test occursin(key, line)
+finally
+    PormG.Configuration.unregister_connection(key)
+end
+end

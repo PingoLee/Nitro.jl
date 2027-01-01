@@ -91,6 +91,10 @@ include("reflection.jl");   @reexport using .Reflection
 include("extractors.jl");   @reexport using .Extractors
 include("middleware.jl");   @reexport using .Middleware
 include("routing.jl");      @reexport using .Routing
+# The settings blocks and their loader (#162). After `Extractors`, whose `validate` it runs, and before
+# `core/lifecycle.jl`, whose `serve` reads a block. Not reexported: its names are generic.
+include("settings.jl")
+using .SettingsLoader: SettingsLoader, Settings, ServerSettings, WorkerSettings, load_settings
 
 export serve, terminate,
     internalrequest, staticfiles, dynamicfiles, spafiles,

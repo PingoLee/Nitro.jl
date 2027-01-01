@@ -160,6 +160,11 @@ public precompile_routes
 using .Core: precompile_request
 public precompile_request
 
+# Public, not exported (#162): generic names, and `Settings` is PormG's too. Called qualified,
+# `Nitro.load_settings(Nitro.Settings{MyStruct}, path)`.
+using .Core: load_settings, Settings, ServerSettings, WorkerSettings
+public load_settings, Settings, ServerSettings, WorkerSettings
+
 # Public, not exported (#1095): a handler's unit test builds its request with
 # `Nitro.test_request(app, method, target; …)`, the request the app's pipeline would hand the
 # handler. Like `precompile_request`, a test-time helper, not a name for every namespace.

@@ -178,7 +178,8 @@ end
 
 ## Environment *files* are still the app's job
 
-Nitro resolves the environment **name**. Choosing what that name means — `config/env/dev.jl`,
-a YAML block, a `.env` file — stays in the application layer, along with the typed config
-struct it produces. See [Application Config Example](app_config.md) for the recommended shape and
+Nitro resolves the environment **name**, and loads no file by itself. Your `main` calls
+`Nitro.load_settings` with a file, whose `[dev.…]`, `[test.…]` and `[prod.…]` tables are merged over the
+rest for that name. Anything else the name should mean — `config/env/dev.jl`, a `.env` file — stays
+in the application layer. See [Application Config Example](app_config.md) for the recommended shape and
 [Managing Secrets](secrets.md) for keeping credentials out of it.
