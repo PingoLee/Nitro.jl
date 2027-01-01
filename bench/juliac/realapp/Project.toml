@@ -15,7 +15,7 @@ PormG = {url = "https://github.com/PingoLee/PormG.jl.git", rev = "53000ff6f008f3
 
 [compat]
 HTTP = "~2.16"
-Nitro = "0.10.0"
+Nitro = "0.11.0"
 PormG = "^0.14"
 Postgres = "2.9"
 PrecompileTools = "1"

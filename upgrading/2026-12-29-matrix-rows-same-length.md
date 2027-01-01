@@ -1,6 +1,6 @@
 ## A `Matrix` binds only rows of the same length
 
-- **Version**: Unreleased
+- **Version**: 0.11.0
 - **Nitro ref**: `src/utilities/bodyparsers.jl`
 - **Recorded**: 2026-12-29
 - **Severity**: behavior change

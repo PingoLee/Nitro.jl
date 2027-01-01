@@ -1,6 +1,6 @@
 ## `Workers.admin_routes` has route names, so a second mount in one app needs its own prefix (#1230)
 
-- **Version**: Unreleased
+- **Version**: 0.11.0
 - **Nitro ref**: [#1230](https://github.com/PingoLee/Nitro.jl/issues/1230) ; `src/Workers/admin.jl`, `src/Workers/registry.jl`, `ext/NitroPormGExt.jl`
 - **Recorded**: 2026-12-30
 - **Severity**: breaking for an app that mounts the routes twice

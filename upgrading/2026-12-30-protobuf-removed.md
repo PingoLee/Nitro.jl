@@ -1,6 +1,6 @@
 ## ProtoBuf support is removed
 
-- **Version**: Unreleased
+- **Version**: 0.11.0
 - **Nitro ref**: `ext/ProtoBufExt.jl`, `src/exts.jl`
 - **Recorded**: 2026-12-30
 - **Severity**: breaking
