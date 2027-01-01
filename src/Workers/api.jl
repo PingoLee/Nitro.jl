@@ -660,11 +660,18 @@ function start!(ctx::App;
     return resolved
 end
 
-# `zombie_min_age` as `worker_startup` takes it, from the block's hours (#162).
-_zombie_min_age(::Nothing) = nothing
-function _zombie_min_age(settings::WorkerSettings)::Union{Nothing, Dates.Millisecond}
+# The `zombie_min_age` of a `worker_startup` call: the explicit keyword, else the block's hours (#162).
+# In a field of a declared type: the block's is a period or `nothing`, decided at run time, and a
+# closure that captured it bare would have no inferred type, nor would `serve`'s pipeline around it.
+struct _ZombieAge{P <: Union{Nothing, Dates.Period}}
+    period::P
+end
+_zombie_age(given::Union{Nothing, Dates.Period}, _) = _ZombieAge(given)
+_zombie_age(::NotGiven, ::Nothing) = _ZombieAge(nothing)
+function _zombie_age(::NotGiven, settings::WorkerSettings)
     hours = settings.zombie_min_age_hours
-    return hours === nothing ? nothing : Dates.Millisecond(round(Int, hours * 3_600_000))
+    return _ZombieAge{Union{Nothing, Dates.Millisecond}}(
+        hours === nothing ? nothing : Dates.Millisecond(round(Int, hours * 3_600_000)))
 end
 
 function startup(ctx::App;
@@ -695,8 +702,8 @@ function startup(ctx::App;
                                              DEFAULT_CLEANUP_INTERVAL_HOURS)
     retain_days = SettingsLoader._setting(cleanup_retain_days, settings, Val(:cleanup_retain_days),
                                           DEFAULT_CLEANUP_RETAIN_DAYS)
-    min_age = zombie_min_age isa NotGiven ? _zombie_min_age(settings) : zombie_min_age
-    _check_zombie_min_age(min_age)
+    age = _zombie_age(zombie_min_age, settings)
+    _check_zombie_min_age(age.period)
     drain_timeout >= 0 || throw(ArgumentError(
         "drain_timeout must be >= 0 (got $(drain_timeout)); 0 releases without waiting"))
     # Checked here so a malformed or conflicting declaration is refused when the middleware is
@@ -729,7 +736,8 @@ function startup(ctx::App;
         end
     end
 
-    on_startup = () -> begin
+    # A function of the age, so the call below splits on its two types instead of dispatching.
+    start_with = min_age -> begin
         # `runtime = installed`, never `store = store`: the store form mints a runtime whenever
         # the slot holds a different one, and after `terminate`'s `uninstall!` the slot is empty.
         # Re-serving must put back THIS runtime, the one policy may already hang off.
@@ -747,6 +755,7 @@ function startup(ctx::App;
         )
         return nothing
     end
+    on_startup = () -> start_with(age.period)
 
     on_shutdown = () -> begin
         # `terminate` runs this BEFORE it closes the listener, so this drain and
