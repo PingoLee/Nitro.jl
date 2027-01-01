@@ -378,8 +378,8 @@ decide.
   **submission's** identity.
   - **A new run of the SAME submission is published by the claim operations**, never by
     `replace_task!` (#514): `claim_next!`, `release_claim!` and `requeue_expired!` each mint a
-    fresh `run_id` in the same fenced statement as the write it identifies, and keep `created_at`,
-    the watchers and the attempt count. `run_id` is still minted only by the `TaskInfo`
+    fresh `run_id` in the same fenced statement as the write it identifies, and keep `created_at` and the watchers. `claim_next!` raises the attempt count, `release_claim!` gives that one back, and
+    `requeue_expired!` keeps it. `run_id` is still minted only by the `TaskInfo`
     constructor; a store that keeps objects (`InMemoryWorkerStore`) installs a **new** object
     (`_successor_run`) rather than assigning `run_id` on the claimed one, which would hand the new
     identity to whoever holds the old object.
@@ -535,9 +535,10 @@ decide.
   `task_info`. `TaskTimeoutError` is terminal on the first attempt.
 - **Never serialize running `Task` objects** to the database.
 - **A consumer process (`consume!`, `src/Workers/consumer.jl`, #514) gives work back; it does not
-  cancel it.** A run that ends on `:shutdown` (the consumer's drain) or `:lease_lost` (its lease
-  was taken back, and another run of it will happen) is still wanted, so it goes back to its
-  queue through `release_claim!`, and its return value is discarded. Only a cause someone asked
+  cancel it.** A run that ends on `:shutdown` (the consumer's drain) after its job was told of it, or on `:lease_lost` (its lease was
+  taken back, and another run of it will happen), is still wanted, so it goes back to its queue through `release_claim!`,
+  and its return value is discarded. A job that returned without having been told of the stop ran to its end, and is
+  recorded `COMPLETED`. Only a cause someone asked
   for (`:user`, `:timeout`) or a failure is terminal. The rules that hold it together:
   - **One attempt loop, three callers.** The queued executor, the async one and the consumer all
     run `_run_attempts!` (`src/Workers/queue.jl`); the consumer only redirects `on_complete` and

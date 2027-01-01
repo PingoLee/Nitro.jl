@@ -48,7 +48,7 @@ Nitro = "0.9"
 - An app with a `NitroOpenAPI` line in `[sources]` (`Nitro.newapp` writes one) moves its `rev` **to the same SHA**.
 - The `rev` is always the **full commit SHA** the release tag points at, never the tag name or a
   branch. A tag can be moved, and a SHA cannot. Get it with
-  `git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.10.0^{}'` (the `^{}` line is
+  `git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.11.0^{}'` (the `^{}` line is
   the commit). Without the `^{}` line, take the plain tag line.
 - `[compat]` names the same release's minor. Raising only one of the two leaves a pin that either
   fails to resolve or admits code nothing fetches.
