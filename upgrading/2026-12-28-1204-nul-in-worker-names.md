@@ -1,6 +1,6 @@
 ## A NUL in an owner, a task key or a queue name is an `ArgumentError` (#1204)
 
-- **Version**: Unreleased
+- **Version**: 0.11.0
 - **Nitro ref**: [#1204](https://github.com/PingoLee/Nitro.jl/issues/1204) ; `src/Workers/types.jl`, `src/Workers/api.jl`
 - **Recorded**: 2026-12-28
 - **Severity**: behavior change

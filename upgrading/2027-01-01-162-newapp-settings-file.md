@@ -1,6 +1,6 @@
 ## `Nitro.newapp` — the generated app reads `config/settings.toml`, and describes its server in one `build`
 
-- **Version**: Unreleased
+- **Version**: 0.11.0
 - **Nitro ref**: #162, #1238 ; `src/newapp.jl`, `ext/NitroPormGExt.jl` (`_newapp_pormg`), `src/settings.jl`;
   `docs/src/tutorial/app_config.md`, `docs/src/tutorial/bigger_applications.md`
 - **Recorded**: 2027-01-01

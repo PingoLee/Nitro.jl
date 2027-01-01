@@ -17,7 +17,7 @@ pkg> add https://github.com/PingoLee/Nitro.jl
 That tracks the `main` branch, which carries changes not yet released. For an application, pin a
 release by the commit its tag points at (a tag can be moved, a commit cannot):
 `pkg> add https://github.com/PingoLee/Nitro.jl#<40-character commit SHA>`, with the SHA from
-`git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.10.0^{}'`. Moving to a newer release
+`git ls-remote https://github.com/PingoLee/Nitro.jl 'refs/tags/v0.11.0^{}'`. Moving to a newer release
 is covered in [Upgrading Nitro](docs/src/upgrading.md).
 
 Nitro holds [Reseau](https://github.com/JuliaServices/Reseau.jl), the socket library its server
