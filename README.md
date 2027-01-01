@@ -159,6 +159,8 @@ For complex validation or typed conversion, prefer Nitro extractors over manuall
 ## App Context
 
 Application configuration belongs in your app, not in Nitro globals. Pass typed config through `serve(context=...)`.
+`Nitro.load_settings` fills such a struct from a TOML file and the environment, beside Nitro's own blocks for the server
+and the workers: see [Application Config](https://pingolee.github.io/Nitro.jl/tutorial/app_config/).
 
 ```julia
 using Nitro

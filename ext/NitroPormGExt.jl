@@ -2718,30 +2718,20 @@ function Nitro._newapp_pormg(write_app::Function, root::String)
             "#   include(\"../db/models.jl\")",
             "#   const appM = models",
         ],
-        # One `env` for the config and the database: `load_config()`'s own default does not read
+        # One `env` for the config and the database: `load_config`'s own default does not read
         # `PORMG_ENV`, so the two would differ where only that one is set.
         config = [
             "# The environment `PORMG_ENV` names, else `NITRO_ENV` (or `GENIE_ENV`), else \"dev\": the",
             "# config's, and the block PormG reads in `root`/db/connection.yml",
             "env = something(sync_pormg_env!(), current_env())",
-            "config = load_config(env)    # here, not in the module body, which runs only at precompile time",
+            "config = load_config(root; env)    # here, not in the module body, which runs only at precompile time",
         ],
         boot = [
             "PormG.Configuration.load_many([\"db\"]; root, env)",
             "# Once the models are included above, bind them to that connection:",
             "#   PormG.Models.set_models(models, joinpath(root, \"db\"))",
         ],
-        main_kwargs = "root::AbstractString = pkgdir(@__MODULE__), ",
-        main_doc = [
-            "",
-            "`root` is the folder that holds `db/`. `main.jl` passes `APP_ROOT`, else the working",
-            "directory: in a JuliaC executable `pkgdir` names the folder it was built from.",
-        ],
-        entry_kwargs = "root = get(ENV, \"APP_ROOT\", pwd())",
-        entry_comment = [
-            "# The folder that holds db/. Not `pkgdir`: in a JuliaC executable that is the",
-            "# temporary copy of the project it was built from, gone by the time it runs.",
-        ],
+        folders = "`config/` and `db/`",
         store = "pormg_nitro_worker(db_key = \"db\")",
         # The pools close after `terminate` has drained (#810), in `on_stopped`. That runs after
         # every `on_shutdown`, the worker runtime's drain included, so the workers are stopped

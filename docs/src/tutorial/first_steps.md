@@ -193,7 +193,8 @@ julia> using Nitro
 julia> Nitro.newapp("MyApp"; path = "myapp", pormg = false)
 ```
 
-It writes a package with its routes, handlers and a test, and a `main()` that boots it. Leave out
+It writes a package with its routes, handlers and a test, a `config/settings.toml` for what changes between
+machines, and a `main()` that boots it. Leave out
 `pormg = false`, after `using PormG`, to get a database too. Run in a package, the server starts
 from `main()` rather than the module body, because a package's module body runs only when it is
 precompiled. [Bigger Applications](bigger_applications.md) walks through what it writes.

@@ -49,10 +49,10 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     @test occursin("#   include(\"../db/models.jl\")", body)
     # The environment is named, because PormG refuses a `load` with none outside a REPL (#790):
     # a set `PORMG_ENV` first, as PormG 0.8 read it, then Nitro's.
-    # The config gets the same one, so `config.env` names the block the database was read from, and it
+    # The config gets the same one, so its tables and the database's block agree, and it
     # is read before anything connects.
-    @test occursin("    env = something(sync_pormg_env!(), current_env())\n    config = load_config(env)", main)
-    @test findfirst("load_config(env)", main)[1] < findfirst("load_many", main)[1]
+    @test occursin("    env = something(sync_pormg_env!(), current_env())\n    config = load_config(root; env)", main)
+    @test findfirst("load_config(root; env)", main)[1] < findfirst("load_many", main)[1]
     # `db/` is found from `root` (#798), which defaults to `pkgdir` only when nothing passes one:
     # a JuliaC executable's `pkgdir` is the temporary copy it was built from.
     @test occursin("function main(; root::AbstractString = pkgdir(@__MODULE__), kwargs...)", main)
@@ -61,17 +61,17 @@ src = read(joinpath(root, "src", "MyApp.jl"), String)
     # The default in the signature (written twice: docstring and definition) and the docstring's
     # note on JuliaC. Nothing in the body: `load_many` and `set_models` take `root`.
     @test count("pkgdir", main) == 3
-    @test occursin("server_options(app, pormg_nitro_worker(db_key = \"db\"))...", main)
+    @test occursin("server_options(app, config, pormg_nitro_worker(db_key = \"db\"))...", main)
     # The pools close on `terminate` (#810), and the layer is first: teardown is LIFO, so they
     # close after the worker runtime's hooks.
     @test occursin("    middleware = (\n        pormg_nitro_pools(keys = [\"db\"]),\n" *
-                   "        worker_startup(app; queues = [\"reports\"], store),\n    ),", main)
+                   "        worker_startup(app; settings = config.workers, queues = [\"reports\"], store),\n    ),", main)
     # The workload (#1099) registers the key offline, so nothing connects and connection.yml is not
     # read; it does not run while an executable is built, where PormG refuses the registration.
     @test occursin("if Base.JLOptions().incremental != 0\n    @compile_workload begin", workload)
     @test occursin("PormG.Configuration.register_offline(\"db\")", workload)
     @test occursin("PormG.Configuration.unregister_connection(\"db\")", workload)
-    @test occursin("server_options(workload_app, Nitro.Workers.InMemoryWorkerStore())", workload)
+    @test occursin("server_options(workload_app, config, Nitro.Workers.InMemoryWorkerStore())", workload)
     # PormG's queries are compiled in the package beside the app, so that an edit does not compile them again (#1211).
     @test !occursin("PormG.precompile_workload", src)
     @test occursin(r"^using MyAppPrecompile\b"m, body)
@@ -244,10 +244,10 @@ end
     # A Windows checkout may give the page CRLF line endings; the generated file has LF.
     md = replace(read(joinpath(pkgdir(Nitro), "docs", "src", "tutorial", "bigger_applications.md"),
                       String), "\r\n" => "\n")
-    for file in ("src/MyApp.jl", "src/Config.jl", "main.jl", "dev.jl", "MyAppPrecompile/src/MyAppPrecompile.jl")
+    for file in ("src/MyApp.jl", "src/Config.jl", "config/settings.toml", "main.jl", "dev.jl", "MyAppPrecompile/src/MyAppPrecompile.jl")
         content = read(joinpath(root, file), String)
         # `String * Regex` quotes the string, so the file name's `.` is literal.
-        m = match("<!-- newapp:$file -->\n```julia\n" * r"(.*?)```\n<!-- /newapp -->"s, md)
+        m = match("<!-- newapp:$file -->\n```" * (endswith(file, ".toml") ? "toml" : "julia") * "\n" * r"(.*?)```\n<!-- /newapp -->"s, md)
         @test m !== nothing
         m === nothing || @test m[1] == content
     end
@@ -393,6 +393,7 @@ end
 # takes `db/` from `root` connects. (models.jl stays: the package includes it as it precompiles.)
 alt = mktempdir()
 cp(joinpath(root, "db"), joinpath(alt, "db"))
+mv(joinpath(root, "config"), joinpath(alt, "config"))      # the settings file too (#162)
 mv(joinpath(root, "db", "connection.yml"), joinpath(root, "db", "connection.yml.moved"))
 
 @test run_child("""
@@ -412,7 +413,7 @@ mv(joinpath(root, "db", "connection.yml"), joinpath(root, "db", "connection.yml.
     ShopApp.main(; root = $(repr(alt)), host = "127.0.0.1", async = true, show_banner = false,
                  access_log = nothing)
     P = typeof(Nitro.Core._pipeline_for(App(mod = ShopApp);
-        ShopApp.server_options(App(mod = ShopApp), pormg_nitro_worker(db_key = "db"))...))
+        ShopApp.server_options(App(mod = ShopApp), ShopApp.load_config($(repr(alt))), pormg_nitro_worker(db_key = "db"))...))
     Nitro.Core.H1Server{P} in precompiled_servers ||
         error("the precompile workload did not compile the connection loop `main` serves with")
     # The pool's open handles, the way `close_pool!` leaves them: every slot emptied (#810).
