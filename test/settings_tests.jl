@@ -303,11 +303,11 @@ end
 end
 
 @testset "the workers block, and an explicit keyword over it" begin
-    @test Nitro.Workers._zombie_min_age(WorkerSettings(zombie_min_age_hours = 1.5)) == Minute(90)
-    @test Nitro.Workers._zombie_min_age(WorkerSettings()) === nothing
+    @test Nitro.Workers._zombie_age(Nitro.Core.NOT_GIVEN, WorkerSettings(zombie_min_age_hours = 1.5)).period == Minute(90)
+    @test Nitro.Workers._zombie_age(Nitro.Core.NOT_GIVEN, WorkerSettings()).period === nothing
     block = WorkerSettings(cleanup_interval_hours = 2, cleanup_retain_days = 3, zombie_min_age_hours = 1)
     # What the startup hook was built with: the closure's own captures.
-    captured(mw) = (f = mw.on_startup; (f.interval_hours, f.retain_days, f.min_age))
+    captured(mw) = (f = mw.on_startup; (f.start_with.interval_hours, f.start_with.retain_days, f.age.period))
     @test captured(worker_startup(App(); settings = block)) == (2.0, 3, Hour(1))
     @test captured(worker_startup(App(); settings = block, cleanup_retain_days = 7, zombie_min_age = nothing)) == (2.0, 7, nothing)
     @test captured(worker_startup(App())) === (24, 7, nothing)
@@ -353,5 +353,13 @@ end
     @test isempty(r.warnings) && !occursin("Settings:", r.text)
     r = served(App(); port = 0, context = Settings(custom = Shop()))
     @test isempty(r.warnings) && occursin("Settings: built in code", r.text)
+end
+
+@testset "a settings block keeps the type of the middleware, so the server compiles ahead" begin
+    Store = Nitro.Workers.InMemoryWorkerStore
+    from_block(app, block, store) = worker_startup(app; settings = block, queues = ["q"], store)
+    plain(app, store) = worker_startup(app; queues = ["q"], store)
+    @test isconcretetype(only(Base.return_types(from_block, (App, WorkerSettings, Store))))
+    @test isconcretetype(only(Base.return_types(plain, (App, Store))))
 end
 end
