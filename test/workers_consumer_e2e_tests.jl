@@ -33,8 +33,8 @@ start!(web; store, cleanup_enabled = false, recover_zombies = false)
 runtime = worker_runtime(web)
 owner = Owner("u1")
 
-submit(queue, tag; who = owner) =
-    submit_queued_task(web, queue, tag, Job("hold", E2EWork(; mode = "hold", tag, outdir)), who)
+submit(queue, tag; who = owner, mode = "hold") =
+    submit_queued_task(web, queue, tag, Job("hold", E2EWork(; mode, tag, outdir)), who)
 marker(tag, name) = joinpath(outdir, "$tag.$name")
 rec(id) = get_task_info(store, id)
 
@@ -185,7 +185,7 @@ try
         focus!(s4 => "s4")
         @test waitfile(marker("s4", "started.1"))
         # Taken back from outside, under a fresh run of the same submission.
-        @test release_claim!(store, s4, rec(s4).run_id; policy = LeasePolicy(:requeue))
+        @test release_claim!(store, s4, rec(s4).run_id)
         @test waitfile(marker("s4", "reason"); timeout = 30)
         @test read(marker("s4", "reason"), String) == "lease_lost"
         @test waitstatus(s4, COMPLETED)
@@ -232,19 +232,30 @@ try
     Sys.iswindows() || @testset "a SIGTERM drains the consumer, which hands its run back" begin
         s5 = submit("requeue", "s5")
         s5_id[] = s5
-        focus!(s5 => "s5")
+        # Beside it, one that never looks at its token and returns during the drain (#1240), on the
+        # queue whose job must not repeat.
+        s7 = submit("fail", "s7"; mode = "finish")
+        focus!(s5 => "s5", s7 => "s7")
         @test waitfile(marker("s5", "started.1"))
+        @test waitfile(marker("s7", "started.1"))
         # Thread 1 waits outside the scheduler, where a SIGTERM holds nothing the drain needs
         # (#677): a signal caught inside a libuv callback there hung the drain.
         @test waitfor(() -> parked_off_scheduler(joinpath(dir, "B.log")), "consumer B to park")
         kill(pB, Base.SIGTERM)
+        # s5's reason is written once the drain has set the tokens, so s7 returns after its own was.
+        @test waitfile(marker("s5", "reason"); timeout = 30)
+        e2e_write(marker("s7", "finish"), "")
         @test waitfor(() -> !process_running(pB), "consumer B to exit"; timeout = 60,
                       before_dump = () -> info_dump(pB, joinpath(dir, "B.log")))
         @test read(marker("s5", "reason"), String) == "shutdown"
         r5 = rec(s5)
         @test r5.status == PENDING
         @test r5.claimed_by === nothing
-        @test r5.attempt == 1
+        @test r5.attempt == 0                    # the claim's attempt, given back (#1240)
+        # It ran to its end, so it is done, and the next consumer finds nothing of it.
+        r7 = rec(s7)
+        @test r7.status == COMPLETED && r7.result == "ran-to-its-end"
+        @test !isfile(marker("s7", "started.2"))
         flush(ioB)
         blog = read(joinpath(dir, "B.log"), String)
         @test occursin("consumer stopped", blog)

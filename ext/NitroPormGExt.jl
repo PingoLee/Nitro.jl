@@ -32,7 +32,7 @@ import Nitro.Workers: AbstractWorkerStore, TaskInfo, TaskStatus,
     claim_next!, renew_leases!, release_claim!, requeue_expired!, count_external_runs,
     LeaseRenewal, LeasePolicy,
     _successor_run, _lease_period, _check_consumer_id, _check_claim_queue, _lease_expiry_error, _lease_policy,
-    _release_bound_error, _check_on_unknown_queue,
+    _check_on_unknown_queue,
     _ExpiryTally, _ExpiredRun, _expired_run, _requeue_expired_runs!, current_time_utc,
     get_queue_authorizer, set_queue_authorizer!,
     get_error_redactor, set_error_redactor!,
@@ -2213,21 +2213,17 @@ _back_to_pending_columns() = Pair{String, Any}[
     "progress" => 0.0,
 ]
 
-function release_claim!(store::PormGWorkerStore, task_id::String, run_id::UUIDs.UUID;
-                        policy::LeasePolicy, now::DateTime=current_time_utc())
+function release_claim!(store::PormGWorkerStore, task_id::String, run_id::UUIDs.UUID)
     try
         fence = ("id" => task_id, "run_id" => string(run_id), "status" => string(RUNNING), "external" => true)
-        # The attempt count decides which columns the write sets, so it is read first -- under the
-        # same fence the write repeats. The read cannot go stale unnoticed: every writer of `attempt`
-        # also changes `run_id`, so a write that lands between the two makes the fenced write below
-        # match nothing.
-        row = _task_objects(store).filter(fence...).values("queue_name", "attempt").first()
+        # The write gives back the attempt the claim took (#1240), so the count is read first -- under
+        # the same fence the write repeats. The read cannot go stale unnoticed: every writer of
+        # `attempt` also changes `run_id`, so a write that lands between the two makes the fenced write
+        # below match nothing.
+        row = _task_objects(store).filter(fence...).values("attempt").first()
         isnothing(row) && return false
-        queue = _db_optional_string(_row_or(row, :queue_name, "queue_name", nothing))
-        err = _release_bound_error(queue, policy, Int(_row_or(row, :attempt, "attempt", 0)))
-        columns = err === nothing ? _back_to_pending_columns() :
-            Pair{String, Any}["status" => string(FAILED), "error" => err, "completed_at" => now]
-        changed = _task_objects(store).filter(fence...).update(columns...)
+        attempt = max(Int(_row_or(row, :attempt, "attempt", 0)) - 1, 0)
+        changed = _task_objects(store).filter(fence...).update(_back_to_pending_columns()..., "attempt" => attempt)
         return changed isa Integer && changed >= 1
     catch e
         is_unrecoverable(e) && rethrow()

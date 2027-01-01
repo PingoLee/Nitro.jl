@@ -116,7 +116,7 @@ still owes for this capability, and `missing_store_methods` does not include the
 |---|---|
 | [`claim_next!`](@ref)`(store, queue_name, consumer_id; lease_seconds, now)` | Atomically claim the oldest external `PENDING` submission of a queue as a new run, or `nothing` |
 | [`renew_leases!`](@ref)`(store, consumer_id, runs; lease_seconds, now)` | Extend the leases a consumer holds, returns the run ids that are still its own |
-| [`release_claim!`](@ref)`(store, task_id, run_id; policy, now)` | Hand a claim back to `PENDING` as a new run, or record it `FAILED` at its queue's attempt bound, returns `Bool` |
+| [`release_claim!`](@ref)`(store, task_id, run_id)` | Hand a claim back to `PENDING` as a new run, and give back the attempt it took, returns `Bool` |
 | [`requeue_expired!`](@ref)`(store, now; policies, on_unknown_queue)` | Adjudicate every expired lease by its queue's [`LeasePolicy`](@ref), failing or skipping one on a queue `policies` does not name, returns counts |
 | [`count_external_runs`](@ref)`(store, statuses; queue_name, submitter)` | Count external submissions, for the submit-time bounds of an external queue |
 
@@ -599,31 +599,25 @@ writes cannot both win.
 function renew_leases! end
 
 """
-    release_claim!(store, task_id::String, run_id::UUID; policy::LeasePolicy,
-                   now::DateTime = current_time_utc()) -> Bool
+    release_claim!(store, task_id::String, run_id::UUID) -> Bool
 
 Hand a claim back: the run `run_id` of `task_id` goes from `RUNNING` to `PENDING` as a new run of
 the same submission, with a fresh `run_id`, `claimed_by`, `lease_expires_at` and `started_at`
-cleared, and progress reset. Returns whether it wrote anything. Part of the optional claim
+cleared, progress reset, and `attempt - 1`. Returns whether it wrote anything. Part of the optional claim
 capability.
 
 Fenced on `run_id`, on `status = RUNNING`, and on the submission being external, so a run whose
 claim is already gone — cancelled, requeued, re-claimed — changes nothing, and neither does a run
 a process executes as its own, which nothing would ever pick up again from `PENDING`.
 
-`attempt` is **not** given back. A run a consumer hands back on purpose (it is draining) still
-counts as an attempt, so a job that keeps being handed back still reaches its queue's bound, and
-**the store enforces that bound**, from `policy`, the queue's [`LeasePolicy`](@ref):
+**`attempt` goes back to what it was before the claim**, in the same write
+([#1240](https://github.com/PingoLee/Nitro.jl/issues/1240)). A consumer hands a run back because it was told to
+stop, which is not the run's fault, so a deploy never uses up a job's attempts. The queue's `max_attempts`
+counts the leases that expired, and only [`requeue_expired!`](@ref) applies it. A hand-back is never recorded
+`FAILED`, whatever the queue's [`LeasePolicy`](@ref), and has no bound of its own.
 
-| `policy` | Outcome |
-|---|---|
-| `:requeue`, `attempt < max_attempts` | back to `PENDING`, as above |
-| `:requeue`, `attempt >= max_attempts` | `FAILED`, with an error naming the attempts |
-| `:fail` | back to `PENDING`: nothing expired, so the policy for a lost lease does not apply |
-
-Both outcomes are one write fenced on the run, so the attempt count it reads is the current one:
-every writer of `attempt` also changes `run_id`. Leaving the bound to the consumer would make it
-hold only for a well-behaved one.
+The count must be the current one. Every writer of `attempt` also changes `run_id`, so a store that reads it
+first and repeats the `run_id` fence in its write cannot write a stale one.
 """
 function release_claim! end
 
@@ -720,16 +714,6 @@ function _lease_expiry_error(queue::Union{Nothing, String}, policy::Union{Nothin
     attempt >= policy.max_attempts && return "Lease expired on queue $q after $attempt " *
         "attempt(s) (max_attempts = $(policy.max_attempts)); not re-queued"
     return nothing
-end
-
-# The stored error of a run `release_claim!` fails because it reached its queue's attempt bound,
-# `nothing` when it goes back to `PENDING` instead. Its own wording, not `_lease_expiry_error`'s:
-# nothing expired. One renderer for both backends, so the two cannot word it differently.
-function _release_bound_error(queue::Union{Nothing, String}, policy::LeasePolicy, attempt::Int)
-    (policy.on_expiry === :requeue && attempt >= policy.max_attempts) || return nothing
-    q = queue === nothing ? "(none)" : "'$queue'"
-    return "Handed back on queue $q after $attempt attempt(s) (max_attempts = " *
-           "$(policy.max_attempts)); not re-queued"
 end
 
 _lease_policy(policies::AbstractDict, queue::Union{Nothing, String}) =
@@ -1439,22 +1423,15 @@ function renew_leases!(store::InMemoryWorkerStore, consumer_id::String,
     return renewed
 end
 
-function release_claim!(store::InMemoryWorkerStore, task_id::String, run_id::UUID;
-                        policy::LeasePolicy, now::DateTime=current_time_utc())
+function release_claim!(store::InMemoryWorkerStore, task_id::String, run_id::UUID)
     lock(store.registry_lock) do
         t = get(store.task_registry, task_id, nothing)
         # `external` too: handing back a run this process executes itself would strand it at
         # PENDING, since no channel holds it and `claim_next!` takes only external rows.
         (t !== nothing && t.run_id == run_id && t.status == RUNNING && t.external) || return false
-        err = _release_bound_error(t.queue_name, policy, t.attempt)
-        if err === nothing
-            store.task_registry[task_id] = _back_to_pending(t)
-        else
-            # In place, as `requeue_expired!` fails a run: the run that held the claim is over.
-            t.error = err
-            t.completed_at = now
-            t.status = FAILED
-        end
+        run = _back_to_pending(t)
+        run.attempt = max(t.attempt - 1, 0)        # the one the claim took (#1240)
+        store.task_registry[task_id] = run
         return true
     end
 end

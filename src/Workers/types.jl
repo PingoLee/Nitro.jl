@@ -284,6 +284,12 @@ mutable struct TaskInfo
     # token, never persisted and never copied: another process's clock has another origin. `@atomic`
     # because `cancel_task` reads it from another task.
     @atomic run_clock::UInt64
+    # Whether the JOB was told of a cause (#1240): set when the public `cancel_reason`,
+    # `cancel_requested` or `checkpoint!` reports one to it, and never by Nitro's own checks, which
+    # read the cause through `_settled_cause`. A consumer's drain uses it to tell a job that returned
+    # because it was asked to stop from one that ran to its end. Process-local like the token, never
+    # persisted and never copied. `@atomic` because a job may check from a task of its own.
+    @atomic told::Bool
 
     function TaskInfo(id::String; queue_name::Union{Nothing, String}=nothing, external::Bool=false,
                       job_name::Union{Nothing, String}=nothing, job_args::Union{Nothing, String}=nothing)
@@ -310,6 +316,7 @@ mutable struct TaskInfo
             nothing,
             nothing,
             UInt64(0),
+            false,
         )
     end
 end
@@ -364,9 +371,15 @@ What [`requeue_expired!`](@ref) does with a run on an external queue whose lease
 - `:requeue` puts the run back to `PENDING` under a fresh `run_id`, while its `attempt` count is
   below `max_attempts`, and records it `FAILED` once it reaches the bound. That makes delivery
   **at-least-once**: the job must be idempotent.
-- `:fail` records it `FAILED` on the first expiry; `max_attempts` does not apply. It is not
-  at-most-once: a consumer that is *stopped* hands its runs back to the queue under either policy,
-  and they run again ([`consume!`](@ref), *Stopping*).
+- `:fail` records it `FAILED` on the first expiry; `max_attempts` does not apply. A consumer that is
+  *stopped* makes a job run again under either policy only if the job itself stopped early
+  ([`consume!`](@ref), *Stopping*), so a job that must not be cut in the middle does not call
+  [`checkpoint!`](@ref). It is still not at-most-once: a crash between a side effect and the stored
+  result loses track of it.
+
+`max_attempts` counts leases that expired: what a crash, a `SIGKILL`, and a job that ignores the stop for
+longer than `drain_timeout` leave behind. A hand-back gives its attempt back
+([#1240](https://github.com/PingoLee/Nitro.jl/issues/1240)).
 
 There is no default `on_expiry`. Whether a lost run may run again depends on whether the job is
 idempotent, which only the application knows, and a default of `:requeue` would let an email or a
@@ -434,7 +447,7 @@ The six things that can request a cancellation, as the symbols [`cancel_reason`]
 | `:user` | `cancel_task` | claimed `CANCELLED` **before** setting the token |
 | `:timeout` | an expired `TaskOptions(timeout=…)`; or the deadline of the request the run is linked to (`submit_task(…; parent)`, #662, or `submit_queued_task(…; parent)`, #906) | nothing yet. Its own deadline throws [`TaskTimeoutError`](@ref), which is terminal `FAILED`; a request's deadline is the request's cause, below |
 | `:superseded` | re-running a key whose predecessor is still executing | replaced the record, so the predecessor's `run_id` fence now fails |
-| `:shutdown` | a teardown drain ([`shutdown!`](@ref), #176), or a consumer process's drain (#514); or `terminate` draining the server of the request the run is linked to (`parent`, #662/#906) | **nothing** — a terminal write there would race the run's own, the #88/#108 failure mode. On a consumer the run is **handed back** to the queue, not recorded |
+| `:shutdown` | a teardown drain ([`shutdown!`](@ref), #176), or a consumer process's drain (#514); or `terminate` draining the server of the request the run is linked to (`parent`, #662/#906) | **nothing** — a terminal write there would race the run's own, the #88/#108 failure mode. On a consumer a run that was told of it is **handed back** to the queue, not recorded |
 | `:lease_lost` | a consumer process's heartbeat, finding its lease taken back and the same submission re-queued or re-claimed (#514) | taken the run back: another run of it will happen. The run is handed back, which loses its fence and writes nothing |
 | `:client_disconnected` | the client of the request the run is linked to left before its response was written (`submit_task(…; parent)`, #662, or `submit_queued_task(…; parent)`, #906) | **nothing**: the run writes its own `CANCELLED` when it stops |
 
@@ -575,6 +588,10 @@ end, Owner("user-1"))
 **The first cause wins.** A run cancelled by a user and then caught by a teardown reports
 `:user`, because that is who stopped it; the shutdown merely arrived afterwards.
 
+On an external queue the answer also decides what a stop does with the run
+([#1240](https://github.com/PingoLee/Nitro.jl/issues/1240)): a job that was told of a `:shutdown` is handed back
+to its queue when it returns, and one that never asked is recorded `COMPLETED`. So ask only when you mean to stop.
+
 It is process-local, exactly like the flag: a cancel issued on another node sets nothing here, so
 a cross-process callback reads `:none` and must poll the record. And it says nothing about what
 was *stored* — most causes have already written the record, or will never write a
@@ -587,7 +604,13 @@ check finds one, it is set on the run's token, first cause wins. The check runs 
 (throttled) disconnect probe, on the run's task. A request that completed cancels nothing: a job
 submitted by a handler that then returns keeps running.
 """
-cancel_reason(task_info::TaskInfo)::Symbol = _cancel_reason(task_info, _request_reason)
+function cancel_reason(task_info::TaskInfo)::Symbol
+    reason = _cancel_reason(task_info, _request_reason)
+    # The job's own question, answered: see `told`. Written only once a cause exists, so a run that
+    # nobody stops pays nothing. Nitro's own checks must not come through here (#1240).
+    reason === :none || (@atomic task_info.told = true)
+    return reason
+end
 
 # The one body of a run's cause, parameterized on how the linked request is read: `_request_reason`
 # for the public accessor, `_settled_cause` for the executors' own checks (#909).
@@ -742,14 +765,18 @@ shared store, under a lease, and runs it.
   mid-run, so that its lease expired: `:requeue` runs it again (at-least-once delivery, so **the
   job must be idempotent**), and `:fail` records it `FAILED`. Omitting it is an `ArgumentError`,
   because only the application knows whether its job may run twice, and a default of `:requeue`
-  would let an email or a charge repeat silently. Neither makes a job run at most once: a consumer
-  stopped by a deploy hands its runs back whatever the policy. See [`LeasePolicy`](@ref).
+  would let an email or a charge repeat silently. It is about a lease that **expires**. A consumer
+  stopped by a deploy makes a job run again, whatever the policy, only if the job itself stopped
+  early: it called [`checkpoint!`](@ref), or asked `cancel_requested` and returned
+  ([#1240](https://github.com/PingoLee/Nitro.jl/issues/1240)). See [`LeasePolicy`](@ref).
 
   A run whose job returned but whose result the store refused is recorded `FAILED` once by its
   consumer, and is not run again. The case left is a store that refuses that write too. The run
   then waits for its lease to expire, and `:requeue` can still run it again, so a `:requeue` job
   must be idempotent even here.
-- **`max_attempts`** bounds `:requeue`: a run claimed that many times is recorded `FAILED`.
+- **`max_attempts`** bounds `:requeue`: once a run's lease has expired that many times, it is recorded
+  `FAILED`. A hand-back at a stop does not count
+  ([#1240](https://github.com/PingoLee/Nitro.jl/issues/1240)).
 - **`max_pending`** bounds the backlog: a submit is refused with `WorkerCapacityError(:queue, …)`
   (a `503`) once the store holds that many `PENDING` runs of the queue. The default, 100, is an
   in-process queue's buffer size, so moving a queue out of process admits the same backlog;

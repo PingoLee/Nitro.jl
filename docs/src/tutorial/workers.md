@@ -204,9 +204,8 @@ The consumer is a second process running the same app code, with no `serve`; see
 a claim whose lease expires, and `on_lease_expiry` decides what happens then. It has no default,
 because only you know whether your job may run twice:
 
-- `:requeue` runs it again, up to `max_attempts` claims (default 3), then records it `FAILED`.
-  Choose it only for a job that is safe to repeat. Every hand-back at a deploy drain counts toward
-  `max_attempts` too, so a long run interrupted by that many deploys is recorded `FAILED`.
+- `:requeue` runs it again, until its lease has expired `max_attempts` times (default 3), then records it
+  `FAILED`. Choose it only for a job that is safe to repeat.
 
   A job that returned is not run again just because the store refused to record its result. The
   consumer then records the run `FAILED` once, as an in-process run is recorded. But if the store
@@ -215,11 +214,25 @@ because only you know whether your job may run twice:
 - `:fail` records it `FAILED` on the first expiry. Choose it for a job with a side effect that is worse
   repeated than lost, such as an email or a charge.
 
-  **It covers a consumer that died, not one that was stopped.** A deploy that sends the consumer a
-  `SIGTERM` hands the runs in progress back to their queue under either policy, and the next consumer
-  runs them again, even one that finished its work during the drain (see
-  [Running A Consumer](#Running-A-Consumer)). So a job that must never repeat has to check for itself:
-  record in the same database that the email was sent, or give the payment provider an idempotency key.
+  **A stop makes the job run again only if the job itself stopped early.** A deploy that sends the consumer a
+  `SIGTERM` records a job that runs to its end as `COMPLETED`, and hands back one that `checkpoint!` stopped, or
+  that asked `cancel_requested` and returned. So a job that must not be cut in the middle does not call
+  `checkpoint!`. If it outlives the consumer's `drain_timeout`, its lease expires and it is recorded `FAILED`.
+
+  **That is still not exactly-once.** A crash between the side effect and the stored result loses track of it. A
+  job that must never repeat has to check for itself: record in the same database that the email was sent, or
+  give the payment provider an idempotency key.
+
+**Choosing `max_attempts`.** It is there to stop a job that kills its consumer, so keep it small. Only an expired
+lease counts: a crash, a `SIGKILL`, and a job that ignores the stop for longer than `drain_timeout`. A hand-back at a
+deploy gives its attempt back. Two consequences to plan for:
+
+- **A long job with no `checkpoint!` still uses an attempt at each deploy**, because its lease has to expire. Give it
+  a `checkpoint!` in its loop, or a `drain_timeout` longer than the job. Otherwise choose `max_attempts` above the
+  number of deploys it can live through.
+- **A job longer than the time between two deploys goes back each time**, and never finishes or fails. Nothing bounds
+  that. The consumer writes one line at each hand-back, with the task id and the queue, and `oldest_pending_at` in
+  [`queue_depth`](@ref Nitro.Workers.queue_depth) grows. Save the job's position as it goes, or split it.
 
 A re-queued run goes back to its original place in the queue, so it can overtake runs submitted
 after it: an external queue is not a strict FIFO across a consumer crash.
@@ -321,16 +334,19 @@ consume!(app; store = pormg_nitro_worker(), queues = ["heavy" => 4])
 
 **Stopping.** A supervisor's `SIGTERM`, or Ctrl-C, drains the consumer: it stops claiming, tells
 every run it holds `:shutdown`, keeps their leases alive for up to `drain_timeout` seconds
-(5 by default), and exits. A run that ends in that window is **handed back** to its queue, not
-cancelled, so the next consumer runs it **again**, even one that finished its work: a consumer
-cannot tell a job that completed from one that saw the token and returned early, and recording
-the second as done would lose work. That is at-least-once delivery again, and why a job on an
-external queue must be idempotent. Give jobs a `checkpoint!` in their loops, and make the drain
-timeout at least as long as the longest gap between two checkpoints. Every hand-back at a drain
-counts toward `max_attempts`, including a run that completed during the drain, so under
-`:requeue` a run handed back that many times is recorded `FAILED`. When the drain times out in a
+(5 by default), and exits. What a run that ends in that window becomes depends on whether its job was told of the stop:
+
+| The job | The run |
+|---|---|
+| was stopped by `checkpoint!`, or asked `cancel_requested` or `cancel_reason`, was told, and returned | **handed back** to its queue: the next consumer runs it again, and the attempt is given back |
+| returned without having asked | `COMPLETED`, with its result |
+| threw an error of its own | `FAILED`, or retried as its `TaskOptions` say |
+
+A run the stop reaches before it starts is handed back unrun. So ask for the token only when you mean to stop. Delivery is
+still at-least-once, and a job on a `:requeue` queue must be idempotent. Give jobs a `checkpoint!` in their loops, and make
+the drain timeout at least as long as the longest gap between two checkpoints. When the drain times out in a
 process that keeps running, as in a REPL where `consume!` returns to the prompt, the runs still
-going keep their leases renewed until they return, and are handed back then: they finish under a
+going keep their leases renewed until they return, and are settled then by the same table: they finish under a
 live lease, and no other consumer starts them again meanwhile. A run that never returns keeps its
 lease for as long as that process lives. A run still going at
 exit is not renewed again, since the heartbeat writes nothing while the process tears down: it keeps

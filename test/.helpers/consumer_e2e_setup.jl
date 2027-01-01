@@ -35,11 +35,23 @@ end
 e2e_mark(w::E2EWork, name::AbstractString, value = "") =
     e2e_write(joinpath(w.outdir, "$(w.tag).$name"), value)
 
-# `hold`: report the attempt, set progress, then loop on `checkpoint!` until stopped, and record
-# why. From the second attempt on it completes at once, which is what a re-queued run must do.
+# `hold`: report the start, set progress, then loop on `checkpoint!` until stopped, and record
+# why. From the second start on it completes at once, which is what a re-queued run must do. Starts are
+# counted by their markers, not by `attempt`, which a hand-back gives back (#1240).
+# `finish`: never look at the token, and return once the parent says so.
 function e2e_job(task_info, w::E2EWork)
-    e2e_mark(w, "started.$(task_info.attempt)", getpid())
-    task_info.attempt >= 2 && return "done-on-attempt-$(task_info.attempt)"
+    start = 1
+    while isfile(joinpath(w.outdir, "$(w.tag).started.$start"))
+        start += 1
+    end
+    e2e_mark(w, "started.$start", getpid())
+    if w.mode == "finish"
+        while !isfile(joinpath(w.outdir, "$(w.tag).finish"))
+            sleep(0.05)
+        end
+        return "ran-to-its-end"
+    end
+    start >= 2 && return "done-on-attempt-$start"
     update_progress!(task_info, 40)
     try
         while true

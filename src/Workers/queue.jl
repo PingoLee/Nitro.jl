@@ -417,7 +417,8 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
                         options::TaskOptions, handoff::Base.RefValue{_RunHandoff};
                         on_complete::Function = (info, result) -> _complete_task!(runtime, info, result),
                         on_cancel::Function = info -> _cancel_task!(runtime, info),
-                        on_complete_failed::Function = (info, e) -> _record_unstored_outcome!(runtime, info, e))
+                        on_complete_failed::Function = (info, e) -> _record_unstored_outcome!(runtime, info, e),
+                        retries_write::Function = _not_cancelled)
     max_attempts = options.retry_on_failure ? options.max_retries : 0
     @atomic task_info.run_clock = time_ns()       # one run, whatever the attempts (#10)
     for retry_count in 0:max_attempts
@@ -512,7 +513,7 @@ function _run_attempts!(runtime::WorkerRuntime, task_info::TaskInfo, callback::F
         # Outside the attempt's `try`: the callback returned. Neither the handoff nor the slot is
         # touched here -- the attempt's handoff is already settled, and the caller's `finally`
         # reads the same last one it did before.
-        return _record_outcome!(runtime, task_info, result, on_complete, on_complete_failed)
+        return _record_outcome!(runtime, task_info, result, on_complete, on_complete_failed, retries_write)
     end
 
     return task_info
@@ -532,7 +533,9 @@ const _COMPLETING_WRITE_WAITS = (0.1, 1.0)
 #   the consumer's included, as `_run_attempts!`'s terminal arm does for a callback's (#367). See
 #   that function's site table (src/errors.jl). Never retried.
 # - Anything else is tried again, up to `_COMPLETING_WRITE_WAITS` more times, after a wait that a
-#   cancel or a drain ends early (`_backoff_wait`). The most common cause is a store that blinked (a
+#   cancel or a drain ends early (`_backoff_wait`). A consumer passes a `retries_write` that goes on
+#   through its own drain (#1240): the run is done, its lease is still renewed, and the alternative is
+#   to record a finished job `FAILED` because one write blinked during a deploy. The most common cause is a store that blinked (a
 #   dropped connection, a failover), which a second write gets through. A deterministic failure (a
 #   result the store cannot serialize) costs those waits and ends the same way: core cannot tell the
 #   two apart without naming the store's types, and a bounded retry need not.
@@ -548,7 +551,8 @@ const _COMPLETING_WRITE_WAITS = (0.1, 1.0)
 #   `on_complete_failed`'s to decide. It runs inside the `catch`, because the unstored-outcome
 #   path reads `catch_backtrace()`. That is also why the wait is inside the `catch`.
 function _record_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, result,
-                          on_complete::Function, on_complete_failed::Function)
+                          on_complete::Function, on_complete_failed::Function,
+                          retries_write::Function = _not_cancelled)
     attempt = 1
     while true
         try
@@ -559,9 +563,9 @@ function _record_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, result,
             is_unrecoverable(unwrapped) && return _record_unstored_outcome!(runtime, task_info, unwrapped)
             if attempt <= length(_COMPLETING_WRITE_WAITS)
                 @warn "Nitro.Workers: a run's completing write failed; retrying it" task_id = task_info.id attempt exception_type = nameof(typeof(unwrapped))
-                _backoff_wait(task_info, _COMPLETING_WRITE_WAITS[attempt])
+                _write_wait(task_info, _COMPLETING_WRITE_WAITS[attempt], retries_write)
                 process_exiting() && return task_info
-                if _settled_cause(task_info) === :none
+                if retries_write(task_info)
                     attempt += 1
                     continue
                 end
@@ -569,6 +573,21 @@ function _record_outcome!(runtime::WorkerRuntime, task_info::TaskInfo, result,
             return on_complete_failed(task_info, unwrapped)
         end
     end
+end
+
+_not_cancelled(task_info::TaskInfo)::Bool = _settled_cause(task_info) === :none
+
+# The wait between two of those writes. `_backoff_wait` does not wait at all once a cause is set, so a
+# run whose writes go on under one sleeps plainly. Exit's own wake (`EOFError`, #772) is the caller's
+# `process_exiting()` to see.
+function _write_wait(task_info::TaskInfo, seconds::Float64, retries_write::Function)
+    (_settled_cause(task_info) === :none || !retries_write(task_info)) && return _backoff_wait(task_info, seconds)
+    try
+        sleep(seconds)
+    catch e
+        e isa EOFError || rethrow()
+    end
+    return nothing
 end
 
 # The stored error of a run whose callback returned but whose outcome the store refused (#918).

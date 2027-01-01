@@ -1004,9 +1004,7 @@ end
     churn = inner -> begin
         r = _W.get_task_info(inner, id)
         r.status == PENDING ? _W.claim_next!(inner, "heavy", "consumer-1"; lease_seconds = 60) :
-                              # A bound it never reaches, so every round hands the run back.
-                              _W.release_claim!(inner, id, r.run_id;
-                                                policy = _W.LeasePolicy(:requeue; max_attempts = 1000))
+                              _W.release_claim!(inner, id, r.run_id)
     end
     s4 = ClaimRaceStore(churn; persistent = true)
     seed!(s4; external = true)
@@ -8026,6 +8024,21 @@ function work(task_info, w::Work)
         end
         seen!(w.tag, cancel_reason(task_info))
         return :ignored
+    elseif w.mode == "catch_return"
+        try
+            while true
+                checkpoint!(task_info)
+                sleep(0.02)
+            end
+        catch e
+            e isa TaskCancelledError || rethrow()
+            return :ignored
+        end
+    elseif w.mode == "poll_raise"
+        while !cancel_requested(task_info)
+            sleep(0.02)
+        end
+        error("its own error")
     elseif w.mode == "block"
         seen!(w.tag, :started)
         wait(gate(w.tag))
@@ -8201,11 +8214,11 @@ end
         @test seen("p") === :shutdown
         for id in (looping, polling)
             rec = get_task_info(store, id)
-            # Back in the queue for the next consumer, its attempt still counted; a callback that
-            # returned on the token does not complete the run.
+            # Back in the queue for the next consumer, the claim's attempt given back (#1240); a
+            # callback that returned on the token does not complete the run.
             @test rec.status == PENDING
             @test rec.claimed_by === nothing
-            @test rec.attempt == 1
+            @test rec.attempt == 0
         end
         @test istaskdone(c.heartbeat_task) && istaskdone(c.claim_task)
     finally
@@ -8213,19 +8226,112 @@ end
     end
 end
 
-@testset "a run handed back at its queue's attempt bound is FAILED by the store" begin
-    web, c, store = pair(; heavy = External(on_lease_expiry = :requeue, max_attempts = 1))
+# #1240: a stop is not the run's fault. Three deploys used to fail a healthy job under the default bound.
+@testset "three hand-backs under max_attempts = 2 leave the run PENDING, with a line for each (#1240)" begin
+    store = SharedStore()
+    logger = Test.TestLogger()
+    id = nothing
+    for round in 1:3
+        web, c, _ = Base.CoreLogging.with_logger(logger) do
+            pair(; store, heavy = External(on_lease_expiry = :requeue, max_attempts = 2))
+        end
+        try
+            round == 1 && (id = submit(web, "b1", "loop"))
+            @test waitfor(() -> status(store, id) == RUNNING)
+            _request_stop!(c)
+            _drain!(c)
+            rec = get_task_info(store, id)
+            @test rec.status == PENDING && rec.attempt == 0 && rec.error === nothing
+        finally
+            stop!(web, c)
+        end
+    end
+    lines = lock(() -> [l for l in logger.logs if occursin("handed back to its queue", string(l.message))], logger.lock)
+    @test length(lines) == 3
+    @test all(l -> l.level == Base.CoreLogging.Info && l.kwargs[:task_id] == id && l.kwargs[:queue] == "heavy", lines)
+end
+
+# #1240: what a run becomes when it ends during the stop depends on whether its JOB was told of it.
+@testset "a job that returned during the stop without looking is COMPLETED, and runs once (#1240)" begin
+    for policy in (:requeue, :fail)
+        store = SharedStore()
+        web, c, _ = pair(; store, heavy = External(on_lease_expiry = policy))
+        tag = "unseen-$policy"
+        try
+            id = submit(web, tag, "block")
+            @test waitfor(() -> seen(tag) === :started)
+            _request_stop!(c)
+            drain = Threads.@spawn _drain!(c)
+            @test waitfor(() -> (@atomic c.stopping))
+            sleep(0.2)                       # the token is set; the heartbeat and the drain have read it
+            notify(gate(tag))
+            wait(drain)
+            rec = get_task_info(store, id)
+            @test rec.status == COMPLETED && rec.result === :unblocked
+            # Nothing is left for the next consumer.
+            @test claim_next!(store, "heavy", "next"; lease_seconds = 60) === nothing
+        finally
+            notify(gate(tag))
+            stop!(web, c)
+        end
+    end
+end
+
+@testset "a job that was told of the stop is handed back, however it then ends (#1240)" begin
+    web, c, store = pair(; k = 4)
     try
-        id = submit(web, "b1", "loop")
-        @test waitfor(() -> status(store, id) == RUNNING)
+        ids = [submit(web, "told-$mode", mode) for mode in ("loop", "poll_return", "catch_return")]
+        raised = submit(web, "told-raise", "poll_raise")
+        @test waitfor(() -> all(id -> status(store, id) == RUNNING, [ids; raised]))
         _request_stop!(c)
         _drain!(c)
-        rec = get_task_info(store, id)
-        @test rec.status == FAILED
-        @test occursin("Handed back", rec.error)
+        @test all(id -> status(store, id) == PENDING, ids)
+        # An error of its own is a failure, as at any other time.
+        rec = get_task_info(store, raised)
+        @test rec.status == FAILED && occursin("its own error", rec.error)
     finally
         stop!(web, c)
     end
+end
+
+@testset "a completing write that blinks during the stop is retried, not recorded FAILED (#1240)" begin
+    store = SharedStore()
+    web, c, _ = pair(; store)
+    try
+        id = submit(web, "blink", "block")
+        @test waitfor(() -> seen("blink") === :started)
+        left = Threads.Atomic{Int}(1)
+        store.transition_hook[] = (id, to) -> to == COMPLETED && Threads.atomic_sub!(left, 1) > 0 &&
+                                              throw(ErrorException("store down"))
+        _request_stop!(c)
+        drain = Threads.@spawn _drain!(c)
+        @test waitfor(() -> (@atomic c.stopping))
+        sleep(0.1)
+        notify(gate("blink"))
+        wait(drain)
+        @test left[] < 1
+        @test status(store, id) == COMPLETED
+    finally
+        store.transition_hook[] = nothing
+        notify(gate("blink"))
+        stop!(web, c)
+    end
+end
+
+@testset "only the job's own question marks a run as told (#1240)" begin
+    t = _W.TaskInfo("m1")
+    @test cancel_reason(t) === :none && !cancel_requested(t) && !(@atomic t.told)
+    _W._request_cancel!(t, :shutdown)
+    @test _W._settled_cause(t) === :shutdown && _W._gives_back(t)      # Nitro's own reads
+    @test !(@atomic t.told) && !_W._gives_back_result(t)
+    @test cancel_requested(t) && (@atomic t.told) && _W._gives_back_result(t)
+    u = _W.TaskInfo("m2")
+    _W._request_cancel!(u, :shutdown)
+    @test_throws TaskCancelledError checkpoint!(u)
+    @test @atomic u.told
+    lost = _W.TaskInfo("m3")
+    _W._request_cancel!(lost, :lease_lost)
+    @test _W._gives_back_result(lost) && !(@atomic lost.told)          # whether or not it was told
 end
 
 # #1007: a completing write that keeps throwing is recorded `FAILED` once, through the same
@@ -8343,9 +8449,10 @@ end
             @test isopen(c.wake_guard)
 
             notify(gate("straggler"))
-            # It returned under a live lease, so its fenced hand-back landed.
-            @test waitfor(() -> status(store, id) == PENDING)
-            @test get_task_info(store, id).claimed_by === nothing
+            # It never looked at its token, so it ran to its end, and returned under a live lease: its
+            # result is stored (#1240).
+            @test waitfor(() -> status(store, id) == COMPLETED)
+            @test get_task_info(store, id).result === :unblocked
             # And the heartbeat ended with the last straggler, closing the guard behind it.
             @test waitfor(() -> istaskdone(c.heartbeat_task))
             @test !isopen(c.wake_guard)

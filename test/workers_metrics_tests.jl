@@ -292,15 +292,15 @@ try
     @test sort([l.kwargs[:status] for l in lines]) == ["COMPLETED", "FAILED"]
     @test all(l -> l.kwargs[:queue] == "heavy" && l.kwargs[:job] == "work", lines)
 
-    # At the attempt bound a hand-back is recorded FAILED instead, and that is an end.
+    # A hand-back is never an end, whatever the attempt bound (#1240), so it is never counted.
     loop = "ana::loop"
     run = _W.claim_next!(store, "heavy", "someone"; lease_seconds = 30)
-    @test run.id == loop && run.attempt == 2
-    _hand_back!(c, run, "heavy")
-    @test _W.get_task_info(store, loop).status == FAILED
-    @test counts(c.runtime, "heavy") == (1, 2, 0, 3, 2)
-    _hand_back!(c, run, "heavy")
-    @test counts(c.runtime, "heavy") == (1, 2, 0, 3, 2)
+    @test run.id == loop && run.attempt == 1
+    for _ in 1:2        # the second loses its fence
+        _hand_back!(c, run, "heavy")
+        @test _W.get_task_info(store, loop).status == PENDING
+        @test counts(c.runtime, "heavy") == (1, 1, 0, 2, 2)
+    end
 finally
     _drain!(c)
     shutdown!(web_rt)
